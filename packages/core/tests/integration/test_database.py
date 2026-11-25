@@ -5,11 +5,12 @@ database file per test process, created by its first connection.
 """
 
 import asyncio
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from silvasonic.core.database.schema import SCHEMA_VERSION, SchemaVersionError
+from silvasonic.core.database.schema import SCHEMA_VERSION, SchemaVersionError, ensure_schema
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import (
@@ -103,6 +104,18 @@ class TestStationDatabase:
             async with engine.connect() as conn:
                 await conn.exec_driver_sql("SELECT 1")
         await engine.dispose()
+
+    def test_previous_schema_version_is_refused_with_instructions(self, tmp_path: Path) -> None:
+        """A file from the previous version is refused, and the message says what to do."""
+        path = tmp_path / "old.db"
+        con = sqlite3.connect(path, isolation_level=None)
+        try:
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+            with pytest.raises(SchemaVersionError, match="delete") as raised:
+                ensure_schema(con)
+        finally:
+            con.close()
+        assert "services/database/README.md" in str(raised.value)
 
 
 @pytest.mark.integration

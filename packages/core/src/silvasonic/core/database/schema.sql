@@ -1,5 +1,5 @@
 -- Silvasonic station schema (SQLite, ADR-0037), names per ADR-0033.
--- Schema version 1.
+-- Schema version 2 (SCHEMA_VERSION in schema.py; raise both with every change).
 --
 -- Applied by silvasonic.core.database.schema when a connection finds
 -- PRAGMA user_version = 0. The ORM models in silvasonic.core.database.models
