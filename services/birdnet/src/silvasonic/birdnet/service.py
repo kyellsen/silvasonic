@@ -19,6 +19,7 @@ from silvasonic.birdnet.species import label_species_id, register_species
 from silvasonic.birdnet.wiki_enricher import enrich_if_needed
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
     CLAIM_LEASE,
@@ -504,11 +505,12 @@ class BirdNETService(SilvaService):
     ) -> None:
         """Store the detections and the result of one recording, in one transaction.
 
-        Only this analyzer's entry in ``analysis_state`` changes.
+        The detections are counted in the hourly rollups in that transaction
+        too (ADR-0037).  Only this analyzer's entry in ``analysis_state`` changes.
         """
         async with get_session() as session:
             if detections:
-                session.add_all(detections)
+                await store_detections(session, detections)
             await session.execute(
                 update(Recording)
                 .where(Recording.id == recording_id)
