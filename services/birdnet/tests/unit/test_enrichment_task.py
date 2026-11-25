@@ -213,6 +213,29 @@ class TestHangingAndFailingLookups:
         assert task.pending == ()
         assert task.running
 
+    async def test_dead_task_is_reported_and_still_takes_labels(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """Even a defect that ends the task leaves its owner undisturbed."""
+
+        class Defect(BaseException):
+            """Not an ``Exception``: passes every handler in the task."""
+
+        enrichment_io.lookup.side_effect = Defect("bug")
+        with patch.object(enrichment_task, "log") as log:
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await _settle()
+
+        assert not task.running
+        log.error.assert_called_once()
+        assert log.error.call_args.args == ("wiki_enrichment_task_ended",)
+        assert "Defect" in log.error.call_args.kwargs["error"]
+
+        task.enqueue({ROBIN})  # the analysis loop keeps handing over, unharmed
+        assert task.pending == (BLACKBIRD, ROBIN)
+        await task.stop()
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
