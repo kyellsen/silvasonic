@@ -30,7 +30,7 @@ For v1.0.0 the update works at application level: images, database and configura
 
 ### Tasks
 
-- [ ] ADR-0043: rollout and updates. It states at least:
+- [ ] ADR-0044: rollout and updates. It states at least:
   - The station pulls updates; an operator does not push them
   - Where images come from and how a release is selected
   - What a rollback restores, and what happens to a database already migrated
@@ -76,7 +76,7 @@ For v1.0.0 the update works at application level: images, database and configura
 - [ ] Update: fetch images → migrate the database → restart services → health check
 - [ ] Rollback on a failed health check: previous images, database from the backup
 - [ ] The Recorder is restarted last and only once its new image is present (Data Capture Integrity)
-- [ ] Unattended operating system updates configured within the limits of ADR-0043
+- [ ] Unattended operating system updates configured within the limits of ADR-0044
 - [ ] Test of the full lifecycle on the reference hardware: install → configure → update → rollback
 
 ---
