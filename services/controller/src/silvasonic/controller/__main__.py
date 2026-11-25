@@ -133,6 +133,7 @@ class ControllerService(SilvaService):
         )
         # Wire stats into reconciler and nudge subscriber
         self._reconciliation_loop.set_stats(self._stats)
+        self._reconciliation_loop.set_health(self.health)
         self._nudge_subscriber.set_stats(self._stats)
 
         # Start all background tasks as a managed group
