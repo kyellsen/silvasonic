@@ -28,7 +28,7 @@ species id.
 Enrichment is best effort.  It needs the ``species`` row that BirdNET
 registers with the first detection of a label (``silvasonic.birdnet.species``),
 skips sound classes that are not species, and asks Wikipedia about one species
-at most once per ``_RETRY_INTERVAL_S`` until the row is complete.
+at most once per ``RETRY_INTERVAL_S`` until the row is complete.
 
 Nothing here is called from the analysis loop: the lookups run in a task of
 their own (``silvasonic.birdnet.enrichment_task``).  When Wikipedia cannot be
@@ -83,7 +83,7 @@ _MIN_REQUEST_INTERVAL_S = 0.5
 
 # A species whose lookup failed or stayed incomplete (no article, no picture,
 # station offline) is not looked up again before this much time has passed.
-_RETRY_INTERVAL_S = 6 * 3600.0
+RETRY_INTERVAL_S = 6 * 3600.0
 
 # species id -> monotonic time of the earliest next lookup (per process)
 _next_attempt: dict[str, float] = {}
@@ -494,7 +494,7 @@ async def enrich_if_needed(
             raise outcome
         by_lang[lang] = outcome
     # Wikipedia answered: from here on this counts as a lookup
-    _next_attempt[species.id] = time.monotonic() + _RETRY_INTERVAL_S
+    _next_attempt[species.id] = time.monotonic() + RETRY_INTERVAL_S
     await asyncio.sleep(_MIN_REQUEST_INTERVAL_S)  # be polite to the API
 
     descriptions: dict[str, str] = {}

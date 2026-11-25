@@ -10,6 +10,10 @@ internet analyses at full speed: only this task waits.
     run could not look up is tried again, and afterwards by the analysis loop
     with the labels of each analysed recording.  Handing over is a set
     insert: no I/O, nothing to await.
+*   **No needless reads.**  A species that is complete is never queued again,
+    and one whose lookup stayed incomplete (no article, no usable picture)
+    not before the enricher's retry interval has passed.  So a label detected
+    in every recording costs the station database nothing.
 *   **Offline.**  When Wikipedia cannot be reached the label stays queued and
     the task sleeps, one minute doubling up to one hour, until a lookup gets
     through again.
@@ -23,11 +27,13 @@ internet analyses at full speed: only this task waits.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
 import structlog
 from silvasonic.birdnet.wiki_enricher import (
+    RETRY_INTERVAL_S,
     WikiUnreachableError,
     enrich_if_needed,
     labels_to_enrich,
@@ -56,6 +62,8 @@ class EnrichmentTask:
         self._pending: dict[str, None] = {}
         # Labels with nothing left to look up, for this process
         self._settled: set[str] = set()
+        # Label -> monotonic time before which an incomplete lookup is not repeated
+        self._not_before: dict[str, float] = {}
         self._wakeup = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._backoff_s = 0.0
@@ -73,8 +81,11 @@ class EnrichmentTask:
     def enqueue(self, labels: Iterable[str]) -> None:
         """Queue labels for a lookup.  Returns at once: no I/O, no await."""
         added = False
+        now = time.monotonic()
         for label in sorted(set(labels)):
             if label in self._settled or label in self._pending:
+                continue
+            if now < self._not_before.get(label, 0.0):
                 continue
             self._pending[label] = None
             added = True
@@ -145,3 +156,6 @@ class EnrichmentTask:
             self._pending.pop(label, None)
             if result.settled:
                 self._settled.add(label)
+                self._not_before.pop(label, None)
+            else:
+                self._not_before[label] = time.monotonic() + RETRY_INTERVAL_S

@@ -106,14 +106,21 @@ class TestQueue:
         assert enrichment_io.lookup.await_count == 1
         assert task.pending == ()
 
-    async def test_incomplete_species_is_queued_again_by_its_next_detection(
+    async def test_incomplete_species_waits_for_the_retry_interval(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace
     ) -> None:
-        """No article or no picture yet: the enricher's retry interval decides, not the queue."""
+        """No article or no picture yet: detected again at once, asked again hours later."""
         enrichment_io.lookup.return_value = WikiEnrichmentResult(settled=False)
         task.start()
         task.enqueue({BLACKBIRD})
         await _settle()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+
+        assert enrichment_io.lookup.await_count == 1
+        assert task.pending == ()
+
+        task._not_before[BLACKBIRD] = 0.0  # the interval has passed
         task.enqueue({BLACKBIRD})
         await _settle()
 
