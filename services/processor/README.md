@@ -98,7 +98,7 @@ The Janitor operates in three escalating modes based on the device's overall NVM
 When a file is purged by the Janitor, it performs a **Soft Delete** purely on the database side: the file is explicitly unlinked from disk, but its metadata row is preserved with `deleted_at` and `deletion_reason = 'retention'` for historical auditing. Deletions are processed in configurable, throttled batches to prevent disk thrashing.
 
 ### Janitor Database Maintenance
-Every Janitor cycle (`cleanup_interval_s`), whatever the disk usage, the Janitor also looks after the database file (ADR-0037). Both duties are in `silvasonic.processor.database_maintenance`. A failure in either is logged and retried in the next cycle; it never stops the Indexer loop.
+Every Janitor cycle (`cleanup_interval_s`), whatever the disk usage, the Janitor also looks after the database file (ADR-0037). Both duties are in `silvasonic.processor.database_maintenance`. A failure in either is logged and never stops the Indexer loop: the retention tries again in the next cycle, the checkpoint after the next `wal_checkpoint_interval_s`.
 
 **Detection retention.** Detections that started more than `detection_max_age_days` ago are deleted, oldest first. The default is `null`: the retention is off and every detection is kept. Only rows of `detections` are deleted, whatever their review state; rollups and recordings stay. Detections of a recording made while the clock was not synchronised (`recordings.clock_synced = 0`, ADR-0011) are never deleted: their `started_at` can lie far in the past although they are new.
 
