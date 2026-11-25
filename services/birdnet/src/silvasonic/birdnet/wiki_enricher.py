@@ -29,6 +29,12 @@ Enrichment is best effort.  It needs the ``species`` row that BirdNET
 registers with the first detection of a label (``silvasonic.birdnet.species``),
 skips sound classes that are not species, and asks Wikipedia about one species
 at most once per ``_RETRY_INTERVAL_S`` until the row is complete.
+
+Nothing here is called from the analysis loop: the lookups run in a task of
+their own (``silvasonic.birdnet.enrichment_task``).  When Wikipedia cannot be
+reached at all, ``WikiUnreachableError`` tells that task to back off; it is
+not counted as a lookup, so the species is asked about again as soon as the
+station is online.
 """
 
 from __future__ import annotations
@@ -86,6 +92,10 @@ _TAG = re.compile(r"<[^>]+>")
 _SPACE = re.compile(r"\s+")
 
 
+class WikiUnreachableError(Exception):
+    """Wikipedia could not be reached: the station is offline or the site is down."""
+
+
 @dataclass
 class ImageAttribution:
     """What a picture's licence asks to be shown with it."""
@@ -109,6 +119,9 @@ class WikiEnrichmentResult:
     image_license: str | None = None
     image_license_url: str | None = None
     wiki_urls: dict[str, str | None] = field(default_factory=lambda: {"en": None, "de": None})
+    # True when nothing is left to look up: the row has a description and a
+    # picture, or is a sound class that no article describes
+    settled: bool = False
 
 
 def plain_text(markup: str) -> str:
@@ -166,6 +179,10 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
     Returns:
         Dict with keys: extract (plain text), thumbnail_url, original_image_url,
         wiki_page_url, short_description. Or None on failure.
+
+    Raises:
+        WikiUnreachableError: No answer at all (no route, DNS failure,
+            timeout).  Not retried here: the caller decides when to try again.
     """
     title = scientific_name.replace(" ", "_")
     url = _WIKI_API.format(lang=lang, title=title)
@@ -210,6 +227,9 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     ),
                     "short_description": plain_text(data.get("description", "")),
                 }
+
+        except httpx.TransportError as exc:
+            raise WikiUnreachableError(f"{type(exc).__name__}: {exc}") from exc
 
         except Exception:
             log.exception(
@@ -364,6 +384,32 @@ async def _fetch_picture(
     return image_path, attribution
 
 
+async def labels_to_enrich(analyzer: str = ANALYZER) -> list[str]:
+    """Labels of the analyzer's species that still lack a description or a picture.
+
+    One short read.  Sound classes that are not species are left out.
+    """
+    async with get_session() as session:
+        rows = (
+            await session.execute(
+                select(Species.label, Species.descriptions, Species.image_path)
+                .where(Species.analyzer == analyzer, Species.category != "other")
+                .order_by(Species.label)
+            )
+        ).all()
+
+    def described(descriptions: Any) -> bool:
+        return isinstance(descriptions, dict) and bool(
+            descriptions.get("en") or descriptions.get("de")
+        )
+
+    return [
+        label
+        for label, descriptions, image_path in rows
+        if not image_path or not described(descriptions)
+    ]
+
+
 async def enrich_if_needed(
     label: str,
     workspace_dir: Path,
@@ -392,6 +438,10 @@ async def enrich_if_needed(
 
     Returns:
         WikiEnrichmentResult with what the row now holds.
+
+    Raises:
+        WikiUnreachableError: Wikipedia gave no answer.  Nothing was written
+            and the lookup does not count: the next call asks again.
     """
     # Parse label: "Turdus merula_Eurasian Blackbird" → scientific_name
     scientific_name = split_label(label)[0].strip()
@@ -417,30 +467,34 @@ async def enrich_if_needed(
     if not force:
         if species.category == "other":
             # A sound class such as an engine or speech: no article describes it
+            result.settled = True
             return result
 
         has_description = bool(result.descriptions.get("en") or result.descriptions.get("de"))
         if has_description and result.image_path:
             log.debug("wiki_cache_hit", species=scientific_name)
+            result.settled = True
             return result
 
         if time.monotonic() < _next_attempt.get(species.id, 0.0):
             return result
 
-    _next_attempt[species.id] = time.monotonic() + _RETRY_INTERVAL_S
-
     # 2. Network, with no database transaction open
     log.info("wiki_fetching", species=scientific_name)
-    by_lang = dict(
-        zip(
-            ("en", "de"),
-            await asyncio.gather(
-                fetch_wiki_summary(scientific_name, "en"),
-                fetch_wiki_summary(scientific_name, "de"),
-            ),
-            strict=True,
-        )
+    outcomes = await asyncio.gather(
+        fetch_wiki_summary(scientific_name, "en"),
+        fetch_wiki_summary(scientific_name, "de"),
+        return_exceptions=True,
     )
+    by_lang: dict[str, dict[str, Any] | None] = {}
+    for lang, outcome in zip(("en", "de"), outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            # Unreachable (or broken): nothing is written, and the retry
+            # interval does not start, so the next call asks again
+            raise outcome
+        by_lang[lang] = outcome
+    # Wikipedia answered: from here on this counts as a lookup
+    _next_attempt[species.id] = time.monotonic() + _RETRY_INTERVAL_S
     await asyncio.sleep(_MIN_REQUEST_INTERVAL_S)  # be polite to the API
 
     descriptions: dict[str, str] = {}
@@ -495,4 +549,7 @@ async def enrich_if_needed(
             await session.commit()
         log.info("wiki_species_updated", species=scientific_name)
 
+    result.settled = bool(
+        (result.descriptions.get("en") or result.descriptions.get("de")) and result.image_path
+    )
     return result

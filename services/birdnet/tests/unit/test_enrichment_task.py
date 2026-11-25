@@ -1,0 +1,299 @@
+"""The species enrichment runs beside the analysis loop, never inside it.
+
+Tests cover:
+- Handing labels over returns at once, whatever the lookup does
+- A lookup that hangs or fails holds up neither the queue's owner nor the
+  next label
+- Offline: the label stays queued, the pause doubles up to a maximum and a
+  lookup that gets through resets it
+- The queue is seeded from the ``species`` table; a failing seed is survived
+- Shutdown: ``stop()`` and the end of the starting task both cancel the task
+
+``enrichment_io`` (conftest) fakes the task's two ways out: the seed read and
+``enrich_if_needed``.  No database, no network.
+
+Tests that record the task's pauses replace ``asyncio.sleep`` — for every
+caller, the module is shared — so the helpers here keep the real one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from silvasonic.birdnet import enrichment_task
+from silvasonic.birdnet.enrichment_task import EnrichmentTask
+from silvasonic.birdnet.wiki_enricher import WikiEnrichmentResult, WikiUnreachableError
+
+BLACKBIRD = "Turdus merula_Eurasian Blackbird"
+ROBIN = "Erithacus rubecula_European Robin"
+
+_real_sleep = asyncio.sleep
+
+
+async def _settle(turns: int = 20) -> None:
+    """Let the background task run until it waits again."""
+    for _ in range(turns):
+        await _real_sleep(0)
+
+
+async def _until(condition: Any) -> None:
+    while not condition():
+        await _real_sleep(0.005)
+
+
+@pytest.fixture
+async def task(tmp_path: Path) -> AsyncIterator[EnrichmentTask]:
+    enrichment = EnrichmentTask(tmp_path)
+    yield enrichment
+    await enrichment.stop()
+
+
+class _Pauses:
+    """Stands in for ``asyncio.sleep`` in the task: records the pause, yields once."""
+
+    def __init__(self) -> None:
+        """Start with no pause recorded."""
+        self.seconds: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.seconds.append(seconds)
+        await _real_sleep(0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestQueue:
+    """Labels are handed over without waiting and looked up one at a time."""
+
+    async def test_enqueue_needs_no_running_task_and_no_lookup(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        task.enqueue({ROBIN, BLACKBIRD})
+        task.enqueue([BLACKBIRD])  # already queued
+
+        assert task.pending == (ROBIN, BLACKBIRD)  # sorted, once each
+        assert not task.running
+        enrichment_io.lookup.assert_not_awaited()
+
+    async def test_queued_labels_are_looked_up_in_the_workspace(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace, tmp_path: Path
+    ) -> None:
+        task.start()
+        task.enqueue({BLACKBIRD, ROBIN})
+        await _settle()
+
+        assert [call.args for call in enrichment_io.lookup.await_args_list] == [
+            (ROBIN, tmp_path),
+            (BLACKBIRD, tmp_path),
+        ]
+        assert task.pending == ()
+
+    async def test_settled_species_is_not_queued_again(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        task.start()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+
+        assert enrichment_io.lookup.await_count == 1
+        assert task.pending == ()
+
+    async def test_incomplete_species_is_queued_again_by_its_next_detection(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """No article or no picture yet: the enricher's retry interval decides, not the queue."""
+        enrichment_io.lookup.return_value = WikiEnrichmentResult(settled=False)
+        task.start()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+
+        assert enrichment_io.lookup.await_count == 2
+
+    async def test_queue_is_seeded_from_the_species_table(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        enrichment_io.seed.return_value = [BLACKBIRD]
+        task.start()
+        await _settle()
+
+        enrichment_io.lookup.assert_awaited_once()
+        assert enrichment_io.lookup.await_args.args[0] == BLACKBIRD
+
+    async def test_failing_seed_is_survived(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        enrichment_io.seed.side_effect = ConnectionError("database is locked")
+        task.start()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+
+        assert task.running
+        enrichment_io.lookup.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestHangingAndFailingLookups:
+    """Whatever a lookup does, it stays inside the task."""
+
+    async def test_hanging_lookup_does_not_hold_up_the_caller(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        never = asyncio.Event()
+
+        async def hang(*_args: Any) -> WikiEnrichmentResult:
+            await never.wait()
+            return WikiEnrichmentResult()
+
+        enrichment_io.lookup.side_effect = hang
+        task.start()
+        task.enqueue({BLACKBIRD})
+        await _settle()
+
+        # The lookup hangs; handing over the next labels still returns at once
+        task.enqueue({ROBIN})
+        assert task.pending == (BLACKBIRD, ROBIN)
+        assert task.running
+
+        await task.stop()
+        assert not task.running
+
+    async def test_lookup_over_its_time_limit_counts_as_unreachable(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        async def hang(*_args: Any) -> WikiEnrichmentResult:
+            await asyncio.Event().wait()
+            return WikiEnrichmentResult()
+
+        enrichment_io.lookup.side_effect = hang
+        pauses = _Pauses()
+        with (
+            patch.object(enrichment_task, "LOOKUP_TIMEOUT_S", 0.01),
+            patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses),
+        ):
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await asyncio.wait_for(_until(lambda: bool(pauses.seconds)), timeout=5)
+
+        assert pauses.seconds[0] == enrichment_task.BACKOFF_START_S
+        assert task.pending == (BLACKBIRD,)
+
+    async def test_failed_lookup_is_logged_and_the_next_label_follows(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        enrichment_io.lookup.side_effect = [
+            RuntimeError("unexpected"),
+            WikiEnrichmentResult(settled=True),
+        ]
+        pauses = _Pauses()
+        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD, ROBIN})
+            await _settle()
+
+        assert enrichment_io.lookup.await_count == 2
+        assert pauses.seconds == [enrichment_task.FAILURE_PAUSE_S]
+        assert task.pending == ()
+        assert task.running
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestOffline:
+    """Without internet the task waits ever longer and keeps its queue."""
+
+    async def test_unreachable_wikipedia_backs_off_and_keeps_the_label(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        enrichment_io.lookup.side_effect = [
+            WikiUnreachableError("ConnectError: no route"),
+            WikiUnreachableError("ConnectError: no route"),
+            WikiUnreachableError("ConnectError: no route"),
+            WikiEnrichmentResult(settled=True),  # back online
+            WikiUnreachableError("ConnectError: no route"),  # and off again
+            WikiEnrichmentResult(settled=True),
+        ]
+        pauses = _Pauses()
+        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD, ROBIN})
+            await _settle(60)
+
+        # Robin: three failures, then through; Blackbird: the pause starts over
+        assert pauses.seconds == [60.0, 120.0, 240.0, 60.0]
+        assert [call.args[0] for call in enrichment_io.lookup.await_args_list] == [
+            ROBIN,
+            ROBIN,
+            ROBIN,
+            ROBIN,
+            BLACKBIRD,
+            BLACKBIRD,
+        ]
+        assert task.pending == ()
+
+    async def test_pause_never_exceeds_the_maximum(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        enrichment_io.lookup.side_effect = WikiUnreachableError("offline")
+        pauses = _Pauses()
+        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await _settle(60)
+            await task.stop()
+
+        assert len(pauses.seconds) > 8
+        assert max(pauses.seconds) == enrichment_task.BACKOFF_MAX_S
+        assert task.pending == (BLACKBIRD,)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestShutdown:
+    """The task never outlives what started it."""
+
+    async def test_stop_cancels_a_waiting_task(self, task: EnrichmentTask) -> None:
+        task.start()
+        await _settle()
+        background = task._task
+        assert background is not None and not background.done()
+
+        await task.stop()
+
+        assert background.cancelled()
+        await task.stop()  # a second stop is harmless
+
+    async def test_start_twice_keeps_one_task(self, task: EnrichmentTask) -> None:
+        task.start()
+        first = task._task
+        task.start()
+        assert task._task is first
+
+    async def test_task_ends_with_the_task_that_started_it(self, tmp_path: Path) -> None:
+        """A cancelled worker loop takes its enrichment task with it."""
+        enrichment = EnrichmentTask(tmp_path)
+
+        async def worker_loop() -> None:
+            enrichment.start()
+            await asyncio.Event().wait()
+
+        owner = asyncio.create_task(worker_loop())
+        await _settle()
+        background = enrichment._task
+        assert background is not None and not background.done()
+
+        owner.cancel()
+        await asyncio.wait({owner})
+        await asyncio.wait({background}, timeout=5)
+
+        assert background.cancelled()

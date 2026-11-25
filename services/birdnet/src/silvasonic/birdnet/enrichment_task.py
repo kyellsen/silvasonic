@@ -1,0 +1,147 @@
+"""BirdNET — species enrichment as a background task.
+
+The analysis loop hands over the labels it detected and moves on; this task
+looks them up on Wikipedia (:mod:`silvasonic.birdnet.wiki_enricher`), one at
+a time.  The two share nothing but an in-memory queue, so a station without
+internet analyses at full speed: only this task waits.
+
+*   **Queue.**  Labels whose species still lacks a description or a picture.
+    It is filled once at start from the ``species`` table, so what an earlier
+    run could not look up is tried again, and afterwards by the analysis loop
+    with the labels of each analysed recording.  Handing over is a set
+    insert: no I/O, nothing to await.
+*   **Offline.**  When Wikipedia cannot be reached the label stays queued and
+    the task sleeps, one minute doubling up to one hour, until a lookup gets
+    through again.
+*   **Failures stay here.**  Any other error is logged and costs the label
+    its place in the queue; the next detection of the species or the next
+    start queues it again.  Nothing raised here reaches the analysis loop.
+*   **Shutdown.**  The task ends with the task that started it; ``stop()``
+    cancels it and waits until it is gone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable
+from pathlib import Path
+
+import structlog
+from silvasonic.birdnet.wiki_enricher import (
+    WikiUnreachableError,
+    enrich_if_needed,
+    labels_to_enrich,
+)
+
+log = structlog.get_logger()
+
+# Pause after an unreachable Wikipedia: starts here, doubles up to the maximum
+BACKOFF_START_S = 60.0
+BACKOFF_MAX_S = 3600.0
+
+# Upper bound for one species: both summaries, the attribution and the picture
+LOOKUP_TIMEOUT_S = 300.0
+
+# Pause after an unexpected failure, so a broken database is not hammered
+FAILURE_PAUSE_S = 30.0
+
+
+class EnrichmentTask:
+    """Looks up queued species on Wikipedia, apart from the analysis loop."""
+
+    def __init__(self, workspace_dir: Path) -> None:
+        """Create the queue; nothing runs before :meth:`start`."""
+        self._workspace_dir = workspace_dir
+        # Insertion-ordered set of labels waiting for a lookup
+        self._pending: dict[str, None] = {}
+        # Labels with nothing left to look up, for this process
+        self._settled: set[str] = set()
+        self._wakeup = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._backoff_s = 0.0
+
+    @property
+    def pending(self) -> tuple[str, ...]:
+        """The queued labels, next lookup first."""
+        return tuple(self._pending)
+
+    @property
+    def running(self) -> bool:
+        """Whether the background task is alive."""
+        return self._task is not None and not self._task.done()
+
+    def enqueue(self, labels: Iterable[str]) -> None:
+        """Queue labels for a lookup.  Returns at once: no I/O, no await."""
+        added = False
+        for label in sorted(set(labels)):
+            if label in self._settled or label in self._pending:
+                continue
+            self._pending[label] = None
+            added = True
+        if added:
+            self._wakeup.set()
+
+    def start(self) -> None:
+        """Start the background task, tied to the life of the calling task.
+
+        When the caller's task ends, however it ends (return, cancellation,
+        crash), the enrichment task is cancelled with it.
+        """
+        if self.running:
+            return
+        task = asyncio.create_task(self._run(), name="birdnet-species-enrichment")
+        self._task = task
+        owner = asyncio.current_task()
+        if owner is not None:
+            owner.add_done_callback(lambda _owner: task.cancel())
+
+    async def stop(self) -> None:
+        """Cancel the background task and wait until it is gone."""
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.wait({task})
+
+    async def _seed(self) -> None:
+        """Queue what the ``species`` table shows as not yet described."""
+        try:
+            self.enqueue(await labels_to_enrich())
+        except Exception:
+            # Without the seed the queue still fills from new detections
+            log.warning("wiki_enrichment_seed_failed", exc_info=True)
+
+    async def _run(self) -> None:
+        await self._seed()
+        while True:
+            if not self._pending:
+                self._wakeup.clear()
+                await self._wakeup.wait()
+                continue
+
+            label = next(iter(self._pending))
+            try:
+                async with asyncio.timeout(LOOKUP_TIMEOUT_S):
+                    result = await enrich_if_needed(label, self._workspace_dir)
+            except (WikiUnreachableError, TimeoutError) as exc:
+                # Offline: keep the label, try again later
+                self._backoff_s = min(max(self._backoff_s * 2, BACKOFF_START_S), BACKOFF_MAX_S)
+                log.info(
+                    "wiki_unreachable",
+                    label=label,
+                    error=str(exc),
+                    retry_in_s=self._backoff_s,
+                    pending=len(self._pending),
+                )
+                await asyncio.sleep(self._backoff_s)
+                continue
+            except Exception:
+                log.warning("wiki_enrichment_failed", label=label, exc_info=True)
+                self._pending.pop(label, None)
+                await asyncio.sleep(FAILURE_PAUSE_S)
+                continue
+
+            self._backoff_s = 0.0
+            self._pending.pop(label, None)
+            if result.settled:
+                self._settled.add(label)
