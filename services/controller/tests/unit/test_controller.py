@@ -211,18 +211,110 @@ class TestMonitorPodman:
         assert status["components"]["podman"]["healthy"] is False
 
     async def test_monitor_podman_socket_not_found(self) -> None:
-        """Registers podman as optional when socket path does not exist."""
+        """Registers podman as optional and keeps waiting while the socket is missing."""
         svc = _make_bare_service()
         svc._podman_client.socket_path = "/nonexistent/podman.sock"
+        sleeps: list[float] = []
 
-        with patch("pathlib.Path.exists", return_value=False):
+        async def mock_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) >= 2:
+                svc._shutdown_event.set()
+
+        with (
+            patch("pathlib.Path.exists", return_value=False),
+            patch(
+                "silvasonic.controller.__main__.asyncio.sleep",
+                side_effect=mock_sleep,
+            ),
+        ):
+            svc._shutdown_event = asyncio.Event()
             await svc._monitor_podman()
 
+        # The monitor waits a poll interval per check instead of returning at once.
+        poll_s = svc._cfg.CONTROLLER_MONITOR_POLL_INTERVAL_S
+        assert sleeps == [poll_s, poll_s]
         status = svc.health.get_status()
         assert status["components"]["podman"]["healthy"] is False
         assert status["components"]["podman"]["required"] is False
         # Overall status should be ok because podman is optional
         assert status["status"] == "ok"
+        svc._podman_client.connect.assert_not_called()
+
+    async def test_monitor_podman_socket_appears_later(self) -> None:
+        """Connects once the socket path appears after start."""
+        svc = _make_bare_service()
+        svc._podman_client.socket_path = "/run/podman/podman.sock"
+        svc._podman_client.ping.return_value = True
+        svc._podman_client.list_managed_containers.return_value = []
+        sleeps: list[float] = []
+
+        async def mock_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) >= 3:
+                svc._shutdown_event.set()
+
+        with (
+            patch("pathlib.Path.exists", side_effect=[False, False, True]),
+            patch(
+                "silvasonic.controller.__main__.asyncio.to_thread",
+                new_callable=AsyncMock,
+            ) as mock_to_thread,
+            patch(
+                "silvasonic.controller.__main__.asyncio.sleep",
+                side_effect=mock_sleep,
+            ),
+        ):
+            mock_to_thread.side_effect = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+            svc._shutdown_event = asyncio.Event()
+            await svc._monitor_podman()
+
+        svc._podman_client.connect.assert_called_once()
+        status = svc.health.get_status()
+        assert status["components"]["podman"]["healthy"] is True
+        assert status["components"]["podman"]["details"] == "Connected"
+        assert status["components"]["podman"]["required"] is True
+
+    async def test_monitor_podman_recovers_after_failed_start(self) -> None:
+        """Keeps pinging with capped backoff after a failed connect()."""
+        from silvasonic.controller.podman_client import PodmanConnectionError
+
+        svc = _make_bare_service()
+        svc._cfg.CONTROLLER_MONITOR_POLL_INTERVAL_S = 10.0
+        svc._podman_client.socket_path = "/run/podman/podman.sock"
+        svc._podman_client.connect.side_effect = PodmanConnectionError("no answer")
+        # ping() reconnects by itself while no client exists; Podman answers on try 5.
+        svc._podman_client.ping.side_effect = [False, False, False, False, True]
+        svc._podman_client.list_managed_containers.return_value = []
+        sleeps: list[float] = []
+
+        async def mock_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) >= 5:
+                svc._shutdown_event.set()
+
+        with (
+            patch("pathlib.Path.exists", return_value=True),
+            patch(
+                "silvasonic.controller.__main__.asyncio.to_thread",
+                new_callable=AsyncMock,
+            ) as mock_to_thread,
+            patch(
+                "silvasonic.controller.__main__.asyncio.sleep",
+                side_effect=mock_sleep,
+            ),
+        ):
+            mock_to_thread.side_effect = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+            svc._shutdown_event = asyncio.Event()
+            await svc._monitor_podman()
+
+        # Backoff doubles from RETRY_DELAY_SECONDS (2 s), capped at the poll interval.
+        assert sleeps == [2.0, 4.0, 8.0, 10.0, 10.0]
+        assert svc._podman_client.ping.call_count == 5
+        status = svc.health.get_status()
+        assert status["components"]["podman"]["healthy"] is True
+        assert status["components"]["podman"]["details"] == "Connected"
+        assert svc._podman_was_connected is True
 
 
 # ---------------------------------------------------------------------------
