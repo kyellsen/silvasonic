@@ -540,8 +540,10 @@ class BirdNETService(SilvaService):
 
     async def _teardown(self) -> None:
         """Stop the enrichment task, then the shared infrastructure."""
-        await self.enrichment.stop()
-        await super()._teardown()
+        try:
+            await self.enrichment.stop()
+        finally:
+            await super()._teardown()
 
     async def run(self) -> None:
         """Main inference loop."""
