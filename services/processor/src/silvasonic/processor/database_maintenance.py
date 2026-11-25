@@ -19,7 +19,7 @@ Janitor keeps the database file itself in bounds:
     clip is left on disk without a row that names it.
 
 *   **WAL checkpoint.**  Every ``storage.wal_checkpoint_interval_s`` the
-    Janitor checkpoints and truncates the WAL
+    Janitor runs a passive WAL checkpoint
     (:func:`silvasonic.core.database.maintenance.checkpoint_wal`).
 """
 
@@ -57,7 +57,7 @@ MAX_BATCHES_PER_CYCLE = 20
 #: a gap the Janitor could take it again before a waiting writer notices.
 BATCH_PAUSE_S = 0.05
 
-#: A WAL of this size that still cannot be truncated is logged as a warning:
+#: A WAL of this size that a checkpoint cannot empty is logged as a warning:
 #: some read transaction has been open for a long time.
 WAL_SIZE_WARNING_BYTES = 64 * 1024 * 1024
 
@@ -140,7 +140,7 @@ def is_checkpoint_due(interval_s: float, last_checkpoint_at: float | None, now: 
         now: Monotonic time now.
 
     Returns:
-        ``True`` on the first cycle after start, which also truncates a WAL
+        ``True`` on the first cycle after start, which also checkpoints a WAL
         left behind by a crash, and whenever the interval has passed.
     """
     if interval_s <= 0:
@@ -308,24 +308,24 @@ async def delete_expired_detections(
 
 
 async def run_wal_checkpoint() -> WalCheckpointResult:
-    """Checkpoint and truncate the WAL of the station database, and log it.
+    """Run a passive checkpoint of the station database's WAL, and log it.
 
-    A checkpoint that reports ``busy`` is normal while something reads.  It
-    becomes a warning once the WAL has grown past ``WAL_SIZE_WARNING_BYTES``.
+    An incomplete checkpoint is normal while something reads.  It becomes a
+    warning once the WAL has grown past ``WAL_SIZE_WARNING_BYTES``.
     """
     result = await checkpoint_wal()
-    if result.busy and result.wal_size_bytes >= WAL_SIZE_WARNING_BYTES:
+    if not result.complete and result.wal_size_bytes >= WAL_SIZE_WARNING_BYTES:
         log.warning(
             "janitor.wal_checkpoint_blocked",
             wal_size_bytes=result.wal_size_bytes,
             wal_frames=result.wal_frames,
             checkpointed_frames=result.checkpointed_frames,
-            detail="A long read transaction keeps the WAL from being truncated.",
+            detail="A long read transaction keeps the WAL from being checkpointed.",
         )
     else:
         log.debug(
             "janitor.wal_checkpoint",
-            busy=result.busy,
+            complete=result.complete,
             wal_size_bytes=result.wal_size_bytes,
         )
     return result

@@ -154,9 +154,9 @@ A picture is stored only together with its attribution: without a licence name a
 
 ### Retention and WAL Checkpoint
 
-The Janitor in the Processor keeps the file in bounds: it deletes detections past `storage.detection_max_age_days` in batches (off by default) and checkpoints and truncates the WAL every `storage.wal_checkpoint_interval_s`. The rules and their values are in the [Processor README](../processor/README.md#janitor-database-maintenance).
+The Janitor in the Processor keeps the file in bounds: it deletes detections past `storage.detection_max_age_days` in batches (off by default) and runs a passive WAL checkpoint every `storage.wal_checkpoint_interval_s`. The rules and their values are in the [Processor README](../processor/README.md#janitor-database-maintenance).
 
-`silvasonic.core.database.maintenance.checkpoint_wal` is the only checkpoint a service calls. It runs outside a transaction and waits at most 250 ms for readers, so writers never queue behind it for long. A read transaction that stays open keeps the WAL from being truncated until it ends: keep reads short as well.
+`silvasonic.core.database.maintenance.checkpoint_wal` is the only checkpoint a service calls. It runs `wal_checkpoint(PASSIVE)` outside a transaction and never waits, so no writer queues behind it. A read transaction that stays open keeps the WAL from being checkpointed until it ends, and the WAL grows meanwhile: keep reads short as well.
 
 ---
 

@@ -13,11 +13,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
-from silvasonic.core.database.maintenance import (
-    CHECKPOINT_BUSY_TIMEOUT_MS,
-    checkpoint_wal,
-    wal_size_bytes,
-)
+from silvasonic.core.database.maintenance import checkpoint_wal, wal_size_bytes
 from silvasonic.core.database.session import BUSY_TIMEOUT_MS, create_station_engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -62,37 +58,36 @@ def _open_reader(engine: AsyncEngine) -> sqlite3.Connection:
 class TestCheckpointWal:
     """checkpoint_wal() against a real database file."""
 
-    async def test_checkpoint_truncates_the_wal(self, engine: AsyncEngine) -> None:
-        """Writes fill the WAL; the checkpoint moves them over and empties the file."""
+    async def test_checkpoint_copies_the_wal(self, engine: AsyncEngine) -> None:
+        """Writes fill the WAL; the checkpoint copies every page into the database."""
         await _write(engine, 50)
         assert wal_size_bytes(engine) > 0
 
         result = await checkpoint_wal(engine)
 
         assert result.busy is False
-        assert result.truncated is True
-        assert result.wal_size_bytes == 0
-        assert wal_size_bytes(engine) == 0
+        assert result.complete is True
+        assert result.wal_frames > 0
+        assert result.checkpointed_frames == result.wal_frames
         assert await _count(engine) == 50
 
     async def test_wal_stops_growing_with_regular_checkpoints(self, engine: AsyncEngine) -> None:
         """Checkpointed after every round, the WAL never exceeds one round of writes."""
-        sizes_before_checkpoint: list[int] = []
+        sizes_after_checkpoint: list[int] = []
         for _ in range(5):
             await _write(engine, 40)
-            sizes_before_checkpoint.append(wal_size_bytes(engine))
             result = await checkpoint_wal(engine)
-            assert result.truncated is True
+            assert result.complete is True
+            sizes_after_checkpoint.append(wal_size_bytes(engine))
 
-        assert min(sizes_before_checkpoint) > 0
-        assert max(sizes_before_checkpoint) <= sizes_before_checkpoint[0] * 1.5
-        assert wal_size_bytes(engine) == 0
+        assert min(sizes_after_checkpoint) > 0
+        assert max(sizes_after_checkpoint) <= sizes_after_checkpoint[0] * 1.5
         assert await _count(engine) == 200
 
-    async def test_wal_grows_while_a_reader_pins_it_then_is_truncated(
+    async def test_wal_grows_while_a_reader_pins_it_then_is_copied(
         self, engine: AsyncEngine
     ) -> None:
-        """A long read keeps the WAL growing; the checkpoint after it truncates it."""
+        """A long read keeps the WAL growing; the checkpoint after it copies all of it."""
         await _write(engine, 5)
         reader = _open_reader(engine)
         try:
@@ -104,18 +99,16 @@ class TestCheckpointWal:
         finally:
             reader.close()
 
-        assert blocked.busy is True
-        assert blocked.truncated is False
+        assert blocked.complete is False
         assert size_two_rounds > size_one_round > 0
 
         result = await checkpoint_wal(engine)
 
-        assert result.truncated is True
-        assert wal_size_bytes(engine) == 0
+        assert result.complete is True
         assert await _count(engine) == 85
 
-    async def test_blocked_checkpoint_gives_up_quickly(self, engine: AsyncEngine) -> None:
-        """With a reader in the way the checkpoint returns far below busy_timeout."""
+    async def test_blocked_checkpoint_returns_at_once(self, engine: AsyncEngine) -> None:
+        """With a reader in the way the passive checkpoint does not wait."""
         await _write(engine, 20)
         reader = _open_reader(engine)
         try:
@@ -126,9 +119,8 @@ class TestCheckpointWal:
         finally:
             reader.close()
 
-        assert result.busy is True
-        assert elapsed_s < (BUSY_TIMEOUT_MS / 1000) / 2
-        assert elapsed_s < 4 * CHECKPOINT_BUSY_TIMEOUT_MS / 1000 + 1.0
+        assert result.complete is False
+        assert elapsed_s < 1.0
 
     async def test_writer_is_not_held_up_by_a_blocked_checkpoint(self, engine: AsyncEngine) -> None:
         """A write that arrives during a blocked checkpoint commits without an error."""
@@ -148,14 +140,14 @@ class TestCheckpointWal:
             reader.close()
             await writer.dispose()
 
-        assert result.busy is True
+        assert result.complete is False
         assert waited_s < (BUSY_TIMEOUT_MS / 1000) / 2
         assert await _count(engine) == 41
 
-    async def test_connection_keeps_the_station_busy_timeout(self, engine: AsyncEngine) -> None:
-        """The short timeout of the checkpoint does not stay on the pooled connection."""
+    async def test_checkpoint_leaves_the_station_busy_timeout(self, engine: AsyncEngine) -> None:
+        """The checkpoint changes no setting of the pooled connection."""
         await _write(engine, 5)
-        await checkpoint_wal(engine, busy_timeout_ms=50)
+        await checkpoint_wal(engine)
 
         async with engine.connect() as conn:
             timeout_ms = (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one()
@@ -163,10 +155,9 @@ class TestCheckpointWal:
         assert timeout_ms == BUSY_TIMEOUT_MS
 
     async def test_checkpoint_of_an_idle_database_is_harmless(self, engine: AsyncEngine) -> None:
-        """Nothing to do → not busy, and a second call right after is fine too."""
+        """Nothing to do → complete, and a second call right after is fine too."""
         first = await checkpoint_wal(engine)
         second = await checkpoint_wal(engine)
 
-        assert first.busy is False
-        assert second.busy is False
-        assert second.wal_size_bytes == 0
+        assert first.complete is True
+        assert second.complete is True
