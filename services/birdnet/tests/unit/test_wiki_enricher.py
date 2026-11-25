@@ -373,6 +373,103 @@ class TestFetchers:
         client_cls.assert_not_called()
 
 
+# What an API could name as a link and the interface must never show as one
+NOT_A_WEB_ADDRESS = [
+    "javascript:alert(1)",
+    " JavaScript:alert(1)",
+    "java\nscript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)",
+    "file:///etc/passwd",
+    "ftp://commons.wikimedia.org/wiki/File:Blackbird.jpg",
+    "//commons.wikimedia.org/wiki/File:Blackbird.jpg",
+    "/wiki/File:Blackbird.jpg",
+    "commons.wikimedia.org/wiki/File:Blackbird.jpg",
+    "https://",
+    "https://commons.wikimedia.org/wiki/File:Black bird.jpg",
+]
+
+
+def _commons_answer(page_url: Any, license_url: Any) -> dict[str, Any]:
+    """A Commons answer for a licensed file with the given two URLs."""
+    image_info = {
+        "descriptionurl": page_url,
+        "extmetadata": {
+            "Artist": {"value": "Andreas Trepte"},
+            "LicenseShortName": {"value": "CC BY-SA 2.5"},
+            "LicenseUrl": {"value": license_url},
+        },
+    }
+    return {"query": {"pages": {"1": {"imageinfo": [image_info]}}}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestOnlyWebAddressesAreKept:
+    """A URL from the API is kept only as an absolute http(s) URL; anything else is missing."""
+
+    @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
+    async def test_file_page_that_is_no_web_address_means_no_picture(self, url: str) -> None:
+        client = _fake_client(_fake_response(200, _commons_answer(url, ATTRIBUTION.license_url)))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            assert await fetch_commons_attribution(COMMONS_IMAGE) is None
+
+    @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
+    async def test_licence_url_that_is_no_web_address_is_left_empty(self, url: str) -> None:
+        """Licence name and file page are enough to keep the picture."""
+        client = _fake_client(_fake_response(200, _commons_answer(ATTRIBUTION.page_url, url)))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            attribution = await fetch_commons_attribution(COMMONS_IMAGE)
+
+        assert attribution == ImageAttribution(
+            author="Andreas Trepte",
+            license="CC BY-SA 2.5",
+            license_url=None,
+            page_url=ATTRIBUTION.page_url,
+        )
+
+    async def test_http_and_https_urls_are_kept_as_they_are(self) -> None:
+        answer = _commons_answer(
+            "http://commons.wikimedia.org/wiki/File:Blackbird.jpg",
+            "HTTPS://creativecommons.org/licenses/by-sa/2.5",
+        )
+        client = _fake_client(_fake_response(200, answer))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            attribution = await fetch_commons_attribution(COMMONS_IMAGE)
+
+        assert attribution is not None
+        assert attribution.page_url == "http://commons.wikimedia.org/wiki/File:Blackbird.jpg"
+        assert attribution.license_url == "HTTPS://creativecommons.org/licenses/by-sa/2.5"
+
+    @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
+    async def test_summary_drops_an_article_url_that_is_no_web_address(self, url: str) -> None:
+        answer = {**_WIKI_BLACKBIRD_RESPONSE, "content_urls": {"desktop": {"page": url}}}
+        client = _fake_client(_fake_response(200, answer))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            result = await fetch_wiki_summary("Turdus merula", "en")
+
+        assert result is not None
+        assert result["wiki_page_url"] is None
+
+    @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
+    async def test_text_without_a_linkable_article_is_not_stored(
+        self, tmp_path: Path, url: str
+    ) -> None:
+        """A description is kept only with its source: no source URL, no description."""
+        db = FakeDatabase(_species_row())
+
+        def summary(lang: str) -> dict[str, Any]:
+            good = _summary(lang)
+            return {**good, "wiki_page_url": url} if lang == "en" else good
+
+        result, _ = await _run(db, tmp_path, summary=summary)
+
+        (write,) = db.writes
+        assert write["descriptions"] == {"de": "Blackbird (de)."}
+        assert list(write["description_sources"]) == ["de"]
+        assert result.wiki_urls["en"] != url
+
+
 # ---------------------------------------------------------------------------
 # §3  enrich_if_needed() — what is skipped
 # ---------------------------------------------------------------------------
