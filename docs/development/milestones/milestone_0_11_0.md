@@ -30,6 +30,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [x] Colour direction of the product family decided: shared neutrals, one action blue, one area colour per screen, the cornflower-to-magenta gradient as the family's signature (`arbo_design`, ADR-0036)
 - [x] Silvasonic's area colours decided: magenta for observing, teal for environment, slate for the station (`arbo_design`)
 - [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (first version exists, not yet released)
+- [x] Shell and interaction model decided on a click prototype: header, menu and inspector as panels, player bar, one time range, theme in one click ([Shell and Interaction Model](../../arch/web_interface_shell.md))
+- [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings)
+- [ ] Give the click prototype's sources a durable home, or decide that the specification alone is the reference
 
 ---
 
@@ -44,6 +47,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [ ] Biome and `svelte-check` (runes only) in the gate for the web package
 - [ ] Paraglide message catalogues for English and German; species names come from the API (AGENTS.md §2)
 - [ ] Login and session handling against the API (ADR-0034)
+- [ ] App shell per the [Shell and Interaction Model](../../arch/web_interface_shell.md): header with station menu, menu that folds to a rail, inspector, player bar, time range; phone shell with tab bar and sheets
+- [ ] The time range is part of the URL; chart marks that open the inspector are reachable by keyboard (both open in the prototype)
 - [ ] Gateway serves the build; Playwright end-to-end tests in CI
 
 ---
