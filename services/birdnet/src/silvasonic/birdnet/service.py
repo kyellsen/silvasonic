@@ -54,6 +54,27 @@ META_MODEL_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite
 LABELS_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
 
 
+def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
+    """Write one clip whole or not at all; ``True`` if ``dest`` now holds it.
+
+    libsndfile writes the header before the samples, so a write that fails
+    half-way (a full disk) leaves a truncated file. The clip is written beside
+    ``dest`` under a hidden temporary name that keeps the extension (the format
+    follows it) and renamed into place only when complete; on any failure the
+    temporary file is removed. A detection whose clip failed is stored without
+    ``clip_path``, so no row could ever lead the Janitor to a partial file.
+    """
+    tmp = dest.with_name(f".{dest.stem}.part{dest.suffix}")
+    try:
+        sf.write(str(tmp), samples, sample_rate)
+        os.replace(tmp, dest)
+        return True
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        log.warning("birdnet.clip_extraction_failed", error=str(e), path=str(dest))
+        return False
+
+
 def _derive_model_version(filename: str) -> str:
     """Extract model version dynamically from the filename to satisfy data contract."""
     # Example: "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite" -> "v2.4"
@@ -393,12 +414,7 @@ class BirdNETService(SilvaService):
                     dest: Path = clip_path,
                     aud: np.ndarray = audio,
                 ) -> bool:
-                    try:
-                        sf.write(str(dest), aud[s_start:s_end], MODEL_SR)
-                        return True
-                    except Exception as e:
-                        log.warning("birdnet.clip_extraction_failed", error=str(e), path=str(dest))
-                        return False
+                    return write_clip(dest, aud[s_start:s_end], MODEL_SR)
 
                 written = await loop.run_in_executor(None, _write_clip)
                 det_clip_path = f"clips/{clip_filename}" if written else None
