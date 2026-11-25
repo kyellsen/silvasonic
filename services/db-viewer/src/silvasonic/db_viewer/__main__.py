@@ -119,7 +119,7 @@ async def get_table_snippet(
     limit: int = 50,
     db: AsyncSession = Depends(get_db),
 ) -> HTMLResponse:
-    """Fetch the latest 50 rows from the given table generically.
+    """Fetch the latest rows (default 50) from the given table generically.
 
     Returns only the HTML snippet for HTMX.
     """
@@ -132,12 +132,16 @@ async def get_table_snippet(
     try:
         # Build query dynamically
         query_str = f"SELECT * FROM {table_name}"
+        order_dir = "ASC" if sort_order.lower() == "asc" else "DESC"
 
-        # Only add ORDER BY if sort_by is provided and looks like a valid
-        # identifier (basic protection)
+        # Sort by sort_by only if it looks like a valid identifier (basic
+        # protection). Otherwise sort by insertion order: every station table
+        # is a rowid table, so the default DESC shows the newest rows and the
+        # auto refresh shows new ones as they arrive.
         if sort_by and sort_by.isidentifier():
-            order_dir = "ASC" if sort_order.lower() == "asc" else "DESC"
             query_str += f" ORDER BY {sort_by} {order_dir}"
+        else:
+            query_str += f" ORDER BY rowid {order_dir}"
 
         # Ensure limit is a positive integer
         safe_limit = limit if isinstance(limit, int) and limit > 0 else 50
