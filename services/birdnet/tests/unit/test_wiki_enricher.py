@@ -581,6 +581,42 @@ class TestEnrichStores:
         assert "image_path" not in write
         assert result.image_path is None
 
+    async def test_language_that_fails_now_keeps_its_earlier_description(
+        self, tmp_path: Path
+    ) -> None:
+        """A refetch replaces a language only by a new successful answer."""
+
+        def source(url: str) -> dict[str, str]:
+            return {
+                "url": url,
+                "license": TEXT_LICENSE,
+                "license_url": wiki_enricher.TEXT_LICENSE_URL,
+            }
+
+        row = _species_row(descriptions={"en": "Old text.", "de": "Alter Text."})
+        row.description_sources = {
+            "en": source("https://en.wikipedia.org/wiki/Old"),
+            "de": source("https://de.wikipedia.org/wiki/Alt"),
+        }
+        db = FakeDatabase(row)
+
+        def german_fails(lang: str) -> dict[str, Any] | None:
+            # A 429 or a server error for one language ends as None
+            return _summary(lang) if lang == "en" else None
+
+        result, _ = await _run(db, tmp_path, summary=german_fails)
+
+        (write,) = db.writes
+        assert write["descriptions"] == {"en": "Blackbird (en).", "de": "Alter Text."}
+        assert write["description_sources"] == {
+            "en": source("https://en.wikipedia.org/wiki/Blackbird"),
+            "de": source("https://de.wikipedia.org/wiki/Alt"),
+        }
+        assert result.descriptions == write["descriptions"]
+        assert result.description_sources == write["description_sources"]
+        # The row that was read is not changed behind the caller's back
+        assert row.descriptions == {"en": "Old text.", "de": "Alter Text."}
+
     async def test_nothing_found_writes_nothing(self, tmp_path: Path) -> None:
         db = FakeDatabase(_species_row())
         await _run(db, tmp_path, summary=None)
