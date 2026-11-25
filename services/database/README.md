@@ -28,6 +28,7 @@
 
 *   **Relational Storage:** Settings, Microphones, Microphone Profiles, Modules, Species, Users.
 *   **Time-Ordered Storage:** Recordings, Detections, Weather Observations and Uploads, indexed by time.
+*   **Long-Term Statistics:** Detection Rollups, the number of detections per hour, Microphone and Species (§8).
 
 ### Outputs
 
@@ -110,6 +111,26 @@ Never copy the file with `cp` while services run: the latest commits may still s
 | Structured data | `TEXT` with `CHECK (json_valid(…))`        | `dict` via SQLAlchemy `JSON`             |
 
 Every table is `STRICT`, so SQLite rejects a value of the wrong type. The ORM generates UUIDv7 ids (`silvasonic.core.ids.uuid7`); the column default builds an equivalent one for raw SQL that leaves `id` out. Raw SQL (`text()`) bypasses the Python types: `silvasonic.core.database` registers adapters so a bound `uuid.UUID` or `datetime` is stored as the ORM stores it, but values read back come as stored — UUIDs as hex text, times as epoch microseconds, JSON as text, booleans as 0/1.
+
+### Hourly Detection Rollups
+
+**AS-IS:** `detection_rollups` holds the station's long-term statistics (ADR-0037): one row per hour, Microphone and Species, with the number of detections.
+
+| Column            | Type      | Meaning                                                                                                  |
+| :---------------- | :-------- | :------------------------------------------------------------------------------------------------------- |
+| `hour_started_at` | `INTEGER` | Start of the UTC hour that holds the detections' `started_at`. A `CHECK` refuses anything but a full hour |
+| `microphone_id`   | `TEXT`    | The Microphone of the recording the detections belong to                                                 |
+| `species_id`      | `TEXT`    | The Species of the detections (`detections.species_id`)                                                  |
+| `detection_count` | `INTEGER` | Detections counted under this key; at least 1                                                            |
+
+The first three columns are the primary key. The table is `WITHOUT ROWID`, so the key is the table: a time range is read in order, with no second index beside it.
+
+*   **Written with the detections.** `silvasonic.core.database.rollups.store_detections()` inserts the detections and raises their counters (`INSERT … ON CONFLICT … DO UPDATE`) in the caller's transaction. A rollback takes both, so a counter and the rows it counted cannot disagree. Every analyzer writes its detections through this function; an `INSERT` into `detections` anywhere else is not counted.
+*   **The hour is the detection's own.** It comes from `detections.started_at` in UTC, not from the recording's start or the time of analysis: a detection in BirdNET's seam window can lie in the hour before its recording. A local hour or day is the reader's arithmetic.
+*   **Counted as the analyzer reported it.** A detection without `species_id` is stored but has no species to be counted under.
+*   **Independent of what it counted.** No row refers to a detection or a recording, so the counts stay when those rows are deleted.
+
+**TO-BE:** The Janitor's batched retention of old detections (v0.9.0) keeps these rows. The API and the interface read their timelines and heat maps from here instead of scanning `detections` (v0.10.0, v0.11.0). Nothing reviews detections yet; whether a rejected or corrected detection changes a counter is decided with the code that writes the review.
 
 ### Writing Without Blocking Others
 
