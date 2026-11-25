@@ -15,8 +15,8 @@ import soundfile as sf
 import structlog
 from ai_edge_litert.interpreter import Interpreter
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
+from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.species import label_species_id, register_species
-from silvasonic.birdnet.wiki_enricher import enrich_if_needed
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
@@ -180,6 +180,9 @@ class BirdNETService(SilvaService):
 
         # Initialize Two-Phase Logging stats
         self.stats = BirdnetStats()
+
+        # Wikipedia lookups run in a task of their own, never in the analysis loop
+        self.enrichment = EnrichmentTask(Path(env_settings.WORKSPACE_DIR))
 
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
@@ -526,18 +529,19 @@ class BirdNETService(SilvaService):
             await session.commit()
 
     async def _enrich_species(self, labels: set[str]) -> None:
-        """Look up description and picture of each new species on Wikipedia (best effort).
+        """Queue the detected labels for the Wikipedia lookup and return at once.
 
-        Runs after the result is stored: the recording is done whatever
-        happens here, and no database transaction is open during the network
-        calls (``wiki_enricher``).
+        The lookup itself runs in ``self.enrichment``, a task of its own
+        (``enrichment_task``): this loop never awaits a network call, so a
+        station without internet analyses at full speed, and no failure there
+        reaches the loop.
         """
-        workspace = Path(self.env_settings.WORKSPACE_DIR)
-        for label in sorted(labels):
-            try:
-                await enrich_if_needed(label, workspace)
-            except Exception:
-                log.warning("wiki_enrichment_failed", label=label, exc_info=True)
+        self.enrichment.enqueue(labels)
+
+    async def _teardown(self) -> None:
+        """Stop the enrichment task, then the shared infrastructure."""
+        await self.enrichment.stop()
+        await super()._teardown()
 
     async def run(self) -> None:
         """Main inference loop."""
@@ -563,6 +567,7 @@ class BirdNETService(SilvaService):
             return
 
         self.health.update_status("birdnet", True, "idle")
+        self.enrichment.start()
 
         # Species masks by BirdNET week, valid for the current location only.
         species_masks: dict[int, tuple[np.ndarray, bool]] = {}
@@ -677,3 +682,4 @@ class BirdNETService(SilvaService):
 
         # Emit final summary on shutdown
         self.stats.emit_final_summary()
+        await self.enrichment.stop()

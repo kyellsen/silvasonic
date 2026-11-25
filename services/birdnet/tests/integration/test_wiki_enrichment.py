@@ -1,16 +1,36 @@
-"""Wikipedia enrichment of a species row against a real station database."""
+"""Wikipedia enrichment of a species row against a real station database.
 
+The first two tests call ``enrich_if_needed`` with its fetchers replaced.  The
+others run the background task (``EnrichmentTask``) as BirdNET does, with only
+the HTTP client replaced: what Wikipedia and Commons answer is parsed by the
+real code and ends up in the real ``species`` row.  No test uses the network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from silvasonic.birdnet import wiki_enricher
+from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.species import ensure_species
-from silvasonic.birdnet.wiki_enricher import TEXT_LICENSE, ImageAttribution, enrich_if_needed
+from silvasonic.birdnet.wiki_enricher import (
+    TEXT_LICENSE,
+    ImageAttribution,
+    enrich_if_needed,
+    labels_to_enrich,
+)
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
+from sqlalchemy import update
 
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
 IMAGE_URL = "https://upload.wikimedia.org/wikipedia/commons/a/a9/Blackbird.jpg"
@@ -97,3 +117,208 @@ async def test_label_without_a_species_row_is_left_alone(station_db: Path, tmp_p
     fetch.assert_not_awaited()
     async with get_session() as session:
         assert await session.get(Species, "turdus-merula") is None
+
+
+# ---------------------------------------------------------------------------
+# The background task, with only the HTTP client replaced
+# ---------------------------------------------------------------------------
+
+ROBIN = "Erithacus rubecula_European Robin"
+COMMONS_FILE_PAGE = "https://commons.wikimedia.org/wiki/File:Blackbird.jpg"
+
+
+class FakeWikimedia:
+    """Stands in for ``httpx.AsyncClient``: answers by URL and records every request."""
+
+    def __init__(self, *, licensed: bool = True, online: bool = True) -> None:
+        """Serve the blackbird; ``licensed`` and ``online`` shape the answers."""
+        self.licensed = licensed
+        self.online = online
+        self.requests: list[str] = []
+
+    def __call__(self, **_client_options: Any) -> FakeWikimedia:
+        """``httpx.AsyncClient(...)``: every client is this one."""
+        return self
+
+    async def __aenter__(self) -> FakeWikimedia:
+        """Open nothing."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Close nothing; an exception from ``get`` passes through."""
+        return None
+
+    async def get(self, url: str, params: dict[str, str] | None = None) -> SimpleNamespace:
+        self.requests.append(url)
+        if not self.online:
+            raise httpx.ConnectError("Network is unreachable")
+        if "/api/rest_v1/page/summary/" in url:
+            lang = url.split("//", 1)[1].split(".", 1)[0]
+            return self._response(
+                {
+                    "extract": f"<b>Blackbird</b> ({lang}).",
+                    "description": "Species of true thrush",
+                    "originalimage": {"source": IMAGE_URL},
+                    "content_urls": {
+                        "desktop": {"page": f"https://{lang}.wikipedia.org/wiki/Blackbird"}
+                    },
+                }
+            )
+        if url == "https://commons.wikimedia.org/w/api.php":
+            assert params is not None and params["titles"] == "File:Blackbird.jpg"
+            metadata = {"Artist": {"value": '<a href="//commons…/User:Merops">Andreas Trepte</a>'}}
+            if self.licensed:
+                metadata["LicenseShortName"] = {"value": "CC BY-SA 2.5"}
+                metadata["LicenseUrl"] = {"value": "https://creativecommons.org/licenses/by-sa/2.5"}
+            image_info = {"descriptionurl": COMMONS_FILE_PAGE, "extmetadata": metadata}
+            return self._response({"query": {"pages": {"1": {"imageinfo": [image_info]}}}})
+        if url.startswith("https://upload.wikimedia.org/wikipedia/commons/thumb/"):
+            return SimpleNamespace(status_code=200, content=b"\xff\xd8fake-jpeg")
+        return SimpleNamespace(status_code=404)
+
+    @staticmethod
+    def _response(data: dict[str, Any]) -> SimpleNamespace:
+        return SimpleNamespace(status_code=200, json=lambda: data)
+
+
+@contextmanager
+def _real_lookup(wikimedia: FakeWikimedia) -> Generator[None]:
+    """Give the task its real seed and lookup back (conftest fakes both) on a fake client."""
+    with (
+        patch("silvasonic.birdnet.enrichment_task.labels_to_enrich", new=labels_to_enrich),
+        patch("silvasonic.birdnet.enrichment_task.enrich_if_needed", new=enrich_if_needed),
+        patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=wikimedia),
+    ):
+        yield
+
+
+async def _register(*labels: str) -> None:
+    await check_database_connection()
+    wiki_enricher._next_attempt.clear()
+    async with get_session() as session:
+        await ensure_species(session, labels)
+        await session.commit()
+
+
+async def _until(condition: Any, timeout_s: float = 10.0) -> None:
+    async def poll() -> None:
+        while not condition():
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(poll(), timeout=timeout_s)
+
+
+@pytest.mark.integration
+async def test_task_stores_text_and_picture_with_author_and_licence(
+    station_db: Path, tmp_path: Path
+) -> None:
+    """A species left without description is found at start and filled from the APIs."""
+    await _register(BLACKBIRD)
+    wikimedia = FakeWikimedia()
+    task = EnrichmentTask(tmp_path)
+
+    with _real_lookup(wikimedia):
+        task.start()  # nothing is handed over: the seed finds the blackbird
+        try:
+            await _until(lambda: any("upload.wikimedia.org" in url for url in wikimedia.requests))
+            await _until(lambda: not task.pending)
+        finally:
+            await task.stop()
+
+    async with get_session() as session:
+        row = await session.get(Species, "turdus-merula")
+
+    assert row is not None
+    assert row.descriptions == {"en": "Blackbird (en).", "de": "Blackbird (de)."}  # plain text
+    assert row.description_sources["de"] == {
+        "url": "https://de.wikipedia.org/wiki/Blackbird",
+        "license": TEXT_LICENSE,
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    }
+    assert row.image_path == "wiki/img/turdus-merula.jpg"
+    assert row.image_source == COMMONS_FILE_PAGE
+    assert row.image_author == "Andreas Trepte"
+    assert row.image_license == "CC BY-SA 2.5"
+    assert row.image_license_url == "https://creativecommons.org/licenses/by-sa/2.5"
+    assert (tmp_path / "wiki" / "img" / "turdus-merula.jpg").read_bytes() == b"\xff\xd8fake-jpeg"
+    assert await labels_to_enrich() == []
+
+
+@pytest.mark.integration
+async def test_task_keeps_no_picture_whose_licence_commons_does_not_name(
+    station_db: Path, tmp_path: Path
+) -> None:
+    """Text is stored; the picture is neither downloaded nor referenced."""
+    await _register(BLACKBIRD)
+    wikimedia = FakeWikimedia(licensed=False)
+    task = EnrichmentTask(tmp_path)
+
+    with _real_lookup(wikimedia):
+        task.start()
+        try:
+            await _until(lambda: "https://commons.wikimedia.org/w/api.php" in wikimedia.requests)
+            await _until(lambda: not task.pending)
+        finally:
+            await task.stop()
+
+    async with get_session() as session:
+        row = await session.get(Species, "turdus-merula")
+
+    assert row is not None
+    assert row.descriptions["en"] == "Blackbird (en)."
+    assert row.image_path is None
+    assert row.image_source is None
+    assert row.image_author is None
+    assert row.image_license is None
+    assert row.image_license_url is None
+    assert not any("upload.wikimedia.org" in url for url in wikimedia.requests)
+    assert not (tmp_path / "wiki").exists()
+    # Still open: a later lookup may find a licensed picture
+    assert await labels_to_enrich() == [BLACKBIRD]
+
+
+@pytest.mark.integration
+async def test_offline_station_keeps_the_species_queued_and_the_row_untouched(
+    station_db: Path, tmp_path: Path
+) -> None:
+    """Without internet the task waits; nothing is written and nothing is lost."""
+    await _register(BLACKBIRD)
+    wikimedia = FakeWikimedia(online=False)
+    task = EnrichmentTask(tmp_path)
+
+    with _real_lookup(wikimedia):
+        task.start()
+        try:
+            await _until(lambda: len(wikimedia.requests) >= 2)  # EN and DE, both refused
+            await asyncio.sleep(0.05)
+            assert task.running  # backing off, not dead
+            assert task.pending == (BLACKBIRD,)
+        finally:
+            await task.stop()
+
+    async with get_session() as session:
+        row = await session.get(Species, "turdus-merula")
+    assert row is not None
+    assert row.descriptions == {}
+    assert row.image_path is None
+    assert len(wikimedia.requests) == 2  # no retry storm during the pause
+    assert "turdus-merula" not in wiki_enricher._next_attempt
+
+
+@pytest.mark.integration
+async def test_seed_lists_species_lacking_description_or_picture(station_db: Path) -> None:
+    """Sound classes and complete rows are left out; a missing picture alone is enough."""
+    great_tit = "Parus major_Great Tit"
+    await _register(BLACKBIRD, ROBIN, great_tit, "Dog_Dog")
+    async with get_session() as session:
+        await session.execute(
+            update(Species)
+            .where(Species.id == "erithacus-rubecula")
+            .values(descriptions={"en": "A robin."}, image_path="wiki/img/erithacus-rubecula.jpg")
+        )
+        await session.execute(
+            update(Species).where(Species.id == "parus-major").values(descriptions={"de": "Meise."})
+        )
+        await session.commit()
+
+    assert await labels_to_enrich() == [great_tit, BLACKBIRD]

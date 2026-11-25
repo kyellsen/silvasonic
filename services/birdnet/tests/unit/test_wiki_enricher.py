@@ -7,6 +7,8 @@ Tests cover:
 - What a lookup stores: plain-text descriptions with source and licence,
   a Commons picture with author and licence — nothing that cannot be attributed
 - No database transaction is open while the network is used (ADR-0037)
+- An unreachable Wikipedia is reported, not counted as a lookup
+- ``settled``: whether anything is left to look up
 """
 
 from __future__ import annotations
@@ -17,11 +19,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from silvasonic.birdnet import wiki_enricher
 from silvasonic.birdnet.wiki_enricher import (
     TEXT_LICENSE,
     ImageAttribution,
+    WikiUnreachableError,
     _commons_file_name,
     _make_thumb_url,
     enrich_if_needed,
@@ -269,6 +273,56 @@ class TestFetchers:
         with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
             assert await fetch_wiki_summary("Nonexistent birdus", "en") is None
 
+    async def test_no_connection_is_reported_and_not_retried_here(self) -> None:
+        """Offline: the enrichment task decides when to ask again."""
+        client = _fake_client(_fake_response(200, _WIKI_BLACKBIRD_RESPONSE))
+        client.get = AsyncMock(side_effect=httpx.ConnectError("no route to host"))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError, match="ConnectError"),
+        ):
+            await fetch_wiki_summary("Turdus merula", "en")
+
+        assert client.get.await_count == 1
+
+    async def test_timeout_is_reported_as_unreachable(self) -> None:
+        client = _fake_client(_fake_response(200, _WIKI_BLACKBIRD_RESPONSE))
+        client.get = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError),
+        ):
+            await fetch_wiki_summary("Turdus merula", "en")
+
+    async def test_commons_author_falls_back_to_credit(self) -> None:
+        response = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "imageinfo": [
+                            {
+                                "descriptionurl": ATTRIBUTION.page_url,
+                                "extmetadata": {
+                                    "Credit": {"value": "<i>Naturalis</i> collection"},
+                                    "LicenseShortName": {"value": "CC0"},
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        client = _fake_client(_fake_response(200, response))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            attribution = await fetch_commons_attribution(COMMONS_IMAGE)
+
+        assert attribution == ImageAttribution(
+            author="Naturalis collection",
+            license="CC0",
+            license_url=None,
+            page_url=ATTRIBUTION.page_url,
+        )
+
     async def test_commons_attribution_parsed_to_text(self) -> None:
         client = _fake_client(_fake_response(200, _COMMONS_RESPONSE))
         with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
@@ -420,3 +474,87 @@ class TestEnrichStores:
             pytest.raises(ConnectionError),
         ):
             await enrich_if_needed(BLACKBIRD, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# §5  enrich_if_needed() — offline, and what is left to do
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestUnreachable:
+    """No answer from Wikipedia is not a lookup: nothing written, nothing remembered."""
+
+    async def test_unreachable_writes_nothing_and_is_asked_again_at_once(
+        self, tmp_path: Path
+    ) -> None:
+        db = FakeDatabase(_species_row())
+
+        def offline(lang: str) -> Any:
+            raise WikiUnreachableError("ConnectError: no route to host")
+
+        with pytest.raises(WikiUnreachableError):
+            await _run(db, tmp_path, summary=offline)
+
+        assert db.writes == []
+        assert "turdus-merula" not in wiki_enricher._next_attempt
+
+        # Back online: no six-hour wait
+        result, fetch = await _run(db, tmp_path, summary=_summary)
+        assert fetch.await_count == 2
+        assert result.descriptions["en"] == "Blackbird (en)."
+
+    async def test_one_language_unreachable_keeps_nothing(self, tmp_path: Path) -> None:
+        db = FakeDatabase(_species_row())
+
+        def half(lang: str) -> Any:
+            if lang == "de":
+                raise WikiUnreachableError("ReadTimeout: timed out")
+            return _summary(lang)
+
+        with pytest.raises(WikiUnreachableError):
+            await _run(db, tmp_path, summary=half)
+
+        assert db.writes == []
+        assert not (tmp_path / "wiki").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestSettled:
+    """``settled`` tells the enrichment task whether to queue the species again."""
+
+    async def test_text_and_picture_settle_the_species(self, tmp_path: Path) -> None:
+        result, _ = await _run(FakeDatabase(_species_row()), tmp_path, summary=_summary)
+        assert result.settled
+
+    async def test_species_without_picture_stays_open(self, tmp_path: Path) -> None:
+        result, _ = await _run(
+            FakeDatabase(_species_row()), tmp_path, summary=_summary, attribution=None
+        )
+        assert not result.settled
+
+    async def test_species_without_article_stays_open(self, tmp_path: Path) -> None:
+        result, _ = await _run(FakeDatabase(_species_row()), tmp_path, summary=None)
+        assert not result.settled
+
+    async def test_sound_class_is_settled_without_a_lookup(self, tmp_path: Path) -> None:
+        db = FakeDatabase(_species_row("engine", category="other"))
+        result, fetch = await _run(db, tmp_path, "Engine_Engine", summary=_summary)
+        assert result.settled
+        fetch.assert_not_awaited()
+
+    async def test_complete_row_is_settled(self, tmp_path: Path) -> None:
+        image = tmp_path / "wiki" / "img" / "turdus-merula.jpg"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"jpg")
+        row = _species_row(
+            descriptions={"de": "Eine Drossel."}, image_path="wiki/img/turdus-merula.jpg"
+        )
+        result, _ = await _run(FakeDatabase(row), tmp_path, summary=_summary)
+        assert result.settled
+
+    async def test_missing_species_row_is_not_settled(self, tmp_path: Path) -> None:
+        result, _ = await _run(FakeDatabase(None), tmp_path, summary=_summary)
+        assert not result.settled
