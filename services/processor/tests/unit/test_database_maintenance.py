@@ -350,7 +350,7 @@ class TestIsCheckpointDue:
         assert is_checkpoint_due(interval_s, 0.0, 1000.0) is False
 
     def test_due_on_first_cycle(self) -> None:
-        """No checkpoint yet → due at once, a leftover WAL is truncated at start."""
+        """No checkpoint yet → due at once, a leftover WAL is checkpointed at start."""
         assert is_checkpoint_due(300, None, 5.0) is True
 
     def test_not_due_before_interval(self) -> None:
@@ -374,7 +374,7 @@ class TestRunWalCheckpoint:
             assert await run_wal_checkpoint() is result
         return mock_log
 
-    async def test_truncated_checkpoint_is_logged_at_debug(self) -> None:
+    async def test_complete_checkpoint_is_logged_at_debug(self) -> None:
         """The normal case leaves no line in a station's log."""
         mock_log = await self._run(WalCheckpointResult(False, 0, 0, 0))
 
@@ -383,13 +383,13 @@ class TestRunWalCheckpoint:
 
     async def test_busy_with_small_wal_is_not_a_warning(self) -> None:
         """A reader was in the way but the WAL is small → next time."""
-        mock_log = await self._run(WalCheckpointResult(True, 40, 40, 164_832))
+        mock_log = await self._run(WalCheckpointResult(False, 40, 10, 164_832))
 
         mock_log.warning.assert_not_called()
 
     async def test_busy_with_large_wal_warns(self) -> None:
-        """A WAL past the limit that cannot be truncated is worth a warning."""
-        mock_log = await self._run(WalCheckpointResult(True, 20_000, 10, WAL_SIZE_WARNING_BYTES))
+        """A WAL past the limit that cannot be checkpointed is worth a warning."""
+        mock_log = await self._run(WalCheckpointResult(False, 20_000, 10, WAL_SIZE_WARNING_BYTES))
 
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "janitor.wal_checkpoint_blocked"

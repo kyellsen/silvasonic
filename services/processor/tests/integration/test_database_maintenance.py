@@ -324,10 +324,10 @@ class TestJanitorWalCheckpoint:
         yield
         await dispose_default_engine()
 
-    async def test_checkpoint_truncates_the_station_wal(
+    async def test_checkpoint_copies_the_station_wal(
         self, engine: AsyncEngine, factory: Factory
     ) -> None:
-        """After writes by another connection the Janitor's checkpoint empties the WAL."""
+        """After writes by another connection the Janitor's checkpoint copies every page."""
         recording_id = await _seed_recording(factory, "wal-mic")
         await _seed_detections(factory, recording_id, count=500, started_at=RECENT)
         assert wal_size_bytes(engine) > 0
@@ -335,14 +335,15 @@ class TestJanitorWalCheckpoint:
         result = await run_wal_checkpoint()
 
         assert result.busy is False
-        assert result.truncated is True
-        assert wal_size_bytes(engine) == 0
+        assert result.complete is True
+        assert result.wal_frames > 0
+        assert result.checkpointed_frames == result.wal_frames
         assert await _count_detections(factory) == 500
 
     async def test_wal_stops_growing_under_retention_with_checkpoints(
         self, engine: AsyncEngine, factory: Factory, tmp_path: Path
     ) -> None:
-        """Retention cycles followed by a checkpoint leave no WAL behind."""
+        """Retention cycles followed by a checkpoint keep the WAL from growing."""
         recording_id = await _seed_recording(factory, "wal-retention")
         sizes_after_checkpoint: list[int] = []
         for _ in range(3):
@@ -352,7 +353,8 @@ class TestJanitorWalCheckpoint:
             )
             assert deleted.detections_deleted == 400
             assert wal_size_bytes(engine) > 0
-            await run_wal_checkpoint()
+            assert (await run_wal_checkpoint()).complete is True
             sizes_after_checkpoint.append(wal_size_bytes(engine))
 
-        assert sizes_after_checkpoint == [0, 0, 0]
+        # The WAL restarts from its beginning after a complete checkpoint.
+        assert max(sizes_after_checkpoint) <= sizes_after_checkpoint[0] * 1.5
