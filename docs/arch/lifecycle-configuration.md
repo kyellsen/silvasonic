@@ -88,6 +88,9 @@ Every configuration field is classified into exactly one of three categories:
 | `cleanup_batch_files` | Snapshot | SQL `LIMIT` clause |
 | `cleanup_interval_s` | Snapshot | Sleep timing + `_janitor_every_n` recompute |
 | `index_interval_s` | Snapshot | Sleep duration |
+| `detection_max_age_days` | Snapshot | Cutoff of the detection retention; `null` is off |
+| `detection_cleanup_batch_rows` | Snapshot | SQL `LIMIT` clause of one retention batch |
+| `wal_checkpoint_interval_s` | Snapshot | Compared with the time since the last checkpoint; `0` is off |
 
 ### UploadWorker (`settings` sections: `sync`, `station`)
 
