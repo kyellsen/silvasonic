@@ -40,7 +40,9 @@ station is online.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -77,6 +79,20 @@ _WIKI_IMG_DIR = Path("wiki/img")
 
 # Default thumbnail width to download (good balance: card + hero banner)
 _THUMB_WIDTH = 800
+
+# Raster formats a Wikimedia thumbnail comes in.  SVG is left out on purpose:
+# it can carry script, and the thumbnail of an SVG original is a PNG.
+_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+
+# Upper size of one cached picture.  An 800 px thumbnail is a few hundred kB
+# as JPEG and seldom above 2 MB as PNG; 8 MiB leaves room for a tall PNG and
+# still bounds what a wrong or hostile answer can take from memory and disk.
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+# A download in progress is ``<picture>.part`` beside the picture.  No
+# ``species.image_path`` names such a file, so what a crash leaves of one is
+# never taken for the picture; the next download of it starts it afresh.
+_PART_SUFFIX = ".part"
 
 # Rate limiting: minimum seconds between Wikipedia API calls
 _MIN_REQUEST_INTERVAL_S = 0.5
@@ -325,40 +341,74 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
 
 
 async def _download_image(url: str, dest_path: Path) -> bool:
-    """Download an image from Wikimedia and save to disk.
+    """Download an image from Wikimedia and put it in place whole, or not at all.
+
+    The body is streamed to ``<dest_path>.part`` in the same directory and
+    renamed over the destination only once it is complete and on disk.  A
+    file at ``dest_path`` is therefore always a whole picture, and a refetch
+    that fails leaves the old one alone.  An answer that is not a raster
+    image, is empty or exceeds ``_MAX_IMAGE_BYTES`` is refused.
 
     Args:
         url: Image URL (should be a Wikimedia thumb URL)
         dest_path: Absolute path to save the image (in workspace)
 
     Returns:
-        True if download succeeded.
+        True if the picture is in place.
     """
+    part_path = dest_path.with_name(dest_path.name + _PART_SUFFIX)
     try:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-        async with httpx.AsyncClient(
-            headers={"User-Agent": _USER_AGENT},
-            follow_redirects=True,
-            timeout=30.0,
-        ) as client:
-            resp = await client.get(url)
+        async with (
+            httpx.AsyncClient(
+                headers={"User-Agent": _USER_AGENT},
+                follow_redirects=True,
+                timeout=30.0,
+            ) as client,
+            client.stream("GET", url) as resp,
+        ):
             if resp.status_code != 200:
                 log.warning("image_download_failed", url=url, status=resp.status_code)
                 return False
+            content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type not in _IMAGE_TYPES:
+                log.warning("image_download_not_an_image", url=url, content_type=content_type)
+                return False
+            announced = resp.headers.get("content-length", "")
+            if announced.isdigit() and int(announced) > _MAX_IMAGE_BYTES:
+                log.warning("image_download_too_large", url=url, size=int(announced))
+                return False
 
-            dest_path.write_bytes(resp.content)
-            log.info(
-                "image_downloaded",
-                url=url,
-                dest=str(dest_path),
-                size_kb=len(resp.content) // 1024,
-            )
-            return True
+            size = 0
+            with part_path.open("wb") as part:
+                async for chunk in resp.aiter_bytes():
+                    size += len(chunk)
+                    if size > _MAX_IMAGE_BYTES:
+                        log.warning("image_download_too_large", url=url, size=size)
+                        return False
+                    part.write(chunk)
+                # On disk before the rename: a power cut must not leave an
+                # empty file under the picture's name
+                part.flush()
+                os.fsync(part.fileno())
+
+        if size == 0:
+            log.warning("image_download_empty", url=url)
+            return False
+        os.replace(part_path, dest_path)
+        log.info("image_downloaded", url=url, dest=str(dest_path), size_kb=size // 1024)
+        return True
 
     except Exception:
         log.exception("image_download_error", url=url)
         return False
+
+    finally:
+        # Gone already after the rename; otherwise a partial file, also when
+        # the task was cancelled mid-download
+        with contextlib.suppress(OSError):
+            part_path.unlink(missing_ok=True)
 
 
 def _cached(species: Species, workspace_dir: Path, scientific_name: str) -> WikiEnrichmentResult:

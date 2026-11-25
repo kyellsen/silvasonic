@@ -9,10 +9,12 @@ Tests cover:
 - No database transaction is open while the network is used (ADR-0037)
 - An unreachable Wikipedia is reported, not counted as a lookup
 - ``settled``: whether anything is left to look up
+- A picture is stored whole, as a raster image of bounded size, or not at all
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -719,3 +721,215 @@ class TestSettled:
     async def test_missing_species_row_is_not_settled(self, tmp_path: Path) -> None:
         result, _ = await _run(FakeDatabase(None), tmp_path, summary=_summary)
         assert not result.settled
+
+
+# ---------------------------------------------------------------------------
+# §6  _download_image() — a whole picture or none
+# ---------------------------------------------------------------------------
+
+
+class FakeImageServer:
+    """Stands in for ``httpx.AsyncClient``: answers one picture request.
+
+    ``stream`` hands the body out in chunks; ``get`` answers the same bytes
+    at once.  Before each chunk ``seen`` records which files the image
+    directory holds, so a half-written picture would show.  A chunk that is
+    an exception is raised in its place.
+    """
+
+    def __init__(
+        self,
+        dest: Path,
+        chunks: list[bytes | BaseException],
+        *,
+        status_code: int = 200,
+        content_type: str | None = "image/jpeg",
+        content_length: int | None = None,
+    ) -> None:
+        """Serve ``chunks`` for the picture that belongs at ``dest``."""
+        self.dest = dest
+        self.chunks = chunks
+        self.status_code = status_code
+        headers: dict[str, str] = {}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        if content_length is not None:
+            headers["Content-Length"] = str(content_length)
+        self.headers = httpx.Headers(headers)
+        self.seen: list[list[str]] = []
+        self.chunks_served = 0
+
+    def __call__(self, **_client_options: Any) -> FakeImageServer:
+        """``httpx.AsyncClient(...)``: every client is this one."""
+        return self
+
+    async def __aenter__(self) -> FakeImageServer:
+        """Open nothing."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Close nothing; an exception passes through."""
+        return None
+
+    def stream(self, method: str, _url: str) -> FakeImageServer:
+        assert method == "GET"
+        return self
+
+    async def get(self, _url: str) -> FakeImageServer:
+        return self
+
+    @property
+    def content(self) -> bytes:
+        return b"".join(chunk for chunk in self.chunks if isinstance(chunk, bytes))
+
+    async def aiter_bytes(self) -> AsyncGenerator[bytes]:
+        for chunk in self.chunks:
+            self.seen.append(sorted(path.name for path in self.dest.parent.iterdir()))
+            if isinstance(chunk, BaseException):
+                raise chunk
+            self.chunks_served += 1
+            yield chunk
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestDownload:
+    """A picture is stored whole, as a raster image of bounded size, or not at all."""
+
+    @staticmethod
+    def _dest(tmp_path: Path) -> Path:
+        return tmp_path / "wiki" / "img" / "turdus-merula.jpg"
+
+    @staticmethod
+    async def _download(server: FakeImageServer) -> bool:
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=server):
+            return await wiki_enricher._download_image(COMMONS_IMAGE, server.dest)
+
+    async def test_picture_is_streamed_aside_and_then_put_in_place(self, tmp_path: Path) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"\xff\xd8first", b"second"])
+
+        assert await self._download(server)
+
+        assert dest.read_bytes() == b"\xff\xd8firstsecond"
+        # While the body arrived, the picture itself was never there half-written
+        assert len(server.seen) == 2
+        assert all(dest.name not in names for names in server.seen)
+        assert [path.name for path in dest.parent.iterdir()] == [dest.name]
+
+    @pytest.mark.parametrize(
+        "content_type",
+        ["text/html; charset=utf-8", "application/json", "image/svg+xml", None],
+    )
+    async def test_answer_that_is_no_raster_image_is_refused_unread(
+        self, tmp_path: Path, content_type: str | None
+    ) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"<html>Wikimedia Error</html>"], content_type=content_type)
+
+        assert not await self._download(server)
+
+        assert server.chunks_served == 0
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_picture_announced_above_the_limit_is_refused_unread(
+        self, tmp_path: Path
+    ) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"\xff\xd8"], content_length=11)
+
+        with patch.object(wiki_enricher, "_MAX_IMAGE_BYTES", 10, create=True):
+            assert not await self._download(server)
+
+        assert server.chunks_served == 0
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_picture_growing_past_the_limit_is_dropped_and_the_old_one_stays(
+        self, tmp_path: Path
+    ) -> None:
+        """No Content-Length: the limit holds while reading, and a refetch destroys nothing."""
+        dest = self._dest(tmp_path)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"old-whole-picture")
+        server = FakeImageServer(dest, [b"12345678", b"9012", b"never read"])
+
+        with patch.object(wiki_enricher, "_MAX_IMAGE_BYTES", 10, create=True):
+            assert not await self._download(server)
+
+        assert server.chunks_served == 2
+        assert dest.read_bytes() == b"old-whole-picture"
+        assert [path.name for path in dest.parent.iterdir()] == [dest.name]
+
+    async def test_picture_exactly_at_the_limit_is_kept(self, tmp_path: Path) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"12345", b"67890"], content_length=10)
+
+        with patch.object(wiki_enricher, "_MAX_IMAGE_BYTES", 10, create=True):
+            assert await self._download(server)
+
+        assert dest.read_bytes() == b"1234567890"
+
+    async def test_interrupted_transfer_leaves_no_file(self, tmp_path: Path) -> None:
+        """A truncated file would count as the picture for ever."""
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(
+            dest, [b"\xff\xd8half", httpx.ReadError("connection reset by peer")]
+        )
+
+        assert not await self._download(server)
+
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_cancelled_download_leaves_no_file(self, tmp_path: Path) -> None:
+        """BirdNET stops mid-download: the cancellation passes on, the partial file goes."""
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"\xff\xd8half", asyncio.CancelledError()])
+
+        with pytest.raises(asyncio.CancelledError):
+            await self._download(server)
+
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_empty_answer_is_no_picture(self, tmp_path: Path) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [])
+
+        assert not await self._download(server)
+
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_failed_status_leaves_no_file(self, tmp_path: Path) -> None:
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"Not found"], status_code=404, content_type="text/html")
+
+        assert not await self._download(server)
+
+        assert list(dest.parent.iterdir()) == []
+
+    async def test_leftover_of_a_crashed_download_is_not_the_picture(self, tmp_path: Path) -> None:
+        """What a crash left of a download neither counts as the picture nor stays."""
+        dest = self._dest(tmp_path)
+        leftover = dest.with_name(dest.name + ".part")
+        leftover.parent.mkdir(parents=True)
+        leftover.write_bytes(b"\xff\xd8truncated")
+        db = FakeDatabase(_species_row())
+        server = FakeImageServer(dest, [b"\xff\xd8whole-picture"])
+
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.get_session", side_effect=db.session),
+            patch(
+                "silvasonic.birdnet.wiki_enricher.fetch_wiki_summary",
+                new=AsyncMock(side_effect=lambda _name, lang: _summary(lang)),
+            ),
+            patch(
+                "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution",
+                new=AsyncMock(return_value=ATTRIBUTION),
+            ),
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=server),
+        ):
+            result = await enrich_if_needed(BLACKBIRD, tmp_path)
+
+        assert server.chunks_served == 1  # the leftover did not pass for the picture
+        assert result.image_path == "wiki/img/turdus-merula.jpg"
+        assert dest.read_bytes() == b"\xff\xd8whole-picture"
+        assert [path.name for path in dest.parent.iterdir()] == [dest.name]

@@ -9,7 +9,7 @@ real code and ends up in the real ``species`` row.  No test uses the network.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,6 +127,27 @@ ROBIN = "Erithacus rubecula_European Robin"
 COMMONS_FILE_PAGE = "https://commons.wikimedia.org/wiki/File:Blackbird.jpg"
 
 
+class FakePicture:
+    """A streamed HTTP response carrying a small JPEG in two chunks."""
+
+    def __init__(self, status_code: int) -> None:
+        """Answer with ``status_code``."""
+        self.status_code = status_code
+        self.headers = httpx.Headers({"Content-Type": "image/jpeg", "Content-Length": "11"})
+
+    async def __aenter__(self) -> FakePicture:
+        """Open nothing."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Close nothing."""
+        return None
+
+    async def aiter_bytes(self) -> AsyncGenerator[bytes]:
+        yield b"\xff\xd8"
+        yield b"fake-jpeg"
+
+
 class FakeWikimedia:
     """Stands in for ``httpx.AsyncClient``: answers by URL and records every request."""
 
@@ -172,9 +193,14 @@ class FakeWikimedia:
                 metadata["LicenseUrl"] = {"value": "https://creativecommons.org/licenses/by-sa/2.5"}
             image_info = {"descriptionurl": COMMONS_FILE_PAGE, "extmetadata": metadata}
             return self._response({"query": {"pages": {"1": {"imageinfo": [image_info]}}}})
-        if url.startswith("https://upload.wikimedia.org/wikipedia/commons/thumb/"):
-            return SimpleNamespace(status_code=200, content=b"\xff\xd8fake-jpeg")
         return SimpleNamespace(status_code=404)
+
+    def stream(self, method: str, url: str) -> FakePicture:
+        """The picture download: a streamed JPEG for a Commons thumbnail, else 404."""
+        assert method == "GET"
+        self.requests.append(url)
+        found = url.startswith("https://upload.wikimedia.org/wikipedia/commons/thumb/")
+        return FakePicture(200 if found else 404)
 
     @staticmethod
     def _response(data: dict[str, Any]) -> SimpleNamespace:
