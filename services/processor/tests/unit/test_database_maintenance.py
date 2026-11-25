@@ -102,6 +102,18 @@ class TestDetectionCutoff:
         """30 days → detections that started before now - 30 d are expired."""
         assert detection_cutoff(NOW, 30) == NOW - timedelta(days=30)
 
+    @pytest.mark.parametrize("days", [800_000, 999_999_999, 10**9, 10**30])
+    def test_off_for_a_horizon_beyond_the_first_date(self, days: int) -> None:
+        """A horizon past year 1 (or past what timedelta holds) is off, not a crash."""
+        assert detection_cutoff(NOW, days) is None
+
+    def test_largest_representable_horizon_still_works(self) -> None:
+        """A horizon that still fits gives a cutoff, which no detection precedes."""
+        cutoff = detection_cutoff(NOW, 735_000)
+
+        assert cutoff is not None
+        assert cutoff.year < 100
+
 
 class TestClampBatchRows:
     """Tests for clamp_batch_rows()."""

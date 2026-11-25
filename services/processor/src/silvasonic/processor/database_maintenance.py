@@ -116,12 +116,17 @@ class DetectionRetentionResult:
 def detection_cutoff(now: datetime, max_age_days: int | None) -> datetime | None:
     """Return the time before which detections are expired.
 
-    ``None`` means the retention is off: no setting, or one that is not a
-    positive number of days.
+    ``None`` means the retention is off: no setting, one that is not a
+    positive number of days, or one so large that the cutoff lies before
+    the first representable date.  No detection is that old, so treating
+    such a horizon as off deletes nothing it would have deleted.
     """
     if max_age_days is None or max_age_days <= 0:
         return None
-    return now - timedelta(days=max_age_days)
+    try:
+        return now - timedelta(days=max_age_days)
+    except OverflowError:
+        return None
 
 
 def clamp_batch_rows(batch_rows: int) -> int:
