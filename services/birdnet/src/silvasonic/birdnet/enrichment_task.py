@@ -52,6 +52,18 @@ LOOKUP_TIMEOUT_S = 300.0
 FAILURE_PAUSE_S = 30.0
 
 
+def _log_unexpected_end(task: asyncio.Task[None]) -> None:
+    """Say so when the task ended by anything but cancellation.
+
+    The loop catches every ``Exception``, so this is a defect, not an outage.
+    Analysis goes on without enrichment until the service restarts.
+    """
+    if task.cancelled():
+        return
+    error = task.exception()
+    log.error("wiki_enrichment_task_ended", error=repr(error) if error else None)
+
+
 class EnrichmentTask:
     """Looks up queued species on Wikipedia, apart from the analysis loop."""
 
@@ -101,6 +113,7 @@ class EnrichmentTask:
         if self.running:
             return
         task = asyncio.create_task(self._run(), name="birdnet-species-enrichment")
+        task.add_done_callback(_log_unexpected_end)
         self._task = task
         owner = asyncio.current_task()
         if owner is not None:
