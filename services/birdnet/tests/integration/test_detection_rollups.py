@@ -17,7 +17,7 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import AnalysisClaim, AnalysisState
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
@@ -165,6 +165,48 @@ async def test_failed_detection_insert_leaves_no_rollup(
         await service._finish_recording(
             recording.id, AnalysisState.done(len(detections)), detections
         )
+
+    assert await _rollups() == []
+    async with get_session() as session:
+        count = (await session.execute(select(func.count()).select_from(Detection))).scalar_one()
+        stored = await session.get(Recording, recording.id)
+    assert count == 0
+    assert stored is not None
+    assert stored.analysis_state["birdnet"]["state"] == "running"
+
+
+@pytest.mark.integration
+async def test_failed_state_update_leaves_no_detection_and_no_rollup(
+    service: BirdNETService, recording: Recording
+) -> None:
+    """One transaction: a refused result takes the detections and their counts with it.
+
+    A trigger refuses the ``analysis_state`` update, but only once rollup
+    rows exist: the failure comes after the detections are inserted and
+    counted, before the commit.  Were they committed on their own, they
+    would stay, and the recording, still claimed, would be analysed and
+    counted again after its lease.
+    """
+    async with get_session() as session:
+        await session.execute(
+            text(
+                "CREATE TRIGGER refuse_analysis_state BEFORE UPDATE OF analysis_state "
+                "ON recordings WHEN (SELECT count(*) FROM detection_rollups) > 0 "
+                "BEGIN SELECT RAISE(ABORT, 'analysis state refused'); END"
+            )
+        )
+        await session.commit()
+    detections = [_detection(recording.id, 0.0), _detection(recording.id, 3.0)]
+
+    try:
+        with pytest.raises(IntegrityError, match="analysis state refused"):
+            await service._finish_recording(
+                recording.id, AnalysisState.done(len(detections)), detections
+            )
+    finally:
+        async with get_session() as session:
+            await session.execute(text("DROP TRIGGER refuse_analysis_state"))
+            await session.commit()
 
     assert await _rollups() == []
     async with get_session() as session:
