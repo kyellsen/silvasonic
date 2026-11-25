@@ -246,6 +246,34 @@ class TestUrlsAndText:
         assert plain_text("<p>A <b>bird</b> &amp; its song.</p>") == "A bird & its song."
         assert "<" not in plain_text('<img src=x onerror="alert(1)">Hi<script>x</script>')
 
+    @pytest.mark.parametrize(
+        "markup",
+        [
+            "&lt;script&gt;alert(1)&lt;/script&gt;",
+            "&#60;script&#62;alert(1)&#60;/script&#62;",
+            "&#x3C;img src=x onerror=alert(1)&#x3E;",
+            # Encoded twice: decoding once would leave an entity that decodes to a tag
+            "&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;",
+            "&amp;amp;lt;b&amp;amp;gt;bold&amp;amp;lt;/b&amp;amp;gt;",
+            # A tag split by a real tag, and by an encoded one
+            "<scr<b></b>ipt>alert(1)</scr<b></b>ipt>",
+            "&lt;scr<i>x</i>ipt&gt;alert(1)&lt;/script&gt;",
+            "<p>Text &lt;a href=&quot;javascript:alert(1)&quot;&gt;link&lt;/a&gt;</p>",
+        ],
+    )
+    def test_plain_text_leaves_no_markup_however_it_is_encoded(self, markup: str) -> None:
+        """Entities are decoded before tags are removed, until nothing changes."""
+        text = plain_text(markup)
+
+        assert not wiki_enricher._TAG.search(text), text
+        assert "<script" not in text and "<img" not in text and "<a " not in text
+        # Nothing left that a second decoding could turn into markup
+        assert plain_text(text) == text
+
+    def test_plain_text_keeps_the_words_of_encoded_markup(self) -> None:
+        assert plain_text("&lt;b&gt;Amsel&lt;/b&gt; &amp; Drossel") == "Amsel & Drossel"
+        assert plain_text("AT&amp;T, 3 &lt; 5") == "AT&T, 3 < 5"
+
 
 # ---------------------------------------------------------------------------
 # §2  API parsing

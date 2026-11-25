@@ -125,8 +125,18 @@ class WikiEnrichmentResult:
 
 
 def plain_text(markup: str) -> str:
-    """Reduce HTML to plain text: tags removed, entities decoded, spaces collapsed."""
-    return _SPACE.sub(" ", html.unescape(_TAG.sub(" ", markup))).strip()
+    """Reduce HTML to plain text: entities decoded, tags removed, spaces collapsed.
+
+    Entities are decoded *before* tags are removed, so ``&lt;script&gt;`` is
+    removed as the tag it stands for instead of being stored as one.  Both
+    steps repeat until the text no longer changes: markup encoded twice, or a
+    tag split by another, would survive a single pass.  Each pass that changes
+    anything shortens the text, so the loop ends.
+    """
+    text = markup
+    while (reduced := _TAG.sub(" ", html.unescape(text))) != text:
+        text = reduced
+    return _SPACE.sub(" ", text).strip()
 
 
 def _is_commons(url: str | None) -> bool:
