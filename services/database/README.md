@@ -132,6 +132,19 @@ The first three columns are the primary key. The table is `WITHOUT ROWID`, so th
 
 **TO-BE:** The Janitor's batched retention of old detections (v0.9.0) keeps these rows. The API and the interface read their timelines and heat maps from here instead of scanning `detections` (v0.10.0, v0.11.0). Nothing reviews detections yet; whether a rejected or corrected detection changes a counter is decided with the code that writes the review.
 
+### Species Rows
+
+One row per class an analyzer reports (ADR-0033). The analyzer inserts the first block with the first detection of a label and does not touch the row again; the second and third are filled later by the species enrichment ([BirdNET](../birdnet/README.md#species-enrichment-task)) and stay empty on a station without internet.
+
+| Columns                                                         | Holds                                                                                                   | Written by                    |
+| :-------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------- |
+| `id`, `analyzer`, `label`, `scientific_name`, `common_names`, `category`, `watched` | Identity and names of the class                                                         | Analyzer, on first detection  |
+| `descriptions`, `description_sources`                           | Plain text by language, and per language the article URL and licence of that text                       | Species enrichment            |
+| `image_path`, `image_source`, `image_author`, `image_license`, `image_license_url` | Picture in the analyzer's workspace with its attribution: file page, author, licence name and licence URL as Wikimedia Commons reports them | Species enrichment            |
+| `conservation_status`                                           | IUCN Red List status                                                                                    | Nothing yet                   |
+
+A picture is stored only together with its attribution: without a licence name and a file page from Commons no file is downloaded and all five `image_*` columns stay `NULL`. `image_license_url` alone may be `NULL` (Commons gives none for some public-domain files), and `image_author` is `Unknown` when Commons names neither an artist nor a credit. Whoever shows `image_path` shows author, licence and source with it.
+
 ### Writing Without Blocking Others
 
 *   Never hold a transaction open across inference, file I/O or a network call. End a read with `rollback()` before such work; write in a short transaction afterwards.
