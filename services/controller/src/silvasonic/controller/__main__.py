@@ -25,7 +25,7 @@ from silvasonic.controller.controller_stats import ControllerStats
 from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.log_forwarder import LogForwarder
 from silvasonic.controller.nudge_subscriber import NudgeSubscriber
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
+from silvasonic.controller.podman_client import RETRY_DELAY_SECONDS, SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.seeder import run_all_seeders
@@ -219,17 +219,25 @@ class ControllerService(SilvaService):
         If the socket path does not exist on disk (e.g. in smoke-test
         containers without a mounted Podman socket), the component is
         registered as **optional** (``required=False``) so it does not
-        affect the aggregated health status.
+        affect the aggregated health status, and the monitor keeps
+        polling until the socket appears.
+
+        While disconnected, every ping makes a fresh connection attempt;
+        the delay between attempts doubles from ``RETRY_DELAY_SECONDS``
+        up to the poll interval.
         """
+        poll_s = self._cfg.CONTROLLER_MONITOR_POLL_INTERVAL_S
         socket_path = self._podman_client.socket_path
-        if not Path(socket_path).exists():
+        while not Path(socket_path).exists():
+            if self._shutdown_event.is_set():
+                return
             self.health.update_status(
                 "podman",
                 False,
                 f"Socket not found: {socket_path}",
                 required=False,
             )
-            return  # Nothing to monitor — exit coroutine
+            await asyncio.sleep(poll_s)
 
         # Initial connection with retry
         try:
@@ -237,7 +245,9 @@ class ControllerService(SilvaService):
         except Exception:
             self.health.update_status("podman", False, "Socket unreachable")
 
+        retry_s = RETRY_DELAY_SECONDS
         while not self._shutdown_event.is_set():
+            # Reconnects by itself while no client exists.
             is_alive = await asyncio.to_thread(self._podman_client.ping)
             self.health.update_status(
                 "podman",
@@ -266,7 +276,13 @@ class ControllerService(SilvaService):
                     True,
                     f"{len(containers)} managed containers",
                 )
-            await asyncio.sleep(self._cfg.CONTROLLER_MONITOR_POLL_INTERVAL_S)
+                retry_s = RETRY_DELAY_SECONDS
+                delay_s = poll_s
+            else:
+                # Capped backoff while disconnected.
+                delay_s = min(retry_s, poll_s)
+                retry_s = min(retry_s * 2, poll_s)
+            await asyncio.sleep(delay_s)
 
 
 if __name__ == "__main__":
