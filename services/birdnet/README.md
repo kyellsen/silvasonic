@@ -59,7 +59,7 @@
 | Aspect           | Value / Rule                                                                           |
 | ---------------- | -------------------------------------------------------------------------------------- |
 | **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle, restart to reconfigure (ADR-0019) |
-| **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `species`                 |
+| **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` |
 | **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread                |
 | **State**        | Stateless (clips are output artifacts, not internal state)                             |
 | **Privileges**   | Rootless                                                                               |
@@ -128,6 +128,8 @@ BirdNET implements the Worker Pull Orchestration pattern (ADR-0018):
 ### Detections & Species
 
 Each detection stores `analyzer = "birdnet"`, `started_at`/`ended_at`, the label as BirdNET reported it (`"Turdus merula_Eurasian Blackbird"`) and `species_id`, the slug of the scientific name (`turdus-merula`, ADR-0033). The first time a label is detected, BirdNET inserts a minimal `species` row (`ON CONFLICT DO NOTHING`): `id`, `analyzer`, `label`, `scientific_name`, `common_names: {"en": …}`, empty `descriptions`, and `category` — `bird`, or `other` when both halves of the label are identical (a sound class such as `Dog_Dog`). Existing rows are never changed. The insert runs in its own short transaction, apart from the detections.
+
+The detections of a recording, their hourly counts in `detection_rollups` and the recording's `analysis_state` entry are written in one transaction (`silvasonic.core.database.rollups.store_detections`): either all three are stored or none. The table is described in the [Database README](../database/README.md).
 
 ### Workspace & Path Structure
 
