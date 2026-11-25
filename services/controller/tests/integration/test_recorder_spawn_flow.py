@@ -1253,7 +1253,7 @@ class TestContainerNameSuffixUniqueness:
             await ProfileBootstrapper(profiles_dir=profiles_dir).seed(session)
             await session.commit()
 
-        # Device without serial — uses bus_path "1-3.2" → suffix "p1d3"
+        # Device without serial — uses bus_path "1-3.2" → suffix "p1d3d2"
         device_no_serial = DeviceInfo(
             alsa_card_index=50,
             alsa_name=_MOCK_ALSA_NAME,
@@ -1282,8 +1282,10 @@ class TestContainerNameSuffixUniqueness:
         assert len(matching) == 1
         spec = matching[0]
 
-        # Suffix should be bus_path based: "1-3.2" → "p1d3"
-        assert spec.name.endswith("p1d3"), f"Expected bus_path suffix 'p1d3', got name: {spec.name}"
+        # Suffix is the full bus path, never cut (K-02: hub ports differ at the end)
+        assert spec.name.endswith("p1d3d2"), (
+            f"Expected bus_path suffix 'p1d3d2', got name: {spec.name}"
+        )
 
         # Name must still be valid for Podman
         assert spec.name.startswith("silvasonic-recorder-")
