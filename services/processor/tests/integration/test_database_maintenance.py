@@ -28,6 +28,7 @@ from silvasonic.core.database.session import (
     dispose_default_engine,
 )
 from silvasonic.core.database.types import to_epoch_us
+from silvasonic.processor import database_maintenance as dm
 from silvasonic.processor.database_maintenance import (
     delete_expired_detections,
     detection_cutoff,
@@ -61,7 +62,7 @@ def factory(engine: AsyncEngine) -> Factory:
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
-async def _seed_recording(factory: Factory, name: str) -> uuid.UUID:
+async def _seed_recording(factory: Factory, name: str, *, clock_synced: bool = True) -> uuid.UUID:
     """Insert a microphone and one recording; return the recording id."""
     recording_id = uuid.uuid4()
     async with factory() as session:
@@ -77,11 +78,12 @@ async def _seed_recording(factory: Factory, name: str) -> uuid.UUID:
             text("""
                 INSERT INTO recordings (
                     id, started_at, microphone_id, raw_path, processed_path,
-                    duration_s, sample_rate_hz, raw_size_bytes, processed_size_bytes
+                    duration_s, sample_rate_hz, raw_size_bytes, processed_size_bytes,
+                    clock_synced
                 ) VALUES (
                     :id, :started_at,
                     (SELECT id FROM microphones WHERE hardware_id = :hw),
-                    :raw_path, :processed_path, 10.0, 48000, 960000, 960000
+                    :raw_path, :processed_path, 10.0, 48000, 960000, 960000, :clock_synced
                 )
             """),
             {
@@ -90,6 +92,7 @@ async def _seed_recording(factory: Factory, name: str) -> uuid.UUID:
                 "hw": name,
                 "raw_path": f"{name}/data/raw/a.wav",
                 "processed_path": f"{name}/data/processed/a.wav",
+                "clock_synced": int(clock_synced),
             },
         )
         await session.commit()
@@ -170,6 +173,60 @@ class TestDetectionRetention:
         assert result.errors == 0
         assert await _count_detections(factory, before=_cutoff()) == 0
         assert await _count_detections(factory) == 30
+
+    async def test_detections_of_an_unsynced_clock_are_kept(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """Rows of an unsynced recording stay, also when they fill whole batches."""
+        unsynced = await _seed_recording(factory, "ret-unsynced", clock_synced=False)
+        synced = await _seed_recording(factory, "ret-synced")
+        # The unsynced rows come first in started_at order and fill two batches.
+        await _seed_detections(factory, unsynced, count=200, started_at=OLD)
+        await _seed_detections(
+            factory, synced, count=150, started_at=OLD + timedelta(seconds=1_000)
+        )
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 150
+        assert result.kept_clock_unsynced == 200
+        assert result.complete is True
+        assert result.errors == 0
+        async with factory() as session:
+            left = await session.execute(
+                text("SELECT recording_id, count(*) FROM detections GROUP BY recording_id")
+            )
+            counts = {uuid.UUID(str(row[0])): int(row[1]) for row in left.fetchall()}
+            await session.rollback()
+        assert counts == {unsynced: 200}
+
+    async def test_expired_query_uses_the_started_at_index(self, factory: Factory) -> None:
+        """Both portions read along ix_detections_started_at, with no table scan.
+
+        Only ties in started_at are sorted by id (the last ORDER BY term), as
+        before the unsynced-clock check; the check is one primary-key lookup.
+        """
+        params = {"cutoff": to_epoch_us(_cutoff()), "batch": 100}
+        plans: list[str] = []
+        async with factory() as session:
+            for statement, extra in (
+                (dm._SELECT_EXPIRED, {}),
+                (dm._SELECT_EXPIRED_AFTER, {"after_started_at": 0, "after_id": ""}),
+            ):
+                sql = str(statement.text)
+                result = await session.execute(
+                    text(f"EXPLAIN QUERY PLAN {sql}"), {**params, **extra}
+                )
+                plans.append(" | ".join(str(row[-1]) for row in result.fetchall()))
+            await session.rollback()
+
+        for plan in plans:
+            assert "SEARCH d USING INDEX ix_detections_started_at" in plan, plan
+            assert "SEARCH r USING INDEX sqlite_autoindex_recordings_1 (id=?)" in plan, plan
+            assert "SCAN" not in plan, plan
+            assert "TEMP B-TREE FOR ORDER BY" not in plan, plan
 
     async def test_retention_keeps_the_recording_row(
         self, factory: Factory, tmp_path: Path

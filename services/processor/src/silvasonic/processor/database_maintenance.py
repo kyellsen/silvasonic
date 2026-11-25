@@ -63,21 +63,32 @@ BATCH_PAUSE_S = 0.05
 #: some read transaction has been open for a long time.
 WAL_SIZE_WARNING_BYTES = 64 * 1024 * 1024
 
-_SELECT_EXPIRED = text("""
-    SELECT id, started_at, analyzer, clip_path
-    FROM detections
-    WHERE started_at < :cutoff
-    ORDER BY started_at, id
+# The last column marks a detection of a recording made while the clock was
+# not synchronised (ADR-0011): its started_at can lie far in the past although
+# it was written minutes ago.  Such rows are read, so that the batch and its
+# cursor stay bounded by LIMIT, but never deleted.
+_EXPIRED_COLUMNS = """
+    SELECT d.id, d.started_at, d.analyzer, d.clip_path,
+           EXISTS (
+               SELECT 1 FROM recordings AS r
+               WHERE r.id = d.recording_id AND r.clock_synced = 0
+           ) AS clock_unsynced
+    FROM detections AS d
+"""
+
+_SELECT_EXPIRED = text(f"""
+    {_EXPIRED_COLUMNS}
+    WHERE d.started_at < :cutoff
+    ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
 
 # The same, continued behind the last row of the previous batch.
-_SELECT_EXPIRED_AFTER = text("""
-    SELECT id, started_at, analyzer, clip_path
-    FROM detections
-    WHERE started_at < :cutoff
-      AND (started_at, id) > (:after_started_at, :after_id)
-    ORDER BY started_at, id
+_SELECT_EXPIRED_AFTER = text(f"""
+    {_EXPIRED_COLUMNS}
+    WHERE d.started_at < :cutoff
+      AND (d.started_at, d.id) > (:after_started_at, :after_id)
+    ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
 
@@ -93,6 +104,8 @@ class ExpiredDetection(NamedTuple):
     started_at_us: int
     analyzer: str
     clip_path: str | None
+    #: The recording was made with an unsynchronised clock: the row is kept.
+    clock_unsynced: bool = False
 
 
 @dataclass
@@ -104,6 +117,8 @@ class DetectionRetentionResult:
         clips_deleted: Clip files removed from the analyzer workspaces.
         batches: Batches processed, each one short transaction.
         errors: Detections kept because their clip could not be removed.
+        kept_clock_unsynced: Expired-looking detections kept because their
+            recording was made with an unsynchronised clock.
         complete: ``False`` when the cycle stopped at its batch limit and
             expired detections remain for the next cycle.
     """
@@ -112,6 +127,7 @@ class DetectionRetentionResult:
     clips_deleted: int = 0
     batches: int = 0
     errors: int = 0
+    kept_clock_unsynced: int = 0
     complete: bool = False
 
 
@@ -181,7 +197,9 @@ async def find_expired_detections(
     else:
         params["after_started_at"], params["after_id"] = after
         result = await session.execute(_SELECT_EXPIRED_AFTER, params)
-    rows = [ExpiredDetection(row[0], row[1], row[2], row[3]) for row in result.fetchall()]
+    rows = [
+        ExpiredDetection(row[0], row[1], row[2], row[3], bool(row[4])) for row in result.fetchall()
+    ]
     await session.rollback()
     return rows
 
@@ -267,6 +285,9 @@ async def delete_expired_detections(
     transaction.  Between two batches the function sleeps ``pause_s``.  A
     batch of which no clip could be removed ends the cycle early.
 
+    Detections of a recording made with an unsynchronised clock are never
+    deleted: their ``started_at`` says nothing about their age.
+
     Args:
         session_factory: Opens a database session.
         workspace_root: Parent of the analyzer workspaces (``/data``).
@@ -293,15 +314,17 @@ async def delete_expired_detections(
                 result.complete = True
                 break
 
-            clips_deleted, failed = await delete_clips(workspace_root, rows)
-            ids = [row.id for row in rows if row.id not in failed]
+            deletable = [row for row in rows if not row.clock_unsynced]
+            clips_deleted, failed = await delete_clips(workspace_root, deletable)
+            ids = [row.id for row in deletable if row.id not in failed]
             if ids:
                 result.detections_deleted += await delete_detections(session, ids)
 
         result.batches += 1
         result.clips_deleted += clips_deleted
         result.errors += len(failed)
-        if not ids:
+        result.kept_clock_unsynced += len(rows) - len(deletable)
+        if deletable and not ids:
             # Not one clip of the batch could be removed: the workspace is
             # not writable.  The next cycle tries again.
             break
