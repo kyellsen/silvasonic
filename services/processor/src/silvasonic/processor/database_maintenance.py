@@ -46,8 +46,10 @@ log = structlog.get_logger()
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 #: Upper bound for ``detection_cleanup_batch_rows``: a batch is one
-#: transaction and one ``IN (…)`` list.
-MAX_BATCH_ROWS = 5_000
+#: transaction and one ``IN (…)`` list.  Measured on a laptop, a portion of
+#: 5000 rows held the write lock for up to 1.6 s; 1000 keeps one portion
+#: well below the Controller's patience on a Pi 5.
+MAX_BATCH_ROWS = 1_000
 
 #: Batches one Janitor cycle deletes at most.  The Janitor shares its loop
 #: with the Indexer, so a backlog must not hold a cycle for long.

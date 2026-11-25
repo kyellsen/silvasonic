@@ -106,7 +106,7 @@ SQLite has one writer at a time, so the retention never holds the lock for long:
 
 | Rule | Value |
 | --- | --- |
-| Rows per batch, each batch one short transaction | `detection_cleanup_batch_rows` (default 500, at most 5000) |
+| Rows per batch, each batch one short transaction | `detection_cleanup_batch_rows` (default 500, at most 1000) |
 | Pause between two batches, so a waiting writer (BirdNET, the Indexer) gets the lock | 50 ms |
 | Batches per Janitor cycle; a backlog is worked off over several cycles | 20 |
 

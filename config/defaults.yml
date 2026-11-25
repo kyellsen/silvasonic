@@ -60,7 +60,7 @@ storage:
   # Detections older than this many days are deleted in batches; the rollups
   # are kept (ADR-0037).  null keeps every detection.
   detection_max_age_days: null
-  # Detections deleted per transaction of that retention.  Range: 100-5000.
+  # Detections deleted per transaction of that retention.  Range: 1-1000.
   detection_cleanup_batch_rows: 500
   # How often (seconds) the Janitor checkpoints the WAL.  0 never.  Range: 60-3600.
   wal_checkpoint_interval_s: 300
