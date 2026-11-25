@@ -6,6 +6,12 @@
 # APIs bind to SILVASONIC_INTERNAL_BIND_ADDRESS (default 127.0.0.1), reachable
 # from this host for development but not from the LAN. The database is a
 # file (SQLite, ADR-0037) and has no port.
+#
+# The SILVASONIC_*_PORT variables in .env choose only the host port. The
+# Controller, the Processor and the Web-Mock also read theirs as their own
+# listen port, so `environment:` pins it to the container port that the
+# mapping, the healthcheck and the Gateway use (`environment:` wins over
+# `env_file:`).
 # ==============================================================================
 
 services:
@@ -43,6 +49,7 @@ services:
       SILVASONIC_NETWORK: silvasonic-net
       SILVASONIC_RECORDER_WORKSPACE_LOCAL: /app/recorder-workspace
       SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_CONTROLLER_PORT:-9100}:9100"
     volumes:
@@ -79,6 +86,7 @@ services:
     env_file: .env
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_PROCESSOR_PORT: "9200"  # Container port; .env picks the host port
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_PROCESSOR_PORT:-9200}:9200"
     volumes:
@@ -196,6 +204,7 @@ services:
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_API_ROOT_PATH: /web-mock
+      SILVASONIC_WEB_MOCK_PORT: "8001"  # Container port; .env picks the host port
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_WEB_MOCK_PORT:-8001}:8001"
     depends_on:
