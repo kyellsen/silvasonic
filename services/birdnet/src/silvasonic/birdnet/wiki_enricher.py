@@ -105,6 +105,8 @@ RETRY_INTERVAL_S = 6 * 3600.0
 _next_attempt: dict[str, float] = {}
 
 _TAG = re.compile(r"<[^>]+>")
+# A "<" that would open a tag, comment or declaration: before a letter, "/", "!" or "?"
+_TAG_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SPACE = re.compile(r"\s+")
 
 
@@ -148,11 +150,16 @@ def plain_text(markup: str) -> str:
     steps repeat until the text no longer changes: markup encoded twice, or a
     tag split by another, would survive a single pass.  Each pass that changes
     anything shortens the text, so the loop ends.
+
+    A tag that is never closed (``<img src=x onerror=…`` at the end of the
+    text) is not matched by the tag pattern; its ``<`` is dropped afterwards,
+    so no ``<`` that could open a tag reaches the database.  A ``<`` before a
+    digit or a space (``< 5 cm``) stays.
     """
     text = markup
     while (reduced := _TAG.sub(" ", html.unescape(text))) != text:
         text = reduced
-    return _SPACE.sub(" ", text).strip()
+    return _SPACE.sub(" ", _TAG_OPEN.sub("", text)).strip()
 
 
 def _http_url(value: object) -> str | None:

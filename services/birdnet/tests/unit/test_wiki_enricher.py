@@ -261,6 +261,10 @@ class TestUrlsAndText:
             "<scr<b></b>ipt>alert(1)</scr<b></b>ipt>",
             "&lt;scr<i>x</i>ipt&gt;alert(1)&lt;/script&gt;",
             "<p>Text &lt;a href=&quot;javascript:alert(1)&quot;&gt;link&lt;/a&gt;</p>",
+            # A tag that is never closed, raw and encoded
+            "Bird <img src=x onerror=alert(1)//",
+            "Bird &lt;img src=x onerror=alert(1)//",
+            "&lt;/p&gt;&lt;svg/onload=alert(1)",
         ],
     )
     def test_plain_text_leaves_no_markup_however_it_is_encoded(self, markup: str) -> None:
@@ -268,7 +272,13 @@ class TestUrlsAndText:
         text = plain_text(markup)
 
         assert not wiki_enricher._TAG.search(text), text
-        assert "<script" not in text and "<img" not in text and "<a " not in text
+        assert not wiki_enricher._TAG_OPEN.search(text), text
+        assert (
+            "<script" not in text
+            and "<img" not in text
+            and "<a " not in text
+            and "<svg" not in text
+        )
         # Nothing left that a second decoding could turn into markup
         assert plain_text(text) == text
 
