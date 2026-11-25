@@ -39,7 +39,8 @@
 *   **Segment Boundaries:** The Recorder splits audio into segments, which can cut a call in two. When the previous segment of the same microphone ends where the current one starts (within 1 s) and is still on disk, its last 1.5 s are prepended and one extra *seam window* spans the boundary. Its detections belong to the current recording and start up to 1.5 s before it. A gap (FFmpeg restart, device unplugged) or a deleted predecessor skips the seam window. Cost: one more inference per segment.
 *   **Location Filtering:** Runs the BirdNET meta-model with station coordinates + week-of-year to generate a species mask. Species outside the geographic/seasonal range are excluded from results. The week (BirdNET's 48-week year, four per month) comes from each recording's own timestamp, so a backlog is filtered by the season it was recorded in; masks are cached per week and dropped when the location changes.
 *   **Clip Extraction:** Extracts WAV audio clips for each detection (detection time range ± configurable padding).
-*   **Species Enrichment (best effort):** The first time a species is detected, a description (English and German) and a picture are fetched from Wikipedia and stored with the species, so the station can show them offline afterwards. This is the only step that needs internet access; without it a species simply has no description or picture yet. Sound classes that are not species are skipped, and a lookup that failed or stayed incomplete is repeated after six hours at the earliest.
+*   **Species Enrichment (best effort):** The first time a species is detected, a description (English and German) and a picture are fetched from Wikipedia and stored with the species, so the station can show them offline afterwards. This is the only step that needs internet access; without it a species simply has no description or picture yet. Sound classes that are not species are skipped, and a lookup that found no article or no usable picture is repeated after six hours at the earliest.
+    *   **Never in the analysis loop.** The lookups run in a background task of their own with its own queue ([Species Enrichment Task](#species-enrichment-task)). The loop only hands over the labels it detected, so a station without internet analyses at full speed.
     *   **Only the scientific name leaves the station**, sent to Wikipedia and Wikimedia Commons; no audio, coordinates or station identity.
     *   **Attributable content only.** Each description is stored with its article URL and licence (CC BY-SA 4.0). A picture is taken only from Wikimedia Commons, and only with the author, licence and file page Commons reports for it; a language Wikipedia's own uploads (often non-free) are never used. Whoever shows a description or picture shows its attribution with it.
     *   **Plain text.** Descriptions are stored as text, never as HTML from outside.
@@ -60,7 +61,7 @@
 | ---------------- | -------------------------------------------------------------------------------------- |
 | **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle, restart to reconfigure (ADR-0019) |
 | **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` |
-| **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread                |
+| **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread; Wikipedia lookups in a separate asyncio task |
 | **State**        | Stateless (clips are output artifacts, not internal state)                             |
 | **Privileges**   | Rootless                                                                               |
 | **Resources**    | High — CPU-intensive inference (TFLite Lite variant for RPi)                           |
@@ -131,6 +132,21 @@ Each detection stores `analyzer = "birdnet"`, `started_at`/`ended_at`, the label
 
 The detections of a recording, their hourly counts in `detection_rollups` and the recording's `analysis_state` entry are written in one transaction (`silvasonic.core.database.rollups.store_detections`): either all three are stored or none. The table is described in the [Database README](../database/README.md).
 
+### Species Enrichment Task
+
+The Wikipedia lookups (`wiki_enricher`) run in one asyncio task beside the analysis loop (`enrichment_task.EnrichmentTask`). The two share an in-memory queue and nothing else.
+
+| Aspect       | Behaviour                                                                                                                                                                                                 |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Queue**    | Labels whose species still lacks a description or a picture. Seeded once at start from the `species` table, so what an earlier run could not look up is tried again; afterwards the analysis loop adds the labels of each analysed recording. Adding is a set insert: no I/O, nothing to await. Kept in memory only — a restart rebuilds it from the table. |
+| **Order**    | One species at a time, with a pause between requests (Wikimedia etiquette).                                                                                                                              |
+| **Database** | One short read and at most one short write per lookup, never a transaction across a network call (ADR-0037). A complete species is not queued again while the service runs, an incomplete one (no article, no usable picture) not before six hours have passed: a species detected in every recording costs no read. |
+| **Offline**  | When Wikipedia does not answer (no route, DNS failure, timeout), nothing is written, the label stays queued and the task pauses: one minute, doubling up to one hour, back to one minute after the first lookup that gets through. One species is given five minutes at most. |
+| **Failures** | Any other error is logged (`wiki_enrichment_failed`) and stays in the task; the label leaves the queue and returns with the next detection of the species or the next start. Analysis never sees it.       |
+| **Shutdown** | The task ends with the analysis loop: it is cancelled when the loop returns, is cancelled or crashes, and the service's teardown waits for it.                                                          |
+
+What a lookup stores and what it refuses to store is described under [Processing](#processing).
+
 ### Workspace & Path Structure
 
 **Container view** (`/data/birdnet` — own workspace, RW):
@@ -180,6 +196,7 @@ Database outages do not crash the worker. Transient DB errors are caught, logged
 - [ADR-0029: System Worker Orchestration](../../docs/adr/0029-system-worker-orchestration.md) — `modules` lifecycle toggle
 - [ADR-0030: Database Runtime Resilience](../../docs/adr/0030-database-resilience.md) — Soft-Fail Loops
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](../../docs/adr/0031-runtime-tuning-snapshot-refresh.md) — Snapshot Refresh
+- [ADR-0037: SQLite as the Station Database](../../docs/adr/0037-sqlite-station-database.md) — short transactions, none across a network call
 - [Glossary](../../docs/glossary.md) — BirdNET, Worker Pull, Detection definitions
 - [User Stories — BirdNET](../../docs/user_stories/birdnet.md) — US-B01 through US-B08
 - [ROADMAP.md](../../ROADMAP.md) — v0.8.0 milestone
