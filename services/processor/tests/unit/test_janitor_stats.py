@@ -138,3 +138,53 @@ class TestJanitorStatsFinalSummary:
         final = final_logs[0]
         assert final.kwargs["total_deleted"] == 1
         assert final.kwargs["total_errors"] == 1
+
+
+@pytest.mark.unit
+class TestJanitorStatsDetectionRetention:
+    def test_startup_logs_a_cycle_that_deleted(self) -> None:
+        stats = JanitorStats(startup_duration_s=9999.0)
+
+        with patch("silvasonic.processor.modules.janitor_stats.log") as mock_log:
+            stats.record_detections_deleted(
+                detections_deleted=120, clips_deleted=3, errors=0, complete=True
+            )
+            stats.record_detections_deleted(
+                detections_deleted=0, clips_deleted=0, errors=0, complete=True
+            )
+
+        logs = [c for c in mock_log.info.call_args_list if c[0][0] == "janitor.detections_deleted"]
+        assert len(logs) == 1
+        assert logs[0].kwargs["detections_deleted"] == 120
+        assert logs[0].kwargs["clips_deleted"] == 3
+        assert stats.total_detections_deleted == 120
+
+    def test_steady_state_reports_detections_in_summary_only(self) -> None:
+        stats = JanitorStats(startup_duration_s=0.0, summary_interval_s=0.0)
+
+        with patch("silvasonic.processor.modules.janitor_stats.log") as mock_log:
+            stats.record_detections_deleted(
+                detections_deleted=40, clips_deleted=0, errors=1, complete=False
+            )
+            stats.maybe_emit_summary("idle", 42.0, False)
+
+        single = [
+            c for c in mock_log.info.call_args_list if c[0][0] == "janitor.detections_deleted"
+        ]
+        assert single == []
+        summary = [c for c in mock_log.info.call_args_list if c[0][0] == "janitor.summary"][-1]
+        assert summary.kwargs["detections_deleted_recent"] == 40
+        assert summary.kwargs["total_detections_deleted"] == 40
+        assert summary.kwargs["errors_recent"] == 1
+
+    def test_final_summary_names_deleted_detections(self) -> None:
+        stats = JanitorStats(startup_duration_s=9999.0)
+
+        with patch("silvasonic.processor.modules.janitor_stats.log") as mock_log:
+            stats.record_detections_deleted(
+                detections_deleted=5, clips_deleted=0, errors=0, complete=True
+            )
+            stats.emit_final_summary()
+
+        final = next(c for c in mock_log.info.call_args_list if c[0][0] == "janitor.shutdown")
+        assert final.kwargs["total_detections_deleted"] == 5

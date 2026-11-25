@@ -27,9 +27,11 @@ class JanitorStats:
 
         self.total_deleted = 0
         self.total_errors = 0
+        self.total_detections_deleted = 0
 
         self._last_summary_deleted = 0
         self._last_summary_errors = 0
+        self._last_summary_detections_deleted = 0
 
     @property
     def is_startup_phase(self) -> bool:
@@ -63,6 +65,21 @@ class JanitorStats:
             processed_path=processed_path,
         )
 
+    def record_detections_deleted(
+        self, detections_deleted: int, clips_deleted: int, errors: int, complete: bool
+    ) -> None:
+        """Record one cycle of the detection retention (ADR-0037)."""
+        self.total_detections_deleted += detections_deleted
+        self.total_errors += errors
+        if self.is_startup_phase and (detections_deleted or errors):
+            log.info(
+                "janitor.detections_deleted",
+                detections_deleted=detections_deleted,
+                clips_deleted=clips_deleted,
+                errors=errors,
+                complete=complete,
+            )
+
     def maybe_emit_summary(
         self, mode: str, disk_usage_percent: float, cloud_sync_fallback: bool
     ) -> None:
@@ -81,8 +98,9 @@ class JanitorStats:
 
         diff_deleted = self.total_deleted - self._last_summary_deleted
         diff_errors = self.total_errors - self._last_summary_errors
+        diff_detections = self.total_detections_deleted - self._last_summary_detections_deleted
 
-        if diff_deleted > 0 or diff_errors > 0:
+        if diff_deleted > 0 or diff_errors > 0 or diff_detections > 0:
             log.info(
                 "janitor.summary",
                 interval_s=round(elapsed, 1),
@@ -92,11 +110,14 @@ class JanitorStats:
                 errors_recent=diff_errors,
                 total_deleted=self.total_deleted,
                 total_errors=self.total_errors,
+                detections_deleted_recent=diff_detections,
+                total_detections_deleted=self.total_detections_deleted,
                 cloud_sync_fallback=cloud_sync_fallback,
             )
 
         self._last_summary_deleted = self.total_deleted
         self._last_summary_errors = self.total_errors
+        self._last_summary_detections_deleted = self.total_detections_deleted
 
     def emit_final_summary(self) -> None:
         """Emit the lifetime summary before shutdown."""
@@ -105,4 +126,5 @@ class JanitorStats:
             uptime_s=round(self._window.uptime_s, 1),
             total_deleted=self.total_deleted,
             total_errors=self.total_errors,
+            total_detections_deleted=self.total_detections_deleted,
         )

@@ -1,0 +1,358 @@
+"""Integration tests for the Janitor's database maintenance (ADR-0037).
+
+Run against the shared ``station_db`` file:
+- old detections are removed in several batches, recent ones stay
+- a backlog is worked off over several cycles
+- clips go with their detections
+- a concurrent writer is not starved by the retention
+- the Janitor's checkpoint truncates the WAL of the station database
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.core.database.maintenance import wal_size_bytes
+from silvasonic.core.database.session import (
+    BUSY_TIMEOUT_MS,
+    _get_engine,
+    _get_session_factory,
+    create_station_engine,
+    dispose_default_engine,
+)
+from silvasonic.core.database.types import to_epoch_us
+from silvasonic.processor.database_maintenance import (
+    delete_expired_detections,
+    detection_cutoff,
+    run_wal_checkpoint,
+)
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+
+pytestmark = [pytest.mark.integration]
+
+NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+MAX_AGE_DAYS = 30
+#: Before the horizon and after it.
+OLD = NOW - timedelta(days=MAX_AGE_DAYS + 10)
+RECENT = NOW - timedelta(days=1)
+
+Factory = async_sessionmaker[Any]
+
+
+@pytest.fixture
+async def engine(station_db: Path) -> AsyncIterator[AsyncEngine]:
+    """Provide an engine on the shared station database."""
+    engine = create_station_engine(station_db)
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture
+def factory(engine: AsyncEngine) -> Factory:
+    """Provide a session factory, the stand-in for ``get_session``."""
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def _seed_recording(factory: Factory, name: str) -> uuid.UUID:
+    """Insert a microphone and one recording; return the recording id."""
+    recording_id = uuid.uuid4()
+    async with factory() as session:
+        await session.execute(
+            text("""
+                INSERT INTO microphones (hardware_id, name, serial_number, model, hardware)
+                VALUES (:hw, 'TestMic', :sn, 'TestMic', '{}')
+                ON CONFLICT (hardware_id) DO NOTHING
+            """),
+            {"hw": name, "sn": f"SN-{name}"},
+        )
+        await session.execute(
+            text("""
+                INSERT INTO recordings (
+                    id, started_at, microphone_id, raw_path, processed_path,
+                    duration_s, sample_rate_hz, raw_size_bytes, processed_size_bytes
+                ) VALUES (
+                    :id, :started_at,
+                    (SELECT id FROM microphones WHERE hardware_id = :hw),
+                    :raw_path, :processed_path, 10.0, 48000, 960000, 960000
+                )
+            """),
+            {
+                "id": recording_id,
+                "started_at": OLD,
+                "hw": name,
+                "raw_path": f"{name}/data/raw/a.wav",
+                "processed_path": f"{name}/data/processed/a.wav",
+            },
+        )
+        await session.commit()
+    return recording_id
+
+
+async def _seed_detections(
+    factory: Factory,
+    recording_id: uuid.UUID,
+    *,
+    count: int,
+    started_at: datetime,
+    clip_paths: list[str] | None = None,
+) -> None:
+    """Insert ``count`` detections one second apart, starting at ``started_at``."""
+    rows = [
+        {
+            "started_at": to_epoch_us(started_at + timedelta(seconds=i)),
+            "ended_at": to_epoch_us(started_at + timedelta(seconds=i + 3)),
+            "recording_id": recording_id,
+            "clip_path": clip_paths[i] if clip_paths else None,
+        }
+        for i in range(count)
+    ]
+    async with factory() as session:
+        await session.execute(
+            text("""
+                INSERT INTO detections (
+                    started_at, ended_at, recording_id, analyzer, label, confidence, clip_path
+                ) VALUES (
+                    :started_at, :ended_at, :recording_id, 'birdnet', 'Turdus merula', 0.9,
+                    :clip_path
+                )
+            """),
+            rows,
+        )
+        await session.commit()
+
+
+async def _count_detections(factory: Factory, *, before: datetime | None = None) -> int:
+    async with factory() as session:
+        if before is None:
+            result = await session.execute(text("SELECT count(*) FROM detections"))
+        else:
+            result = await session.execute(
+                text("SELECT count(*) FROM detections WHERE started_at < :before"),
+                {"before": to_epoch_us(before)},
+            )
+        count = int(result.scalar_one())
+        await session.rollback()
+    return count
+
+
+def _cutoff() -> datetime:
+    cutoff = detection_cutoff(NOW, MAX_AGE_DAYS)
+    assert cutoff is not None
+    return cutoff
+
+
+class TestDetectionRetention:
+    """delete_expired_detections() against a real database file."""
+
+    async def test_old_detections_removed_in_batches_recent_stay(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """250 old rows at 100 per batch → three batches; 30 recent rows stay."""
+        recording_id = await _seed_recording(factory, "ret-batches")
+        await _seed_detections(factory, recording_id, count=250, started_at=OLD)
+        await _seed_detections(factory, recording_id, count=30, started_at=RECENT)
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 250
+        assert result.batches == 3
+        assert result.complete is True
+        assert result.errors == 0
+        assert await _count_detections(factory, before=_cutoff()) == 0
+        assert await _count_detections(factory) == 30
+
+    async def test_retention_keeps_the_recording_row(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """Only detections are deleted; the recording they belonged to stays."""
+        recording_id = await _seed_recording(factory, "ret-recording")
+        await _seed_detections(factory, recording_id, count=5, started_at=OLD)
+
+        await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        async with factory() as session:
+            recordings = (
+                await session.execute(
+                    text("SELECT count(*) FROM recordings WHERE id = :id"), {"id": recording_id}
+                )
+            ).scalar_one()
+        assert recordings == 1
+        assert await _count_detections(factory) == 0
+
+    async def test_detection_exactly_at_the_cutoff_stays(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """The horizon is exclusive: a detection that started at the cutoff is kept."""
+        recording_id = await _seed_recording(factory, "ret-boundary")
+        cutoff = _cutoff()
+        await _seed_detections(
+            factory, recording_id, count=1, started_at=cutoff - timedelta(seconds=1)
+        )
+        await _seed_detections(factory, recording_id, count=1, started_at=cutoff)
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=cutoff, batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 1
+        assert await _count_detections(factory) == 1
+
+    async def test_backlog_is_worked_off_over_several_cycles(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """A cycle stops at its batch limit; the next one continues with the rest."""
+        recording_id = await _seed_recording(factory, "ret-backlog")
+        await _seed_detections(factory, recording_id, count=250, started_at=OLD)
+
+        first = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, max_batches=2, pause_s=0.0
+        )
+        assert first.detections_deleted == 200
+        assert first.complete is False
+        assert await _count_detections(factory) == 50
+
+        second = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, max_batches=2, pause_s=0.0
+        )
+        assert second.detections_deleted == 50
+        assert second.complete is True
+        assert await _count_detections(factory) == 0
+
+    async def test_clip_is_removed_with_its_detection(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """An expired detection's clip leaves the analyzer workspace; a recent one's stays."""
+        recording_id = await _seed_recording(factory, "ret-clips")
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        old_clip = clips_dir / "old.wav"
+        recent_clip = clips_dir / "recent.wav"
+        old_clip.write_bytes(b"RIFF")
+        recent_clip.write_bytes(b"RIFF")
+        await _seed_detections(
+            factory, recording_id, count=1, started_at=OLD, clip_paths=["clips/old.wav"]
+        )
+        await _seed_detections(
+            factory, recording_id, count=1, started_at=RECENT, clip_paths=["clips/recent.wav"]
+        )
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 1
+        assert result.clips_deleted == 1
+        assert not old_clip.exists()
+        assert recent_clip.exists()
+        assert await _count_detections(factory) == 1
+
+    async def test_concurrent_writer_is_not_starved(
+        self, factory: Factory, station_db: Path, tmp_path: Path
+    ) -> None:
+        """While 3000 rows are deleted in 30 batches, another connection keeps writing.
+
+        The writer stands for BirdNET: its own engine, one short transaction
+        per detection.  It must get the lock between the batches, never wait
+        anywhere near ``busy_timeout``, and never see "database is locked".
+        """
+        recording_id = await _seed_recording(factory, "ret-writer")
+        await _seed_detections(factory, recording_id, count=3000, started_at=OLD)
+
+        writer_engine = create_station_engine(station_db)
+        writer_factory: Factory = async_sessionmaker(writer_engine, expire_on_commit=False)
+        retention_done = asyncio.Event()
+        waits_s: list[float] = []
+
+        async def _writer() -> None:
+            written = 0
+            while not retention_done.is_set():
+                started = time.monotonic()
+                await _seed_detections(
+                    writer_factory,
+                    recording_id,
+                    count=1,
+                    started_at=RECENT + timedelta(seconds=written),
+                )
+                waits_s.append(time.monotonic() - started)
+                written += 1
+                await asyncio.sleep(0.005)
+
+        writer_task = asyncio.create_task(_writer())
+        try:
+            result = await delete_expired_detections(
+                factory, tmp_path, cutoff=_cutoff(), batch_rows=100, max_batches=100
+            )
+        finally:
+            retention_done.set()
+            await writer_task
+            await writer_engine.dispose()
+
+        assert result.detections_deleted == 3000
+        assert result.batches >= 30
+        assert result.complete is True
+        # The writer got through again and again while the retention ran ...
+        assert len(waits_s) >= result.batches / 2
+        # ... and no write waited anywhere near busy_timeout.
+        assert max(waits_s) < BUSY_TIMEOUT_MS / 1000 / 2
+        assert await _count_detections(factory, before=_cutoff()) == 0
+        assert await _count_detections(factory) == len(waits_s)
+
+
+class TestJanitorWalCheckpoint:
+    """run_wal_checkpoint() on the engine ``SILVASONIC_DB_PATH`` names."""
+
+    @pytest.fixture(autouse=True)
+    async def station_engine(
+        self, monkeypatch: pytest.MonkeyPatch, station_db: Path
+    ) -> AsyncIterator[None]:
+        """Point the default engine at the test database, and close it afterwards."""
+        _get_engine.cache_clear()
+        _get_session_factory.cache_clear()
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
+        yield
+        await dispose_default_engine()
+
+    async def test_checkpoint_truncates_the_station_wal(
+        self, engine: AsyncEngine, factory: Factory
+    ) -> None:
+        """After writes by another connection the Janitor's checkpoint empties the WAL."""
+        recording_id = await _seed_recording(factory, "wal-mic")
+        await _seed_detections(factory, recording_id, count=500, started_at=RECENT)
+        assert wal_size_bytes(engine) > 0
+
+        result = await run_wal_checkpoint()
+
+        assert result.busy is False
+        assert result.truncated is True
+        assert wal_size_bytes(engine) == 0
+        assert await _count_detections(factory) == 500
+
+    async def test_wal_stops_growing_under_retention_with_checkpoints(
+        self, engine: AsyncEngine, factory: Factory, tmp_path: Path
+    ) -> None:
+        """Retention cycles followed by a checkpoint leave no WAL behind."""
+        recording_id = await _seed_recording(factory, "wal-retention")
+        sizes_after_checkpoint: list[int] = []
+        for _ in range(3):
+            await _seed_detections(factory, recording_id, count=400, started_at=OLD)
+            deleted = await delete_expired_detections(
+                factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+            )
+            assert deleted.detections_deleted == 400
+            assert wal_size_bytes(engine) > 0
+            await run_wal_checkpoint()
+            sizes_after_checkpoint.append(wal_size_bytes(engine))
+
+        assert sizes_after_checkpoint == [0, 0, 0]
