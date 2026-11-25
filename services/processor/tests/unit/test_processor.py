@@ -365,6 +365,21 @@ class TestProcessorDatabaseMaintenance:
             detections_deleted=7, clips_deleted=2, errors=0, complete=True
         )
 
+    @pytest.mark.parametrize("days", [800_000, 10**9, 10**30])
+    async def test_retention_with_a_huge_horizon_deletes_nothing(self, days: int) -> None:
+        """A horizon past any representable date is off: no crash, no deletion."""
+        svc = _make_bare_service()
+        svc._settings = StorageSettings(detection_max_age_days=days)
+        stats = MagicMock()
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",
+            new_callable=AsyncMock,
+        ) as mock_delete:
+            await svc._run_detection_retention(stats)
+
+        mock_delete.assert_not_awaited()
+        stats.record_detections_deleted.assert_not_called()
+
     async def test_retention_failure_does_not_escape(self) -> None:
         """A locked database is logged and retried next cycle; the loop goes on."""
         svc = _make_bare_service()

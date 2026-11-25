@@ -204,12 +204,12 @@ class ProcessorService(SilvaService):
         Off while that setting is ``None``.  A failure is logged and retried
         in the next Janitor cycle; it never stops the loop.
         """
-        cutoff = database_maintenance.detection_cutoff(
-            datetime.now(UTC), self._settings.detection_max_age_days
-        )
-        if cutoff is None:
-            return
         try:
+            cutoff = database_maintenance.detection_cutoff(
+                datetime.now(UTC), self._settings.detection_max_age_days
+            )
+            if cutoff is None:
+                return
             result = await database_maintenance.delete_expired_detections(
                 get_session,
                 self._recordings_dir.parent,
