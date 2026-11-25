@@ -553,10 +553,12 @@ async def enrich_if_needed(
     # 3. Write what was found in one short transaction
     values: dict[str, Any] = {}
     if descriptions:
-        values["descriptions"] = descriptions
-        values["description_sources"] = sources
-        result.descriptions = descriptions
-        result.description_sources = sources
+        # Merged per language: one that gave no answer this time (429, server
+        # error) keeps the description and the source stored earlier
+        result.descriptions = {**result.descriptions, **descriptions}
+        result.description_sources = {**result.description_sources, **sources}
+        values["descriptions"] = result.descriptions
+        values["description_sources"] = result.description_sources
     if picture is not None:
         image_path, attribution = picture
         values.update(
