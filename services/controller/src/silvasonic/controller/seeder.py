@@ -22,6 +22,7 @@ from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Module, SettingsSection, User
 from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.cloud_sync import validate_rclone_config
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
 from silvasonic.core.schemas.settings import (
     AuthDefaults,
@@ -106,6 +107,16 @@ async def _new_station_id(session: AsyncSession) -> str:
     """
     _ = session
     return str(uuid7())
+
+
+def _error_fields(exc: ValidationError) -> list[str]:
+    """Return the field paths a validation error names, without its inputs.
+
+    ``str(exc)`` and the error inputs quote the validated values, which can
+    be credentials, so only the locations are safe to log.
+    """
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    return sorted({".".join(str(part) for part in err["loc"]) for err in errors})
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +369,12 @@ class CloudSyncSeeder:
     Fernet, UPSERTs them into the ``sync`` settings section and switches the
     ``cloud_sync`` module on.
 
+    The four variables only describe a WebDAV remote (``url``, ``user``,
+    ``pass``), so ``webdav`` is the one remote type this path accepts.  Any
+    other type, or a config ``validate_rclone_config`` rejects, is logged and
+    leaves both the ``sync`` section and the ``cloud_sync`` module untouched:
+    an enabled upload that can never succeed would block the Janitor.
+
     **UPSERT semantics:** ``.env`` is infrastructure — always overwrites
     DB values.  If env vars are absent, the seeder does nothing (existing
     DB values are preserved for Web-UI configuration).
@@ -371,6 +388,9 @@ class CloudSyncSeeder:
         "SILVASONIC_CLOUD_REMOTE_USER",
         "SILVASONIC_CLOUD_REMOTE_PASS",
     )
+
+    #: Remote types the ``.env`` variables can build a complete config for.
+    _SUPPORTED_REMOTE_TYPES = ("webdav",)
 
     async def seed(self, session: AsyncSession) -> None:
         """Read env vars and UPSERT the sync target if all are present."""
@@ -392,6 +412,16 @@ class CloudSyncSeeder:
             )
             return
 
+        remote_type = values["SILVASONIC_CLOUD_REMOTE_TYPE"].lower()
+        if remote_type not in self._SUPPORTED_REMOTE_TYPES:
+            log.error(
+                "seeder.cloud_sync.unsupported_remote_type",
+                remote_type=remote_type,
+                supported=list(self._SUPPORTED_REMOTE_TYPES),
+                hint="SILVASONIC_CLOUD_REMOTE_* configures a WebDAV remote only.",
+            )
+            return
+
         # Require encryption key
         try:
             from silvasonic.core.crypto import encrypt_value, load_encryption_key
@@ -407,7 +437,6 @@ class CloudSyncSeeder:
             )
             return
 
-        remote_type = values["SILVASONIC_CLOUD_REMOTE_TYPE"]
         remote_url = values["SILVASONIC_CLOUD_REMOTE_URL"]
         remote_user = values["SILVASONIC_CLOUD_REMOTE_USER"]
         remote_pass = values["SILVASONIC_CLOUD_REMOTE_PASS"]
@@ -424,6 +453,17 @@ class CloudSyncSeeder:
             "nextcloud" in remote_url.lower() or remote_url.rstrip("/").endswith("/webdav")
         ):
             remote_config["vendor"] = "nextcloud"
+
+        # Validate the remote the way the Processor's upload worker will.
+        try:
+            validate_rclone_config(remote_type, remote_config)
+        except ValidationError as exc:
+            log.error(
+                "seeder.cloud_sync.invalid_remote_config",
+                remote_type=remote_type,
+                fields=_error_fields(exc),
+            )
+            return
 
         # Validate the settings
         try:
