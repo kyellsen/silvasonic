@@ -85,7 +85,10 @@ class TestClipExtraction:
         allowed_mask = np.array([True, True])
 
         with (
-            patch("silvasonic.birdnet.service.sf.write") as mock_sf_write,
+            patch(
+                "silvasonic.birdnet.service.sf.write",
+                side_effect=lambda p, *_a, **_k: Path(p).touch(),
+            ) as mock_sf_write,
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
             patch("silvasonic.birdnet.service.sf.read", return_value=(dummy_audio, MODEL_SR)),
         ):
@@ -109,7 +112,9 @@ class TestClipExtraction:
         # Bounded between 0 and 10s. So start=0, end=144000+48000 = 192000
         mock_sf_write.assert_called_once()
         args, _ = mock_sf_write.call_args
-        assert args[0] == str(service.clips_dir / "42_0_3000_Turdusmerula.wav")
+        # Written beside the clip under a temporary name, then renamed into place
+        assert args[0] == str(service.clips_dir / ".42_0_3000_Turdusmerula.part.wav")
+        assert (service.clips_dir / "42_0_3000_Turdusmerula.wav").exists()
         assert len(args[1]) == int(4.0 * MODEL_SR)
 
     async def _sync_to_async(self, func: Any, *args: Any) -> Any:
@@ -164,3 +169,47 @@ class TestClipExtraction:
         # Detection should not crash, it should just lack clip path
         assert len(detections) == 1
         assert detections[0].clip_path is None
+
+
+@pytest.mark.unit
+class TestWriteClipWholeOrNotAtAll:
+    """A clip is renamed into place only when complete (bug hunt 2026-11-25)."""
+
+    def test_a_written_clip_lands_under_its_name_and_no_temporary_file_stays(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.birdnet.service import write_clip
+
+        dest = tmp_path / "rec_0_3000_Turdus.wav"
+        assert write_clip(dest, np.zeros(MODEL_SR, dtype=np.float32), MODEL_SR) is True
+
+        assert dest.stat().st_size > 0
+        assert sorted(p.name for p in tmp_path.iterdir()) == [dest.name]
+
+    def test_a_write_that_fails_half_way_leaves_no_file(self, tmp_path: Path) -> None:
+        """The header is written first: a full disk used to leave a partial clip."""
+        from silvasonic.birdnet import service as svc_module
+
+        def full_disk(path: str, data: Any, samplerate: int) -> None:
+            Path(path).write_bytes(b"RIFF\x00\x00\x00\x00WAVE" + b"\x00" * 64)
+            raise OSError(28, "No space left on device")
+
+        dest = tmp_path / "rec_0_3000_Turdus.wav"
+        with patch.object(svc_module.sf, "write", side_effect=full_disk):
+            written = svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), MODEL_SR)
+
+        assert written is False
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_failed_rewrite_keeps_the_complete_clip_already_there(self, tmp_path: Path) -> None:
+        from silvasonic.birdnet import service as svc_module
+
+        dest = tmp_path / "rec_0_3000_Turdus.wav"
+        dest.write_bytes(b"complete clip")
+        with patch.object(
+            svc_module.sf, "write", side_effect=OSError(28, "No space left on device")
+        ):
+            assert svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), MODEL_SR) is False
+
+        assert dest.read_bytes() == b"complete clip"
+        assert sorted(p.name for p in tmp_path.iterdir()) == [dest.name]
