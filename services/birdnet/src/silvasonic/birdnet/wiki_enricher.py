@@ -46,7 +46,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import structlog
@@ -137,6 +137,27 @@ def plain_text(markup: str) -> str:
     while (reduced := _TAG.sub(" ", html.unescape(text))) != text:
         text = reduced
     return _SPACE.sub(" ", text).strip()
+
+
+def _http_url(value: object) -> str | None:
+    """``value`` if it is an absolute http(s) URL, otherwise ``None``.
+
+    Whatever Wikimedia names as a link is stored and shown as one later, so a
+    ``javascript:`` or ``data:`` URL, a relative one, or one with white space
+    or control characters in it counts as missing.
+    """
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if any(char.isspace() or not char.isprintable() for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return url
 
 
 def _is_commons(url: str | None) -> bool:
@@ -232,8 +253,8 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     "extract": plain_text(data.get("extract", "")),
                     "thumbnail_url": (data.get("thumbnail") or {}).get("source"),
                     "original_image_url": (data.get("originalimage") or {}).get("source"),
-                    "wiki_page_url": (data.get("content_urls", {}).get("desktop") or {}).get(
-                        "page"
+                    "wiki_page_url": _http_url(
+                        (data.get("content_urls", {}).get("desktop") or {}).get("page")
                     ),
                     "short_description": plain_text(data.get("description", "")),
                 }
@@ -291,15 +312,15 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
         return plain_text(str((meta.get(key) or {}).get("value", "")))
 
     license_name = value("LicenseShortName")
-    page_url = info.get("descriptionurl")
+    page_url = _http_url(info.get("descriptionurl"))
     if not license_name or not page_url:
         log.warning("commons_license_unknown", url=image_url)
         return None
     return ImageAttribution(
         author=value("Artist") or value("Credit") or "Unknown",
         license=license_name,
-        license_url=value("LicenseUrl") or None,
-        page_url=str(page_url),
+        license_url=_http_url(value("LicenseUrl")),
+        page_url=page_url,
     )
 
 
@@ -512,12 +533,14 @@ async def enrich_if_needed(
     for lang, data in by_lang.items():
         if not data:
             continue
-        if data.get("wiki_page_url"):
-            result.wiki_urls[lang] = data["wiki_page_url"]
-        if data.get("extract") and data.get("wiki_page_url"):
+        # Checked here as well: this is where the URL is stored
+        page_url = _http_url(data.get("wiki_page_url"))
+        if page_url:
+            result.wiki_urls[lang] = page_url
+        if data.get("extract") and page_url:
             descriptions[lang] = data["extract"]
             sources[lang] = {
-                "url": data["wiki_page_url"],
+                "url": page_url,
                 "license": TEXT_LICENSE,
                 "license_url": TEXT_LICENSE_URL,
             }
