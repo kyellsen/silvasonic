@@ -57,6 +57,13 @@ storage:
   cleanup_batch_files: 50
   # How often (seconds) the Indexer scans for new WAV files.  Range: 1-30.
   index_interval_s: 2.0
+  # Detections older than this many days are deleted in batches; the rollups
+  # are kept (ADR-0037).  null keeps every detection.
+  detection_max_age_days: null
+  # Detections deleted per transaction of that retention.  Range: 100-5000.
+  detection_cleanup_batch_rows: 500
+  # How often (seconds) the Janitor checkpoints the WAL.  0 never.  Range: 60-3600.
+  wal_checkpoint_interval_s: 300
 
 # --- Cloud Sync (section: "sync", v0.6.0) ---
 # The upload is switched on and off by the cloud_sync row of the modules table.
