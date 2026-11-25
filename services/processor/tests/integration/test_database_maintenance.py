@@ -11,6 +11,7 @@ Run against the shared ``station_db`` file:
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -314,6 +315,47 @@ class TestDetectionRetention:
         assert not old_clip.exists()
         assert recent_clip.exists()
         assert await _count_detections(factory) == 1
+
+    async def test_no_transaction_is_open_while_clips_are_unlinked(
+        self,
+        factory: Factory,
+        station_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """At every unlink another connection can take the write lock at once."""
+        recording_id = await _seed_recording(factory, "ret-no-tx")
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        names = [f"clips/c{i}.wav" for i in range(5)]
+        for name in names:
+            (tmp_path / "birdnet" / name).write_bytes(b"RIFF")
+        await _seed_detections(factory, recording_id, count=5, started_at=OLD, clip_paths=names)
+
+        lock_free: list[bool] = []
+        original_unlink = Path.unlink
+
+        def _probing_unlink(path: Path, missing_ok: bool = False) -> None:
+            probe = sqlite3.connect(str(station_db), timeout=0, isolation_level=None)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("ROLLBACK")
+                lock_free.append(True)
+            except sqlite3.OperationalError:
+                lock_free.append(False)
+            finally:
+                probe.close()
+            original_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _probing_unlink)
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=2, pause_s=0.0
+        )
+        monkeypatch.undo()
+
+        assert result.clips_deleted == 5
+        assert result.detections_deleted == 5
+        assert lock_free == [True] * 5
 
     async def test_concurrent_writer_is_not_starved(
         self, factory: Factory, station_db: Path, tmp_path: Path
