@@ -12,7 +12,7 @@
 
 ## Overview
 
-This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Jinja2 + htmx interface (ADR-0003). Under ADR-0036 the interface is a SvelteKit app in static mode: the Gateway serves its files, and it talks to the station only through `/api/v1`. There is no web container. The design system of ADR-0021 stays.
+This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Jinja2 + htmx interface (ADR-0003). Under ADR-0036 the interface is a SvelteKit app in static mode: the Gateway serves its files, and it talks to the station only through `/api/v1`. There is no web container. The application shares its frontend stack and its design tokens with Arbosphere; of ADR-0021, type, icons, charts and audio stay (ADR-0036).
 
 ### Prerequisites
 
@@ -26,7 +26,10 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Accept or reject ADR-0036; on acceptance set ADR-0003 to *Superseded* and update the documents ADR-0036 lists (`AGENTS.md` §5 Web row, ADR-0021, `docs/services/web_interface.md`)
+- [ ] Accept or reject ADR-0036; on acceptance set ADR-0003 to *Superseded*, amend ADR-0021 and update the documents ADR-0036 lists (`AGENTS.md` §5 Web and Frontend rows, `docs/arch/frontend_design_system.md`, `docs/services/web_interface.md`)
+- [x] Colour direction of the product family decided: shared neutrals, one action blue, one area colour per screen, the cornflower-to-magenta gradient as the family's signature (`arbo_design`, ADR-0036)
+- [x] Silvasonic's area colours decided: magenta for observing, teal for environment, slate for the station (`arbo_design`)
+- [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (first version exists, not yet released)
 
 ---
 
@@ -37,8 +40,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 ### Tasks
 
 - [ ] SvelteKit (Svelte 5, TypeScript, `adapter-static`), built at image build time
-- [ ] Tailwind CSS + DaisyUI themes `silvadark` / `silvalight` (ADR-0021)
-- [ ] Message catalogues for English and German; species names come from the API (AGENTS.md §2)
+- [ ] Tailwind CSS 4 and shadcn-svelte on `bits-ui`, themed from the shared design tokens; light and dark follow the system (ADR-0036)
+- [ ] Biome and `svelte-check` (runes only) in the gate for the web package
+- [ ] Paraglide message catalogues for English and German; species names come from the API (AGENTS.md §2)
 - [ ] Login and session handling against the API (ADR-0034)
 - [ ] Gateway serves the build; Playwright end-to-end tests in CI
 
@@ -80,7 +84,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Detection timeline and top species (ECharts), from the rollups of v0.9.0
+- [ ] Detection timeline and top species (ECharts, themed from `arbo_design`; ADR-0036), from the rollups of v0.9.0
 - [ ] Species pages with description and image (v0.9.0 Phase 5)
 
 ---

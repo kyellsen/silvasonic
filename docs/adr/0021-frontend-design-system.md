@@ -1,6 +1,6 @@
 # ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js
 
-> **Status:** Accepted • **Date:** 2026-02-23
+> **Status:** Accepted • **Date:** 2026-02-23 • **Amendment pending:** [ADR-0036](0036-svelte-spa-frontend.md) (*Proposed*) replaces DaisyUI with shadcn-svelte on `bits-ui` and the emerald themes with shared design tokens in cornflower blue and magenta; Tailwind CSS, Geist, Lucide, ECharts and Wavesurfer.js stay
 
 ## 1. Context & Problem
 
