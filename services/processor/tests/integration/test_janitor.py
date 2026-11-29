@@ -195,6 +195,32 @@ async def _disable_upload_config(factory: async_sessionmaker[Any]) -> None:
         await session.commit()
 
 
+async def _set_birdnet(factory: async_sessionmaker[Any], *, enabled: bool) -> None:
+    """Switch the BirdNET analyzer module on or off."""
+    async with factory() as session:
+        await session.execute(
+            text("""
+                INSERT INTO modules (id, enabled) VALUES ('birdnet', :enabled)
+                ON CONFLICT (id) DO UPDATE SET enabled = :enabled
+            """),
+            {"enabled": enabled},
+        )
+        await session.commit()
+
+
+@pytest.fixture(autouse=True)
+async def _analyzer_enabled(station_db: Path) -> None:
+    """Switch the BirdNET analyzer on before each test, as on a station.
+
+    Without an enabled analyzer module the janitor's analysis fallback (N-07)
+    lets Housekeeping delete recordings whatever their analysis state.
+    """
+    engine = create_station_engine(station_db)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    await _set_birdnet(factory, enabled=True)
+    await engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -307,6 +333,36 @@ class TestJanitorIntegration:
         assert result.recordings_deleted == 0
         assert proc.exists()
         assert await _deletion(factory, rec_id) is None
+
+        await engine.dispose()
+
+    async def test_housekeeping_analysis_fallback_without_analyzer(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """N-07: with no analyzer switched on, Housekeeping deletes unanalysed recordings."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "hkn-mic")
+        await _disable_upload_config(factory)
+        await _set_birdnet(factory, enabled=False)
+
+        proc = tmp_path / "hkn-mic" / "data" / "processed" / "unanalysed.wav"
+        _create_wav(proc)
+        rec_id = await _seed_recording(
+            factory,
+            hardware_id="hkn-mic",
+            raw_path="hkn-mic/data/raw/unanalysed.wav",
+            processed_path="hkn-mic/data/processed/unanalysed.wav",
+            started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=75.0):
+            async with factory() as session:
+                result = await run_cleanup(session, tmp_path, StorageSettings())
+
+        assert result.recordings_deleted == 1
+        assert not proc.exists()
+        assert await _deletion(factory, rec_id) is not None
 
         await engine.dispose()
 

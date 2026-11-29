@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 #: Wall-clock time ``HH:MM`` (24 h).
 LOCAL_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
@@ -60,13 +60,40 @@ class StorageSettings(BaseModel):
 
     The three ``*_percent`` thresholds are user settings; the remaining keys
     are operational tuning of the Processor that no user sets.
+
+    A threshold is a percent of the disk, at least 1: a value below 1 is a
+    fraction typed by mistake (``0.9`` for 90 %), which would hold the
+    Janitor in Panic.  The thresholds must rise strictly from housekeeping
+    (``warning``) over defensive (``critical``) to panic (``emergency``).
     """
 
-    warning_percent: float = 70.0
-    critical_percent: float = 80.0
-    emergency_percent: float = 90.0
-    cleanup_interval_s: int = 60
-    cleanup_batch_files: int = 50
+    @model_validator(mode="after")
+    def _check_threshold_order(self) -> StorageSettings:
+        """Reject thresholds that do not rise strictly (warning < critical < emergency)."""
+        if not self.warning_percent < self.critical_percent < self.emergency_percent:
+            msg = (
+                "storage thresholds must rise strictly: warning_percent "
+                f"({self.warning_percent}) < critical_percent ({self.critical_percent}) "
+                f"< emergency_percent ({self.emergency_percent})"
+            )
+            raise ValueError(msg)
+        return self
+
+    @field_validator("index_interval_s")
+    @classmethod
+    def _check_index_interval(cls, value: float) -> float:
+        """Require a positive interval: the Processor divides ``cleanup_interval_s`` by it."""
+        if not value > 0:
+            msg = f"must be greater than 0, got {value}"
+            raise ValueError(msg)
+        return value
+
+    warning_percent: float = Field(70.0, ge=1.0, le=100.0)
+    critical_percent: float = Field(80.0, ge=1.0, le=100.0)
+    emergency_percent: float = Field(90.0, ge=1.0, le=100.0)
+    cleanup_interval_s: int = Field(60, ge=1)
+    #: At least 1: SQLite reads a negative ``LIMIT`` as unlimited.
+    cleanup_batch_files: int = Field(50, ge=1)
     index_interval_s: float = 2.0
 
 
@@ -90,7 +117,10 @@ class SyncSettings(BaseModel):
     from ``.env`` via ``silvasonic.core.crypto.decrypt_value()``.
     """
 
-    poll_interval_s: int = 30
+    #: Seconds between upload batch checks; 0 or less would spin the worker.
+    #: Only that floor is enforced: the Upload Worker drops a row that fails
+    #: validation and stops uploading, so a slow but working value must pass.
+    poll_interval_s: int = Field(30, ge=1)
     #: Upload bandwidth limit; ``None`` is unlimited.
     bandwidth_limit_bytes_per_s: int | None = 1_048_576
     #: Upload only within this daily window (UTC); ``None`` is always.
@@ -116,9 +146,11 @@ class BirdnetSettings(BaseModel):
     Lifecycle toggle (``enabled``) is in ``modules`` (ADR-0029).
     """
 
-    min_confidence: float = 0.65
+    #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
+    min_confidence: float = Field(0.65, ge=0.01, le=1.0)
     clip_padding_s: float = 3.0
-    overlap_s: float = 0.0
+    #: Below the 3 s analysis window, or the window step would be 0 or less.
+    overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
     sensitivity: float = 1.0
-    thread_count: int = 1
+    thread_count: int = Field(1, ge=1)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"

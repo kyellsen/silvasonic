@@ -37,8 +37,23 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis
     from silvasonic.controller.controller_stats import ControllerStats
     from silvasonic.controller.device_scanner import DeviceInfo
+    from silvasonic.core.health import HealthMonitor
 
 log = structlog.get_logger()
+
+# Failed cycles in a row after which the reconciler reports itself unhealthy
+# (about three seconds at the default 1-s interval).
+UNHEALTHY_AFTER_FAILED_CYCLES = 3
+
+
+class CycleAbortedError(Exception):
+    """A reconcile cycle ended before ``sync_state``; the cause is already logged."""
+
+
+def _device_id(container: dict[str, object]) -> object:
+    """Return the ``io.silvasonic.device_id`` label of a container, if any."""
+    labels = container.get("labels", {})
+    return labels.get("io.silvasonic.device_id") if isinstance(labels, dict) else None
 
 
 class MicrophoneStateEvaluator:
@@ -52,6 +67,10 @@ class MicrophoneStateEvaluator:
     - ``enrollment_state == "enrolled"``
     - ``profile_slug IS NOT NULL``
     """
+
+    # Hardware ids of the eligible microphones whose spec failed to build in
+    # the latest `evaluate()`; the reconciler leaves their Recorders running.
+    failed_hardware_ids: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         """Initialize with empty rate-limiting set for missing profiles."""
@@ -75,6 +94,7 @@ class MicrophoneStateEvaluator:
         microphones = result.scalars().all()
 
         specs: list[Tier2ServiceSpec] = []
+        failed: set[str] = set()
 
         for microphone in microphones:
             # Fetch the linked profile
@@ -100,11 +120,15 @@ class MicrophoneStateEvaluator:
                 spec = build_recorder_spec(microphone, profile)
                 specs.append(spec)
             except Exception:
+                # A profile whose config no longer validates must not stop a
+                # Recorder still running on an earlier config (K-01)
+                failed.add(microphone.hardware_id)
                 log.exception(
                     "reconciler.spec_build_failed",
                     hardware_id=microphone.hardware_id,
                 )
 
+        self.failed_hardware_ids = frozenset(failed)
         log.debug("reconciler.evaluated", eligible_count=len(specs))
         return specs
 
@@ -153,10 +177,38 @@ class ReconciliationLoop:
         self._heartbeat_seen: dict[str, tuple[float, float]] = {}
         self._trigger_event = asyncio.Event()
         self._stats: ControllerStats | None = None
+        self._health: HealthMonitor | None = None
+        self._failed_cycles = 0
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
         self._stats = stats
+
+    def set_health(self, health: HealthMonitor) -> None:
+        """Wire the service's HealthMonitor for the ``reconciler`` component.
+
+        The component is optional (``required=False``): it shows a reconciler
+        that keeps failing (K-01: the controller is blind while running
+        Recorders carry on) without changing the aggregated status that the
+        Compose healthcheck and the smoke tests read.
+        """
+        self._health = health
+        health.update_status("reconciler", True, "running", required=False)
+
+    def _report_cycle(self, *, ok: bool) -> None:
+        """Count the cycle in stats and health."""
+        if ok:
+            self._failed_cycles = 0
+            if self._stats is not None:
+                self._stats.record_reconcile_cycle()
+        else:
+            self._failed_cycles += 1
+            if self._stats is not None:
+                self._stats.record_reconcile_error()
+        if self._health is not None:
+            healthy = self._failed_cycles < UNHEALTHY_AFTER_FAILED_CYCLES
+            details = "running" if healthy else f"{self._failed_cycles} cycles failed in a row"
+            self._health.update_status("reconciler", healthy, details, required=False)
 
     def trigger(self) -> None:
         """Trigger an immediate reconciliation cycle (called by NudgeSubscriber)."""
@@ -172,12 +224,13 @@ class ReconciliationLoop:
         """
         try:
             await self._reconcile_once()
-            if self._stats is not None:
-                self._stats.record_reconcile_cycle()
+        except CycleAbortedError:
+            self._report_cycle(ok=False)
         except Exception:
             log.exception("reconciler.cycle_failed")
-            if self._stats is not None:
-                self._stats.record_reconcile_error()
+            self._report_cycle(ok=False)
+        else:
+            self._report_cycle(ok=True)
 
     async def run(self) -> NoReturn:
         """Run the reconciliation loop until cancelled.
@@ -215,13 +268,21 @@ class ReconciliationLoop:
                 hardware_specs = await self._evaluator.evaluate(session)
                 desired.extend(hardware_specs)
             except Exception:
+                # The desired state is unknown, not empty: reconciling against
+                # an empty list would stop every running Recorder as orphaned
+                # (K-01: "database is locked", I/O error, full disk). Leave
+                # every container as it is; the next cycle retries.
                 log.exception("reconciler.hardware_evaluator_failed")
+                raise CycleAbortedError from None
 
             try:
                 worker_specs = await self._sys_evaluator.evaluate(session)
                 desired.extend(worker_specs)
             except Exception:
+                # Same for the workers: without their specs every running
+                # worker would count as orphaned and lose its claim.
                 log.exception("reconciler.worker_evaluator_failed")
+                raise CycleAbortedError from None
 
         # Step 3: Get actual running containers
         actual = await asyncio.to_thread(self._manager.list_managed)
@@ -242,6 +303,13 @@ class ReconciliationLoop:
                     actual = await self._filter_healthy(actual, redis)
                 finally:
                     await redis.aclose()
+
+        # Step 3.6: A microphone whose spec failed to build has no desired
+        # spec, so `sync_state` would stop its Recorder as orphaned. Hide that
+        # Recorder from the sync instead: it keeps recording (K-01).
+        kept = self._evaluator.failed_hardware_ids
+        if kept:
+            actual = [c for c in actual if _device_id(c) not in kept]
 
         # Step 4: Track container actions in stats (before sync)
         if self._stats is not None:

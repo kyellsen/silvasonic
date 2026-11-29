@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
+from pydantic import ValidationError
 from silvasonic.core.crypto import load_encryption_key
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
@@ -124,7 +125,16 @@ class UploadWorker:
             if not pending:
                 return True
 
-            rclone = RcloneClient(settings, encryption_key)
+            try:
+                rclone = RcloneClient(settings, encryption_key)
+            except ValidationError as e:
+                # pydantic quotes the decrypted remote config, plaintext password
+                # included, and the crash log travels on to Redis (S-01): keep
+                # only which fields failed and why, without the chained original.
+                reasons = "; ".join(
+                    f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()
+                )
+                raise ValueError(f"invalid remote config: {reasons}") from None
 
             for item in pending:
                 if self._shutdown_event.is_set():
@@ -250,7 +260,9 @@ class UploadWorker:
 
             except Exception as e:
                 log.exception("upload_worker.crash", exc_info=e)
-                self.health.update_status("upload_worker", False, f"crash: {e}")
+                # Only the type name: the message can quote decrypted settings, and
+                # health is served unauthenticated and sent to Redis (S-01).
+                self.health.update_status("upload_worker", False, f"crash: {type(e).__name__}")
                 await self._sleep(60)  # Fixed backoff on total crash
 
         self.stats.emit_final_summary()

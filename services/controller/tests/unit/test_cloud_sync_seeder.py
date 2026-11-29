@@ -1,8 +1,9 @@
 """Unit tests for CloudSyncSeeder — env-driven cloud credential seeding.
 
 Covers all-vars-set, partial vars, no vars, UPSERT overwrite,
-missing encryption key, WebDAV auto-vendor detection, and the
-``cloud_sync`` module switch.
+missing encryption key, WebDAV auto-vendor detection, the
+``cloud_sync`` module switch, and the rejection of remote types and
+configs the ``.env`` path cannot build.
 """
 
 from __future__ import annotations
@@ -12,8 +13,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.fernet import Fernet
+from pydantic import ValidationError
 from silvasonic.controller.seeder import CloudSyncSeeder
 from silvasonic.core.database.models.system import Module, SettingsSection
+from silvasonic.core.schemas.cloud_sync import S3Config
 
 
 def _make_env(
@@ -119,9 +122,8 @@ class TestCloudSyncSeeder:
         """Existing sync section in DB → overwritten with new .env values."""
         key = Fernet.generate_key().decode()
         env = _make_env(
-            remote_type="s3",
-            remote_url="https://s3.amazonaws.com",
-            remote_user="AKID",
+            remote_url="https://dav.example.org/files/",
+            remote_user="station",
             remote_pass="secret",
             encryption_key=key,
         )
@@ -132,8 +134,8 @@ class TestCloudSyncSeeder:
             "poll_interval_s": 60,
             "bandwidth_limit_bytes_per_s": 2_097_152,
             "window": {"start": "22:00", "end": "06:00"},
-            "remote_type": "webdav",
-            "remote_config": {"url": "old"},
+            "remote_type": "sftp",
+            "remote_config": {"host": "old"},
         }
         module = Module(id="cloud_sync", enabled=False)
 
@@ -148,7 +150,9 @@ class TestCloudSyncSeeder:
 
         # Existing value should be updated with merged values
         merged: dict[str, Any] = existing.value
-        assert merged["remote_type"] == "s3"
+        assert merged["remote_type"] == "webdav"
+        assert merged["remote_config"]["url"] == "https://dav.example.org/files/"
+        assert "host" not in merged["remote_config"]
         assert merged["remote_config"]["user"].startswith("enc:")
         # Preserved from existing: poll interval, bandwidth, window
         assert merged["poll_interval_s"] == 60
@@ -185,3 +189,74 @@ class TestCloudSyncSeeder:
 
         added = _added(add, SettingsSection)[0]
         assert added.value["remote_config"]["vendor"] == "nextcloud"
+
+    async def test_remote_type_is_normalised(self) -> None:
+        """REMOTE_TYPE=" WebDAV " → stored as "webdav", module switched on."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(remote_type=" WebDAV ", encryption_key=key)
+
+        session, add = _session_with()
+
+        with patch.dict("os.environ", env, clear=True):
+            await CloudSyncSeeder().seed(session)
+
+        added = _added(add, SettingsSection)[0]
+        assert added.value["remote_type"] == "webdav"
+        assert added.value["remote_config"]["vendor"] == "nextcloud"
+        assert _added(add, Module)[0].enabled is True
+
+    @pytest.mark.parametrize("remote_type", ["s3", "SFTP", "drive", "dropbox"])
+    async def test_non_webdav_type_is_rejected(self, remote_type: str) -> None:
+        """Any type but webdav → error log, sync and module left untouched."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(remote_type=remote_type, encryption_key=key)
+
+        existing = MagicMock()
+        existing.value = {"remote_type": "webdav", "remote_config": {"url": "kept"}}
+        module = Module(id="cloud_sync", enabled=False)
+        session, add = _session_with(sync=existing, module=module)
+
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("silvasonic.controller.seeder.log") as log,
+        ):
+            await CloudSyncSeeder().seed(session)
+
+        add.assert_not_called()
+        assert existing.value == {"remote_type": "webdav", "remote_config": {"url": "kept"}}
+        assert module.enabled is False
+        log.error.assert_called_once()
+        event, kwargs = log.error.call_args.args[0], log.error.call_args.kwargs
+        assert event == "seeder.cloud_sync.unsupported_remote_type"
+        assert kwargs["remote_type"] == remote_type.lower()
+        assert "secret123" not in repr(log.mock_calls)
+
+    async def test_rejected_remote_config_logs_field_names_only(self) -> None:
+        """validate_rclone_config rejects → field names logged, no secret, nothing stored."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(encryption_key=key)
+
+        def _reject(_type: str, _config: dict[str, Any]) -> Any:
+            # A pydantic error whose text quotes the plaintext credentials.
+            return S3Config.model_validate({"secret_access_key": "secret123"})
+
+        with pytest.raises(ValidationError, match="secret123"):
+            _reject("webdav", {})  # precondition: str(exc) carries the secret
+
+        module = Module(id="cloud_sync", enabled=False)
+        session, add = _session_with(module=module)
+
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("silvasonic.controller.seeder.validate_rclone_config", side_effect=_reject),
+            patch("silvasonic.controller.seeder.log") as log,
+        ):
+            await CloudSyncSeeder().seed(session)
+
+        add.assert_not_called()
+        assert module.enabled is False
+        log.error.assert_called_once()
+        event, kwargs = log.error.call_args.args[0], log.error.call_args.kwargs
+        assert event == "seeder.cloud_sync.invalid_remote_config"
+        assert kwargs == {"remote_type": "webdav", "fields": ["access_key_id"]}
+        assert "secret123" not in repr(log.mock_calls)
