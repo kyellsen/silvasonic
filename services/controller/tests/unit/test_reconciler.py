@@ -8,12 +8,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.reconciler import (
+    UNHEALTHY_AFTER_FAILED_CYCLES,
+    CycleAbortedError,
     MicrophoneStateEvaluator,
     ReconciliationLoop,
 )
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from sqlalchemy.exc import OperationalError
 
 
 # ---------------------------------------------------------------------------
@@ -45,11 +49,15 @@ class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         return super().__new__(cls)
 
     def __init__(
-        self, specs: list[Tier2ServiceSpec] | None = None, error: Exception | None = None
+        self,
+        specs: list[Tier2ServiceSpec] | None = None,
+        error: Exception | None = None,
+        failed: set[str] | None = None,
     ) -> None:
-        """Initialize with static specs to return or error to raise."""
+        """Initialize with static specs, an error to raise, or failed hardware ids."""
         self.specs = specs or []
         self.error = error
+        self.failed_hardware_ids = frozenset(failed or ())
 
     async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
         if self.error:
@@ -163,6 +171,30 @@ class TestMicrophoneStateEvaluator:
             specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
         assert len(specs) == 0
+        # K-01: the reconciler keeps this microphone's running Recorder
+        assert evaluator.failed_hardware_ids == {"broken-mic"}
+
+    async def test_spec_build_failure_is_forgotten_once_the_spec_builds(self) -> None:
+        """failed_hardware_ids holds only the failures of the latest evaluate()."""
+        device = MagicMock()
+        device.hardware_id = "mic-01"
+        device.profile_slug = "fixed_profile"
+        profile = MagicMock()
+        profile.slug = "fixed_profile"
+        session = FakeSession(microphones=[device], profile=profile)
+        evaluator = MicrophoneStateEvaluator()
+        spec = _make_spec()
+
+        with patch(
+            "silvasonic.controller.reconciler.build_recorder_spec",
+            side_effect=[ValueError("invalid config"), spec],
+        ):
+            await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+            assert evaluator.failed_hardware_ids == {"mic-01"}
+            specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        assert specs == [spec]
+        assert evaluator.failed_hardware_ids == frozenset()
 
 
 # ===================================================================
@@ -667,34 +699,100 @@ class TestReconciliationLoop:
         # Should return immediately without errors
         await loop._rescan_hardware()
 
-    async def test_reconcile_once_hardware_eval_fails_isolated(self) -> None:
-        """Hardware eval failure does not halt worker evaluation."""
+    async def test_reconcile_once_hardware_eval_failure_leaves_containers_untouched(
+        self,
+    ) -> None:
+        """K-01: a failed microphone evaluation aborts the cycle before sync_state.
+
+        The desired state is then unknown, not empty: syncing against an empty
+        list would stop every running Recorder as orphaned. The next cycle
+        retries.
+        """
         mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        spec = _make_spec(name="worker1")
+        mgr.list_managed.return_value = [
+            {"name": "silvasonic-recorder-mic", "labels": {"io.silvasonic.device_id": "mic-01"}}
+        ]
+        recorder = _make_spec(name="silvasonic-recorder-mic")
+        worker = _make_spec(name="worker1")
+        hardware = FakeEvaluator(
+            error=OperationalError("SELECT ...", {}, Exception("database is locked"))
+        )
 
         loop = ReconciliationLoop(
             mgr,
-            hardware_evaluator=FakeEvaluator(error=Exception("DB dead")),
-            sys_evaluator=FakeEvaluator([spec]),
+            hardware_evaluator=hardware,
+            sys_evaluator=FakeEvaluator([worker]),
             interval=1.0,
         )
 
         with patch("silvasonic.controller.reconciler.get_session") as mock_session:
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            mock_session.return_value.__aexit__ = AsyncMock()
+            # A real session context does not swallow the exception
+            mock_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
+            with pytest.raises(CycleAbortedError):
+                await loop._reconcile_once()
+
+            mgr.sync_state.assert_not_called()
+            mgr.stop_and_remove.assert_not_called()
+            mgr.start.assert_not_called()
+
+            # The next cycle retries and reconciles as usual
+            hardware.error = None
+            hardware.specs = [recorder]
             await loop._reconcile_once()
 
         mgr.sync_state.assert_called_once()
         desired, _actual = mgr.sync_state.call_args[0]
-        assert desired == [spec]
+        assert desired == [recorder, worker]
 
-    async def test_reconcile_once_worker_eval_fails_isolated(self) -> None:
-        """Worker eval failure does not halt hardware evaluation."""
+    async def test_reconcile_once_keeps_recorder_whose_spec_failed(self) -> None:
+        """K-01: a microphone whose spec fails to build keeps its running Recorder.
+
+        Without a spec it is not desired; it must still not count as orphaned.
+        A Recorder whose microphone is no longer eligible is stopped as before.
+        """
+        kept = {
+            "name": "silvasonic-recorder-broken",
+            "labels": {"io.silvasonic.device_id": "mic-broken"},
+        }
+        orphan = {
+            "name": "silvasonic-recorder-gone",
+            "labels": {"io.silvasonic.device_id": "mic-gone"},
+        }
+        mgr = ContainerManager(MagicMock())
+
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=FakeEvaluator(failed={"mic-broken"}),
+            sys_evaluator=FakeEvaluator([]),
+            interval=1.0,
+        )
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch.object(mgr, "list_managed", return_value=[kept, orphan]),
+            patch.object(mgr, "stop_and_remove", return_value=True) as stop,
+            patch.object(mgr, "start") as start,
+        ):
+            mock_ctx = AsyncMock()
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        stop.assert_called_once_with("silvasonic-recorder-gone")
+        start.assert_not_called()
+
+    async def test_reconcile_once_worker_eval_failure_leaves_containers_untouched(self) -> None:
+        """A failed worker evaluation aborts the cycle like a failed microphone one.
+
+        Without the worker specs every running worker would count as orphaned,
+        be stopped and leave its claim behind.
+        """
         mgr = MagicMock()
-        mgr.list_managed.return_value = []
+        mgr.list_managed.return_value = [{"name": "worker1", "labels": {}}]
         spec = _make_spec(name="recorder1")
 
         loop = ReconciliationLoop(
@@ -707,13 +805,14 @@ class TestReconciliationLoop:
         with patch("silvasonic.controller.reconciler.get_session") as mock_session:
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            mock_session.return_value.__aexit__ = AsyncMock()
+            # A real session context does not swallow the exception
+            mock_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            await loop._reconcile_once()
+            with pytest.raises(CycleAbortedError):
+                await loop._reconcile_once()
 
-        mgr.sync_state.assert_called_once()
-        desired, _actual = mgr.sync_state.call_args[0]
-        assert desired == [spec]
+        mgr.sync_state.assert_not_called()
+        mgr.stop_and_remove.assert_not_called()
 
 
 # ===================================================================
@@ -768,6 +867,45 @@ class TestReconciliationLoopStats:
             await loop._run_cycle_once()
 
         assert stats._total_reconcile_errors == 1
+
+    async def test_aborted_cycle_counts_as_error(self) -> None:
+        """K-01: a cycle aborted on an evaluator failure is a failed cycle, not a success."""
+        from silvasonic.controller.controller_stats import ControllerStats
+
+        loop = ReconciliationLoop(MagicMock(), interval=0.01)
+        stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
+        loop.set_stats(stats)
+
+        with patch.object(loop, "_reconcile_once", side_effect=CycleAbortedError):
+            await loop._run_cycle_once()
+
+        assert stats._total_reconcile_errors == 1
+        assert stats._total_reconcile_cycles == 0
+
+    async def test_reconciler_health_turns_unhealthy_after_failed_cycles(self) -> None:
+        """K-01: a reconciler that keeps failing shows up in health, and recovers."""
+        from silvasonic.core.health import HealthMonitor
+
+        loop = ReconciliationLoop(MagicMock(), interval=0.01)
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        def component() -> dict[str, Any]:
+            return health.get_status()["components"]["reconciler"]
+
+        assert component()["healthy"] is True
+        assert component()["required"] is False
+
+        with patch.object(loop, "_reconcile_once", side_effect=CycleAbortedError):
+            for _ in range(UNHEALTHY_AFTER_FAILED_CYCLES - 1):
+                await loop._run_cycle_once()
+            assert component()["healthy"] is True
+            await loop._run_cycle_once()
+        assert component()["healthy"] is False
+
+        with patch.object(loop, "_reconcile_once", new_callable=AsyncMock):
+            await loop._run_cycle_once()
+        assert component()["healthy"] is True
 
     async def test_reconcile_once_tracks_container_start(self) -> None:
         """_reconcile_once records container starts when desired > actual."""

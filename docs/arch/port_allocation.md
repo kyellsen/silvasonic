@@ -3,7 +3,7 @@
 > **Status:** Normative (Mandatory) · **Implemented:** Partial (since v0.1.0) — Database (5432), Controller (9100), Recorder health (9500) are AS-IS; all others TO-BE
 > **Scope:** System-wide port scheme
 
-All Silvasonic services use a consistent port scheme. Ports are configured via `.env`.
+All Silvasonic services use a consistent port scheme. `.env` chooses the host ports; the internal ports are fixed in `compose.yml`.
 
 ## Port Table
 
@@ -24,13 +24,15 @@ All Silvasonic services use a consistent port scheme. Ports are configured via `
 
 > **Note:** Tailscale creates a VPN overlay — no dedicated ports needed.
 
+> **Note (AS-IS):** A `.env` variable chooses only the host port. The Controller, the Processor and the Web-Mock also read their `SILVASONIC_*_PORT` variable as their own listen port (pydantic-settings) and load `.env` through `env_file:`, so `compose.yml` pins the internal port under `environment:` (Controller `9100`, Processor `9200`, Web-Mock `8001`), which wins over `env_file:`. The port mapping, the healthcheck and the Gateway address that fixed port; `tests/unit/test_compose_ports.py` keeps the pin, the mapping and the healthcheck in step.
+
 ## Principles
 
 1. **Standard ports** for well-known services (Redis 6379, HTTP 80/443)
 2. **`80XX` range** for web-facing UIs (Web-Interface 8000, Web-Mock 8001, Icecast 8080)
 3. **`91XX` range** for Silvasonic service APIs (Controller 9100, Processor 9200)
 4. **`9500`** unified internal health port for services without their own API
-5. All host-exposed ports configurable via `.env`
+5. All host-exposed ports configurable via `.env`; internal ports are fixed in `compose.yml`
 6. **Only the Gateway listens on the network.** Every other host port binds to `SILVASONIC_INTERNAL_BIND_ADDRESS` (default `127.0.0.1`): reachable from the device itself for development, not from the LAN. Remote access goes through the Gateway and its authentication.
 7. **No internal port collisions** — each service uses a unique internal port to avoid confusion
 

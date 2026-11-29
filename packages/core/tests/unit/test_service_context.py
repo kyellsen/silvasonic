@@ -1,5 +1,6 @@
 """Unit tests for silvasonic.core.service_context module."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -100,6 +101,8 @@ class TestServiceContextSetup:
         assert ctx.heartbeat is None
         assert ctx.resource_collector is not None
 
+        await ctx.teardown()
+
     @pytest.mark.asyncio
     @patch("silvasonic.core.service_context.start_health_server")
     @patch("silvasonic.core.service_context.configure_logging")
@@ -119,6 +122,7 @@ class TestServiceContextSetup:
         await ctx.setup()
 
         mock_health_srv.assert_not_called()
+        await ctx.teardown()
 
 
 @pytest.mark.unit
@@ -256,3 +260,146 @@ class TestServiceContextAsyncContextManager:
             mock_logging.assert_called_once_with("ctx-test")
 
         # After exiting, teardown should have been called — no error means pass
+
+
+def _fake_redis_class(ping_side_effect: object) -> MagicMock:
+    """Build a stand-in for ``redis.asyncio.Redis`` whose client pings as given."""
+    client = MagicMock()
+    client.ping = AsyncMock(side_effect=ping_side_effect)
+    client.set = AsyncMock()
+    client.publish = AsyncMock()
+    redis_cls = MagicMock()
+    redis_cls.from_url.return_value = client
+    return redis_cls
+
+
+@pytest.mark.unit
+class TestServiceContextRedisRetry:
+    """K-04: Redis unreachable at start must not keep the heartbeat off for good."""
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context._REDIS_RETRY_INITIAL_S", 0.001)
+    @patch("silvasonic.core.service_context._REDIS_RETRY_MAX_S", 0.002)
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_heartbeat_starts_once_redis_is_reachable(
+        self,
+        mock_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+    ) -> None:
+        """Redis fails at start and twice more, then answers: the heartbeat starts."""
+        mock_redis.return_value = None
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        redis_cls = _fake_redis_class([ConnectionError("down"), OSError("dns"), True])
+
+        with patch("silvasonic.core.service_context.Redis", redis_cls):
+            ctx = ServiceContext(service_name="recorder", service_port=9500)
+            await ctx.setup()
+            meta = {"recording": True}
+            ctx.set_meta_provider(lambda: meta)  # registered while still deferred
+
+            assert ctx.heartbeat is None  # not started while Redis is down
+            assert ctx._redis_retry_task is not None
+            await asyncio.wait_for(ctx._redis_retry_task, timeout=2.0)
+
+            client = redis_cls.from_url.return_value
+            assert client.ping.await_count == 3
+            assert ctx.heartbeat is not None  # started after Redis answered
+            assert ctx.heartbeat._task is not None
+            # The loop publishes with the meta provider registered before.
+            for _ in range(100):
+                if client.publish.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            assert client.publish.await_count >= 1
+            assert '"recording": true' in client.publish.await_args.args[1]
+
+            await ctx.teardown()
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_backoff_doubles_and_is_capped(
+        self,
+        mock_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+    ) -> None:
+        """Retry waits grow 1, 2, 4, 8 s and stop growing at the cap."""
+        mock_redis.return_value = None
+        redis_cls = _fake_redis_class([ConnectionError("down")] * 6 + [True])
+
+        with patch("silvasonic.core.service_context.Redis", redis_cls):
+            ctx = ServiceContext(service_name="recorder", service_port=9500)
+            await ctx.setup()
+            assert ctx._redis_retry_task is not None
+            ctx._redis_retry_task.cancel()  # drive the retry loop directly instead
+            await asyncio.gather(ctx._redis_retry_task, return_exceptions=True)
+
+            with patch(
+                "silvasonic.core.service_context.asyncio.sleep", new_callable=AsyncMock
+            ) as mock_sleep:
+                await ctx._start_heartbeat_when_reachable(redis_cls.from_url.return_value)
+            delays = [call.args[0] for call in mock_sleep.await_args_list]
+            assert delays == [1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0]
+            assert ctx.heartbeat is not None
+            assert ctx.heartbeat._task is not None
+
+            await ctx.teardown()
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_setup_does_not_block_and_teardown_cancels_retry(
+        self,
+        mock_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+    ) -> None:
+        """Setup returns while Redis stays down; teardown stops the retry task."""
+        mock_redis.return_value = None
+        redis_cls = _fake_redis_class(ConnectionError("down"))
+
+        with patch("silvasonic.core.service_context.Redis", redis_cls):
+            ctx = ServiceContext(service_name="recorder", service_port=9500)
+            await asyncio.wait_for(ctx.setup(), timeout=1.0)
+            task = ctx._redis_retry_task
+            assert task is not None
+            assert not task.done()
+
+            await ctx.teardown()
+
+            assert task.done()
+            assert ctx.heartbeat is None
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_invalid_redis_url_disables_heartbeat(
+        self,
+        mock_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+    ) -> None:
+        """A URL no client can be built from leaves the heartbeat off, no retry."""
+        mock_redis.return_value = None
+
+        ctx = ServiceContext(service_name="test", service_port=9999, redis_url="not-a-url")
+        await ctx.setup()
+
+        assert ctx.heartbeat is None
+        assert ctx._redis_retry_task is None
+        await ctx.teardown()

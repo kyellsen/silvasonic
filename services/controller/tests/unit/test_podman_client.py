@@ -209,12 +209,36 @@ class TestSilvasonicPodmanClientPing:
         assert not client.is_connected
 
     def test_ping_no_client(self) -> None:
-        """Returns False when client is None."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
-        client._client = None
-        client._connected = False
+        """Returns False when client is None and the reconnect attempt fails."""
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
+        mock_podman_class = MagicMock()
+        mock_podman_class.return_value.ping.side_effect = ConnectionError("down")
 
-        assert client.ping() is False
+        with patch("podman.PodmanClient", mock_podman_class):
+            assert client.ping() is False
+
+        assert not client.is_connected
+        assert client._client is None
+
+    def test_ping_reconnects_after_failed_connect(self) -> None:
+        """ping() recovers once Podman answers after a failed connect()."""
+        from silvasonic.controller.podman_client import PodmanConnectionError
+
+        client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=2, retry_delay=0)
+        down = MagicMock()
+        down.return_value.ping.side_effect = ConnectionError("down")
+        with patch("podman.PodmanClient", down), pytest.raises(PodmanConnectionError):
+            client.connect()
+        assert not client.is_connected
+
+        up = MagicMock()
+        up.return_value.ping.return_value = True
+        with patch("podman.PodmanClient", up):
+            assert client.ping() is True
+            assert client.ping() is True
+
+        up.assert_called_once_with(base_url="unix:///test.sock")
+        assert client.is_connected
 
     def test_ping_unexpected_exception(self) -> None:
         """ping() returns False on unexpected exceptions."""

@@ -201,14 +201,11 @@ class FFmpegConfig(BaseModel):
                 ]
             )
 
-        # Audio filter (gain)
-        volume_filter = self.ffmpeg_volume_filter
-        if volume_filter:
-            cmd.extend(["-af", volume_filter])
-
         seg_time = str(self.segment_duration_s)
 
-        # Output 1: Raw stream
+        # Output 1: Raw stream — bit-perfect (ADR-0011), never filtered.
+        # ``-af`` is an output option: it binds only to the output that
+        # follows it, so the gain lives inside the Processed block below.
         if self.raw_enabled:
             raw_buffer = workspace / ".buffer" / "raw"
             cmd.extend(
@@ -229,13 +226,15 @@ class FFmpegConfig(BaseModel):
                 ]
             )
 
-        # Output 2: Processed stream (resampled to 48 kHz / S16LE)
+        # Output 2: Processed stream (gain, resampled to 48 kHz / S16LE)
         if self.processed_enabled:
             proc_buffer = workspace / ".buffer" / "processed"
+            cmd.extend(["-map", "0:a"])
+            volume_filter = self.ffmpeg_volume_filter
+            if volume_filter:
+                cmd.extend(["-af", volume_filter])
             cmd.extend(
                 [
-                    "-map",
-                    "0:a",
                     "-ar",
                     str(PROCESSED_SAMPLE_RATE),
                     "-c:a",
@@ -258,11 +257,47 @@ class FFmpegConfig(BaseModel):
 # ---------------------------------------------------------------------------
 # Segment start time
 # ---------------------------------------------------------------------------
-def wav_duration_s(path: Path) -> float | None:
-    """Return the audio duration of a WAV file from its header.
+# Size FFmpeg writes into the RIFF and data headers until it finalises the
+# file in its trailer; a killed FFmpeg (SIGKILL, OOM, crash) leaves it there.
+_WAV_SIZE_PLACEHOLDER = 0xFFFFFFFF
+
+
+def _wav_data_chunk(path: Path) -> tuple[int, int] | None:
+    """Locate the data chunk by walking the RIFF chunks from offset 12.
 
     Args:
-        path: WAV file whose header FFmpeg has finalised.
+        path: WAV file to inspect.
+
+    Returns:
+        ``(payload_offset, declared_size)`` of the data chunk, or ``None``
+        if the file is no RIFF/WAVE file or holds no data chunk header.
+    """
+    with path.open("rb") as fh:
+        header = fh.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            return None
+        offset = 12
+        while True:
+            fh.seek(offset)
+            chunk = fh.read(8)
+            if len(chunk) < 8:
+                return None
+            size = int.from_bytes(chunk[4:8], "little")
+            if chunk[:4] == b"data":
+                return offset + 8, size
+            # RIFF chunks are word-aligned: an odd size carries a pad byte.
+            offset += 8 + size + (size & 1)
+
+
+def wav_duration_s(path: Path) -> float | None:
+    """Return the audio duration of a WAV file, bounded by its size.
+
+    A finalised header holds the frame count. An unfinalised one (FFmpeg
+    died before writing its trailer) holds a placeholder that reads as
+    ~12 h; then the frames the file actually holds are counted instead.
+
+    Args:
+        path: Closed WAV segment.
 
     Returns:
         Duration in seconds, or ``None`` if the header cannot be read.
@@ -270,7 +305,23 @@ def wav_duration_s(path: Path) -> float | None:
     try:
         with wave.open(str(path), "rb") as wav:
             rate = wav.getframerate()
-            return wav.getnframes() / rate if rate > 0 else None
+            frames = wav.getnframes()
+            frame_size = wav.getsampwidth() * wav.getnchannels()
+        if rate <= 0:
+            return None
+        data = _wav_data_chunk(path)
+        if data is not None and frame_size > 0:
+            data_offset, declared_size = data
+            file_frames = max(0, (path.stat().st_size - data_offset) // frame_size)
+            if declared_size == _WAV_SIZE_PLACEHOLDER or frames > file_frames:
+                log.warning(
+                    "segment.header_unfinalized",
+                    filename=path.name,
+                    header_frames=frames,
+                    file_frames=file_frames,
+                )
+                frames = file_frames
+        return frames / rate
     except wave.Error, EOFError, OSError:
         return None
 

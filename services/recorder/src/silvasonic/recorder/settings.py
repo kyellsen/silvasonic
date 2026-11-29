@@ -11,13 +11,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Self
 
 import structlog
-from pydantic import ValidationError
+from pydantic import ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 
 log = structlog.get_logger()
+
+# Latency allowance (seconds) on top of one segment before a missing
+# promotion counts as a stall: FFmpeg start-up, device open and the promoter
+# noticing the closed segment.  The check interval needs no allowance: a
+# check that sees a new segment resets the stall timer before comparing.
+STALL_LATENCY_MARGIN_S = 10.0
 
 
 class RecorderSettings(BaseSettings):
@@ -77,6 +84,9 @@ class RecorderSettings(BaseSettings):
     # Seconds between health checks (crash + stall detection).  Range: 1-30.
     RECORDER_WATCHDOG_CHECK_INTERVAL_S: float = 5.0
     # Seconds without new segments before declaring a stall.  Range: 30-300.
+    # Raised automatically to one segment duration + STALL_LATENCY_MARGIN_S
+    # when the injected profile records longer segments, since no promotion
+    # can happen before a segment closes (K-07).
     RECORDER_WATCHDOG_STALL_TIMEOUT_S: float = 60.0
     # Base delay (seconds) for exponential backoff between restart attempts.
     # Actual delay = base_backoff * 2^(attempt-1).  Range: 0.5-10.
@@ -97,6 +107,33 @@ class RecorderSettings(BaseSettings):
     # How often (seconds) to check pipeline status (active/exited).
     # Range: 1-30.  Default 5 provides quick failure detection without busy-looping.
     RECORDER_HEALTH_POLL_INTERVAL_S: float = 5.0
+
+    @model_validator(mode="after")
+    def _stall_timeout_covers_segment(self) -> Self:
+        """Keep the stall timeout longer than one segment (K-07).
+
+        The watchdog sees progress only when a segment is promoted, so a
+        timeout shorter than one segment declares a stall before the first
+        promotion and restarts a healthy pipeline in a loop.  The configured
+        value stays in force whenever it already covers a segment plus the
+        margin, so segments up to 50 s (the shipped profiles use 10 s) keep
+        today's stall detection.
+        """
+        runtime = self.parse_injected_config()
+        if runtime is None:
+            return self
+        segment_s = runtime.stream.segment_duration_s
+        floor_s = segment_s + STALL_LATENCY_MARGIN_S
+        configured_s = self.RECORDER_WATCHDOG_STALL_TIMEOUT_S
+        if configured_s < floor_s:
+            log.warning(
+                "settings.stall_timeout_raised",
+                configured_s=configured_s,
+                effective_s=floor_s,
+                segment_duration_s=segment_s,
+            )
+            self.RECORDER_WATCHDOG_STALL_TIMEOUT_S = floor_s
+        return self
 
     def parse_injected_config(self) -> RecorderRuntimeConfig | None:
         """Parse ``RECORDER_CONFIG_JSON`` into an :class:`RecorderRuntimeConfig`.

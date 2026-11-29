@@ -463,15 +463,52 @@ class TestTimeWindow:
 # ===================================================================
 
 
+def _fake_settings_session(rows: list[dict[str, Any]]) -> AsyncMock:
+    """Fake ``get_session()`` context for a select over ``settings`` columns.
+
+    Each row is a dict of column values.  The fake answers with the tuple
+    of the columns the statement selects, so a test does not depend on
+    which column ``_refresh_config()`` compares.  Rows are read at call
+    time: a test may change them between two refreshes.
+    """
+
+    async def _execute(stmt: Any) -> MagicMock:
+        names = [column.name for column in stmt.selected_columns]
+        result = MagicMock()
+        result.all.return_value = [tuple(row[name] for name in names) for row in rows]
+        return result
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=_execute)
+    ctx = AsyncMock()
+    ctx.__aenter__ = AsyncMock(return_value=session)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return ctx
+
+
+def _settings_row(section: str, revision: int, updated_at: str) -> dict[str, Any]:
+    """Build one fake ``settings`` row."""
+    from datetime import datetime
+
+    return {
+        "section": section,
+        "value": {},
+        "revision": revision,
+        "updated_at": datetime.fromisoformat(updated_at),
+    }
+
+
 @pytest.mark.unit
 class TestRefreshConfig:
     """Tests for SilvaService._refresh_config() staleness check (ADR-0031).
 
-    Covers four behavioral branches:
+    Covers the behavioral branches:
     1. Short-circuit when no settings sections are declared.
-    2. No-op when timestamps haven't changed (staleness cache hit).
-    3. Calls load_config() when timestamps indicate a change.
+    2. No-op when no revision has changed (staleness cache hit).
+    3. Calls load_config() when a revision indicates a change.
     4. Swallows DB errors and keeps the previous configuration.
+    5. Retries a failed load_config() on the next refresh.
+    6. Sees a change whose updated_at went backwards (clock jump).
     """
 
     async def test_no_config_sections_returns_immediately(self) -> None:
@@ -485,109 +522,68 @@ class TestRefreshConfig:
         # The fact that it completes means the short-circuit works.
         await svc._refresh_config()
 
-    async def test_unchanged_timestamps_skip_load_config(self) -> None:
-        """When updated_at hasn't changed, load_config() is NOT called."""
-        from datetime import UTC, datetime
-
+    async def test_unchanged_revisions_skip_load_config(self) -> None:
+        """When no revision has changed, load_config() is NOT called."""
         svc_cls = _make_test_service()
         svc = svc_cls()
         svc._config_sections = ["test_section"]
-
-        frozen_time = datetime(2026, 1, 1, tzinfo=UTC)
 
         # Pre-seed the cache to simulate a previous successful refresh
-        svc._config_updated_at = {"test_section": frozen_time}
-
-        # Mock: DB returns the SAME timestamp
-        mock_session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.all.return_value = [("test_section", frozen_time)]
-        mock_session.execute = AsyncMock(return_value=mock_result)
-
-        mock_ctx = AsyncMock()
-        mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_ctx.__aexit__ = AsyncMock(return_value=False)
-
+        svc._config_revisions = {"test_section": 4}
+        rows = [_settings_row("test_section", 4, "2026-01-01T00:00:00+00:00")]
         svc.load_config = AsyncMock()
 
         with patch(
             "silvasonic.core.database.session.get_session",
-            return_value=mock_ctx,
+            return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
 
-        # load_config should NOT have been called — timestamps identical
+        # load_config should NOT have been called — revision identical
         svc.load_config.assert_not_awaited()
 
-    async def test_newer_timestamp_triggers_load_config(self) -> None:
-        """When updated_at is newer than cached, load_config() IS called."""
-        from datetime import UTC, datetime, timedelta
-
+    async def test_new_revision_triggers_load_config(self) -> None:
+        """When the revision differs from the cache, load_config() IS called."""
         svc_cls = _make_test_service()
         svc = svc_cls()
         svc._config_sections = ["test_section"]
 
-        old_time = datetime(2026, 1, 1, tzinfo=UTC)
-        new_time = old_time + timedelta(seconds=5)
-
-        # Pre-seed the cache with old timestamp
-        svc._config_updated_at = {"test_section": old_time}
-
-        # Mock: DB returns a NEWER timestamp
-        mock_session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.all.return_value = [("test_section", new_time)]
-        mock_session.execute = AsyncMock(return_value=mock_result)
-
-        mock_ctx = AsyncMock()
-        mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_ctx.__aexit__ = AsyncMock(return_value=False)
-
+        svc._config_revisions = {"test_section": 4}
+        rows = [_settings_row("test_section", 5, "2026-01-01T00:00:05+00:00")]
         svc.load_config = AsyncMock()
 
         with patch(
             "silvasonic.core.database.session.get_session",
-            return_value=mock_ctx,
+            return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
 
-        # load_config MUST have been called — timestamp was newer
         svc.load_config.assert_awaited_once()
-        # Cache must be updated to new timestamp
-        assert svc._config_updated_at["test_section"] == new_time
+        # Cache must be updated to the new revision
+        assert svc._config_revisions == {"test_section": 5}
 
     async def test_first_refresh_always_triggers_load_config(self) -> None:
         """On first call (empty cache), load_config() is always called."""
-        from datetime import UTC, datetime
-
         svc_cls = _make_test_service()
         svc = svc_cls()
         svc._config_sections = ["section_a", "section_b"]
 
-        now = datetime(2026, 4, 11, tzinfo=UTC)
-
         # Cache is empty — first time
-        assert svc._config_updated_at == {}
-
-        mock_session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.all.return_value = [("section_a", now), ("section_b", now)]
-        mock_session.execute = AsyncMock(return_value=mock_result)
-
-        mock_ctx = AsyncMock()
-        mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_ctx.__aexit__ = AsyncMock(return_value=False)
-
+        assert svc._config_revisions == {}
+        rows = [
+            _settings_row("section_a", 1, "2026-04-11T00:00:00+00:00"),
+            _settings_row("section_b", 1, "2026-04-11T00:00:00+00:00"),
+        ]
         svc.load_config = AsyncMock()
 
         with patch(
             "silvasonic.core.database.session.get_session",
-            return_value=mock_ctx,
+            return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
 
         svc.load_config.assert_awaited_once()
-        assert len(svc._config_updated_at) == 2
+        assert svc._config_revisions == {"section_a": 1, "section_b": 1}
 
     async def test_db_error_swallowed_keeps_old_config(self) -> None:
         """DB errors are logged but don't crash — old config persists."""
@@ -606,6 +602,94 @@ class TestRefreshConfig:
 
         # load_config should not have been called
         svc.load_config.assert_not_awaited()
+
+    async def test_failed_load_config_is_retried_on_next_refresh(self) -> None:
+        """A load_config() that fails once is called again on the next refresh.
+
+        The cache must not record the new revision before the load
+        succeeded, or the change would be skipped until restart.
+        """
+        svc_cls = _make_test_service()
+        svc = svc_cls()
+        svc._config_sections = ["test_section"]
+
+        svc._config_revisions = {"test_section": 1}
+        rows = [_settings_row("test_section", 2, "2026-01-01T00:00:05+00:00")]
+        svc.load_config = AsyncMock(side_effect=[RuntimeError("database is locked"), None])
+
+        with patch(
+            "silvasonic.core.database.session.get_session",
+            return_value=_fake_settings_session(rows),
+        ):
+            await svc._refresh_config()
+            assert svc.load_config.await_count == 1
+            assert svc._config_revisions == {"test_section": 1}
+
+            await svc._refresh_config()
+
+        assert svc.load_config.await_count == 2
+        assert svc._config_revisions == {"test_section": 2}
+
+    async def test_change_with_older_updated_at_is_picked_up(self) -> None:
+        """A change written after the clock jumped back still reloads.
+
+        The row's ``updated_at`` goes backwards, but the database trigger
+        has incremented ``revision``.
+        """
+        svc_cls = _make_test_service()
+        svc = svc_cls()
+        svc._config_sections = ["test_section"]
+        rows = [_settings_row("test_section", 1, "2026-06-01T12:00:00+00:00")]
+        svc.load_config = AsyncMock()
+
+        with patch(
+            "silvasonic.core.database.session.get_session",
+            return_value=_fake_settings_session(rows),
+        ):
+            await svc._refresh_config()
+            assert svc.load_config.await_count == 1
+
+            # The clock jumped back a month, then the section was edited.
+            rows[0] = _settings_row("test_section", 2, "2026-05-01T12:00:00+00:00")
+            await svc._refresh_config()
+
+        assert svc.load_config.await_count == 2
+        assert svc._config_revisions == {"test_section": 2}
+
+    async def test_repeated_load_failure_is_warned_once(self) -> None:
+        """A load_config() that keeps failing warns once, not every iteration.
+
+        The failure is retried on every refresh (the worker loop runs
+        every few seconds), so repeats of the same error go to debug, and
+        the next successful refresh logs the recovery.
+        """
+        svc_cls = _make_test_service()
+        svc = svc_cls()
+        svc._config_sections = ["test_section"]
+        rows = [_settings_row("test_section", 2, "2026-01-01T00:00:05+00:00")]
+        rejected = ValueError("index_interval_s: must be greater than 0")
+        svc.load_config = AsyncMock(side_effect=[rejected, rejected, rejected, None])
+
+        with (
+            patch(
+                "silvasonic.core.database.session.get_session",
+                return_value=_fake_settings_session(rows),
+            ),
+            patch("silvasonic.core.service.logger") as mock_logger,
+        ):
+            for _ in range(3):
+                await svc._refresh_config()
+            assert mock_logger.warning.call_count == 1
+            assert mock_logger.debug.call_count == 2
+
+            await svc._refresh_config()
+
+        assert svc.load_config.await_count == 4
+        assert svc._config_revisions == {"test_section": 2}
+        assert mock_logger.warning.call_count == 1
+        events = [c.args[0] for c in mock_logger.info.call_args_list]
+        assert events == ["config_refreshed", "config_refresh_recovered"]
+        assert svc._config_refresh_error is None
 
 
 # ===================================================================

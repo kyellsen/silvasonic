@@ -49,4 +49,6 @@ prompts/
 # === Runtime (managed separately by clean/nuke) ===
 .venv/
 .trash/
+# Scratch area for temporary artefacts (AGENTS.md); other sessions keep work here
+.tmp/
 .keep
