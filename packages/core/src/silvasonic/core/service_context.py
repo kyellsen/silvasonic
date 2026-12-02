@@ -40,11 +40,14 @@ See Also:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from http.server import HTTPServer
 from pathlib import Path
 from types import TracebackType
 
 import structlog
+from redis.asyncio import Redis
 from silvasonic.core.health import HealthMonitor, start_health_server
 from silvasonic.core.heartbeat import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -58,6 +61,14 @@ from silvasonic.core.resources import ResourceCollector
 logger = structlog.get_logger()
 
 _REDIS_DEFAULT = "redis://localhost:6379/0"
+
+_REDIS_RETRY_INITIAL_S = 1.0
+"""First wait before retrying Redis when it was unreachable at start."""
+
+_REDIS_RETRY_MAX_S = 15.0
+"""Backoff cap: keeps the heartbeat gap after Redis returns well below the
+Controller's heartbeat-missing window (45 s), so it never removes a healthy
+container only because Redis was late at start."""
 
 
 class ServiceContext:
@@ -103,6 +114,8 @@ class ServiceContext:
         self._resource_collector: ResourceCollector | None = None
         self._heartbeat: HeartbeatPublisher | None = None
         self._health_server: HTTPServer | None = None
+        self._redis_retry_task: asyncio.Task[None] | None = None
+        self._meta_fn: StatusProvider | None = None
 
     # ------------------------------------------------------------------
     # Public properties (for tests and external observers)
@@ -110,7 +123,11 @@ class ServiceContext:
 
     @property
     def heartbeat(self) -> HeartbeatPublisher | None:
-        """The active HeartbeatPublisher, or None if Redis is unavailable."""
+        """The active HeartbeatPublisher, or None while Redis is unavailable.
+
+        If Redis was unreachable at start, a background retry creates and
+        starts the publisher once Redis answers.
+        """
         return self._heartbeat
 
     @heartbeat.setter
@@ -156,27 +173,70 @@ class ServiceContext:
         # 3. Per-process resource monitoring (CPU, memory, optional NVMe)
         self._resource_collector = ResourceCollector(workspace_path=self.workspace_path)
 
-        # 4. Redis + Heartbeat — best-effort (skipped if Redis unavailable)
+        # 4. Redis + Heartbeat — best-effort, never blocks the service start.
+        #    If Redis is unreachable now, a background task keeps retrying
+        #    and starts the heartbeat once Redis answers (K-04).
         redis = await get_redis_connection(self.redis_url)
         if redis is not None:
-            self._heartbeat = HeartbeatPublisher(
-                redis=redis,
-                service_name=self.service_name,
-                instance_id=self.instance_id,
-                interval=self.heartbeat_interval,
-            )
-            self._heartbeat.set_health_provider(self.health.get_status)
+            self._heartbeat = self._build_heartbeat(redis)
             self._heartbeat.start(self._resource_collector)
         else:
-            logger.warning("heartbeat_disabled", reason="redis_unavailable")
+            try:
+                # No I/O here: the client connects on its first command.
+                lazy_redis = Redis.from_url(
+                    self.redis_url, decode_responses=True, socket_connect_timeout=5.0
+                )
+            except Exception as exc:
+                logger.warning("heartbeat_disabled", reason="invalid_redis_url", error=str(exc))
+            else:
+                logger.warning("heartbeat_deferred", reason="redis_unavailable")
+                self._redis_retry_task = asyncio.create_task(
+                    self._start_heartbeat_when_reachable(lazy_redis)
+                )
 
         logger.info("service_infrastructure_ready", service=self.service_name)
+
+    def _build_heartbeat(self, redis: Redis) -> HeartbeatPublisher:
+        """Create the heartbeat publisher wired to this context's health."""
+        heartbeat = HeartbeatPublisher(
+            redis=redis,
+            service_name=self.service_name,
+            instance_id=self.instance_id,
+            interval=self.heartbeat_interval,
+        )
+        heartbeat.set_health_provider(self.health.get_status)
+        if self._meta_fn is not None:
+            heartbeat.set_meta_provider(self._meta_fn)
+        return heartbeat
+
+    async def _start_heartbeat_when_reachable(self, redis: Redis) -> None:
+        """Ping Redis with capped exponential backoff, then start the heartbeat."""
+        delay = _REDIS_RETRY_INITIAL_S
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                # redis-py types ping() for its sync and async client at once.
+                await redis.ping()  # ty: ignore[invalid-await]
+            except Exception as exc:
+                delay = min(delay * 2, _REDIS_RETRY_MAX_S)
+                logger.debug("redis_retry_failed", error=str(exc), next_delay_s=delay)
+                continue
+            if self._resource_collector is not None:
+                heartbeat = self._build_heartbeat(redis)
+                heartbeat.start(self._resource_collector)
+                self._heartbeat = heartbeat
+                logger.info("heartbeat_started", reason="redis_reachable")
+            return
 
     async def teardown(self) -> None:
         """Gracefully shut down all infrastructure (heartbeat, Redis)."""
         logger.info("service_shutting_down", service=self.service_name)
         if self._health_server is not None:
             self._health_server.shutdown()
+        if self._redis_retry_task is not None and not self._redis_retry_task.done():
+            self._redis_retry_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._redis_retry_task
         if self._heartbeat:
             await self._heartbeat.stop()
         logger.info("service_stopped", service=self.service_name)
@@ -205,6 +265,7 @@ class ServiceContext:
         Args:
             fn: Callable ``() -> dict[str, Any]``.
         """
+        self._meta_fn = fn  # also applied to a heartbeat started later
         if self._heartbeat is not None:
             self._heartbeat.set_meta_provider(fn)
 

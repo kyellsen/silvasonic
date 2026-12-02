@@ -29,6 +29,9 @@ AnalysisStateValue = Literal["done", "failed", "skipped"]
 #: A claim older than this belongs to a worker that died and may be taken over.
 CLAIM_LEASE = timedelta(minutes=10)
 
+#: ``modules`` ids of the analyzers that write ``analysis_state`` entries.
+ANALYZER_MODULES: tuple[str, ...] = ("birdnet",)
+
 
 class AnalysisClaim(BaseModel):
     """An analyzer is working on the recording; replaced by its ``AnalysisState``."""

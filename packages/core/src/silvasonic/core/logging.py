@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import os
 import sys
@@ -5,6 +6,7 @@ import uuid
 from typing import Any
 
 import structlog
+import structlog.tracebacks
 
 
 def _shorten_timestamp(
@@ -48,6 +50,18 @@ def _shorten_logger_name(
     if isinstance(name, str) and "." in name:
         event_dict["logger_name"] = name.rsplit(".", 1)[-1]
     return event_dict
+
+
+def _console_exception_formatter() -> Any:
+    """Return the dev console's traceback formatter, never with frame locals.
+
+    structlog's default formatter prints every frame's local variables, which
+    hold encryption keys and decrypted credentials (S-01). Without ``rich`` the
+    plain stdlib traceback is used, which carries no locals either.
+    """
+    if importlib.util.find_spec("rich") is None:
+        return structlog.dev.plain_traceback
+    return structlog.dev.RichTracebackFormatter(show_locals=False)
 
 
 def configure_logging(service_name: str) -> None:
@@ -106,14 +120,21 @@ def configure_logging(service_name: str) -> None:
     renderer: Any
 
     if not dev_mode:
-        # PROD: JSON array tracebacks (perfect for Loki/Elasticsearch)
-        shared_processors.append(structlog.processors.dict_tracebacks)
+        # PROD: JSON array tracebacks (perfect for Loki/Elasticsearch).
+        # Frame locals stay out: they hold keys and decrypted credentials, and
+        # container logs travel on to Redis (S-01).
+        shared_processors.append(
+            structlog.processors.ExceptionRenderer(
+                structlog.tracebacks.ExceptionDictTransformer(show_locals=False)
+            )
+        )
         renderer = structlog.processors.JSONRenderer()
     else:
         # DEV: Colored console output (works with and without TTY)
         renderer = structlog.dev.ConsoleRenderer(
             colors=is_interactive,
             pad_event_to=40,
+            exception_formatter=_console_exception_formatter(),
         )
 
     # 5. Bridge: Standard Library -> Structlog Format
@@ -137,7 +158,7 @@ def configure_logging(service_name: str) -> None:
             from rich.logging import RichHandler
 
             rich_handler = RichHandler(
-                rich_tracebacks=True, tracebacks_show_locals=True, show_time=True
+                rich_tracebacks=True, tracebacks_show_locals=False, show_time=True
             )
             rich_handler.setFormatter(formatter)
             root_logger.addHandler(rich_handler)

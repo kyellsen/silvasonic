@@ -335,9 +335,15 @@ class TestRunCleanupSafe:
         mock_session = AsyncMock()
         mock_result_cloud_sync = MagicMock()
         mock_result_cloud_sync.fetchone.return_value = None
+        mock_result_analysis = MagicMock()
+        mock_result_analysis.fetchone.return_value = (1,)
         mock_result_find = MagicMock()
         mock_result_find.fetchall.return_value = []
-        mock_session.execute.side_effect = [mock_result_cloud_sync, mock_result_find]
+        mock_session.execute.side_effect = [
+            mock_result_cloud_sync,
+            mock_result_analysis,
+            mock_result_find,
+        ]
 
         mock_ctx = MagicMock()
         mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
@@ -444,7 +450,11 @@ class TestRunCleanupErrorHandling:
         find_result = MagicMock()
         find_result.fetchall.return_value = rows
 
-        session.execute.side_effect = [cloud_sync_result, find_result]
+        # is_analysis_enabled query (Housekeeping only) → an analyzer is on
+        analysis_result = MagicMock()
+        analysis_result.fetchone.return_value = (1,)
+
+        session.execute.side_effect = [cloud_sync_result, analysis_result, find_result]
         return session
 
     async def test_sqlalchemy_error_triggers_rollback_and_reraise(
@@ -512,7 +522,9 @@ class TestRunCleanupErrorHandling:
             (2, "raw/b.wav", "proc/b.wav"),
         ]
         # After find_deletable, soft_delete also calls execute
-        session.execute = AsyncMock(side_effect=[cloud_sync_result, find_result])
+        analysis_result = MagicMock()
+        analysis_result.fetchone.return_value = (1,)
+        session.execute = AsyncMock(side_effect=[cloud_sync_result, analysis_result, find_result])
 
         call_count = 0
 
@@ -639,3 +651,121 @@ class TestSoftDeleteAndModuleSwitch:
 
         assert await is_cloud_sync_enabled(session) is expected
         assert "FROM modules" in str(session.execute.await_args_list[-1].args[0])
+
+
+# ---------------------------------------------------------------------------
+# Analysis-Fallback — no analyzer module switched on (N-07)
+# ---------------------------------------------------------------------------
+
+
+def _housekeeping_session(analyzer_row: tuple[int] | None) -> AsyncMock:
+    """A session for one Housekeeping cycle: cloud_sync on, analyzer per *analyzer_row*."""
+    cloud_sync_result = MagicMock()
+    cloud_sync_result.fetchone.return_value = (True,)
+    analysis_result = MagicMock()
+    analysis_result.fetchone.return_value = analyzer_row
+    find_result = MagicMock()
+    find_result.fetchall.return_value = []
+    session = AsyncMock()
+    session.execute.side_effect = [cloud_sync_result, analysis_result, find_result]
+    return session
+
+
+class TestAnalysisFallback:
+    """Without an enabled analyzer, Housekeeping skips the fully-analysed condition."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_logged_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import silvasonic.processor.janitor as janitor
+
+        monkeypatch.setattr(janitor, "_logged_fallback", {})
+
+    @pytest.mark.parametrize(("row", "expected"), [(None, False), ((1,), True)])
+    async def test_analysis_switch_from_modules(
+        self, row: tuple[int] | None, expected: bool
+    ) -> None:
+        """No enabled analyzer module → fallback; any enabled → no fallback."""
+        from silvasonic.core.schemas.analysis import ANALYZER_MODULES
+        from silvasonic.processor.janitor import is_analysis_enabled
+
+        result = MagicMock()
+        result.fetchone.return_value = row
+        session = AsyncMock()
+        session.execute = AsyncMock(return_value=result)
+
+        assert await is_analysis_enabled(session) is expected
+        args = session.execute.await_args_list[-1].args
+        assert "FROM modules" in str(args[0])
+        assert args[1] == {"ids": list(ANALYZER_MODULES)}
+        assert "birdnet" in ANALYZER_MODULES
+
+    @pytest.mark.parametrize("cloud_sync_active", [True, False])
+    @pytest.mark.parametrize("analysis_active", [True, False])
+    async def test_housekeeping_query_drops_analysed_condition(
+        self, cloud_sync_active: bool, analysis_active: bool
+    ) -> None:
+        """The analysed condition is in the Housekeeping query only while an analyzer is on."""
+        from silvasonic.processor.janitor import find_deletable
+
+        result = MagicMock()
+        result.fetchall.return_value = []
+        session = AsyncMock()
+        session.execute = AsyncMock(return_value=result)
+
+        await find_deletable(
+            session, RetentionMode.HOUSEKEEPING, 10, cloud_sync_active, analysis_active
+        )
+
+        sql = str(session.execute.await_args_list[-1].args[0])
+        assert ("json_each(analysis_state)" in sql) is analysis_active
+        assert ("uploaded_at IS NOT NULL" in sql) is cloud_sync_active
+
+    async def test_fallback_logged_once_per_change(self) -> None:
+        """The fallback warning comes once when it starts, not every cycle."""
+        from silvasonic.processor.janitor import run_cleanup
+
+        sessions = [_housekeeping_session(None), _housekeeping_session(None)]
+        sessions.append(_housekeeping_session((1,)))
+        with patch("silvasonic.processor.janitor.log") as mock_log:
+            results = [
+                await run_cleanup(
+                    session,
+                    Path("/data/recorder"),
+                    StorageSettings(),
+                    mode=RetentionMode.HOUSEKEEPING,
+                    disk_pct=75.0,
+                )
+                for session in sessions
+            ]
+
+        assert [r.analysis_fallback for r in results] == [True, True, False]
+        warnings = [c.args[0] for c in mock_log.warning.call_args_list]
+        assert warnings.count("janitor.analysis_fallback_active") == 1
+        infos = [c.args[0] for c in mock_log.info.call_args_list]
+        assert infos.count("janitor.analysis_fallback_cleared") == 1
+        # Fallback cycle: the find query carries no analysed condition
+        fallback_sql = str(sessions[0].execute.await_args_list[2].args[0])
+        assert "json_each(analysis_state)" not in fallback_sql
+        assert "uploaded_at IS NOT NULL" in fallback_sql
+
+    async def test_defensive_does_not_read_analyzer_modules(self) -> None:
+        """Defensive ignores analysis state, so no analyzer check runs there."""
+        from silvasonic.processor.janitor import run_cleanup
+
+        cloud_sync_result = MagicMock()
+        cloud_sync_result.fetchone.return_value = (True,)
+        find_result = MagicMock()
+        find_result.fetchall.return_value = []
+        session = AsyncMock()
+        session.execute.side_effect = [cloud_sync_result, find_result]
+
+        result = await run_cleanup(
+            session,
+            Path("/data/recorder"),
+            StorageSettings(),
+            mode=RetentionMode.DEFENSIVE,
+            disk_pct=85.0,
+        )
+
+        assert result.analysis_fallback is False
+        assert session.execute.await_count == 2

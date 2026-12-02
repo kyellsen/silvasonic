@@ -3,7 +3,6 @@ SILVASONIC - Autonomous Bioacoustic Monitoring System
 Copyright (c) 2026 Kyell Jensen (https://github.com/kyellsen)
 
 Project: https://silvasonic.de/
-Contact: io@silvasonic.de
 
 Licensed under the Creative Commons Attribution-NonCommercial-ShareAlike
 4.0 International License (CC BY-NC-SA 4.0)
@@ -15,7 +14,7 @@ This project incorporates components with their own licenses:
 
   - BirdNET-Pi (Nachtzuster/mcguirepr89): CC BY-NC-SA 4.0
   - BirdNET Models (Cornell Lab of Ornithology): CC BY-NC-SA 4.0
-  - BatDetect2 (bat-detective): CC BY 4.0
+  - BatDetect2 (bat-detective): CC BY-NC 4.0
 
 =============================================================================
 

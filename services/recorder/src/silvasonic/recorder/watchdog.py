@@ -15,13 +15,20 @@ The Watchdog detects three failure modes:
     3. **Start failure** — ``pipeline.start()`` raises an exception
 
 After ``max_restarts`` consecutive failures the Watchdog gives up and
-exits, allowing Level 2 (container restart) to take over.
+exits, allowing Level 2 (container restart) to take over.  A failure streak
+ends once a restarted pipeline is stable again: a health check finds FFmpeg
+running and at least one segment has been promoted since the restart.  The
+streak counter and the backoff then start from zero, so failures spread
+over months never add up to the limit (K-06).  ``restart_count`` keeps
+counting every restart over the process lifetime.
 
 Design:
     - Pure async — no threads, integrates with SilvaService's event loop
     - Takes ``FFmpegPipeline`` as dependency (composition, not inheritance)
     - Cooperates with ``shutdown_event`` for graceful shutdown
-    - Backoff resets if the pipeline runs successfully for a full check cycle
+    - Streak and backoff reset once a restarted pipeline promotes a segment
+      and passes a full check cycle; a pipeline that dies before delivering a
+      segment keeps the streak open, so a crash loop still hits the limit
 """
 
 from __future__ import annotations
@@ -64,7 +71,13 @@ class RecordingWatchdog:
         self._stall_timeout_s = stall_timeout_s
         self._base_backoff_s = base_backoff_s
 
-        self._restart_count = 0
+        self._restart_count = 0  # every restart over the process lifetime
+        # Restarts since the pipeline was last stable; drives the backoff and
+        # the max_restarts limit (K-06).
+        self._streak_restarts = 0
+        # segments_promoted right after the last successful restart; ``None``
+        # while no restarted pipeline is waiting to prove itself stable.
+        self._restart_baseline: int | None = None
         self._giving_up = False
         self._last_failure_reason: str | None = None
 
@@ -78,7 +91,7 @@ class RecordingWatchdog:
 
     @property
     def restart_count(self) -> int:
-        """Number of restarts performed so far."""
+        """Number of restarts performed so far (process lifetime)."""
         return self._restart_count
 
     @property
@@ -135,6 +148,7 @@ class RecordingWatchdog:
 
             failure_reason = self._detect_failure(loop.time())
             if failure_reason is None:
+                self._end_streak_if_stable()
                 continue  # Pipeline is healthy
 
             # Failure detected — attempt restart
@@ -142,15 +156,15 @@ class RecordingWatchdog:
             log.warning(
                 "watchdog.failure_detected",
                 reason=failure_reason,
-                restart_count=self._restart_count,
+                restart_count=self._streak_restarts,
                 max_restarts=self._max_restarts,
             )
 
-            if self._restart_count >= self._max_restarts:
+            if self._streak_restarts >= self._max_restarts:
                 self._giving_up = True
                 log.error(
                     "watchdog.giving_up",
-                    restart_count=self._restart_count,
+                    restart_count=self._streak_restarts,
                     max_restarts=self._max_restarts,
                     last_failure=failure_reason,
                 )
@@ -160,11 +174,11 @@ class RecordingWatchdog:
             self._pipeline.stop()
 
             # Exponential backoff
-            backoff_s = self._base_backoff_s * (2**self._restart_count)
+            backoff_s = self._base_backoff_s * (2**self._streak_restarts)
             log.info(
                 "watchdog.backoff",
                 delay_s=backoff_s,
-                attempt=self._restart_count + 1,
+                attempt=self._streak_restarts + 1,
             )
 
             try:
@@ -181,19 +195,22 @@ class RecordingWatchdog:
             try:
                 self._pipeline.start()
                 self._restart_count += 1
+                self._streak_restarts += 1
                 # Reset stall detection after successful restart
                 self._last_segment_count = self._pipeline.segments_promoted
                 self._last_segment_change_s = loop.time()
+                self._restart_baseline = self._last_segment_count
                 log.info(
                     "watchdog.restarted",
-                    restart_count=self._restart_count,
+                    restart_count=self._streak_restarts,
                     ffmpeg_pid=self._pipeline.ffmpeg_pid,
                 )
             except Exception:
                 self._restart_count += 1
+                self._streak_restarts += 1
                 log.exception(
                     "watchdog.restart_failed",
-                    restart_count=self._restart_count,
+                    restart_count=self._streak_restarts,
                 )
 
         log.info(
@@ -201,6 +218,25 @@ class RecordingWatchdog:
             restart_count=self._restart_count,
             giving_up=self._giving_up,
         )
+
+    def _end_streak_if_stable(self) -> None:
+        """Reset the streak and backoff once a restarted pipeline is stable.
+
+        Called after a health check found the pipeline healthy.  Stable means
+        at least one segment was promoted since the last restart, which
+        proves FFmpeg opened the device and delivered audio again.
+        """
+        if self._restart_baseline is None:
+            return
+        if self._pipeline.segments_promoted <= self._restart_baseline:
+            return
+        log.info(
+            "watchdog.recovered",
+            restarts_in_streak=self._streak_restarts,
+            total_restarts=self._restart_count,
+        )
+        self._streak_restarts = 0
+        self._restart_baseline = None
 
     # ------------------------------------------------------------------
     # Failure detection

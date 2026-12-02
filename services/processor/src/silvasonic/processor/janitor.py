@@ -17,6 +17,11 @@ remaining idle until Panic threshold is reached when the Cloud Sync feature is
 disabled.
 The fallback is clearly logged at WARNING level.
 
+**Analysis-Fallback:** When no analyzer module (``ANALYZER_MODULES``) is
+switched on, new recordings never get an ``analysis_state`` entry, so the
+fully-analysed condition is skipped in Housekeeping mode.  The fallback is
+logged at WARNING level once per change, not every cycle.
+
 **Batch size:** Deletions are limited to ``cleanup_batch_files`` per cycle
 to avoid I/O storms and excessive DB load.
 
@@ -39,6 +44,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import structlog
+from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.modules.janitor_stats import JanitorStats
 from sqlalchemy import bindparam, text
@@ -59,6 +65,9 @@ _FULLY_ANALYSED = """
                       WHERE json_extract(kv.value, '$.state') IS NOT 'done'
                   )"""
 
+#: The Analysis-Fallback state last logged, so it is logged once per change.
+_logged_fallback: dict[str, bool] = {}
+
 
 class RetentionMode(StrEnum):
     """Janitor operating mode based on disk utilization."""
@@ -78,6 +87,7 @@ class JanitorResult:
     recordings_deleted: int = 0
     errors: int = 0
     cloud_sync_fallback: bool = False
+    analysis_fallback: bool = False
     error_details: list[str] = field(default_factory=list)
 
 
@@ -128,11 +138,44 @@ async def is_cloud_sync_enabled(session: AsyncSession) -> bool:
     return bool(row is not None and row[0])
 
 
+async def is_analysis_enabled(session: AsyncSession) -> bool:
+    """Check whether any analyzer module (``ANALYZER_MODULES``) is switched on.
+
+    Returns ``False`` when every analyzer's ``modules`` row is disabled or
+    absent, which triggers the Analysis-Fallback in Housekeeping mode.
+    """
+    result = await session.execute(
+        text("SELECT 1 FROM modules WHERE enabled AND id IN :ids LIMIT 1").bindparams(
+            bindparam("ids", expanding=True)
+        ),
+        {"ids": list(ANALYZER_MODULES)},
+    )
+    return result.fetchone() is not None
+
+
+def _log_analysis_fallback(active: bool) -> None:
+    """Log the Analysis-Fallback when its state changes, not every cycle."""
+    if _logged_fallback.get("analysis", False) == active:
+        return
+    _logged_fallback["analysis"] = active
+    if active:
+        log.warning(
+            "janitor.analysis_fallback_active",
+            analyzer_modules=list(ANALYZER_MODULES),
+            detail=(
+                "No analyzer enabled — skipping the fully-analysed condition in Housekeeping mode."
+            ),
+        )
+    else:
+        log.info("janitor.analysis_fallback_cleared", analyzer_modules=list(ANALYZER_MODULES))
+
+
 async def find_deletable(
     session: AsyncSession,
     mode: RetentionMode,
     batch_size: int,
     cloud_sync_active: bool,
+    analysis_active: bool = True,
 ) -> list[tuple[uuid.UUID, str, str | None]]:
     """Query recordings eligible for deletion in the given mode.
 
@@ -141,18 +184,21 @@ async def find_deletable(
         mode: Current retention mode.
         batch_size: Maximum rows to return.
         cloud_sync_active: Whether Cloud Sync is enabled.
+        analysis_active: Whether any analyzer is enabled (Housekeeping only).
 
     Returns:
         List of ``(id, raw_path, processed_path)`` tuples, sorted oldest first.
     """
     if mode == RetentionMode.HOUSEKEEPING:
+        # Analysis-Fallback: no analyzer enabled, skip the analysed condition
+        analysed = f"AND {_FULLY_ANALYSED}" if analysis_active else ""
         if cloud_sync_active:
             query = text(f"""
                 SELECT id, raw_path, processed_path
                 FROM recordings
                 WHERE deleted_at IS NULL
                   AND uploaded_at IS NOT NULL
-                  AND {_FULLY_ANALYSED}
+                  {analysed}
                 ORDER BY started_at ASC
                 LIMIT :batch
             """)
@@ -162,7 +208,7 @@ async def find_deletable(
                 SELECT id, raw_path, processed_path
                 FROM recordings
                 WHERE deleted_at IS NULL
-                  AND {_FULLY_ANALYSED}
+                  {analysed}
                 ORDER BY started_at ASC
                 LIMIT :batch
             """)
@@ -454,8 +500,17 @@ async def run_cleanup(
             ),
         )
 
+    # Check analyzer availability (for the Housekeeping Analysis-Fallback)
+    analysis_active = True
+    if mode == RetentionMode.HOUSEKEEPING:
+        analysis_active = await is_analysis_enabled(session)
+        result.analysis_fallback = not analysis_active
+        _log_analysis_fallback(result.analysis_fallback)
+
     # Find deletable recordings
-    rows = await find_deletable(session, mode, settings.cleanup_batch_files, cloud_sync_active)
+    rows = await find_deletable(
+        session, mode, settings.cleanup_batch_files, cloud_sync_active, analysis_active
+    )
     # Release the read transaction before touching files (ADR-0037).  Nothing
     # was written.  The deletions below then hold the lock for one batch of
     # unlinks, milliseconds on NVMe.
@@ -529,6 +584,7 @@ async def run_cleanup(
         errors=result.errors,
         disk_usage_percent=round(disk_pct, 1),
         cloud_sync_fallback=result.cloud_sync_fallback,
+        analysis_fallback=result.analysis_fallback,
     )
 
     return result

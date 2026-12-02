@@ -101,6 +101,7 @@
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
 - [Testing Guide](development/testing.md)
+- [Prior-Art Survey 2026-11](development/research/prior_art_2026_11.md) — Open-source stations, tools, models and standards Silvasonic can learn from or reuse
 - [Release Checklist](development/release_checklist.md) — Step-by-step guide for tagging a release
 
 ## User Stories
