@@ -2,7 +2,7 @@
 
 > **Service:** API · **Tier:** 1
 >
-> **Status:** TO-BE. Describes the [Station API](../api/index.md) ([ADR-0032](../adr/0032-api-first-station-contract.md), *Proposed*) from the view of those who build on it. What a person does in the dashboard is in the [Dashboard stories](dashboard.md).
+> **Status:** TO-BE. Describes the [Station API](../api/index.md) ([ADR-0032](../adr/0032-api-first-station-contract.md), accepted on 2026-12-02) from the view of those who build on it. What a person does in the dashboard is in the [Dashboard stories](dashboard.md).
 
 ---
 

@@ -2,7 +2,7 @@
 
 > **Service:** Web-Interface (dashboard) · **Tier:** 1
 >
-> **Status:** TO-BE. The dashboard these stories describe is a single-page application on the [Station API](../api/index.md) ([ADR-0036](../adr/0036-svelte-spa-frontend.md), *Proposed*).
+> **Status:** TO-BE. The dashboard these stories describe is a single-page application on the [Station API](../api/index.md) ([ADR-0036](../adr/0036-svelte-spa-frontend.md), accepted on 2026-12-02).
 
 **Who:** one person with one station — in a garden, at a forest edge — who wants to know what lives there. They open the dashboard on a phone or a laptop, in the home network or over a VPN. They do not use a terminal and have no fleet.
 
