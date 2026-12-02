@@ -1,0 +1,157 @@
+"""Which operations of the contract the service implements, pinned.
+
+``docs/api/openapi.yaml`` defines 85 operations.  The service serves a slice
+of them.  These tests fail when an operation is added to or removed from the
+service, or the contract changes under it, until the lists below say so:
+the gap to the contract stays visible and changes only on purpose.
+"""
+
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from fastapi.routing import APIRoute
+from silvasonic.api.app import create_app
+from silvasonic.api.deps import API_PREFIX
+from silvasonic.core.database.session import create_station_engine
+
+CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
+HTTP_METHODS = {"get", "put", "post", "delete", "patch"}
+
+type Operation = tuple[str, str]  # (METHOD, path as the contract writes it)
+
+#: The operations the service implements.
+IMPLEMENTED: frozenset[Operation] = frozenset(
+    {
+        ("GET", "/info"),
+        ("GET", "/health"),
+        ("GET", "/station"),
+        ("GET", "/microphones"),
+        ("GET", "/microphones/{microphone_id}"),
+        ("GET", "/recordings"),
+        ("GET", "/recordings/{recording_id}"),
+        ("GET", "/detections"),
+        ("GET", "/detections/{detection_id}"),
+        ("GET", "/species"),
+        ("GET", "/species/{species_id}"),
+        ("GET", "/stats/summary"),
+        ("GET", "/stats/detections/timeline"),
+        ("GET", "/stats/detections/heatmap"),
+        ("GET", "/storage"),
+    }
+)
+
+#: ``x-maturity: core`` operations the service does not implement yet.
+CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
+    {
+        ("POST", "/setup"),
+        ("POST", "/auth/login"),
+        ("POST", "/auth/logout"),
+        ("GET", "/auth/session"),
+        ("GET", "/auth/sessions"),
+        ("DELETE", "/auth/sessions/{session_id}"),
+        ("PUT", "/auth/password"),
+        ("GET", "/auth/tokens"),
+        ("POST", "/auth/tokens"),
+        ("DELETE", "/auth/tokens/{token_id}"),
+        ("GET", "/users"),
+        ("POST", "/users"),
+        ("GET", "/users/{user_id}"),
+        ("PATCH", "/users/{user_id}"),
+        ("DELETE", "/users/{user_id}"),
+        ("PATCH", "/station"),
+        ("GET", "/station/status"),
+        ("GET", "/events"),
+        ("GET", "/events/stream"),
+        ("GET", "/alerts"),
+        ("POST", "/alerts/{alert_id}/acknowledge"),
+        ("GET", "/audit-log"),
+        ("PATCH", "/microphones/{microphone_id}"),
+        ("GET", "/microphone-profiles"),
+        ("POST", "/microphone-profiles"),
+        ("GET", "/microphone-profiles/{profile_slug}"),
+        ("PUT", "/microphone-profiles/{profile_slug}"),
+        ("DELETE", "/microphone-profiles/{profile_slug}"),
+        ("DELETE", "/recordings/{recording_id}"),
+        ("GET", "/recordings/{recording_id}/audio"),
+        ("GET", "/detections/export"),
+        ("PATCH", "/detections/{detection_id}"),
+        ("GET", "/detections/{detection_id}/clip"),
+        ("GET", "/species/{species_id}/image"),
+        ("GET", "/stats/recordings/coverage"),
+        ("GET", "/sync"),
+        ("GET", "/sync/uploads"),
+        ("GET", "/sync/target"),
+        ("PUT", "/sync/target"),
+        ("DELETE", "/sync/target"),
+        ("POST", "/sync/target/test"),
+        ("GET", "/modules"),
+        ("GET", "/modules/{module_id}"),
+        ("PATCH", "/modules/{module_id}"),
+        ("GET", "/settings"),
+        ("GET", "/settings/{section}"),
+        ("PATCH", "/settings/{section}"),
+        ("GET", "/logs/stream"),
+    }
+)
+
+#: ``x-maturity: planned`` operations: none is implemented.
+PLANNED_COUNT = 22
+
+
+@cache
+def _contract() -> dict[str, Any]:
+    return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+
+
+def _contract_operations(maturity: str | None = None) -> set[Operation]:
+    return {
+        (method.upper(), path)
+        for path, item in _contract()["paths"].items()
+        for method, operation in item.items()
+        if method in HTTP_METHODS and maturity in (None, operation.get("x-maturity"))
+    }
+
+
+def _service_operations(tmp_path: Path) -> set[Operation]:
+    app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
+    return {
+        (method, route.path.removeprefix(API_PREFIX))
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path.startswith(API_PREFIX + "/")
+        for method in route.methods - {"HEAD"}
+    }
+
+
+@pytest.mark.unit
+class TestContractCoverage:
+    """The implemented slice of the contract, and the gap, are explicit."""
+
+    def test_service_serves_exactly_the_pinned_operations(self, tmp_path: Path) -> None:
+        """A new or removed route needs its line in IMPLEMENTED."""
+        assert _service_operations(tmp_path) == IMPLEMENTED
+
+    def test_every_implemented_operation_is_in_the_contract(self) -> None:
+        """The service invents no operation, method or path of its own."""
+        assert set(IMPLEMENTED) - _contract_operations() == set()
+
+    def test_implemented_operations_are_core(self) -> None:
+        """This step implements only operations of the first implementation."""
+        assert set(IMPLEMENTED) <= _contract_operations("core")
+
+    def test_core_gap_is_pinned(self) -> None:
+        """The core operations still missing are exactly the listed ones."""
+        assert _contract_operations("core") - IMPLEMENTED == CORE_NOT_IMPLEMENTED
+
+    def test_planned_operations_are_counted(self) -> None:
+        """A planned operation added to or removed from the contract is noticed."""
+        assert len(_contract_operations("planned")) == PLANNED_COUNT
+        assert _contract_operations("planned") & IMPLEMENTED == set()
+
+    def test_contract_version_matches_the_schemas(self) -> None:
+        """The shapes in silvasonic.core.schemas.api name the contract version they follow."""
+        from silvasonic.core.schemas.api import API_VERSION
+
+        assert _contract()["info"]["version"] == API_VERSION

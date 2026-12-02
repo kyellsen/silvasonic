@@ -1,0 +1,102 @@
+"""Integration tests: GET /info, /health, /station and the request ID."""
+
+import uuid
+
+import httpx
+import pytest
+
+from ._factories import Station
+
+PROBLEM = "application/problem+json"
+
+
+@pytest.mark.integration
+class TestInfoAndHealth:
+    """Discovery and liveness."""
+
+    async def test_info_on_an_empty_database(self, client: httpx.AsyncClient) -> None:
+        """A fresh station speaks the contract version and has no modules yet."""
+        response = await client.get("/api/v1/info")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["api_version"] == "1.0.0-draft.1"
+        assert body["setup_required"] is False
+        assert body["auth_methods"] == []
+        assert body["capabilities"] == []
+
+    async def test_info_lists_the_modules(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Every module row is a capability, switched on or not."""
+        await station.modules(birdnet=True, cloud_sync=False)
+        response = await client.get("/api/v1/info")
+        assert response.json()["capabilities"] == ["birdnet", "cloud_sync"]
+
+    async def test_health(self, client: httpx.AsyncClient) -> None:
+        """The API answers while it runs."""
+        response = await client.get("/api/v1/health")
+        assert (response.status_code, response.json()) == (200, {"status": "ok"})
+
+    async def test_unknown_path_under_the_api(self, client: httpx.AsyncClient) -> None:
+        """An operation the contract reserves but this step lacks is a 404 problem."""
+        response = await client.get("/api/v1/station/status")
+        assert response.status_code == 404
+        assert response.headers["content-type"] == PROBLEM
+
+    async def test_write_method_is_not_allowed(self, client: httpx.AsyncClient) -> None:
+        """This step serves no writes; PATCH on a read route is 405."""
+        response = await client.patch("/api/v1/station", json={"name": "x"})
+        assert response.status_code == 405
+        assert response.json()["code"] == "method_not_allowed"
+
+
+@pytest.mark.integration
+class TestRequestId:
+    """Every response carries ``X-Request-Id``."""
+
+    async def test_supplied_id_is_returned(self, client: httpx.AsyncClient) -> None:
+        """A client's own request ID comes back unchanged."""
+        response = await client.get("/api/v1/health", headers={"X-Request-Id": "dashboard-42"})
+        assert response.headers["x-request-id"] == "dashboard-42"
+
+    async def test_id_is_generated_and_in_problems(self, client: httpx.AsyncClient) -> None:
+        """Without one the API makes one, and a problem document quotes it."""
+        response = await client.get("/api/v1/recordings", params={"limit": 0})
+        assert response.status_code == 422
+        assert uuid.UUID(response.headers["x-request-id"]).version == 7
+        assert response.json()["request_id"] == response.headers["x-request-id"]
+
+
+@pytest.mark.integration
+class TestStation:
+    """GET /station."""
+
+    async def test_station_identity(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Name, location and the setup time inside the station's UUIDv7."""
+        station_id = await station.identity(latitude=53.55, longitude=9.99)
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == str(station_id)
+        assert body["name"] == "Garten Nord"
+        assert body["location"] == {"latitude": 53.55, "longitude": 9.99, "elevation_m": None}
+        assert body["timezone"] == "UTC"
+        assert body["language"] == "en"
+        assert body["software"]["api_version"] == "1.0.0-draft.1"
+        assert body["created_at"].endswith("Z")
+        assert response.headers["etag"] == '"1"'
+
+    async def test_station_without_location(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A station whose coordinates are not set has ``location: null``."""
+        await station.identity(latitude=None, longitude=None)
+        response = await client.get("/api/v1/station")
+        assert response.json()["location"] is None
+
+    async def test_station_before_the_controller_seeded_it(self, client: httpx.AsyncClient) -> None:
+        """No identity yet: 503 with a code and Retry-After, not a made-up station."""
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 503
+        assert response.json()["code"] == "station_not_initialized"
+        assert response.headers["retry-after"] == "5"

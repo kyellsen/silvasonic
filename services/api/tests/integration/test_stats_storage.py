@@ -1,0 +1,292 @@
+"""Integration tests: GET /stats/* (from detection_rollups) and GET /storage."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.models import Microphone, SettingsSection
+from silvasonic.core.database.session import create_station_engine
+
+from ._factories import T0, Station, detection, microphone, recording, species
+
+TIMELINE = "/api/v1/stats/detections/timeline"
+HEATMAP = "/api/v1/stats/detections/heatmap"
+SUMMARY = "/api/v1/stats/summary"
+
+
+@dataclass
+class Rollups:
+    """Microphones of the rolled-up detections."""
+
+    mic_a: Microphone
+    mic_b: Microphone
+
+
+async def _rollups(station: Station) -> Rollups:
+    """Blackbird: 2 detections at 06 h and 1 at 07 h on 9 Nov (mic A, one rejected later).
+
+    Robin: 1 detection at 06 h on 10 Nov (mic B).  The rollups count all four.
+    """
+    mic_a, mic_b = microphone(), microphone()
+    blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+    robin = species("Erithacus rubecula", {"en": "European Robin"})
+    first, second = recording(mic_a, T0), recording(mic_a, T0 + timedelta(hours=1))
+    third = recording(mic_b, T0 + timedelta(days=1))
+    await station.add(mic_a, mic_b, blackbird, robin)
+    await station.add(first, second, third)
+    await station.detect(
+        detection(first, blackbird, 1.0),
+        detection(first, blackbird, 6.0, review_state="rejected"),
+        detection(second, blackbird, 5.0),
+        detection(third, robin, 2.0),
+    )
+    return Rollups(mic_a, mic_b)
+
+
+async def _get(client: httpx.AsyncClient, path: str, **params: Any) -> Any:
+    response = await client.get(path, params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.integration
+class TestSummary:
+    """Headline numbers."""
+
+    async def test_empty(self, client: httpx.AsyncClient) -> None:
+        """A fresh station has zeros everywhere."""
+        assert await _get(client, SUMMARY) == {
+            "from": None,
+            "to": None,
+            "recording_count": 0,
+            "recorded_duration_s": 0.0,
+            "detection_count": 0,
+            "species_count": 0,
+            "new_species_count": 0,
+        }
+
+    async def test_whole_history_and_windows(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Counts over everything, before and after midnight of 10 Nov."""
+        await _rollups(station)
+        everything = await _get(client, SUMMARY)
+        assert everything["recording_count"] == 3
+        assert everything["recorded_duration_s"] == 30.0
+        assert everything["detection_count"] == 4
+        assert everything["species_count"] == 2
+        assert everything["new_species_count"] == 2
+
+        later = await _get(client, SUMMARY, **{"from": "2026-11-10T00:00:00Z"})
+        assert later["from"] == "2026-11-10T00:00:00Z"
+        assert (later["recording_count"], later["detection_count"]) == (1, 1)
+        assert (later["species_count"], later["new_species_count"]) == (1, 1)
+
+        earlier = await _get(client, SUMMARY, to="2026-11-10T00:00:00Z")
+        assert (earlier["detection_count"], earlier["species_count"]) == (3, 1)
+
+    @pytest.mark.parametrize(
+        ("params", "pointer", "code"),
+        [
+            ({"min_confidence": 0.5}, "min_confidence", "not_supported"),
+            ({"from": "2026-11-10T00:30:00Z"}, "from", "not_on_hour"),
+            ({"to": "2026-11-10T00:00:01Z"}, "to", "not_on_hour"),
+            ({"from": "yesterday"}, "from", "invalid_format"),
+        ],
+    )
+    async def test_unanswerable_or_invalid(
+        self, client: httpx.AsyncClient, params: dict[str, Any], pointer: str, code: str
+    ) -> None:
+        """What hourly counters cannot answer is refused, not approximated."""
+        response = await client.get(SUMMARY, params=params)
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["pointer"] == pointer
+        assert response.json()["errors"][0]["code"] == code
+
+
+@pytest.mark.integration
+class TestTimeline:
+    """Detections and species per bucket."""
+
+    async def test_empty(self, client: httpx.AsyncClient) -> None:
+        """No rollups, no buckets."""
+        body = await _get(client, TIMELINE, bucket="day")
+        assert body == {"bucket": "day", "timezone": "UTC", "items": []}
+
+    @pytest.mark.parametrize(
+        ("bucket", "timezone", "expected"),
+        [
+            (
+                "hour",
+                None,
+                [
+                    ("2026-11-09T06:00:00Z", 2, 1),
+                    ("2026-11-09T07:00:00Z", 1, 1),
+                    ("2026-11-10T06:00:00Z", 1, 1),
+                ],
+            ),
+            ("day", None, [("2026-11-09T00:00:00Z", 3, 1), ("2026-11-10T00:00:00Z", 1, 1)]),
+            (
+                "day",
+                "Europe/Berlin",
+                [("2026-11-08T23:00:00Z", 3, 1), ("2026-11-09T23:00:00Z", 1, 1)],
+            ),
+            ("week", None, [("2026-11-09T00:00:00Z", 4, 2)]),
+            ("month", "Europe/Berlin", [("2026-10-31T23:00:00Z", 4, 2)]),
+        ],
+    )
+    async def test_buckets(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        bucket: str,
+        timezone: str | None,
+        expected: list[tuple[str, int, int]],
+    ) -> None:
+        """Buckets start at local boundaries; species are counted once per bucket."""
+        await _rollups(station)
+        params: dict[str, Any] = {"bucket": bucket}
+        if timezone:
+            params["timezone"] = timezone
+        body = await _get(client, TIMELINE, **params)
+        assert body["timezone"] == (timezone or "UTC")
+        assert [
+            (item["start"], item["detection_count"], item["species_count"])
+            for item in body["items"]
+        ] == expected
+
+    async def test_filters(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Microphone, species, analyzer and window narrow the counts."""
+        rows = await _rollups(station)
+        by_mic = await _get(client, TIMELINE, bucket="day", microphone_id=str(rows.mic_b.id))
+        assert [item["detection_count"] for item in by_mic["items"]] == [1]
+        by_species = await _get(client, TIMELINE, bucket="month", species_id="turdus-merula")
+        assert [item["detection_count"] for item in by_species["items"]] == [3]
+        assert (await _get(client, TIMELINE, bucket="day", analyzer="batdetect"))["items"] == []
+        windowed = await _get(client, TIMELINE, bucket="hour", **{"from": "2026-11-09T07:00:00Z"})
+        assert [item["start"] for item in windowed["items"]] == [
+            "2026-11-09T07:00:00Z",
+            "2026-11-10T06:00:00Z",
+        ]
+
+    @pytest.mark.parametrize(
+        ("params", "pointer"),
+        [
+            ({}, "bucket"),
+            ({"bucket": "year"}, "bucket"),
+            ({"bucket": "day", "timezone": "Mars/Olympus"}, "timezone"),
+            ({"bucket": "day", "min_confidence": 0.7}, "min_confidence"),
+            ({"bucket": "day", "microphone_id": "a"}, "microphone_id"),
+            ({"bucket": "day", "from": "2026-11-09T06:15:00Z"}, "from"),
+        ],
+    )
+    async def test_invalid_parameters(
+        self, client: httpx.AsyncClient, params: dict[str, Any], pointer: str
+    ) -> None:
+        """Each invalid or unanswerable parameter is a 422 that names it."""
+        response = await client.get(TIMELINE, params=params)
+        assert response.status_code == 422
+        assert [error["pointer"] for error in response.json()["errors"]] == [pointer]
+
+    async def test_half_hour_zone_is_refused_when_it_matters(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Local hours of Asia/Kolkata do not consist of UTC hours."""
+        await _rollups(station)
+        response = await client.get(TIMELINE, params={"bucket": "day", "timezone": "Asia/Kolkata"})
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["pointer"] == "timezone"
+
+
+@pytest.mark.integration
+class TestHeatmap:
+    """Detections by local date and hour."""
+
+    async def test_empty(self, client: httpx.AsyncClient) -> None:
+        """No rollups, no cells."""
+        assert await _get(client, HEATMAP) == {"timezone": "UTC", "items": []}
+
+    async def test_cells_in_local_time(self, client: httpx.AsyncClient, station: Station) -> None:
+        """06 h UTC in November is 07 h in Berlin; empty cells are left out."""
+        await _rollups(station)
+        utc = await _get(client, HEATMAP)
+        assert [(c["date"], c["hour"], c["detection_count"]) for c in utc["items"]] == [
+            ("2026-11-09", 6, 2),
+            ("2026-11-09", 7, 1),
+            ("2026-11-10", 6, 1),
+        ]
+        berlin = await _get(client, HEATMAP, timezone="Europe/Berlin", species_id="turdus-merula")
+        assert [(c["date"], c["hour"], c["detection_count"]) for c in berlin["items"]] == [
+            ("2026-11-09", 7, 2),
+            ("2026-11-09", 8, 1),
+        ]
+
+    async def test_min_confidence_is_refused(self, client: httpx.AsyncClient) -> None:
+        """The rollups keep no confidence."""
+        response = await client.get(HEATMAP, params={"min_confidence": 0.5})
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["code"] == "not_supported"
+
+
+@pytest.mark.integration
+class TestStorage:
+    """Disk use, thresholds, breakdown and forecast."""
+
+    async def test_empty_station(self, client: httpx.AsyncClient) -> None:
+        """Without settings and recordings: default thresholds, zero breakdown."""
+        body = await _get(client, "/api/v1/storage")
+        assert body["thresholds"] == {
+            "warning_percent": 70.0,
+            "critical_percent": 80.0,
+            "emergency_percent": 90.0,
+        }
+        assert body["breakdown"] == {"recordings_raw_bytes": 0, "recordings_processed_bytes": 0}
+        assert body["growth_bytes_per_day"] is None
+        assert body["days_until_cleanup"] is None
+        assert body["oldest_recording_at"] is None
+        assert body["used_bytes"] + body["free_bytes"] <= body["total_bytes"]
+        assert body["retention_level"] in {"normal", "warning", "critical", "emergency"}
+
+    async def test_breakdown_and_forecast(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Only audio still on disk counts; growth averages the recent days."""
+        await station.add(
+            SettingsSection(
+                section="storage",
+                value={"warning_percent": 60, "critical_percent": 75, "emergency_percent": 85},
+            )
+        )
+        mic = microphone()
+        recent = datetime.now(UTC) - timedelta(days=2)
+        await station.add(mic)
+        await station.add(
+            recording(mic, T0, raw_size_bytes=100, processed_size_bytes=10),
+            recording(mic, T0 - timedelta(days=1), raw_size_bytes=5, deleted_at=T0),
+            recording(mic, recent, raw_size_bytes=1000, processed_size_bytes=0),
+        )
+        body = await _get(client, "/api/v1/storage")
+        assert body["thresholds"]["warning_percent"] == 60
+        assert body["breakdown"] == {"recordings_raw_bytes": 1100, "recordings_processed_bytes": 10}
+        assert body["oldest_recording_at"] == "2026-11-09T06:00:00Z"
+        assert body["growth_bytes_per_day"] == pytest.approx(500, rel=0.01)
+        if body["retention_level"] == "normal":
+            assert body["days_until_cleanup"] > 0
+        else:
+            assert body["days_until_cleanup"] is None
+
+    async def test_unmeasurable_filesystem(self, station: Station, tmp_path: Path) -> None:
+        """A missing mount is a 503 problem, not a crash."""
+        reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+        app = create_app(ApiSettings(API_STORAGE_PATH=tmp_path / "absent"), engine=reader)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+            response = await http.get("/api/v1/storage")
+        await reader.dispose()
+        assert response.status_code == 503
+        assert response.json()["code"] == "storage_unavailable"
