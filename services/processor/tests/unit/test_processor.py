@@ -11,6 +11,7 @@ Covers the ProcessorService (SilvaService subclass) including:
 """
 
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -52,8 +53,10 @@ def _make_bare_service() -> Any:
     svc._disk_usage_percent = 0.0
     svc._janitor_mode = RetentionMode.IDLE.value
     svc._files_deleted_total = 0
-    svc._janitor_counter = 0
-    svc._janitor_every_n = 1
+    svc._cloud_sync_fallback = False
+    svc._last_cleanup_at = None
+    svc._maintenance_task = None
+    svc._janitor_stats = MagicMock()
     # Database maintenance: a checkpoint just ran, so none is due in a test
     # that does not ask for one
     svc._last_wal_checkpoint_at = time.monotonic()
@@ -264,7 +267,6 @@ class TestProcessorCycles:
     async def test_janitor_cycle_success(self) -> None:
         """_run_janitor_cycle updates metrics when running successfully."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 1  # ensure it fires
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
@@ -282,7 +284,6 @@ class TestProcessorCycles:
     async def test_janitor_cycle_error_turns_health_red(self) -> None:
         """A cycle that ended on an error is unhealthy and names the error (X-10)."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 1
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
@@ -302,7 +303,6 @@ class TestProcessorCycles:
     async def test_janitor_cycle_exception(self) -> None:
         """Exception during janitor cycle sets health to false."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 1
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
@@ -321,11 +321,10 @@ class TestProcessorCycles:
 class TestProcessorDatabaseMaintenance:
     """Detection retention and WAL checkpoint, driven by the Janitor cycle."""
 
-    async def test_janitor_cycle_runs_maintenance_after_cleanup(self) -> None:
-        """A firing Janitor cycle also runs the retention and the checkpoint."""
+    async def test_janitor_cycle_runs_retention_after_cleanup(self) -> None:
+        """A Janitor cycle also runs the detection retention, even after a failure."""
         svc = _make_bare_service()
         svc._run_detection_retention = AsyncMock()
-        svc._run_wal_checkpoint = AsyncMock()
         stats = MagicMock()
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
@@ -335,19 +334,72 @@ class TestProcessorDatabaseMaintenance:
             await svc._run_janitor_cycle(stats)
 
         svc._run_detection_retention.assert_awaited_once_with(stats)
-        svc._run_wal_checkpoint.assert_awaited_once_with()
 
-    async def test_janitor_cycle_skipped_runs_no_maintenance(self) -> None:
-        """Between two Janitor cycles nothing touches the database."""
+    async def test_janitor_follows_the_clock(self) -> None:
+        """The cycle runs every cleanup_interval_s; the checkpoint decides on every tick."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 30
-        svc._run_detection_retention = AsyncMock()
+        svc._settings = StorageSettings(cleanup_interval_s=60)
+        svc._run_janitor_cycle = AsyncMock()
         svc._run_wal_checkpoint = AsyncMock()
 
-        await svc._run_janitor_cycle(MagicMock())
+        for now in (1000.0, 1030.0, 1059.9, 1060.0, 1100.0, 1120.0):
+            await svc._run_maintenance_once(now)
 
-        svc._run_detection_retention.assert_not_awaited()
-        svc._run_wal_checkpoint.assert_not_awaited()
+        assert svc._run_janitor_cycle.await_count == 3  # at 1000, 1060 and 1120
+        assert svc._run_wal_checkpoint.await_count == 6
+
+    async def test_janitor_runs_while_an_indexer_cycle_hangs(self) -> None:
+        """The Janitor has its own loop: a slow Indexer cycle does not delay it (P-01)."""
+        svc = _make_bare_service()
+        svc._env_config = MagicMock(PROCESSOR_LOG_STARTUP_S=0, PROCESSOR_LOG_SUMMARY_INTERVAL_S=300)
+        svc._settings = StorageSettings(cleanup_interval_s=1)
+        svc._refresh_config = AsyncMock()
+        svc._run_reconciliation_audit_once = AsyncMock()
+        svc._run_detection_retention = AsyncMock()
+        svc._run_wal_checkpoint = AsyncMock()
+        never = asyncio.Event()
+
+        async def hanging_index(*_: object, **__: object) -> None:
+            await never.wait()
+
+        cleanup = AsyncMock(
+            return_value=JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=10.0)
+        )
+        with (
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.05),
+            patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
+            patch("silvasonic.processor.__main__.get_session"),
+            patch("silvasonic.processor.__main__.indexer.index_recordings", hanging_index),
+            patch("silvasonic.processor.__main__.janitor.run_cleanup_safe", cleanup),
+        ):
+            worker.return_value.run = AsyncMock()
+            task = asyncio.create_task(svc.run())
+            await asyncio.sleep(2.5)
+            svc._shutdown_event.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert cleanup.await_count >= 2
+        assert svc._maintenance_task is not None
+        assert svc._maintenance_task.done()
+
+    async def test_maintenance_task_is_restarted_if_it_died(self) -> None:
+        """A Janitor loop that ended unexpectedly is started again by the main loop."""
+        svc = _make_bare_service()
+
+        async def dies() -> None:
+            raise SystemError("boom")
+
+        svc._maintenance_task = asyncio.create_task(dies())
+        with contextlib.suppress(SystemError):
+            await svc._maintenance_task
+        svc._run_maintenance = AsyncMock()
+
+        svc._ensure_maintenance_task()
+        await svc._maintenance_task
+
+        svc._run_maintenance.assert_awaited_once()
 
     async def test_retention_is_off_by_default(self) -> None:
         """Without detection_max_age_days no detection is ever deleted."""

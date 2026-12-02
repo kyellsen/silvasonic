@@ -51,8 +51,8 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 #: well below the Controller's patience on a Pi 5.
 MAX_BATCH_ROWS = 1_000
 
-#: Batches one Janitor cycle deletes at most.  The Janitor shares its loop
-#: with the Indexer, so a backlog must not hold a cycle for long.
+#: Batches one Janitor cycle deletes at most.  The file retention of the next
+#: cycle waits behind them, so a backlog must not hold a cycle for long.
 MAX_BATCHES_PER_CYCLE = 20
 
 #: Pause (seconds) between two batches.  SQLite's lock has no queue: without

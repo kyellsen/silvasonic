@@ -605,7 +605,8 @@ class TestJanitorIntegration:
         )
 
         settings = StorageSettings(cleanup_batch_files=1)
-        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+        # After the first batch the disk is below every threshold
+        with patch("silvasonic.processor.janitor.get_disk_usage", side_effect=[95.0, 50.0]):
             async with factory() as session:
                 result = await run_cleanup(session, tmp_path, settings)
 
@@ -627,8 +628,8 @@ class TestJanitorIntegration:
 
         await engine.dispose()
 
-    async def test_batch_size_limits_deletions(self, station_db: Path, tmp_path: Path) -> None:
-        """Panic mode with batch_size=2 only deletes 2 of 5 files."""
+    async def test_panic_deletes_batch_after_batch(self, station_db: Path, tmp_path: Path) -> None:
+        """Panic with batch_size=2 deletes all 5 recordings in 3 short transactions."""
         engine = create_station_engine(station_db)
         factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -653,9 +654,9 @@ class TestJanitorIntegration:
                 result = await run_cleanup(session, tmp_path, settings)
 
         assert result.mode == RetentionMode.PANIC
-        assert result.recordings_deleted == 2
+        assert (result.recordings_deleted, result.batches) == (5, 3)
 
-        # Verify exactly 2 rows soft-deleted, 3 remaining
+        # Verify all 5 rows soft-deleted, none remaining
         async with factory() as session:
             deleted_count = await session.execute(
                 text("""
@@ -664,7 +665,7 @@ class TestJanitorIntegration:
                         (SELECT id FROM microphones WHERE hardware_id = 'batch-mic')
                 """)
             )
-            assert deleted_count.scalar() == 2
+            assert deleted_count.scalar() == 5
             remaining_count = await session.execute(
                 text("""
                     SELECT COUNT(*) FROM recordings
@@ -672,7 +673,7 @@ class TestJanitorIntegration:
                         (SELECT id FROM microphones WHERE hardware_id = 'batch-mic')
                 """)
             )
-            assert remaining_count.scalar() == 3
+            assert remaining_count.scalar() == 0
 
         await engine.dispose()
 

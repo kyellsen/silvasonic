@@ -51,9 +51,11 @@ storage:
   warning_percent: 70.0
   critical_percent: 80.0
   emergency_percent: 90.0
-  # How often (seconds) the Janitor checks disk usage.  Range: 10-600.
+  # How often (seconds) the Janitor checks disk usage, on its own clock.  Range: 10-600.
   cleanup_interval_s: 60
-  # Maximum files to delete per Janitor cycle.  Range: 10-500.
+  # Recordings deleted per batch, one short transaction.  Housekeeping deletes
+  # one batch per cycle; Defensive and Panic go on until the disk is below
+  # critical_percent or 30 s have passed.  Range: 10-500.
   cleanup_batch_files: 50
   # How often (seconds) the Indexer scans for new WAV files.  Range: 1-30.
   index_interval_s: 2.0
