@@ -75,6 +75,9 @@ nav:
       - "ADR-0036: Svelte SPA Frontend": adr/0036-svelte-spa-frontend.md
       - "ADR-0037: SQLite Station Database": adr/0037-sqlite-station-database.md
       - "ADR-0038: Connection Classes and Upload Path": adr/0038-connection-classes-and-upload-path.md
+      - "ADR-0039: Schema Migrations": adr/0039-schema-migrations.md
+      - "ADR-0041: Status and Logs without Redis": adr/0041-service-status-and-logs-without-redis.md
+      - "ADR-0043: Python 3.14": adr/0043-python-3-14.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md

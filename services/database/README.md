@@ -84,7 +84,9 @@ Every connection gets the same pragmas from `silvasonic.core.database.session`: 
 | **Edit**  | Modify [`schema.sql`](../../packages/core/src/silvasonic/core/database/schema.sql) directly.                              |
 | **Apply** | The first connection to a new file applies it and sets `PRAGMA user_version`. To start over, stop the stack and delete `database/`. |
 | **Sync**  | Every change to the DDL **must** be mirrored in the SQLAlchemy models (`packages/core/…/models/`) and vice-versa.         |
-| **Version** | Raise `SCHEMA_VERSION` in [`schema.py`](../../packages/core/src/silvasonic/core/database/schema.py) with every change to `schema.sql`. Version 2 adds `detection_rollups`. A file with another `user_version` is refused by every service (`SchemaVersionError`): a database at version 1 must be deleted before the new images start. There is no migration tool yet (ADR-0039, pending): stop the stack, delete `database/`, start again. |
+| **Version** | Raise `SCHEMA_VERSION` in [`schema.py`](../../packages/core/src/silvasonic/core/database/schema.py) with every change to `schema.sql`. Version 2 adds `detection_rollups`. A file with another `user_version` is refused by every service (`SchemaVersionError`): a database at version 1 must be deleted before the new images start. There is no migration tool yet: stop the stack, delete `database/`, start again. |
+
+> **TO-BE:** from the v0.9.0 release on, a schema change ships as a numbered SQL file that a migration step applies, and `schema.sql` becomes a generated snapshot ([ADR-0039](../../docs/adr/0039-schema-migrations.md), accepted on 2026-12-02; built in v0.9.0 Phase 4). Until that runner exists, the table above is how it works.
 
 Deleting `database/` keeps the recordings on disk (the Indexer finds them again) but loses detections and upload history. A database from before ADR-0033 and ADR-0037 (TimescaleDB, old table names) cannot be converted: start with an empty `database/`.
 

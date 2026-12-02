@@ -28,7 +28,7 @@ The API is also the new reader of service status and logs. Before it is built on
 
 ### Tasks
 
-- [ ] Accept or reject ADR-0032 (API-first station contract)
+- [x] Accept or reject ADR-0032 (API-first station contract); accepted on 2026-12-02
 - [ ] Accept or reject ADR-0034 (authentication and authorization)
 - [ ] ADR-0041: service status and logs without Redis; on acceptance it amends ADR-0017, ADR-0019 and ADR-0022
 

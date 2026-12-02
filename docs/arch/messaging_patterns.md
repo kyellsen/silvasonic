@@ -25,7 +25,7 @@ To satisfy **Data Capture Integrity**, the system employs a **Hybrid Architectur
 
 **Philosophy:** Responsiveness for the User Interface. Best-effort, but reliable in practice (Redis is as stable as the database on this hardware).
 
-*   **Service Heartbeats → UI Service:** Every service publishes periodic heartbeats to Redis. The UI Service (currently Web-Mock) uses the **Read + Subscribe Pattern** for real-time display (see §4).
+*   **Service Heartbeats → UI Service:** Every service publishes periodic heartbeats to Redis. The UI Service (AS-IS: Web-Mock) uses the **Read + Subscribe Pattern** for real-time display; TO-BE, the API is the subscriber and clients get the status from it (see §4).
 *   **Service Control → DB + Nudge:** The UI Service writes desired state changes to the database (e.g., `enabled=false`). A simple `PUBLISH silvasonic:nudge "reconcile"` wakes the Controller to act immediately. See [ADR-0017](../adr/0017-service-state-management.md).
 
 > [!IMPORTANT]
@@ -40,7 +40,7 @@ See [ADR-0017](../adr/0017-service-state-management.md) for the full decision.
 | Dimension                  | Storage                                    | Written By                        | Read By       |
 | -------------------------- | ------------------------------------------ | --------------------------------- | ------------- |
 | **Desired State** (config) | `modules` table (DB)              | Admin / Web-Interface             | Controller    |
-| **Actual State** (runtime) | Redis: `SET` with TTL + `PUBLISH` (see §3) | Each service (via `SilvaService`) | Web-Interface |
+| **Actual State** (runtime) | Redis: `SET` with TTL + `PUBLISH` (see §3) | Each service (via `SilvaService`) | API (ADR-0032) |
 
 ---
 
@@ -74,7 +74,7 @@ Services are identified by a combination of `service` (type) and `instance_id` (
 
 ## 4. Read + Subscribe Pattern
 
-The UI Service (currently Web-Mock) uses a two-step pattern to ensure no heartbeats are missed:
+The subscriber uses a two-step pattern to ensure no heartbeats are missed. **AS-IS**, the subscriber is the UI Service Web-Mock. **TO-BE**, it is the API ([ADR-0032](../adr/0032-api-first-station-contract.md)): it reads and subscribes on the station and passes status on to its clients as Server-Sent Events; no client reads Redis itself.
 
 ```
 1. On page load:   KEYS silvasonic:status:*  →  read all current statuses

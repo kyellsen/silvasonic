@@ -1,6 +1,6 @@
 # Web Interface — Shell and Interaction Model
 
-> **Status:** TO-BE — decided with the owner on 2026-11-13 and 2026-11-25 on a click prototype; built in v0.11.0. Rests on [ADR-0036](../adr/0036-svelte-spa-frontend.md) (*Proposed*).
+> **Status:** TO-BE — decided with the owner on 2026-11-13 and 2026-11-25 on a click prototype; built in v0.11.0. Rests on [ADR-0036](../adr/0036-svelte-spa-frontend.md) (accepted on 2026-12-02).
 >
 > **References:** [ADR-0036](../adr/0036-svelte-spa-frontend.md), [Feature Catalog](frontend_features.md), [Web-Interface Service Spec](../services/web_interface.md), [Milestone v0.11.0](../development/milestones/milestone_0_11_0.md)
 

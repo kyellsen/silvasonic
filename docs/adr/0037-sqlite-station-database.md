@@ -40,7 +40,7 @@ ADR-0026 chose TimescaleDB for the station. It rejected SQLite for two reasons: 
 *   **Integrity is enforced by us, in one place.** Tables are `STRICT`. `silvasonic.core.database` is the only place that opens connections. It sets these on every connection:
     *   `journal_mode = WAL`
     *   `synchronous = NORMAL`
-    *   `foreign_keys = ON`
+    *   `foreign_keys = ON`, with one exception: the connection that creates or migrates the schema ([ADR-0039](0039-schema-migrations.md))
     *   `busy_timeout`
 
     A shared column type stores times as integer microseconds since the Unix epoch (UTC) and returns timezone-aware `datetime` values. JSON columns are `JSON`, with a `JSONB` variant where a model also runs on PostgreSQL.
@@ -48,7 +48,7 @@ ADR-0026 chose TimescaleDB for the station. It rejected SQLite for two reasons: 
 *   **Long-term statistics come from rollups.** These replace continuous aggregates. Whoever writes a detection also increments a counter per microphone, species and hour, in the same transaction. Ten years of rollups come to a few million rows, and a ten-year chart reads them through an index. The same table is the result a station on a metered connection reports ([ADR-0038](0038-connection-classes-and-upload-path.md)).
 *   **Retention is a batched delete.** The Janitor deletes old detections in batches and keeps the rollups. Without chunk compression a detection row costs its full size, roughly 300 bytes with its indexes (estimate). ADR-0026's projection of 350 million rows would then fill about 100 GB. The station therefore keeps detections in full for a configurable horizon and statistics indefinitely. The full history lives on the fleet server or in exports (v1.4.0).
 *   **A backup is a file.** `VACUUM INTO` writes a consistent copy while every service keeps running.
-*   **Migrations rebuild tables.** SQLite's `ALTER TABLE` cannot change a column's type or constraints, so a migration that does copies the table. ADR-0033 leaves the migration tool to a later ADR, and that tool must support this (Alembic's batch mode does).
+*   **Migrations rebuild tables.** SQLite's `ALTER TABLE` cannot change a column's type or constraints, so a migration that does copies the table. [ADR-0039](0039-schema-migrations.md) decides the tool: numbered SQL files, in which a migration states the rebuild itself.
 
 ## 3. Options Considered
 
