@@ -24,6 +24,7 @@ from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.core.service import SilvaService
 from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
+from silvasonic.processor.indexer import IndexerState
 from silvasonic.processor.janitor import RetentionMode
 from silvasonic.processor.settings import ProcessorEnvSettings
 
@@ -62,6 +63,8 @@ class ProcessorService(SilvaService):
         self._total_indexed: int = 0
         self._last_indexed_at: datetime | None = None
         self._reconciled_count: int = 0
+        # Known files, directory listings and broken files, kept across cycles
+        self._indexer_state = IndexerState()
 
         # Janitor metrics (reported in heartbeat)
         self._disk_usage_percent: float = 0.0
@@ -141,20 +144,14 @@ class ProcessorService(SilvaService):
             log.exception("processor.reconciliation_failed")
             self.health.update_status("indexer", False, "reconciliation_failed")
 
-    async def _run_indexer_cycle(
-        self,
-        errored_files: set[str],
-        stats: IndexerStats,
-        known_files: set[str] | None = None,
-    ) -> None:
+    async def _run_indexer_cycle(self, stats: IndexerStats) -> None:
         """Run one cycle of the Indexer."""
         try:
             async with get_session() as session:
                 result = await indexer.index_recordings(
                     session,
                     self._recordings_dir,
-                    errored_files=errored_files,
-                    known_files=known_files,
+                    state=self._indexer_state,
                     stats=stats,
                 )
             if result.new > 0:
@@ -165,12 +162,11 @@ class ProcessorService(SilvaService):
                 self.health.update_status("indexer", False, f"{result.errors} errors")
             else:
                 self.health.update_status("indexer", True, "idle")
-            # Accumulate error files into blacklist for next cycle
-            errored_files.update(result.error_details)
-            if errored_files:
+            # Broken files are skipped from now on; log when the list grows
+            if result.error_details:
                 log.info(
                     "processor.errored_files_blacklisted",
-                    count=len(errored_files),
+                    count=len(self._indexer_state.broken),
                 )
         except Exception:
             log.exception("processor.indexer_error")
@@ -295,14 +291,6 @@ class ProcessorService(SilvaService):
             batch_size=self._settings.cleanup_batch_files,
         )
 
-        # Prevent log-flood: files that fail metadata extraction (corrupt WAV)
-        # are skipped for the remainder of this process lifetime.  After restart
-        # they get one fresh attempt — intentional, since the segment file could
-        # theoretically have been replaced on disk.
-        errored_files: set[str] = set()
-        # Files known to be indexed: each cycle queries the DB only for new ones
-        known_files: set[str] = set()
-
         while not self._shutdown_event.is_set():
             # --- Snapshot Refresh: reload storage settings and tuning (ADR-0031) ---
             await self._refresh_config()
@@ -312,7 +300,7 @@ class ProcessorService(SilvaService):
             )
 
             # --- Indexer (every cycle) ---
-            await self._run_indexer_cycle(errored_files, self._indexer_stats, known_files)
+            await self._run_indexer_cycle(self._indexer_stats)
             self._indexer_stats.maybe_emit_summary()
 
             # --- Janitor (every N cycles) ---

@@ -18,12 +18,13 @@ import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.__main__ import ProcessorService
+from silvasonic.processor.indexer import IndexerState
 from silvasonic.processor.janitor import RetentionMode
 
 
@@ -46,6 +47,7 @@ def _make_bare_service() -> Any:
     svc._total_indexed = 0
     svc._last_indexed_at = None
     svc._reconciled_count = 0
+    svc._indexer_state = IndexerState()
     # Phase 4: Janitor attributes
     svc._disk_usage_percent = 0.0
     svc._janitor_mode = RetentionMode.IDLE.value
@@ -222,7 +224,6 @@ class TestProcessorCycles:
     async def test_indexer_cycle_new(self) -> None:
         """_run_indexer_cycle updates metrics when new files are indexed."""
         svc = _make_bare_service()
-        errored_files: set[str] = set()
         with (
             patch("silvasonic.processor.__main__.get_session") as mock_session,
             patch(
@@ -233,29 +234,30 @@ class TestProcessorCycles:
         ):
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            await svc._run_indexer_cycle(errored_files, MagicMock())
+            await svc._run_indexer_cycle(MagicMock())
 
         assert svc._total_indexed == 3
         status = svc.health.get_status()
         assert status["components"]["indexer"]["healthy"] is True
 
     async def test_indexer_cycle_errors(self) -> None:
-        """_run_indexer_cycle updates errored_files and sets unhealthy on DB errors."""
+        """_run_indexer_cycle passes its state on and sets unhealthy on errors."""
         svc = _make_bare_service()
-        errored_files: set[str] = set()
         with (
             patch("silvasonic.processor.__main__.get_session") as mock_session,
             patch(
                 "silvasonic.processor.__main__.indexer.index_recordings",
                 new_callable=AsyncMock,
                 return_value=MagicMock(new=0, errors=2, error_details=["err1"]),
-            ),
+            ) as index_recordings,
         ):
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            await svc._run_indexer_cycle(errored_files, MagicMock())
+            await svc._run_indexer_cycle(MagicMock())
 
-        assert "err1" in errored_files
+        index_recordings.assert_awaited_once_with(
+            mock_ctx, svc._recordings_dir, state=svc._indexer_state, stats=ANY
+        )
         status = svc.health.get_status()
         assert status["components"]["indexer"]["healthy"] is False
 

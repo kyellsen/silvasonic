@@ -1,6 +1,6 @@
 """Indexer — Filesystem polling and recording registration.
 
-Scans the Recorder workspace for promoted WAV files in
+Lists the Recorder workspace for promoted WAV files in
 ``{recordings_dir}/*/data/processed/*.wav`` and ``*/data/raw/*.wav``,
 extracts metadata via ``soundfile``, and registers new recordings in
 the ``recordings`` table.
@@ -13,10 +13,14 @@ Never touches ``.buffer/`` directories (only promoted, complete segments).
 from the raw file's header; the processed file is the fallback only when the
 raw file is missing.
 
-Cost per cycle: the caller keeps the set of files already known to be
-indexed, so a cycle sends one batched existence query for the files it has
-not seen yet instead of one query per file on disk.  Without that set the
-work would grow with every segment the disk retains.
+Cost per cycle: an :class:`IndexerState`, kept by the caller for the life of
+the process, remembers per stream directory which files are indexed and the
+directory's modification time.  A directory is listed again only when its
+modification time changed (a file was promoted or deleted), and the listing
+runs in a worker thread with plain names, not ``Path`` objects.  A cycle in
+which nothing changed costs one ``stat`` per directory and no query; a cycle
+with new files sends one batched existence query for them.  Without that
+state, every file on disk is checked again.
 
 Supports both dual-stream microphones (raw + processed) and raw-only
 microphones where ``processed_enabled=false`` in the microphone profile.
@@ -24,12 +28,15 @@ microphones where ``processed_enabled=false`` in the microphone profile.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import soundfile as sf
 import structlog
@@ -50,6 +57,20 @@ _FILENAME_REGEX = re.compile(
     r"(?P<duration>\d+)s_(?P<run_id>[a-f0-9]{8})_(?P<seq>\d{8})"
     r"(?P<unsynced>_unsynced)?\.wav$"
 )
+
+#: The two streams of a segment (ADR-0011), each in ``{workspace}/data/{stream}/``.
+RAW = "raw"
+PROCESSED = "processed"
+_STREAMS = (RAW, PROCESSED)
+
+#: A listing taken this soon after the directory's last change is listed
+#: again in the next cycle: a file added in the same clock tick as an earlier
+#: change leaves the modification time as it was.
+_RACY_MTIME_NS = 2_000_000_000
+
+#: A directory is listed again at least this often (seconds), whatever its
+#: modification time says.
+MAX_LISTING_AGE_S = 60.0
 
 
 @dataclass
@@ -76,31 +97,141 @@ class IndexResult:
     error_details: list[str] = field(default_factory=list)
 
 
-def scan_workspace(recordings_dir: Path) -> list[Path]:
-    """Discover all promoted WAV files across all microphone directories.
+class Candidate(NamedTuple):
+    """A promoted file the Indexer has not seen in the database yet."""
 
-    Scans both ``{recordings_dir}/*/data/processed/*.wav`` and
-    ``*/data/raw/*.wav``. If both exist for the same microphone and
-    filename, only the processed version is returned (it is the
-    primary indexing artifact for dual-stream microphones).
+    workspace: str
+    stream: str
+    name: str
 
-    Never returns files from ``.buffer/`` directories.
+    @property
+    def rel_path(self) -> str:
+        """Path relative to the recordings directory, as the database stores it."""
+        return f"{self.workspace}/data/{self.stream}/{self.name}"
 
-    Args:
-        recordings_dir: Root of the Recorder workspace (e.g. ``/data/recorder``).
 
-    Returns:
-        Sorted list of absolute paths to promoted WAV files.
+@dataclass
+class _StreamDirectory:
+    """What the Indexer remembers about one ``{workspace}/data/{stream}`` directory."""
+
+    #: Names of files whose recording is in the database.
+    known: set[str] = field(default_factory=set)
+    #: Names on disk at the last listing that are not known yet.
+    pending: set[str] = field(default_factory=set)
+    #: Modification time of the directory at the last listing.
+    mtime_ns: int | None = None
+    #: Wall-clock time of the last listing, in the clock the file system uses.
+    listed_wall_ns: int = 0
+    #: Monotonic time of the last listing.
+    listed_mono: float = float("-inf")
+
+    def is_current(self, mtime_ns: int, now_mono: float) -> bool:
+        """Whether the last listing still holds for a directory with ``mtime_ns``."""
+        return (
+            mtime_ns == self.mtime_ns
+            and self.listed_wall_ns - mtime_ns >= _RACY_MTIME_NS
+            and now_mono - self.listed_mono < MAX_LISTING_AGE_S
+        )
+
+
+class IndexerState:
+    """What the Indexer remembers between cycles, for the life of the process.
+
+    Attributes:
+        broken: Relative paths of files that failed metadata extraction.  They
+            are skipped for the rest of the process: a corrupt WAV would fail
+            and log in every cycle.  After a restart they get one fresh attempt.
+        listings: Directory listings taken so far, for tests and diagnosis.
     """
-    processed = set(recordings_dir.glob("*/data/processed/*.wav"))
-    raw = set(recordings_dir.glob("*/data/raw/*.wav"))
 
-    # Deduplicate: if a processed file exists, skip the raw counterpart.
-    # Use (workspace_name, filename) as the deduplication key.
-    processed_keys = {(p.parts[-4], p.name) for p in processed}
-    raw_only = {r for r in raw if (r.parts[-4], r.name) not in processed_keys}
+    def __init__(self) -> None:
+        """Start with nothing known: the first cycle checks every file once."""
+        self._directories: dict[tuple[str, str], _StreamDirectory] = {}
+        self.broken: set[str] = set()
+        self.listings = 0
 
-    return sorted(processed | raw_only)
+    def refresh(self, recordings_dir: Path) -> None:
+        """List again every stream directory that changed since its last listing.
+
+        Blocking file-system work: the Indexer runs it in a worker thread.
+        Files gone from a listed directory are forgotten, so what the state
+        holds stays bounded by the disk.  A directory that cannot be read
+        keeps its last listing.
+        """
+        now_mono = time.monotonic()
+        try:
+            workspaces = [entry.name for entry in os.scandir(recordings_dir) if entry.is_dir()]
+        except FileNotFoundError:
+            workspaces = []
+        present: set[tuple[str, str]] = set()
+        for workspace in workspaces:
+            for stream in _STREAMS:
+                path = recordings_dir / workspace / "data" / stream
+                key = (workspace, stream)
+                try:
+                    mtime_ns = os.stat(path).st_mtime_ns
+                except FileNotFoundError, NotADirectoryError:
+                    continue
+                present.add(key)
+                directory = self._directories.setdefault(key, _StreamDirectory())
+                if directory.is_current(mtime_ns, now_mono):
+                    continue
+                listed_wall_ns = time.time_ns()
+                try:
+                    names = {name for name in os.listdir(path) if name.endswith(".wav")}
+                except OSError:
+                    log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
+                    continue
+                self.listings += 1
+                directory.known &= names
+                directory.pending = names - directory.known
+                directory.mtime_ns = mtime_ns
+                directory.listed_wall_ns = listed_wall_ns
+                directory.listed_mono = now_mono
+        for key in self._directories.keys() - present:
+            del self._directories[key]
+
+    def candidates(self) -> list[Candidate]:
+        """Return the files to check against the database, oldest name first.
+
+        The processed file is the primary artifact of a dual-stream segment:
+        its raw counterpart is no candidate of its own.  Broken files are left
+        out.
+        """
+        found: list[Candidate] = []
+        for (workspace, stream), directory in self._directories.items():
+            processed = self._directories.get((workspace, PROCESSED))
+            for name in directory.pending:
+                if stream == RAW and processed is not None:
+                    if name in processed.known:
+                        # Indexed through its processed file
+                        directory.known.add(name)
+                        continue
+                    if name in processed.pending:
+                        continue
+                candidate = Candidate(workspace, stream, name)
+                if candidate.rel_path not in self.broken:
+                    found.append(candidate)
+        for directory in self._directories.values():
+            directory.pending -= directory.known
+        found.sort(key=lambda c: (c.name, c.workspace, c.stream))
+        return found
+
+    def mark_known(self, candidate: Candidate) -> None:
+        """Record that ``candidate``'s recording is in the database."""
+        for stream in _STREAMS if candidate.stream == PROCESSED else (RAW,):
+            directory = self._directories.get((candidate.workspace, stream))
+            if directory is not None and (
+                stream == candidate.stream or candidate.name in directory.pending
+            ):
+                directory.known.add(candidate.name)
+                directory.pending.discard(candidate.name)
+
+    def is_known(self, rel_path: str) -> bool:
+        """Whether the file at ``rel_path`` is known to be indexed."""
+        workspace, _, stream, name = rel_path.split("/", 3)
+        directory = self._directories.get((workspace, stream))
+        return directory is not None and name in directory.known
 
 
 def parse_timestamp(filename: str) -> datetime:
@@ -167,56 +298,6 @@ def extract_metadata(wav_path: Path) -> WavMeta:
     )
 
 
-def resolve_workspace_name(wav_path: Path, recordings_dir: Path) -> str:
-    """Extract the microphone's workspace directory name from the file path.
-
-    Path structure: ``{recordings_dir}/{workspace_name}/data/{raw|processed}/file.wav``
-
-    Args:
-        wav_path: Absolute path to the WAV file.
-        recordings_dir: Root of the Recorder workspace.
-
-    Returns:
-        The workspace directory name (``microphones.workspace_name``).
-    """
-    rel = wav_path.relative_to(recordings_dir)
-    return rel.parts[0]
-
-
-def _is_raw_path(wav_path: Path) -> bool:
-    """Check if a WAV path is from the raw/ stream (not processed/)."""
-    return "raw" in wav_path.parts
-
-
-def resolve_raw_path(processed_path: Path) -> Path:
-    """Resolve the corresponding raw WAV path from a processed path.
-
-    Replaces ``/data/processed/`` with ``/data/raw/`` in the path.
-
-    Args:
-        processed_path: Path to the processed WAV file.
-
-    Returns:
-        Path to the corresponding raw WAV file (may not exist).
-    """
-    parts = list(processed_path.parts)
-    try:
-        idx = parts.index("processed")
-        parts[idx] = "raw"
-    except ValueError:
-        pass
-    return Path(*parts)
-
-
-def _relative_path(wav_path: Path, recordings_dir: Path) -> str:
-    """Create a relative path string for DB storage.
-
-    Stores paths relative to recordings_dir, e.g.
-    ``ultramic-01/data/processed/2026-03-26T01-35-00_10s.wav``.
-    """
-    return str(wav_path.relative_to(recordings_dir))
-
-
 async def _already_indexed(session: AsyncSession, rel_paths: list[str]) -> set[str]:
     """Return the paths among ``rel_paths`` that the recordings table already holds.
 
@@ -240,15 +321,25 @@ async def _already_indexed(session: AsyncSession, rel_paths: list[str]) -> set[s
     return found
 
 
+def _read_metadata(wav_path: Path, raw_file: Path | None) -> tuple[WavMeta, WavMeta | None]:
+    """Read the indexed file's header and, if given and present, the raw file's.
+
+    Blocking file I/O: the Indexer runs it in a worker thread.
+    """
+    meta = extract_metadata(wav_path)
+    if raw_file is None or not raw_file.exists():
+        return meta, None
+    return meta, extract_metadata(raw_file)
+
+
 async def index_recordings(
     session: AsyncSession,
     recordings_dir: Path,
     *,
-    errored_files: set[str] | None = None,
-    known_files: set[str] | None = None,
+    state: IndexerState | None = None,
     stats: IndexerStats | None = None,
 ) -> IndexResult:
-    """Scan workspace and register new WAV files in the recordings table.
+    """List the workspace and register new WAV files in the recordings table.
 
     Idempotent: existing entries (by ``processed_path`` or ``raw_path``
     for raw-only microphones) are skipped.
@@ -257,61 +348,46 @@ async def index_recordings(
     name to the microphone's ``id``.
 
     Each new recording is committed on its own, so a failing file never
-    rolls back the ones indexed before it in the same cycle.
+    rolls back the ones indexed before it in the same cycle.  Directory
+    listings and header reads run in worker threads, so a large workspace
+    never blocks the event loop.
 
     Args:
         session: Active DB session
         recordings_dir: Base directory for the workspace
-        errored_files: Set of relative paths that failed extraction and should be skipped
-        known_files: Relative paths known to be indexed, kept by the caller
-            across cycles.  Updated in place: committed files are added and
-            files gone from disk are dropped.  ``None`` checks every file.
+        state: What the caller remembers between cycles (known files,
+            directory listings, broken files); updated in place.  ``None``
+            checks every file on disk against the database.
         stats: Two-Phase Logging stats object
 
     Returns:
         IndexResult with counts of new, skipped, and errored files.
     """
     result = IndexResult()
-    _errored = errored_files or set()
-    _known = known_files if known_files is not None else set()
-    wav_files = scan_workspace(recordings_dir)
-    rel_by_path = {p: _relative_path(p, recordings_dir) for p in wav_files}
-
-    # Forget files the Janitor removed, so the set stays bounded by the disk
-    _known.intersection_update(rel_by_path.values())
-
-    candidates: list[Path] = []
-    for wav_path, rel_path in rel_by_path.items():
-        # Skip files already indexed, or failed extraction in a previous cycle
-        if rel_path in _known or rel_path in _errored:
-            result.skipped += 1
-            if stats:
-                stats.record_skipped()
-            continue
-        candidates.append(wav_path)
-
+    state = state if state is not None else IndexerState()
+    await asyncio.to_thread(state.refresh, recordings_dir)
+    candidates = state.candidates()
     if not candidates:
         return result
 
-    in_db = await _already_indexed(session, [rel_by_path[p] for p in candidates])
+    in_db = await _already_indexed(session, [c.rel_path for c in candidates])
     # Release the read transaction: metadata extraction below must not hold the database write
     # lock (ADR-0037).  Nothing was written.
     await session.rollback()
     microphone_ids: dict[str, uuid.UUID | None] = {}
 
-    for wav_path in candidates:
-        is_raw = _is_raw_path(wav_path)
-        rel_path = rel_by_path[wav_path]
+    for candidate in candidates:
+        rel_path = candidate.rel_path
 
         if rel_path in in_db:
-            _known.add(rel_path)
+            state.mark_known(candidate)
             result.skipped += 1
             if stats:
                 stats.record_skipped()
             continue
 
         try:
-            workspace_name = resolve_workspace_name(wav_path, recordings_dir)
+            workspace_name = candidate.workspace
 
             # Resolve microphone: look up by workspace_name (cross-service contract)
             if workspace_name not in microphone_ids:
@@ -335,32 +411,32 @@ async def index_recordings(
                 )
                 continue
 
-            # Extract metadata
-            meta = extract_metadata(wav_path)
-            timestamp = parse_timestamp(wav_path.name)
-            clock_synced = is_clock_synced(wav_path.name)
+            timestamp = parse_timestamp(candidate.name)
+            clock_synced = is_clock_synced(candidate.name)
 
             # Resolve file paths for both streams
-            if is_raw:
+            if candidate.stream == RAW:
                 # Raw-only microphone: no processed file
                 rel_raw = rel_path
                 rel_processed = None
+                raw_file = None
+            else:
+                # Dual-stream microphone: processed is primary, derive raw
+                rel_processed = rel_path
+                rel_raw = Candidate(workspace_name, RAW, candidate.name).rel_path
+                raw_file = recordings_dir / rel_raw
+            meta, raw_meta = await asyncio.to_thread(
+                _read_metadata, recordings_dir / rel_path, raw_file
+            )
+            if candidate.stream == RAW:
                 raw_size_bytes = meta.size_bytes
                 processed_size_bytes = 0
                 native = meta
             else:
-                # Dual-stream microphone: processed is primary, derive raw
-                rel_processed = rel_path
-                raw_file = resolve_raw_path(wav_path)
-                rel_raw = _relative_path(raw_file, recordings_dir)
                 processed_size_bytes = meta.size_bytes
-                if raw_file.exists():
-                    # The raw header carries the microphone's native rate
-                    native = extract_metadata(raw_file)
-                    raw_size_bytes = native.size_bytes
-                else:
-                    native = meta
-                    raw_size_bytes = 0
+                # The raw header carries the microphone's native rate
+                native = raw_meta if raw_meta is not None else meta
+                raw_size_bytes = raw_meta.size_bytes if raw_meta is not None else 0
 
             # Insert new recording
             await session.execute(
@@ -378,7 +454,7 @@ async def index_recordings(
                 )
             )
             await session.commit()
-            _known.add(rel_path)
+            state.mark_known(candidate)
             result.new += 1
             if stats:
                 stats.record_indexed(
@@ -398,6 +474,7 @@ async def index_recordings(
             await session.rollback()
             result.errors += 1
             result.error_details.append(rel_path)
+            state.broken.add(rel_path)
             if stats:
                 stats.record_error(rel_path)
             else:

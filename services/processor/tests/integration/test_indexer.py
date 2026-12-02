@@ -303,11 +303,11 @@ class TestIndexerIntegration:
     async def test_errored_files_prevents_reprocessing(
         self, station_db: Path, tmp_path: Path
     ) -> None:
-        """Files in errored_files are not retried, preventing log flood.
+        """Broken files are not retried, preventing log flood.
 
         Simulates the corrupt-WAV scenario: a corrupt WAV causes an error on the
-        first indexing cycle. On the next cycle, the caller passes the error
-        file in errored_files so it is immediately skipped without any DB query.
+        first indexing cycle. The state remembers the file as broken, so the
+        next cycle skips it without any DB query.
         """
         engine = create_station_engine(station_db)
         factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -323,18 +323,16 @@ class TestIndexerIntegration:
         corrupt_wav.write_bytes(b"NOT_A_WAV")
 
         # First call: corrupt WAV causes extract_metadata error
+        state = indexer.IndexerState()
         async with factory() as session:
-            r1 = await indexer.index_recordings(session, tmp_path)
+            r1 = await indexer.index_recordings(session, tmp_path, state=state)
         assert r1.errors == 1
         assert len(r1.error_details) == 1
 
-        # Second call: pass error_details as errored_files → no retry
+        # Second call with the same state: the broken file is not retried
         async with factory() as session:
-            r2 = await indexer.index_recordings(
-                session, tmp_path, errored_files=set(r1.error_details)
-            )
-        assert r2.skipped == 1, f"Expected 1 skipped, got {r2.skipped}"
-        assert r2.errors == 0, f"Expected 0 errors, got {r2.errors}"
+            r2 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert (r2.new, r2.skipped, r2.errors) == (0, 0, 0)
 
         await engine.dispose()
 
