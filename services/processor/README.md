@@ -97,6 +97,8 @@ The Janitor operates in three escalating modes based on the device's overall NVM
 
 When a file is purged by the Janitor, it performs a **Soft Delete** purely on the database side: the file is explicitly unlinked from disk, but its metadata row is preserved with `deleted_at` and `deletion_reason = 'retention'` for historical auditing. Deletions are processed in configurable, throttled batches to prevent disk thrashing.
 
+Per batch the Janitor reads the recordings and their analyzer clips and ends that transaction, removes the files with no transaction open (ADR-0037), and then books the batch in one short transaction: `deleted_at` for every recording whose files are gone, `clip_path = NULL` for every clip removed. A recording whose file cannot be removed stays as it is and counts as an error; the rest of its batch is deleted and booked. Should the booking itself fail, the next cycle finds the same rows, counts the missing files as removed and books them. Every failure is logged with its cause and turns the Janitor's health red with the error named; a database failure skips the cycle, and in Panic mode it falls back to the blind filesystem cleanup.
+
 ### Janitor Database Maintenance
 Every Janitor cycle (`cleanup_interval_s`), whatever the disk usage, the Janitor also looks after the database file (ADR-0037). Both duties are in `silvasonic.processor.database_maintenance`. A failure in either is logged and never stops the Indexer loop: the retention tries again in the next cycle, the checkpoint after the next `wal_checkpoint_interval_s`.
 
