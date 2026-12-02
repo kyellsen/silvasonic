@@ -58,6 +58,7 @@ from silvasonic.processor.modules.indexer_stats import IndexerStats
 from sqlalchemy import bindparam, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -90,6 +91,10 @@ MAX_LISTING_AGE_S = 60.0
 #: before its segment is registered with what is there.
 PAIR_GRACE_S = 30.0
 
+#: How often (seconds) the files of a workspace whose microphone is not
+#: registered are checked again.
+UNREGISTERED_RECHECK_S = 60.0
+
 
 @dataclass
 class WavMeta:
@@ -114,8 +119,10 @@ class IndexResult:
         completed: Rows that got the file they lacked.
         skipped: Segments already in the database, or of an unregistered microphone.
         waiting: Segments of which one file waits for the other.
-        errors: Files that failed.
-        error_details: Their relative paths.
+        errors: Files that failed, and a database error that ended the cycle.
+        error_details: Relative paths of the files that cannot be read.
+        database_error: Type of a database error that ended the cycle; its
+            files are tried again in the next one.
     """
 
     new: int = 0
@@ -124,6 +131,7 @@ class IndexResult:
     error_details: list[str] = field(default_factory=list)
     completed: int = 0
     waiting: int = 0
+    database_error: str | None = None
 
 
 class Candidate(NamedTuple):
@@ -219,6 +227,9 @@ class IndexerState:
         self._first_seen: dict[tuple[str, str], float] = {}
         self.pair_grace_s = pair_grace_s
         self.broken: set[str] = set()
+        #: Workspaces whose microphone was not registered, with the monotonic
+        #: time of that check: their files wait ``UNREGISTERED_RECHECK_S``.
+        self.unregistered: dict[str, float] = {}
         self.listings = 0
 
     def refresh(self, recordings_dir: Path) -> None:
@@ -271,6 +282,9 @@ class IndexerState:
         found: list[Segment] = []
         first_seen: dict[tuple[str, str], float] = {}
         for workspace in sorted({workspace for workspace, _ in self._directories}):
+            checked = self.unregistered.get(workspace)
+            if checked is not None and now - checked < UNREGISTERED_RECHECK_S:
+                continue
             directories = {
                 stream: self._directories.get((workspace, stream)) for stream in _STREAMS
             }
@@ -506,6 +520,14 @@ async def _complete(
     await session.commit()
 
 
+async def _rollback_quietly(session: AsyncSession) -> None:
+    """End a failed transaction; a second failure there changes nothing."""
+    try:
+        await session.rollback()
+    except Exception:
+        log.debug("indexer.rollback_failed", exc_info=True)
+
+
 def _lacking(segment: Segment, row: _ExistingRow) -> frozenset[str]:
     """The new files of ``segment`` that its existing ``row`` does not hold."""
     lacking: set[str] = set()
@@ -596,12 +618,17 @@ async def index_recordings(
                     result.skipped += 1
                     if stats:
                         stats.record_skipped()
-                    log.info(
-                        "indexer.microphone_not_registered",
-                        file=segment.raw_path,
-                        workspace_name=workspace_name,
-                    )
+                    # Once per workspace, not per file and cycle (P-15)
+                    if workspace_name not in state.unregistered:
+                        log.info(
+                            "indexer.microphone_not_registered",
+                            file=segment.raw_path,
+                            workspace_name=workspace_name,
+                        )
+                    state.unregistered[workspace_name] = time.monotonic()
                     continue
+                if state.unregistered.pop(workspace_name, None) is not None:
+                    log.info("indexer.microphone_registered", workspace_name=workspace_name)
 
             meta = await asyncio.to_thread(_read_metadata, recordings_dir, segment, streams)
             if row is None and microphone_id is not None:
@@ -636,8 +663,29 @@ async def index_recordings(
                 )
             state.mark_known(segment)
 
+        except SQLAlchemyError as exc:
+            # "database is locked", "database or disk is full": the files are
+            # fine.  They stay pending and are tried again next cycle (P-05);
+            # the rest of this cycle would meet the same error.
+            await _rollback_quietly(session)
+            result.errors += 1
+            result.database_error = type(exc).__name__
+            log.warning(
+                "indexer.database_error",
+                raw_path=segment.raw_path,
+                error_type=result.database_error,
+                error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                detail="Indexing stops for this cycle and resumes in the next.",
+            )
+            break
         except Exception as exc:
-            await session.rollback()
+            await _rollback_quietly(session)
+            if isinstance(exc, _UnreadableFileError) and isinstance(
+                exc.__cause__, FileNotFoundError
+            ):
+                # Gone between listing and reading (the Janitor, a Panic
+                # cleanup): the next listing forgets it.
+                continue
             # A file that cannot be read is broken alone: its partner may
             # still be registered on its own once the grace period is over.
             if isinstance(exc, _UnreadableFileError):
