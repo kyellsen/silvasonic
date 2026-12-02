@@ -1,5 +1,7 @@
 """Unit tests for silvasonic.recorder.workspace module."""
 
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -64,3 +66,70 @@ class TestEnsureWorkspace:
         assert not orphan_proc.exists()
         assert (tmp_path / "data" / "raw" / "orphan1.wav").read_text() == "raw orphan"
         assert (tmp_path / "data" / "processed" / "orphan2.wav").read_text() == "processed orphan"
+
+
+def _write_wav(path: Path, seconds: float, rate: int = 48000) -> None:
+    import wave
+
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(b"\x00\x00" * int(rate * seconds))
+
+
+# The Indexer's filename pattern (ADR-0011), as silvasonic.processor.indexer has it
+_INDEXED_NAME = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_\d+s_[a-f0-9]{8}_\d{8}(_unsynced)?\.wav$"
+)
+
+
+@pytest.mark.unit
+class TestRescuedSegmentNames:
+    """Orphans from .buffer/ get the name the Indexer registers (P-07)."""
+
+    def _orphans(self, base: Path, seconds: float = 4.0) -> None:
+        for stream, rate in (("raw", 384000), ("processed", 48000)):
+            buffer_dir = base / ".buffer" / stream
+            buffer_dir.mkdir(parents=True)
+            _write_wav(buffer_dir / "1a2b3c4d_00000042.wav", seconds, rate)
+            # Closed at the same moment: 2026-11-25 21:00:14 UTC
+            os.utime(buffer_dir / "1a2b3c4d_00000042.wav", (1_795_640_414, 1_795_640_414))
+
+    def test_both_streams_get_the_promoters_name(self, tmp_path: Path) -> None:
+        """Start = mtime minus the audio held; the configured duration; one name for both."""
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        self._orphans(tmp_path)
+        ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: True)
+
+        expected = "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000042.wav"
+        assert [p.name for p in (tmp_path / "data" / "raw").iterdir()] == [expected]
+        assert [p.name for p in (tmp_path / "data" / "processed").iterdir()] == [expected]
+        assert _INDEXED_NAME.match(expected)
+        assert not list((tmp_path / ".buffer").rglob("*.wav"))
+
+    def test_unsynchronised_clock_marks_the_name(self, tmp_path: Path) -> None:
+        """Named while the clock is not synchronised: the ``_unsynced`` marker."""
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        self._orphans(tmp_path)
+        ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: False)
+
+        (rescued,) = (tmp_path / "data" / "raw").iterdir()
+        assert rescued.name.endswith("_00000042_unsynced.wav")
+        assert _INDEXED_NAME.match(rescued.name)
+
+    def test_naming_failure_never_stops_the_start(self, tmp_path: Path) -> None:
+        """If naming fails the orphan still leaves .buffer/ under its own name."""
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        self._orphans(tmp_path)
+
+        def broken_clock() -> bool:
+            raise OSError("adjtimex")
+
+        ensure_workspace(tmp_path, clock_state=broken_clock)
+
+        assert (tmp_path / "data" / "raw" / "1a2b3c4d_00000042.wav").exists()
+        assert not list((tmp_path / ".buffer").rglob("*.wav"))
