@@ -71,7 +71,11 @@ class TestReconciliationIntegration:
             )
             await session.commit()
 
-        # File does NOT exist on disk → audit should mark as deleted
+        # File does NOT exist on disk, a newer segment does → audit should mark as deleted
+        for stream in ("raw", "processed"):
+            newer = tmp_path / "mic-01" / "data" / stream / "newer.wav"
+            newer.parent.mkdir(parents=True)
+            newer.write_bytes(b"RIFF")
         async with factory() as session:
             count = await reconciliation.run_audit(session, tmp_path)
 

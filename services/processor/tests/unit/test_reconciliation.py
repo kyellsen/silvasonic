@@ -1,7 +1,8 @@
 """Unit tests for the Reconciliation Audit module.
 
 Tests the startup audit that heals Split-Brain state by marking
-orphaned recordings as deleted (``deleted_at``, ``deletion_reason = missing``).
+orphaned recordings as deleted (``deleted_at``, ``deletion_reason = missing``),
+and that it marks nothing it cannot know is gone (bug hunt P-04).
 """
 
 from __future__ import annotations
@@ -14,23 +15,41 @@ import pytest
 from silvasonic.processor import reconciliation
 
 
+def _session(rows: list[tuple[object, str | None, str | None]]) -> AsyncMock:
+    """A session whose SELECT returns ``rows``; every later statement succeeds."""
+    select_result = MagicMock()
+    select_result.fetchall.return_value = rows
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=select_result)
+    session.commit = AsyncMock()
+    return session
+
+
+def _wav(base: Path, rel_path: str) -> None:
+    path = base / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"RIFF" + b"\x00" * 100)
+
+
+def _marked(session: AsyncMock) -> list[object]:
+    """The ids the audit marked, from its UPDATE statements."""
+    ids: list[object] = []
+    for call in session.execute.await_args_list[1:]:
+        ids.extend(call.args[1]["ids"])
+    return ids
+
+
 @pytest.mark.unit
 class TestReconciliationAudit:
     """Verify Reconciliation Audit logic."""
 
     async def test_missing_file_marked_deleted(self, tmp_path: Path) -> None:
         """DB row with deleted_at IS NULL, file absent → sets deleted_at, reason missing."""
-        # Mock: SELECT returns one row with a non-existent file
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (42, "mic-01/data/processed/missing.wav", None),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[select_result, AsyncMock()])
-        session.commit = AsyncMock()
+        _wav(tmp_path, "mic-01/data/processed/other.wav")
+        session = _session([(42, "mic-01/data/processed/missing.wav", None)])
 
         count = await reconciliation.run_audit(session, tmp_path)
+
         assert count == 1
         session.commit.assert_called_once()
         update_sql, update_params = session.execute.await_args_list[1].args
@@ -38,180 +57,156 @@ class TestReconciliationAudit:
         now = update_params.pop("now")
         assert isinstance(now, datetime)
         assert now.tzinfo is not None
-        assert update_params == {"id": 42, "reason": "missing"}
+        assert update_params == {"ids": [42], "reason": "missing"}
 
     async def test_existing_file_unchanged(self, tmp_path: Path) -> None:
         """DB row with deleted_at IS NULL, file present → no change."""
-        # Create the file on disk
-        wav = tmp_path / "mic-01" / "data" / "processed" / "exists.wav"
-        wav.parent.mkdir(parents=True)
-        wav.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (1, "mic-01/data/processed/exists.wav", None),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(return_value=select_result)
-        session.commit = AsyncMock()
+        _wav(tmp_path, "mic-01/data/processed/exists.wav")
+        session = _session([(1, "mic-01/data/processed/exists.wav", None)])
 
         count = await reconciliation.run_audit(session, tmp_path)
+
         assert count == 0
-        # No commit needed — nothing changed
         session.commit.assert_not_called()
 
     async def test_already_deleted_row_skipped(self, tmp_path: Path) -> None:
         """Rows with deleted_at set are not returned by the query at all."""
-        # Empty result: the SQL WHERE clause filters them out
-        select_result = MagicMock()
-        select_result.fetchall.return_value = []
+        session = _session([])
 
-        session = AsyncMock()
-        session.execute = AsyncMock(return_value=select_result)
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 0
+        assert await reconciliation.run_audit(session, tmp_path) == 0
 
     async def test_reconciled_count_reported(self, tmp_path: Path) -> None:
         """Returns correct count of reconciled (missing) rows."""
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (1, "mic-01/data/processed/gone1.wav", None),
-            (2, "mic-01/data/processed/gone2.wav", None),
-            (3, "mic-01/data/processed/gone3.wav", None),
-        ]
-
-        # Each UPDATE call returns a new mock
-        session = AsyncMock()
-        session.execute = AsyncMock(
-            side_effect=[select_result, AsyncMock(), AsyncMock(), AsyncMock()]
+        _wav(tmp_path, "mic-01/data/processed/kept.wav")
+        session = _session(
+            [
+                (1, "mic-01/data/processed/gone1.wav", None),
+                (2, "mic-01/data/processed/gone2.wav", None),
+                (3, "mic-01/data/processed/gone3.wav", None),
+                (4, "mic-01/data/processed/kept.wav", None),
+            ]
         )
-        session.commit = AsyncMock()
 
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 3
+        assert await reconciliation.run_audit(session, tmp_path) == 3
+        assert _marked(session) == [1, 2, 3]
 
     async def test_raw_only_recording_file_checked(self, tmp_path: Path) -> None:
         """Raw-only recording (processed_path=NULL) uses raw_path for check.
 
-        Regression test for raw-only microphones: When processed_path is NULL,
-        COALESCE(processed_path, raw_path) returns raw_path. The audit
-        must not crash with TypeError (PosixPath / NoneType).
+        Regression test for raw-only microphones: the audit must not crash
+        with TypeError (PosixPath / NoneType).
 
         See: Processor Logs 2026-03-30 — reconciliation_failed TypeError.
         """
-        # Create the raw file on disk
-        raw_wav = tmp_path / "rode-nt-usb-p3d6" / "data" / "raw" / "audio.wav"
-        raw_wav.parent.mkdir(parents=True)
-        raw_wav.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        # COALESCE returns raw_path since processed_path is NULL
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (10, None, "rode-nt-usb-p3d6/data/raw/audio.wav"),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(return_value=select_result)
-        session.commit = AsyncMock()
+        _wav(tmp_path, "rode-nt-usb-p3d6/data/raw/audio.wav")
+        session = _session([(10, None, "rode-nt-usb-p3d6/data/raw/audio.wav")])
 
         count = await reconciliation.run_audit(session, tmp_path)
+
         assert count == 0  # File exists, no reconciliation needed
         session.commit.assert_not_called()
 
     async def test_null_check_file_skipped(self, tmp_path: Path) -> None:
-        """Row where both processed_path and raw_path are NULL is skipped.
+        """Row where both processed_path and raw_path are NULL is skipped."""
+        _wav(tmp_path, "mic-01/data/raw/other.wav")
+        session = _session([(99, None, None)])
 
-        Edge case safety: should never happen in practice but the audit
-        must not crash.
+        assert await reconciliation.run_audit(session, tmp_path) == 0
+
+    @pytest.mark.parametrize("surviving", ["processed", "raw"])
+    async def test_surviving_file_keeps_the_row(self, tmp_path: Path, surviving: str) -> None:
+        """One file of a twin-stream segment gone, the other still there → row kept (P-04).
+
+        Marked as missing, the surviving file would never be uploaded or deleted.
         """
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (99, None, None),  # Both streams NULL
-        ]
+        _wav(tmp_path, f"mic-01/data/{surviving}/valid.wav")
+        gone = "raw" if surviving == "processed" else "processed"
+        _wav(tmp_path, f"mic-01/data/{gone}/other.wav")
+        session = _session([(44, "mic-01/data/processed/valid.wav", "mic-01/data/raw/valid.wav")])
 
-        session = AsyncMock()
-        session.execute = AsyncMock(return_value=select_result)
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 0
+        assert await reconciliation.run_audit(session, tmp_path) == 0
         session.commit.assert_not_called()
-
-    async def test_twin_stream_raw_missing_marked_deleted(self, tmp_path: Path) -> None:
-        """Twin stream where processed exists but raw is missing → marked deleted."""
-        processed_wav = tmp_path / "mic-01" / "data" / "processed" / "valid.wav"
-        processed_wav.parent.mkdir(parents=True)
-        processed_wav.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (42, "mic-01/data/processed/valid.wav", "mic-01/data/raw/missing.wav"),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[select_result, AsyncMock()])
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 1
-        session.commit.assert_called_once()
-
-    async def test_twin_stream_processed_missing_marked_deleted(self, tmp_path: Path) -> None:
-        """Twin stream where raw exists but processed is missing → marked deleted."""
-        raw_wav = tmp_path / "mic-01" / "data" / "raw" / "valid.wav"
-        raw_wav.parent.mkdir(parents=True)
-        raw_wav.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (43, "mic-01/data/processed/missing.wav", "mic-01/data/raw/valid.wav"),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[select_result, AsyncMock()])
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 1
-        session.commit.assert_called_once()
 
     async def test_twin_stream_both_exist_unchanged(self, tmp_path: Path) -> None:
         """Twin stream where both files exist → unchanged."""
-        processed_wav = tmp_path / "mic-01" / "data" / "processed" / "valid.wav"
-        processed_wav.parent.mkdir(parents=True)
-        processed_wav.write_bytes(b"RIFF" + b"\x00" * 100)
+        _wav(tmp_path, "mic-01/data/processed/valid.wav")
+        _wav(tmp_path, "mic-01/data/raw/valid.wav")
+        session = _session([(44, "mic-01/data/processed/valid.wav", "mic-01/data/raw/valid.wav")])
 
-        raw_wav = tmp_path / "mic-01" / "data" / "raw" / "valid.wav"
-        raw_wav.parent.mkdir(parents=True)
-        raw_wav.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (44, "mic-01/data/processed/valid.wav", "mic-01/data/raw/valid.wav"),
-        ]
-
-        session = AsyncMock()
-        session.execute = AsyncMock(return_value=select_result)
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 0
+        assert await reconciliation.run_audit(session, tmp_path) == 0
         session.commit.assert_not_called()
 
     async def test_twin_stream_both_missing_marked_deleted(self, tmp_path: Path) -> None:
         """Twin stream where both files are missing → marked deleted."""
-        select_result = MagicMock()
-        select_result.fetchall.return_value = [
-            (45, "mic-01/data/processed/missing.wav", "mic-01/data/raw/missing.wav"),
-        ]
+        _wav(tmp_path, "mic-01/data/processed/other.wav")
+        _wav(tmp_path, "mic-01/data/raw/other.wav")
+        session = _session(
+            [(45, "mic-01/data/processed/missing.wav", "mic-01/data/raw/missing.wav")]
+        )
 
-        session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[select_result, AsyncMock()])
-        session.commit = AsyncMock()
-
-        count = await reconciliation.run_audit(session, tmp_path)
-        assert count == 1
+        assert await reconciliation.run_audit(session, tmp_path) == 1
         session.commit.assert_called_once()
+
+
+def _inventory(count: int) -> list[tuple[object, str | None, str | None]]:
+    return [
+        (i, f"mic-01/data/processed/seg{i}.wav", f"mic-01/data/raw/seg{i}.wav")
+        for i in range(count)
+    ]
+
+
+@pytest.mark.unit
+class TestNothingMarkedWithoutKnowing:
+    """A missing, empty or unreadable workspace marks nothing (P-04)."""
+
+    async def test_missing_recordings_dir(self, tmp_path: Path) -> None:
+        """The mount is not there: nothing is marked."""
+        session = _session(_inventory(500))
+
+        assert await reconciliation.run_audit(session, tmp_path / "not-mounted") == 0
+        session.commit.assert_not_called()
+
+    async def test_empty_recordings_dir(self, tmp_path: Path) -> None:
+        """An empty mountpoint while recordings are live: nothing is marked."""
+        session = _session(_inventory(500))
+
+        assert await reconciliation.run_audit(session, tmp_path) == 0
+        session.commit.assert_not_called()
+
+    async def test_unreadable_stream_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A directory that cannot be listed (SELinux label, I/O error) leaves its rows alone."""
+        (tmp_path / "mic-01" / "data" / "raw").mkdir(parents=True)
+        (tmp_path / "mic-01" / "data" / "processed").mkdir(parents=True)
+        real_listdir = reconciliation.os.listdir
+
+        def denied(path: Path) -> list[str]:
+            if str(path).endswith("/data/raw") or str(path).endswith("/data/processed"):
+                raise PermissionError(13, "Permission denied")
+            return real_listdir(path)
+
+        monkeypatch.setattr(reconciliation.os, "listdir", denied)
+        session = _session(_inventory(5))
+
+        assert await reconciliation.run_audit(session, tmp_path) == 0
+
+    async def test_whole_inventory_gone_is_not_believed(self, tmp_path: Path) -> None:
+        """Directories exist but hold none of 500 live recordings: nothing is marked."""
+        _wav(tmp_path, "mic-01/data/processed/2099-new.wav")
+        _wav(tmp_path, "mic-01/data/raw/2099-new.wav")
+        session = _session(_inventory(500))
+
+        assert await reconciliation.run_audit(session, tmp_path) == 0
+        session.commit.assert_not_called()
+
+    async def test_a_few_rows_all_gone_are_marked(self, tmp_path: Path) -> None:
+        """Below the plausibility floor a fully missing inventory is believed."""
+        _wav(tmp_path, "mic-01/data/processed/other.wav")
+        _wav(tmp_path, "mic-01/data/raw/other.wav")
+        session = _session(_inventory(reconciliation.IMPLAUSIBLE_MIN_ROWS - 1))
+
+        assert (
+            await reconciliation.run_audit(session, tmp_path)
+            == reconciliation.IMPLAUSIBLE_MIN_ROWS - 1
+        )
