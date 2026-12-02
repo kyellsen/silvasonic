@@ -913,3 +913,48 @@ class TestJanitorBookkeeping:
             "retention",
         ]
         await engine.dispose()
+
+    async def test_failed_booking_is_healed_by_the_next_cycle(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Files gone, booking failed: the next cycle books them as retention, none is lost."""
+        import sqlite3
+
+        from silvasonic.processor import janitor
+        from sqlalchemy.exc import OperationalError
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "heal-mic")
+        recordings_dir = tmp_path / "recorder"
+        ids: list[uuid.UUID] = []
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "heal-mic" / "data" / stream / name)
+            ids.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="heal-mic",
+                    raw_path=f"heal-mic/data/raw/{name}",
+                    processed_path=f"heal-mic/data/processed/{name}",
+                    started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+                )
+            )
+
+        async def failing_booking(*_: Any) -> None:
+            raise OperationalError("UPDATE", {}, sqlite3.OperationalError("disk I/O error"))
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            monkeypatch.setattr(janitor, "_book_deletions", failing_booking)
+            async with factory() as session:
+                failed = await run_cleanup(session, recordings_dir, StorageSettings())
+            monkeypatch.undo()
+            async with factory() as session:
+                healed = await run_cleanup(session, recordings_dir, StorageSettings())
+
+        assert (failed.recordings_deleted, failed.error) == (0, "OperationalError")
+        assert not list(recordings_dir.rglob("*.wav"))
+        assert (healed.recordings_deleted, healed.errors) == (3, 0)
+        assert [await _deletion(factory, rec_id) for rec_id in ids] == ["retention"] * 3
+        await engine.dispose()
