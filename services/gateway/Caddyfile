@@ -20,6 +20,12 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
         reverse_proxy web-mock:8001
     }
 
+    # Proxy to the Station API (ADR-0032). `handle`, not `handle_path`: the
+    # API serves its routes under /api/v1 itself, so the prefix stays.
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+
     # Proxy to DB Viewer
     redir /db-viewer /db-viewer/
     handle_path /db-viewer/* {

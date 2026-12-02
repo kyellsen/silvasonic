@@ -8,9 +8,9 @@
 # file (SQLite, ADR-0037) and has no port.
 #
 # The SILVASONIC_*_PORT variables in .env choose only the host port. The
-# Controller, the Processor and the Web-Mock also read theirs as their own
-# listen port, so `environment:` pins it to the container port that the
-# mapping, the healthcheck and the Gateway use (`environment:` wins over
+# Controller, the Processor, the Web-Mock and the API also read theirs as
+# their own listen port, so `environment:` pins it to the container port that
+# the mapping, the healthcheck and the Gateway use (`environment:` wins over
 # `env_file:`).
 # ==============================================================================
 
@@ -222,6 +222,48 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+
+  # --- API (Station API, /api/v1 — v0.10.0, ADR-0032) ---
+  # Tier 1. Read-only slice of the contract; no authentication of its own yet
+  # (ADR-0034): the port binds to the internal address only, and the network
+  # reaches it through the Gateway's basic auth (/api/).
+  api:
+    container_name: silvasonic-api
+    build:
+      context: .
+      dockerfile: services/api/Containerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_API_PORT: "8000"  # Container port; .env picks the host port
+    ports:
+      - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_API_PORT:-8000}:8000"
+    volumes:
+      # Station database (SQLite, ADR-0037): the directory, because SQLite
+      # keeps its WAL and lock index beside the file. The API opens the file
+      # read-only (query_only) but needs the directory writable for them.
+      - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
+      # Recorder workspace: read-only (Consumer Principle); measured for /storage.
+      - ${SILVASONIC_WORKSPACE_PATH}/recorder:/data/recorder:ro,z
+    depends_on:
+      redis:
+        condition: service_healthy
+      controller:
+        condition: service_healthy
+    networks:
+      - silvasonic-net
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/healthy" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
+    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    mem_limit: 256m
+    cpus: 0.5
+    oom_score_adj: 300
 
   # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
   # Minimal read-only database viewer for development.
