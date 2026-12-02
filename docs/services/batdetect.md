@@ -7,6 +7,8 @@
 > This is a temporary **Planning Document**. When the service is implemented, do **NOT** copy this file into the source code as its `README.md`!
 > Instead, strictly follow the rules in `docs/STRUCTURE.md` for Service READMEs (no paraphrased endpoints, no DB tables). Once implemented, this file must be replaced by an abstract link-stub.
 
+> **Model decision (2026-12-02):** [ADR-0046](../adr/0046-permissive-analysis-models.md) makes BSG-BAT (CC BY 4.0) the default model, run on ONNX Runtime, and BatDetect2 (CC BY-NC 4.0) an option the operator fetches. The service is built in [milestone v0.15.0](../development/milestones/milestone_0_15_0.md), before v1.0.0. Where this spec below names BatDetect2, PyTorch or its memory figures, it describes the earlier plan.
+
 **TO-BE:** On-device inference service for bat species classification using specialized ultrasonic ML models. Resource-intensive — **disabled by default**, only activated manually by the user.
 
 ---

@@ -80,6 +80,7 @@
 - [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(proposed)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
+- [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 
 ## Development
 
@@ -100,6 +101,7 @@
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: HTTPS, Tailscale
 - [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor & Quadlets: systemd units
 - [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates
+- [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
