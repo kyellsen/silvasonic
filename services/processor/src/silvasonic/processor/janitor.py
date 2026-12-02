@@ -42,12 +42,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 import structlog
+from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.modules.janitor_stats import JanitorStats
-from sqlalchemy import bindparam, text
+from sqlalchemy import TextClause, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -89,6 +91,8 @@ class JanitorResult:
     cloud_sync_fallback: bool = False
     analysis_fallback: bool = False
     error_details: list[str] = field(default_factory=list)
+    #: Type of the error that ended the cycle early (database, or a bug).
+    error: str | None = None
 
 
 async def get_disk_usage(path: Path) -> float:
@@ -170,13 +174,51 @@ def _log_analysis_fallback(active: bool) -> None:
         log.info("janitor.analysis_fallback_cleared", analyzer_modules=list(ANALYZER_MODULES))
 
 
+class DeletableRecording(NamedTuple):
+    """A recording the retention may delete, as raw SQL returns it."""
+
+    id: str
+    raw_path: str
+    processed_path: str | None
+    #: ``raw_size_bytes + processed_size_bytes``: what deleting it frees.
+    size_bytes: int = 0
+    #: ``started_at`` in epoch microseconds, the first half of the batch cursor.
+    started_at_us: int = 0
+
+
+def _deletable_query(
+    mode: RetentionMode, cloud_sync_active: bool, analysis_active: bool, *, after: bool
+) -> TextClause:
+    """Build the query for the recordings ``mode`` may delete, oldest first."""
+    conditions = ["deleted_at IS NULL"]
+    # Cloud-Sync-Fallback: without the module the uploaded condition is skipped
+    if mode in (RetentionMode.HOUSEKEEPING, RetentionMode.DEFENSIVE) and cloud_sync_active:
+        conditions.append("uploaded_at IS NOT NULL")
+    # Analysis-Fallback: no analyzer enabled, skip the analysed condition
+    if mode == RetentionMode.HOUSEKEEPING and analysis_active:
+        conditions.append(_FULLY_ANALYSED.strip())
+    if after:
+        # Continue behind the last row of the previous batch
+        conditions.append("(started_at, id) > (:after_started_at, :after_id)")
+    where = "\n                  AND ".join(conditions)
+    return text(f"""
+                SELECT id, raw_path, processed_path,
+                       raw_size_bytes + processed_size_bytes, started_at
+                FROM recordings
+                WHERE {where}
+                ORDER BY started_at ASC, id ASC
+                LIMIT :batch
+            """)
+
+
 async def find_deletable(
     session: AsyncSession,
     mode: RetentionMode,
     batch_size: int,
     cloud_sync_active: bool,
     analysis_active: bool = True,
-) -> list[tuple[uuid.UUID, str, str | None]]:
+    after: tuple[int, str] | None = None,
+) -> list[DeletableRecording]:
     """Query recordings eligible for deletion in the given mode.
 
     Args:
@@ -185,68 +227,54 @@ async def find_deletable(
         batch_size: Maximum rows to return.
         cloud_sync_active: Whether Cloud Sync is enabled.
         analysis_active: Whether any analyzer is enabled (Housekeeping only).
+        after: ``(started_at, id)`` of the last row of the previous batch;
+            the batch continues behind it.
 
     Returns:
-        List of ``(id, raw_path, processed_path)`` tuples, sorted oldest first.
+        The recordings, sorted oldest first.
     """
-    if mode == RetentionMode.HOUSEKEEPING:
-        # Analysis-Fallback: no analyzer enabled, skip the analysed condition
-        analysed = f"AND {_FULLY_ANALYSED}" if analysis_active else ""
-        if cloud_sync_active:
-            query = text(f"""
-                SELECT id, raw_path, processed_path
-                FROM recordings
-                WHERE deleted_at IS NULL
-                  AND uploaded_at IS NOT NULL
-                  {analysed}
-                ORDER BY started_at ASC
-                LIMIT :batch
-            """)
-        else:
-            # Cloud-Sync-Fallback: skip uploaded condition
-            query = text(f"""
-                SELECT id, raw_path, processed_path
-                FROM recordings
-                WHERE deleted_at IS NULL
-                  {analysed}
-                ORDER BY started_at ASC
-                LIMIT :batch
-            """)
-
-    elif mode == RetentionMode.DEFENSIVE:
-        if cloud_sync_active:
-            query = text("""
-                SELECT id, raw_path, processed_path
-                FROM recordings
-                WHERE deleted_at IS NULL
-                  AND uploaded_at IS NOT NULL
-                ORDER BY started_at ASC
-                LIMIT :batch
-            """)
-        else:
-            # Cloud-Sync-Fallback: skip uploaded condition
-            query = text("""
-                SELECT id, raw_path, processed_path
-                FROM recordings
-                WHERE deleted_at IS NULL
-                ORDER BY started_at ASC
-                LIMIT :batch
-            """)
-
-    elif mode == RetentionMode.PANIC:
-        query = text("""
-            SELECT id, raw_path, processed_path
-            FROM recordings
-            WHERE deleted_at IS NULL
-            ORDER BY started_at ASC
-            LIMIT :batch
-        """)
-
-    else:
+    if mode == RetentionMode.IDLE:
         return []
+    query = _deletable_query(mode, cloud_sync_active, analysis_active, after=after is not None)
+    params: dict[str, object] = {"batch": batch_size}
+    if after is not None:
+        params["after_started_at"], params["after_id"] = after
+    result = await session.execute(query, params)
+    return [
+        DeletableRecording(str(row[0]), row[1], row[2], int(row[3] or 0), _epoch_us(row[4]))
+        for row in result.fetchall()
+    ]
 
-    result = await session.execute(query, {"batch": batch_size})
-    return [(row[0], row[1], row[2]) for row in result.fetchall()]
+
+def _epoch_us(value: object) -> int:
+    """Return a ``started_at`` read by raw SQL as epoch microseconds."""
+    if isinstance(value, datetime):
+        return to_epoch_us(value)
+    return int(value) if isinstance(value, int | float | str) else 0
+
+
+def _unlink_recording_files(recordings_dir: Path, raw_path: str, processed_path: str | None) -> int:
+    """Remove a recording's raw and processed file; blocking, run in a thread.
+
+    A file that is already gone counts as removed.  A stored path that
+    leaves the recordings directory is not touched.
+
+    Raises:
+        OSError: A file exists but could not be removed.
+    """
+    removed = 0
+    root = recordings_dir.resolve()
+    for rel_path in filter(None, (raw_path, processed_path)):
+        full = recordings_dir / rel_path
+        if not full.resolve().is_relative_to(root):
+            log.warning("janitor.path_outside_workspace", path=rel_path)
+            continue
+        try:
+            full.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass  # Already deleted, considered success
+    return removed
 
 
 async def delete_files(
@@ -264,102 +292,93 @@ async def delete_files(
     Returns:
         Number of files actually removed.
     """
-
-    def _unlink_sync() -> int:
-        removed = 0
-        for rel_path in filter(None, (raw_path, processed_path)):
-            full = recordings_dir / rel_path
-            try:
-                if not full.resolve().is_relative_to(recordings_dir.resolve()):
-                    continue
-                full.unlink()
-                removed += 1
-            except FileNotFoundError:
-                pass  # Already deleted, considered success
-        return removed
-
-    return await asyncio.to_thread(_unlink_sync)
+    return await asyncio.to_thread(
+        _unlink_recording_files, recordings_dir, raw_path, processed_path
+    )
 
 
-async def delete_worker_clips(
-    session: AsyncSession,
-    recording_id: uuid.UUID,
-    workspace_root: Path,
-) -> int:
-    """Physically delete audio clips extracted by analyzers.
+class _Clip(NamedTuple):
+    """A detection's clip, as raw SQL returns it."""
 
-    1. Query the detections table for associated clips.
-    2. Unlink the physical files from the respective analyzer workspaces via a thread.
-    3. Nullify the clip_path column in the database only for successfully deleted paths.
+    detection_id: str
+    recording_id: str
+    analyzer: str
+    clip_path: str
 
-    Args:
-        session: Active async DB session.
-        recording_id: Primary key of the deleted recording.
-        workspace_root: Base Workspace path (e.g., ``/data``) to resolve
-            ``{analyzer}/{clip_path}``.
 
-    Returns:
-        Number of physical clip files successfully unlinked.
-    """
+async def _find_clips(session: AsyncSession, recording_ids: list[str]) -> list[_Clip]:
+    """Read the clips of ``recording_ids``; the transaction ends before returning."""
+    if not recording_ids:
+        return []
     result = await session.execute(
         text("""
-            SELECT analyzer, clip_path 
-            FROM detections 
-            WHERE recording_id = :id AND clip_path IS NOT NULL
-        """),
-        {"id": recording_id},
+            SELECT id, recording_id, analyzer, clip_path
+            FROM detections
+            WHERE recording_id IN :ids AND clip_path IS NOT NULL
+        """).bindparams(bindparam("ids", expanding=True)),
+        {"ids": recording_ids},
     )
-    rows = result.fetchall()
-    if not rows:
-        return 0
+    clips = [_Clip(str(row[0]), str(row[1]), row[2], row[3]) for row in result.fetchall()]
+    await session.rollback()
+    return clips
 
-    def _unlink_clips_sync() -> tuple[list[str], Exception | None]:
-        successful_clip_paths = []
-        err: Exception | None = None
-        for analyzer, clip_path in rows:
-            # Expected path format: /data/birdnet/clips/file.wav
-            full_path = workspace_root / analyzer / clip_path
-            try:
-                if not full_path.resolve().is_relative_to(workspace_root.resolve()):
-                    continue
-                full_path.unlink()
-                successful_clip_paths.append(clip_path)
-            except FileNotFoundError:
-                # File already missing, safe to nullify in DB
-                successful_clip_paths.append(clip_path)
-            except OSError as e:
-                log.exception(
-                    "janitor.delete_worker_clip_error",
-                    recording_id=str(recording_id),
-                    clip_path=str(full_path),
-                )
-                err = e
-                # Halt further unlinks for this recording
-                break
-        return successful_clip_paths, err
 
-    successful_clip_paths, err = await asyncio.to_thread(_unlink_clips_sync)
+def _unlink_clips(
+    workspace_root: Path, clips: list[_Clip]
+) -> tuple[list[str], list[tuple[_Clip, OSError]]]:
+    """Remove clip files; blocking, run in a thread.
 
-    if successful_clip_paths:
+    A clip lies at ``{workspace_root}/{analyzer}/{clip_path}``.  A clip that
+    is already gone counts as removed; a path that leaves the workspace is
+    not touched and its row keeps its ``clip_path``.
+
+    Returns:
+        The detection ids whose clip is gone, and the clips that could not
+        be removed with their error.
+    """
+    removed: list[str] = []
+    failed: list[tuple[_Clip, OSError]] = []
+    root = workspace_root.resolve()
+    for clip in clips:
+        full_path = workspace_root / clip.analyzer / clip.clip_path
+        try:
+            if not full_path.resolve().is_relative_to(root):
+                continue
+            full_path.unlink()
+            removed.append(clip.detection_id)
+        except FileNotFoundError:
+            # File already missing, safe to nullify in DB
+            removed.append(clip.detection_id)
+        except OSError as exc:
+            failed.append((clip, exc))
+    return removed, failed
+
+
+async def _book_deletions(
+    session: AsyncSession, recording_ids: list[str], detection_ids: list[str]
+) -> None:
+    """Soft-delete ``recording_ids`` and clear the removed clips in one short transaction."""
+    if recording_ids:
         await session.execute(
-            text("""
-                UPDATE detections 
-                SET clip_path = NULL 
-                WHERE recording_id = :id AND clip_path IN :clip_paths
-            """).bindparams(bindparam("clip_paths", expanding=True)),
-            {"id": recording_id, "clip_paths": successful_clip_paths},
+            text(
+                "UPDATE recordings SET deleted_at = :now, deletion_reason = :reason "
+                "WHERE id IN :ids"
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": recording_ids, "now": datetime.now(UTC), "reason": DELETION_REASON_RETENTION},
         )
-
-    if err:
-        # Raise error to halt further soft_delete for this recording
-        raise err
-
-    return len(successful_clip_paths)
+    if detection_ids:
+        await session.execute(
+            text("UPDATE detections SET clip_path = NULL WHERE id IN :ids").bindparams(
+                bindparam("ids", expanding=True)
+            ),
+            {"ids": detection_ids},
+        )
+    await session.commit()
 
 
 async def soft_delete(
     session: AsyncSession,
-    recording_id: uuid.UUID,
+    recording_id: uuid.UUID | str,
 ) -> None:
     """Mark a recording as locally deleted in the database.
 
@@ -439,6 +458,98 @@ async def panic_filesystem_fallback(
     return await asyncio.to_thread(_panic_sync)
 
 
+async def _delete_batch(
+    session: AsyncSession,
+    recordings_dir: Path,
+    rows: list[DeletableRecording],
+    result: JanitorResult,
+    stats: JanitorStats | None,
+) -> list[DeletableRecording]:
+    """Delete one batch of recordings and book it; return the recordings deleted.
+
+    1. Read the clips of the batch, then end that transaction.
+    2. Remove the audio files and, for each recording whose files are gone,
+       its clips, with no transaction open (ADR-0037).
+    3. Soft-delete those recordings and clear their removed clips in one
+       short transaction.
+
+    A recording whose files cannot be removed stays as it is and counts as
+    an error; it never holds up the others.  A clip that cannot be removed
+    counts as an error, but its recording is deleted all the same.  Should the
+    final transaction fail, the files are already gone: the next cycle finds
+    the same rows, counts the missing files as removed and books them.
+    """
+    clips = await _find_clips(session, [row.id for row in rows])
+
+    def _unlink_batch() -> tuple[
+        list[DeletableRecording],
+        list[tuple[DeletableRecording, OSError]],
+        list[str],
+        list[tuple[_Clip, OSError]],
+    ]:
+        removed: list[DeletableRecording] = []
+        failed: list[tuple[DeletableRecording, OSError]] = []
+        for row in rows:
+            try:
+                _unlink_recording_files(recordings_dir, row.raw_path, row.processed_path)
+                removed.append(row)
+            except OSError as exc:
+                failed.append((row, exc))
+        removed_ids = {row.id for row in removed}
+        cleared, failed_clips = _unlink_clips(
+            recordings_dir.parent, [clip for clip in clips if clip.recording_id in removed_ids]
+        )
+        return removed, failed, cleared, failed_clips
+
+    removed, failed, cleared, failed_clips = await asyncio.to_thread(_unlink_batch)
+
+    paths = {row.id: row.processed_path or row.raw_path for row in rows}
+    failures = [(row.id, repr(exc)) for row, exc in failed]
+    failures += [
+        (clip.recording_id, f"clip {clip.clip_path}: {exc!r}") for clip, exc in failed_clips
+    ]
+    for recording_id, error in failures:
+        result.errors += 1
+        result.error_details.append(paths[recording_id])
+        if stats:
+            stats.record_error(recording_id, paths[recording_id], error=error)
+        else:
+            log.error(
+                "janitor.delete_error",
+                recording_id=recording_id,
+                processed_path=paths[recording_id],
+                error=error,
+            )
+
+    await _book_deletions(session, [row.id for row in removed], cleared)
+    result.recordings_deleted += len(removed)
+    for row in removed:
+        if stats:
+            stats.record_deleted(
+                recording_id=row.id,
+                processed_path=row.processed_path,
+                mode=result.mode.value,
+                cloud_sync_fallback=result.cloud_sync_fallback,
+            )
+        else:
+            log.info(
+                "janitor.deleted",
+                recording_id=row.id,
+                processed_path=row.processed_path,
+                mode=result.mode.value,
+                cloud_sync_fallback=result.cloud_sync_fallback,
+            )
+    return removed
+
+
+async def _rollback_quietly(session: AsyncSession) -> None:
+    """End a failed transaction; a second failure there changes nothing."""
+    try:
+        await session.rollback()
+    except Exception:
+        log.debug("janitor.rollback_failed", exc_info=True)
+
+
 async def run_cleanup(
     session: AsyncSession,
     recordings_dir: Path,
@@ -452,10 +563,12 @@ async def run_cleanup(
     1. Measure disk usage.
     2. Evaluate retention mode.
     3. Find deletable recordings (DB query).
-    4. Physically delete files + soft-delete in DB.
+    4. Physically delete files with no transaction open, then soft-delete
+       them in one short transaction (:func:`_delete_batch`).
 
-    In Panic mode, if the DB query fails, falls back to filesystem
-    ``mtime``-based blind cleanup.
+    A database error ends the cycle: it is logged, counted and named in
+    ``JanitorResult.error``; batches booked before it stay booked.  In Panic
+    mode :func:`run_cleanup_safe` then falls back to the file system.
 
     Args:
         session: Database session
@@ -485,97 +598,52 @@ async def run_cleanup(
         batch_size=settings.cleanup_batch_files,
     )
 
-    # Check Cloud Sync availability (for Housekeeping/Defensive fallback)
-    cloud_sync_active = await is_cloud_sync_enabled(session)
-    if not cloud_sync_active and mode in (RetentionMode.HOUSEKEEPING, RetentionMode.DEFENSIVE):
-        result.cloud_sync_fallback = True
-        log.warning(
-            "janitor.cloud_sync_fallback_active",
-            mode=mode.value,
-            reason="upload_disabled",
-            detail=(
-                "Cloud sync not enabled — skipping 'uploaded_at' condition. "
-                "Files will be deleted based on analysis state only "
-                "(Housekeeping) or age only (Defensive)."
-            ),
-        )
-
-    # Check analyzer availability (for the Housekeeping Analysis-Fallback)
-    analysis_active = True
-    if mode == RetentionMode.HOUSEKEEPING:
-        analysis_active = await is_analysis_enabled(session)
-        result.analysis_fallback = not analysis_active
-        _log_analysis_fallback(result.analysis_fallback)
-
-    # Find deletable recordings
-    rows = await find_deletable(
-        session, mode, settings.cleanup_batch_files, cloud_sync_active, analysis_active
-    )
-    # Release the read transaction before touching files (ADR-0037).  Nothing
-    # was written.  The deletions below then hold the lock for one batch of
-    # unlinks, milliseconds on NVMe.
-    await session.rollback()
-
-    # Delete files + soft-delete in DB
-    workspace_root = recordings_dir.parent
-    for rec_id, raw_path, processed_path in rows:
-        try:
-            await delete_files(recordings_dir, raw_path, processed_path)
-            await soft_delete(session, rec_id)
-            result.recordings_deleted += 1
-            if stats:
-                stats.record_deleted(
-                    recording_id=rec_id,
-                    processed_path=processed_path,
-                    mode=mode.value,
-                    cloud_sync_fallback=result.cloud_sync_fallback,
-                )
-            else:
-                log.info(
-                    "janitor.deleted",
-                    recording_id=str(rec_id),
-                    processed_path=processed_path,
-                    mode=mode.value,
-                    cloud_sync_fallback=result.cloud_sync_fallback,
-                )
-
-            # Post-cleanup for analyzer clips. Failure here must not abort soft_delete!
-            try:
-                await delete_worker_clips(session, rec_id, workspace_root)
-            except Exception:
-                result.errors += 1
-                result.error_details.append(processed_path or raw_path)
-                if stats:
-                    stats.record_error(rec_id, processed_path)
-                else:
-                    log.exception("janitor.worker_clip_delete_error", recording_id=str(rec_id))
-        except SQLAlchemyError as e:
-            log.exception(
-                "janitor.db_error",
-                recording_id=str(rec_id),
-                detail="Database error during cleanup, aborting cycle to prevent split-brain.",
+    try:
+        # Check Cloud Sync availability (for Housekeeping/Defensive fallback)
+        cloud_sync_active = await is_cloud_sync_enabled(session)
+        if not cloud_sync_active and mode in (
+            RetentionMode.HOUSEKEEPING,
+            RetentionMode.DEFENSIVE,
+        ):
+            result.cloud_sync_fallback = True
+            log.warning(
+                "janitor.cloud_sync_fallback_active",
+                mode=mode.value,
+                reason="upload_disabled",
+                detail=(
+                    "Cloud sync not enabled — skipping 'uploaded_at' condition. "
+                    "Files will be deleted based on analysis state only "
+                    "(Housekeeping) or age only (Defensive)."
+                ),
             )
-            result.errors += 1
-            result.error_details.append(processed_path or raw_path)
-            if stats:
-                stats.record_error(rec_id, processed_path)
-            await session.rollback()
-            raise e
-        except Exception:
-            result.errors += 1
-            result.error_details.append(processed_path or raw_path)
-            if stats:
-                stats.record_error(rec_id, processed_path)
-            else:
-                log.exception(
-                    "janitor.delete_error",
-                    recording_id=str(rec_id),
-                    processed_path=processed_path,
-                )
 
-    # Always commit to ensure any partial NULLs applied by delete_worker_clips are saved,
-    # even if recordings_deleted is 0 due to an exception aborting a soft_delete.
-    await session.commit()
+        # Check analyzer availability (for the Housekeeping Analysis-Fallback)
+        analysis_active = True
+        if mode == RetentionMode.HOUSEKEEPING:
+            analysis_active = await is_analysis_enabled(session)
+            result.analysis_fallback = not analysis_active
+            _log_analysis_fallback(result.analysis_fallback)
+
+        rows = await find_deletable(
+            session, mode, settings.cleanup_batch_files, cloud_sync_active, analysis_active
+        )
+        # Release the read transaction before touching files (ADR-0037).
+        # Nothing was written.
+        await session.rollback()
+        if rows:
+            await _delete_batch(session, recordings_dir, rows, result, stats)
+    except SQLAlchemyError as exc:
+        await _rollback_quietly(session)
+        result.errors += 1
+        result.error = type(exc).__name__
+        log.error(
+            "janitor.db_error",
+            mode=mode.value,
+            error_type=result.error,
+            recordings_deleted=result.recordings_deleted,
+            detail="Database error during cleanup; the cycle ends, booked batches stay.",
+            exc_info=True,
+        )
 
     log.info(
         "janitor.cycle_complete",
@@ -597,10 +665,11 @@ async def run_cleanup_safe(
 ) -> JanitorResult:
     """Top-level entry point with DB-failure protection.
 
-    Wraps :func:`run_cleanup` in a try/except.  If the DB session
-    fails during **Panic** mode, falls back to filesystem-based
-    blind cleanup.  In non-Panic modes, DB failure causes the cycle
-    to be skipped (no data loss risk).
+    Runs :func:`run_cleanup` and reports every failure: the result counts
+    it in ``errors`` and names its type in ``error``, so the Janitor's
+    health turns red.  If nothing could be deleted through the database in
+    **Panic** mode, falls back to filesystem-based blind cleanup.  In
+    non-Panic modes the cycle is skipped (no data loss risk).
 
     Args:
         recordings_dir: Root directory path
@@ -620,27 +689,41 @@ async def run_cleanup_safe(
 
     try:
         async with get_session() as session:
-            return await run_cleanup(
+            result = await run_cleanup(
                 session, recordings_dir, settings, mode=mode, disk_pct=disk_pct, stats=stats
             )
-    except Exception:
-        if mode == RetentionMode.PANIC:
-            log.critical(
-                "janitor.db_unavailable_panic_fallback",
-                disk_usage_percent=round(disk_pct, 1),
-                detail="Database unreachable during PANIC — falling back to mtime cleanup.",
-            )
-            deleted = await panic_filesystem_fallback(recordings_dir, settings.cleanup_batch_files)
-            return JanitorResult(
-                mode=RetentionMode.PANIC,
-                disk_usage_percent=disk_pct,
-                recordings_deleted=deleted,
-            )
-        # Non-panic: skip this cycle safely
-        log.warning(
-            "janitor.db_unavailable_skipped",
+    except Exception as exc:
+        log.error(
+            "janitor.cycle_failed",
             mode=mode.value,
             disk_usage_percent=round(disk_pct, 1),
-            detail=f"Database unreachable during {mode.value} — skipping cycle (no data loss).",
+            error_type=type(exc).__name__,
+            exc_info=True,
         )
-        return JanitorResult(mode=mode, disk_usage_percent=disk_pct)
+        result = JanitorResult(
+            mode=mode, disk_usage_percent=disk_pct, errors=1, error=type(exc).__name__
+        )
+
+    if result.error is None:
+        return result
+
+    if mode == RetentionMode.PANIC and result.recordings_deleted == 0:
+        log.critical(
+            "janitor.db_unavailable_panic_fallback",
+            disk_usage_percent=round(disk_pct, 1),
+            error_type=result.error,
+            detail="Database unusable during PANIC — falling back to mtime cleanup.",
+        )
+        result.recordings_deleted += await panic_filesystem_fallback(
+            recordings_dir, settings.cleanup_batch_files
+        )
+        return result
+
+    log.warning(
+        "janitor.db_unavailable_skipped",
+        mode=mode.value,
+        disk_usage_percent=round(disk_pct, 1),
+        error_type=result.error,
+        detail=f"Cleanup failed during {mode.value}; trying again next cycle (no data loss).",
+    )
+    return result

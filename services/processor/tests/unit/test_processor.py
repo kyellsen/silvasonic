@@ -25,7 +25,7 @@ from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.__main__ import ProcessorService
 from silvasonic.processor.indexer import IndexerState
-from silvasonic.processor.janitor import RetentionMode
+from silvasonic.processor.janitor import JanitorResult, RetentionMode
 
 
 def _make_bare_service() -> Any:
@@ -268,11 +268,8 @@ class TestProcessorCycles:
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
-            return_value=MagicMock(
-                disk_usage_percent=45.5,
-                mode=RetentionMode.IDLE,
-                recordings_deleted=2,
-                errors=0,
+            return_value=JanitorResult(
+                mode=RetentionMode.IDLE, disk_usage_percent=45.5, recordings_deleted=2
             ),
         ):
             await svc._run_janitor_cycle(MagicMock())
@@ -281,6 +278,26 @@ class TestProcessorCycles:
         assert svc._files_deleted_total == 2
         status = svc.health.get_status()
         assert status["components"]["janitor"]["healthy"] is True
+
+    async def test_janitor_cycle_error_turns_health_red(self) -> None:
+        """A cycle that ended on an error is unhealthy and names the error (X-10)."""
+        svc = _make_bare_service()
+        svc._janitor_every_n = 1
+        with patch(
+            "silvasonic.processor.__main__.janitor.run_cleanup_safe",
+            new_callable=AsyncMock,
+            return_value=JanitorResult(
+                mode=RetentionMode.DEFENSIVE,
+                disk_usage_percent=85.0,
+                errors=1,
+                error="IntegrityError",
+            ),
+        ):
+            await svc._run_janitor_cycle(MagicMock())
+
+        janitor_status = svc.health.get_status()["components"]["janitor"]
+        assert janitor_status["healthy"] is False
+        assert "IntegrityError" in janitor_status["details"]
 
     async def test_janitor_cycle_exception(self) -> None:
         """Exception during janitor cycle sets health to false."""

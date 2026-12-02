@@ -187,6 +187,10 @@ class ProcessorService(SilvaService):
                 self._files_deleted_total += jr.recordings_deleted
                 healthy = jr.errors == 0
                 detail = f"{jr.mode.value} - deleted {jr.recordings_deleted}"
+                if jr.error is not None:
+                    detail += f", error: {jr.error}"
+                elif jr.errors:
+                    detail += f", {jr.errors} errors"
                 self.health.update_status("janitor", healthy, detail)
             except Exception:
                 log.exception("processor.janitor_error")

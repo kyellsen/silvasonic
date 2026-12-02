@@ -809,3 +809,106 @@ class TestJanitorIntegration:
             assert bool(row_rec.scalar()) is True
 
         await engine.dispose()
+
+
+class TestJanitorBookkeeping:
+    """Files go with no transaction open; one failure spoils nothing else (P-08)."""
+
+    async def test_no_transaction_is_open_while_recordings_are_unlinked(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """At every unlink of audio or clip another connection can take the write lock."""
+        import sqlite3
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "tx-mic")
+        recordings_dir = tmp_path / "recorder"
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "tx-mic" / "data" / stream / name)
+            rec_id = await _seed_recording(
+                factory,
+                hardware_id="tx-mic",
+                raw_path=f"tx-mic/data/raw/{name}",
+                processed_path=f"tx-mic/data/processed/{name}",
+                started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+            )
+            _create_wav(tmp_path / "birdnet" / "clips" / f"clip_{i}.wav")
+            await _seed_detection(factory, recording_id=rec_id, clip_path=f"clips/clip_{i}.wav")
+
+        lock_free: list[bool] = []
+        original_unlink = Path.unlink
+
+        def _probing_unlink(path: Path, missing_ok: bool = False) -> None:
+            probe = sqlite3.connect(str(station_db), timeout=0, isolation_level=None)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("ROLLBACK")
+                lock_free.append(True)
+            except sqlite3.OperationalError:
+                lock_free.append(False)
+            finally:
+                probe.close()
+            original_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _probing_unlink)
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            async with factory() as session:
+                result = await run_cleanup(session, recordings_dir, StorageSettings())
+        monkeypatch.undo()
+
+        assert result.recordings_deleted == 3
+        assert result.errors == 0
+        # Two audio files and one clip per recording
+        assert lock_free == [True] * 9
+        async with factory() as session:
+            rows = await session.execute(
+                text("SELECT COUNT(*) FROM detections WHERE clip_path IS NOT NULL")
+            )
+            assert rows.scalar() == 0
+        await engine.dispose()
+
+    async def test_failing_recording_spoils_nothing_else(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A recording whose file cannot be removed stays live and counts; the rest is booked."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "fail-mic")
+        recordings_dir = tmp_path / "recorder"
+        ids: list[uuid.UUID] = []
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "fail-mic" / "data" / stream / name)
+            ids.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="fail-mic",
+                    raw_path=f"fail-mic/data/raw/{name}",
+                    processed_path=f"fail-mic/data/processed/{name}",
+                    started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+                )
+            )
+        original_unlink = Path.unlink
+
+        def _failing_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name == "seg_1.wav":
+                raise PermissionError("read-only file")
+            original_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _failing_unlink)
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            async with factory() as session:
+                result = await run_cleanup(session, recordings_dir, StorageSettings())
+        monkeypatch.undo()
+
+        assert (result.recordings_deleted, result.errors, result.error) == (2, 1, None)
+        assert [await _deletion(factory, rec_id) for rec_id in ids] == [
+            "retention",
+            None,
+            "retention",
+        ]
+        await engine.dispose()
