@@ -283,3 +283,25 @@ async def test_upload_passes_bwlimit_only_when_limited(
     else:
         idx = cmd.index("--bwlimit")
         assert cmd[idx : idx + 2] == expected_flag
+
+
+@pytest.mark.unit
+async def test_percent_in_a_value_is_written_as_it_is(
+    encryption_key: bytes, tmp_path: Path
+) -> None:
+    """A percent-encoded WebDAV URL reaches rclone.conf unchanged (bug hunt P-11)."""
+    url = "https://cloud.example/remote.php/dav/files/a%40b/"
+    settings = SyncSettings(
+        remote_type="webdav",
+        remote_config={"url": url, "vendor": "nextcloud", "user": "a@b", "pass": "secret"},
+    )
+    client = RcloneClient(settings, encryption_key)
+
+    with patch.object(client, "_obscure_value", new_callable=AsyncMock, return_value="obscured"):
+        config_path = await client._generate_rclone_conf()
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    finally:
+        config_path.unlink()
+
+    assert f"url = {url}" in text
