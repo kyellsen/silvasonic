@@ -32,7 +32,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (first version exists, not yet released)
 - [x] Shell and interaction model decided on a click prototype: header, menu and inspector as panels, player bar, one time range, theme in one click ([Shell and Interaction Model](../../arch/web_interface_shell.md))
 - [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings)
-- [ ] Give the click prototype's sources a durable home, or decide that the specification alone is the reference
+- [x] Give the click prototype's sources a durable home, or decide that the specification alone is the reference (frozen in `prototypes/station-mock/` on 2026-12-02; the specification holds where they differ)
 
 ---
 

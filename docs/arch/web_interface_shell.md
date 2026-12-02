@@ -175,6 +175,5 @@ The navigation above is the prototype's. The page sections of the [Feature Catal
 | Single recordings on the timeline | segment data in the Station API |
 | Switching between stations | a station that knows of others (post-v1.0.0) |
 | Resizing the panels by dragging | a decision; not in the prototype |
-| The prototype's sources | a durable home; today they are outside this repository |
 
-The click prototype is a single HTML file with mock data and not part of the repository. Where it and this document differ, this document holds.
+The click prototype's sources are frozen in [`prototypes/station-mock/`](https://github.com/kyellsen/silvasonic/tree/main/prototypes/station-mock) since 2026-12-02; its README says how to build the standalone page. Where the prototype and this document differ, this document holds.

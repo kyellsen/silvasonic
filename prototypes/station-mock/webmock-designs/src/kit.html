@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Grafik-Baukasten</title>
+<style>
+:root{--bg:#f4f5f7;--fg:#161a22;--muted:#5b6475;--card:#fff;--line:#d9dde5;--grid:#8a93a6;--accent:#3a52d6;--good:#1f9d6b;--warn:#c98a0c;--bad:#d63c3c;--font-data:ui-monospace,Menlo,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1118;--fg:#e8ebf2;--muted:#98a1b5;--card:#161b26;--line:#283042;--grid:#8a93a6;--accent:#8fa2ff;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0e1118;--fg:#e8ebf2;--muted:#98a1b5;--card:#161b26;--line:#283042;--grid:#8a93a6;--accent:#8fa2ff;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;padding-block:20px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:26px 0 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;min-width:0}
+canvas.sp{width:100%;height:120px;display:block;border-radius:8px;background:#000}
+.ic{display:flex;flex-wrap:wrap;gap:10px}.ic span{display:flex;flex-direction:column;align-items:center;gap:4px;width:74px;font-size:10px;color:var(--muted)}
+.ic svg{color:var(--fg)}
+button{font:inherit;padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+</style>
+</head>
+<body>
+<h1>Grafik-Baukasten</h1>
+<div style="color:var(--muted)">Gemeinsame Bausteine der drei Varianten. Alles wird im Browser gezeichnet.</div>
+
+<h2>Spektrogramme (Farbskalen)</h2>
+<div class="grid" id="spec"></div>
+<h2>Fledermäuse (Ultraschall, 10 – 100 kHz) und Live-Streifen</h2>
+<div class="grid" id="bats"></div>
+<h2>Diagramme</h2>
+<div class="grid" id="charts"></div>
+<h2>Icons</h2>
+<div class="ic" id="icons"></div>
+<p><button id="snd">Amsel anhören</button> <button id="snd2">Zwergfledermaus anhören (Zeitdehnung ×10)</button></p>
+
+<!--@@SHARED@@-->
+<script>
+const $ = (s) => document.querySelector(s);
+const sp = $('#spec');
+[['turdus-merula','magma'],['parus-major','viridis'],['erithacus-rubecula','ink'],['strix-aluco','ice'],['troglodytes-troglodytes','dusk'],['fringilla-coelebs','magma'],['phylloscopus-collybita','viridis'],['dendrocopos-major','ink']].forEach(([id,cm])=>{
+  const s=SILVA.byId[id]; const c=document.createElement('div'); c.className='card'; c.innerHTML='<canvas class="sp"></canvas><b>'+s.de+'</b> <small style="color:var(--muted)">'+cm+'</small>'; sp.appendChild(c); VIZ.spectro(c.querySelector('canvas'),{species:id,cmap:cm});
+});
+const bt=$('#bats');
+SILVA.bats.slice(0,4).forEach((s,i)=>{const c=document.createElement('div'); c.className='card'; c.innerHTML='<canvas class="sp"></canvas><b>'+s.de+'</b> <small style="color:var(--muted)">'+s.peakKHz+' kHz</small>'; bt.appendChild(c); VIZ.spectro(c.querySelector('canvas'),{species:s.id,cmap:['dusk','magma','ice','viridis'][i]});});
+const lv=document.createElement('div'); lv.className='card'; lv.style.gridColumn='span 2'; lv.innerHTML='<canvas class="sp" id="lv"></canvas><b>Live (Vögel)</b>'; bt.appendChild(lv); VIZ.live($('#lv'),{kind:'bird',cmap:'magma'});
+const ch=$('#charts'); const add=(h,span)=>{const c=document.createElement('div');c.className='card';if(span)c.style.gridColumn='span '+span;c.innerHTML=h;ch.appendChild(c)};
+add(VIZ.line({h:200,series:[{name:'Temp',values:SILVA.weather.hours.map(h=>h.temp),color:'var(--accent)',fill:true},{name:'Feuchte',values:SILVA.weather.hours.map(h=>h.hum/4),color:'var(--warn)',dash:'4 4'}],labels:SILVA.weather.hours.map(h=>SILVA.fmt.time(h.t)),every:8}),2);
+add(VIZ.heat({matrix:SILVA.stats.heat('bird'),rowLabels:SILVA.stats.daysLabel,colLabels:[...Array(24).keys()].map(h=>h+''),cell:18}),2);
+add(VIZ.bars({values:SILVA.stats.dailyBirds,labels:SILVA.stats.daysLabel.map(s=>s.slice(0,2)),color:'var(--accent)',highlight:6}));
+add('<div style="width:96px">'+VIZ.radial(64,{color:'var(--warn)'})+'</div>');
+add('<div style="width:110px">'+VIZ.donut(SILVA.storage.breakdown.map((b,i)=>({v:b.gb,color:['var(--accent)','var(--good)','var(--warn)','var(--bad)','var(--muted)'][i],label:b.label})))+'</div>');
+add(VIZ.spark(SILVA.system.loadHistory,{color:'var(--accent)'})+VIZ.meter(-31)+VIZ.meter(-8,{}));
+add(VIZ.dayArc({rise:4.77,set:21.87,now:6.2,riseLabel:'04:46',setLabel:'21:52'}));
+add('<div style="height:180px">'+VIZ.sitemap({mics:SILVA.mics})+'</div>',2);
+$('#icons').innerHTML=ICON.names.map(n=>'<span>'+ICON(n,24)+n+'</span>').join('');
+$('#snd').onclick=()=>VIZ.play({species:'turdus-merula'});
+$('#snd2').onclick=()=>VIZ.play({species:'pipistrellus-pipistrellus'});
+</script>
+</body>
+</html>

@@ -104,6 +104,8 @@ exclude = [
     ".git",
     ".ruff_cache",
     ".venv*",
+    # Frozen reference, kept as it ran (prototypes/station-mock/README.md)
+    "prototypes",
 ]
 
 [tool.ruff.lint]

@@ -1,0 +1,91 @@
+
+/* ===== 13. Shell variant: slim header, station menu, collapsible menu, inspector on selection, player bar ===== */
+:root{--pbar-h:64px}
+.brand .wm{font-size:16px;letter-spacing:-.01em}
+.stn{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 10px 0 12px;border-radius:999px;border:1px solid oklch(from var(--text) l c h / .14);color:var(--text);font-size:14px;font-weight:500;min-width:0;flex:0 1 auto}
+.stn:hover{background:oklch(from var(--text) l c h / .06)}
+.stn>i,.sdot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--good);display:inline-block}
+.stn>i.warn,.sdot.warn{background:var(--warn-fill)}.stn>i.bad,.sdot.bad{background:var(--bad)}
+.stn .sn{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:230px}
+.stn-id{padding:6px 10px 8px;display:grid;gap:2px}
+.stn-id b{font-size:15px}
+.mi .sdot{margin:0 5px 0 4px}
+.rangew{justify-content:flex-end}
+.rangew.own .seg{display:none}
+.rangew.own .rbtn{display:inline-flex}
+.rnow{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line-strong);font-size:13px;font-weight:500;color:var(--text);white-space:nowrap}
+.ibtn.rx{width:32px;height:32px}
+@media (min-width:1200px){.rangew{min-width:344px}}
+@media (max-width:1099px){.stn .sn{max-width:120px}}
+@media (max-width:899px){.brand .wm{display:none}}
+
+/* panel toggles in the corners of the header, as in an editor */
+.ptg[aria-pressed="false"]{color:var(--text-muted)}
+#top .ptg:first-child{margin-right:-2px}
+.hint{margin:0;padding-left:18px;display:grid;gap:4px;font-size:14px}
+@media (max-width:899px){.stn .sn{max-width:90px}.rangew .rbtn span{max-width:110px;overflow:hidden;text-overflow:ellipsis}}
+/* menu: a rail by itself below 1280 px, opened and folded by hand at any width */
+@media (max-width:1279px){
+  #app.w.full{grid-template-columns:var(--side-w) minmax(0,1fr)}
+  #app.w.full #side{padding:16px 10px 16px max(10px,var(--sa-l))}
+  #app.w.full .ngrp{font-size:12px;padding:14px 12px 6px;text-align:left;letter-spacing:.04em}
+  #app.w.full .nav{flex-direction:row;gap:12px;min-height:42px;padding:0 12px;font-size:15px;justify-content:flex-start;text-align:left;line-height:inherit}
+  #app.w.full .nav .ct{display:inline}
+  #app.w.full .nav[aria-current="page"]::before{left:-10px}
+  #app.w.full .side-foot{display:grid}
+}
+
+/* grid: the inspector takes its column only while something is selected; the player bar is the last row */
+#app.w{grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) 1fr auto;grid-template-areas:"top top" "side main" "pbar pbar"}
+@media (max-width:1279px){#app.w{grid-template-columns:var(--rail-w) minmax(0,1fr)}}
+@media (min-width:1280px){
+  #app.w.rail{grid-template-columns:var(--rail-w) minmax(0,1fr)}
+  #app.w.insp-open{grid-template-columns:var(--side-w) minmax(0,1fr) var(--insp-w);grid-template-areas:"top top top" "side main insp" "pbar pbar pbar"}
+  #app.w.rail.insp-open{grid-template-columns:var(--rail-w) minmax(0,1fr) var(--insp-w)}
+  #app.w:not(.insp-open) #insp{display:none}
+  #app.w.rail #side{padding:12px 8px;align-items:stretch}
+  #app.w.rail .ngrp{font-size:10px;padding:10px 0 4px;text-align:center;letter-spacing:.02em}
+  #app.w.rail .nav{flex-direction:column;gap:3px;min-height:58px;padding:6px 2px;font-size:11px;justify-content:center;text-align:center;line-height:1.1}
+  #app.w.rail .nav .ct{display:none}
+  #app.w.rail .nav[aria-current="page"]::before{left:-8px}
+  #app.w.rail .side-foot{display:none}
+}
+.insp-h .ik{flex:1;min-width:0;display:grid;gap:2px}
+.insp-h .ik h2{overflow-wrap:anywhere}
+.insp-b .kv dd{overflow-wrap:anywhere}
+.peek{border-radius:12px;overflow:hidden;height:150px;background:var(--surface-2)}
+.peek img,.peek .klang{width:100%;height:150px;object-fit:cover;display:block}
+.logf{margin:0;padding:10px 12px;border-radius:var(--r-ctl);background:var(--surface-2);font:12px/1.5 var(--font-data);white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* things that open the inspector */
+.pickable{cursor:pointer}
+.li.pickable:hover{background:var(--surface-2);border-radius:10px}
+.con .ln.pickable:hover,.con .ln[aria-selected="true"]{background:var(--brand-soft)}
+.card[aria-selected="true"]{box-shadow:0 0 0 2px var(--brand)}
+svg .pick{fill:transparent;cursor:pointer}
+svg .pick:hover{fill:oklch(from var(--text) l c h / .07)}
+svg .pick[aria-selected="true"]{fill:oklch(from var(--brand) l c h / .14);stroke:var(--brand);stroke-width:1.5}
+svg .pick-cell{cursor:pointer}
+svg .pick-cell:hover{stroke:var(--text);stroke-width:1.5}
+svg .pick-cell[aria-selected="true"]{stroke:var(--brand);stroke-width:2.5}
+svg .pick-hit{fill:transparent;cursor:pointer}
+svg .pick-hit:hover{fill:oklch(from var(--text) l c h / .08)}
+svg .pick-hit[aria-selected="true"]{fill:oklch(from var(--brand) l c h / .16);stroke:var(--brand);stroke-width:2}
+svg .pick-gap{cursor:pointer}
+.tl-ev[aria-selected="true"]{outline:2px solid var(--brand);outline-offset:1px}
+
+/* player bar: the desktop counterpart of the mini player */
+#pbar{grid-area:pbar;position:sticky;bottom:0;z-index:38;height:var(--pbar-h);display:flex;align-items:center;gap:12px;padding:0 max(18px,var(--sa-r)) 0 max(18px,var(--sa-l));border-width:1px 0 0 0;border-radius:0}
+#pbar[hidden]{display:none}
+#pbar .mic-i{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:var(--accent-1-soft);color:var(--accent-1-text);flex:none}
+#pbar .mt{flex:0 1 340px;min-width:0;line-height:1.25;text-align:left}
+#pbar .mt b{display:block;font-size:14px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#pbar .mt span{display:block;font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#pbar .pp{flex:1;height:4px;border-radius:2px;background:oklch(from var(--text) l c h / .16);overflow:hidden;min-width:40px}
+#pbar .pp i{display:block;height:100%;width:0;background:var(--brand)}
+#pbar .lv{flex:1;display:flex;align-items:center;gap:8px;font-size:13px}
+#pbar .lv i{width:9px;height:9px;border-radius:50%;background:var(--bad)}
+@keyframes pbrun{to{width:100%}}
+#app.w.has-pbar #side,#app.w.has-pbar #insp{height:calc(100vh - var(--top-h) - var(--pbar-h))}
+@media (max-width:1279px){#app.w.has-pbar #insp{height:auto;bottom:var(--pbar-h)}}
+#app.w.has-pbar~#toasts{bottom:calc(var(--pbar-h) + 16px + var(--sa-b))}
