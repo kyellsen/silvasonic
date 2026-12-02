@@ -61,8 +61,8 @@
 
 #### Live Updates
 - [ ] All status widgets (Dashboard cards, Sidebar badges, Recorder status, Alerts) update in real-time via Server-Sent Events (SSE).
-- [ ] The SSE endpoint initially delivers the complete state (`silvasonic:status:*` keys from Redis) and thereafter only deltas (`SUBSCRIBE silvasonic:status`).
-- [ ] HTMX-based DOM swaps ensure fluid updates without full-page reloads.
+- [ ] The client reads the complete current state from the Station API and thereafter follows the API's event stream for changes ([ADR-0032](../adr/0032-api-first-station-contract.md)); the API is the subscriber of the [Read+Subscribe Pattern](../arch/messaging_patterns.md#4-read-subscribe-pattern).
+- [ ] The single-page application updates the affected views in place, without full-page reloads ([ADR-0036](../adr/0036-svelte-spa-frontend.md)).
 
 #### Resilience
 - [ ] On connection loss (e.g., Wi-Fi change), the client automatically tries to restore the SSE connection.
@@ -70,7 +70,7 @@
 - [ ] If Redis temporarily fails, the UI shows the last known state — no blank screen.
 
 #### Footer Console (Live Logs)
-- [ ] The Web-Mock prototype ([SSE Console](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md)) is replaced by real Redis `SUBSCRIBE silvasonic:logs` ([ADR-0022](../adr/0022-live-log-streaming.md)).
+- [ ] The Web-Mock prototype ([SSE Console](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md)) is replaced by the real log stream, which the client receives from the Station API ([ADR-0022](../adr/0022-live-log-streaming.md), [ADR-0032](../adr/0032-api-first-station-contract.md)).
 - [ ] Log messages are filterable by service, with auto-scroll and pause functionality.
 
 ### References

@@ -75,6 +75,11 @@ nav:
       - "ADR-0036: Svelte SPA Frontend": adr/0036-svelte-spa-frontend.md
       - "ADR-0037: SQLite Station Database": adr/0037-sqlite-station-database.md
       - "ADR-0038: Connection Classes and Upload Path": adr/0038-connection-classes-and-upload-path.md
+      - "ADR-0039: Schema Migrations": adr/0039-schema-migrations.md
+      - "ADR-0041: Status and Logs without Redis": adr/0041-service-status-and-logs-without-redis.md
+      - "ADR-0043: Python 3.14": adr/0043-python-3-14.md
+      - "ADR-0045: Rust Signal Kernels": adr/0045-rust-signal-kernels.md
+      - "ADR-0046: Permissive Analysis Models": adr/0046-permissive-analysis-models.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md
@@ -92,6 +97,7 @@ nav:
       - "Milestone v0.12.0": development/milestones/milestone_0_12_0.md
       - "Milestone v0.13.0": development/milestones/milestone_0_13_0.md
       - "Milestone v0.14.0": development/milestones/milestone_0_14_0.md
+      - "Milestone v0.15.0": development/milestones/milestone_0_15_0.md
       - "Milestone v1.0.0": development/milestones/milestone_1_0_0.md
       - Milestone Template: development/milestones/_template.md
       - Service Blueprint: development/service_blueprint.md

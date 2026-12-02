@@ -1,0 +1,56 @@
+# ADR-0046: Analysis Models — Permissive by Default, BirdNET+ V3.0 for Birds and BSG-BAT for Bats
+
+> **Status:** Accepted • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02) • **Amends:** [ADR-0027](0027-birdnet-inference-engine.md) (model and library)
+
+## 1. Context & Problem
+
+The station's only analysis model is BirdNET V2.4, run through LiteRT ([ADR-0027](0027-birdnet-inference-engine.md)). Its licence, CC BY-NC-SA 4.0, is one reason Silvasonic itself is non-commercial (`LICENCE`), and milestone v1.0.0 carries the open question of how a sold station could ship a model at all. Bats were planned for v1.3.0, after the MVP, with BatDetect2 on PyTorch ([BatDetect service spec](../services/batdetect.md)), whose licence is CC BY-NC 4.0.
+
+The prior-art survey of 2026-11 ([prior_art_2026_11.md](../development/research/prior_art_2026_11.md) §3.2 and §2.1) found permissive successors. Checked on the primary pages on 2026-12-02:
+
+| Model or package | Source | Licence | Facts on the page |
+| --- | --- | --- | --- |
+| BirdNET+ V3.0 model files, version 3.0.1 | [Zenodo 24362980](https://zenodo.org/records/24362980), published 2026-11-19 | Apache License 2.0, with an `ACCEPTABLE_USE.txt` (its content was not read) | 11,709 animal species and 16 non-animal classes (V2.4: 6,522); ONNX and LiteRT among the formats |
+| `birdnet` 1.6.0 | [PyPI](https://pypi.org/project/birdnet/), released 2026-11-24 | MIT (code); the V3.0 acoustic model Apache-2.0, "the other models" CC BY-NC-SA 4.0 | runs V3.0 on ONNX Runtime or LiteRT without TensorFlow; classifiers list Python 3.14 |
+| BSG-BAT | [Zenodo 15495676](https://zenodo.org/records/15495676), 2025-06-01 | CC BY 4.0 | 21 European bat species; a PyTorch CNN that reads WAV files |
+| BatDetect2 | [LICENSE.md](https://github.com/macaodha/batdetect2/blob/main/LICENSE.md) | CC BY-NC 4.0 | — |
+
+Not checked: the detection quality of V3.0 against V2.4 (the survey quotes a mean average precision of 0.552 against 0.272 on the WABAD benchmark), its cost on the Pi (two to three times the compute per hour of audio and about 0.7 GB of memory, according to third parties), an ONNX conversion of BSG-BAT (the survey names one by a third party), and the sample rate BSG-BAT expects.
+
+Kyell, 2026-12-02 (translated): freer is better; where the new models perform better, take them; and bats, with their models, must be thought of early and must be in.
+
+## 2. Decision
+
+**We chose:** permissive models and code by default; BirdNET+ V3.0 as the bird model; a bat worker in the MVP with BSG-BAT as its default model.
+
+*   **Birds.** The BirdNET worker runs BirdNET+ V3.0, through the `birdnet` package (≥ 1.6) on ONNX Runtime. ADR-0027's reasons stay the yardstick: no TensorFlow, no plotting or audio libraries the worker does not use, a small image. If the package's base install brings any of these, the worker loads the ONNX file with ONNX Runtime directly, as ADR-0027 did with LiteRT.
+    *   V2.4 stays selectable by a setting until V3.0 has run on the Raspberry Pi 5 beside the Recorder, so the two can be compared on the same recordings. After that it leaves the default image and becomes a model the operator fetches, marked non-commercial.
+    *   The Acceptable Use Policy is read and recorded before V3.0 ships.
+*   **Bats, in the MVP.** A bat worker is built before v1.0.0 (milestone [v0.15.0](../development/milestones/milestone_0_15_0.md)). Its default model is BSG-BAT (CC BY 4.0), run on ONNX Runtime. BatDetect2 (CC BY-NC 4.0) is an option the operator fetches, never part of an image Silvasonic ships.
+    *   The ultrasonic activity trigger runs in the worker, never in the Recorder (Data Capture Integrity).
+    *   The worker analyses only recordings whose sample rate covers the model's band, and records why it skipped the others.
+    *   The data model, the API and the web interface treat bats as a taxon group from their first version (v0.9.0 to v0.11.0), not as a later addition.
+*   **Provenance with every result.** Each detection records the model, its version, the SHA-256 of its weights and its licence, so results of different models can be told apart and re-scored. This belongs in the schema before the v0.9.0 baseline.
+*   **Licence direction.** Components, models and adopted code are permissive by default (MIT, BSD, Apache-2.0, ISC, CC0, CC BY). A part under a non-commercial licence is an opt-in the operator fetches. Code from projects under CC BY-NC-SA (BirdNET-Go, BirdNET-Pi) is not copied; their ideas may be.
+    *   Silvasonic's own licence is decided in the licensing review of v1.0.0 with this direction.
+    *   A search of the repository on 2026-12-02 found no code taken from BirdNET-Pi, which `LICENCE` lists as an incorporated component; that review checks the line.
+
+## 3. Options Considered
+
+*   **Keep BirdNET V2.4 as the default:** Rejected. Fewer classes, a non-commercial licence, and no further development.
+*   **BatDetect2 as the default bat model:** Rejected. Its licence keeps every station that ships it non-commercial, its 2.0 release requires Python below 3.14, and the spec's own estimate puts its PyTorch runtime at 600–900 MB.
+*   **Bats after v1.0.0, as planned:** Rejected. The web interface (v0.11.0) already has a Bats tab, and a data model frozen without bats would need a migration for them.
+*   **Perch 2.0 as the bird model:** Not now. It is a candidate for embeddings and re-scoring later; the licence of its weights is not confirmed.
+
+## 4. Consequences
+
+*   **Positive:**
+    *   The default model stack is permissive, so a station can later be given or sold with what it ships.
+    *   Nearly twice as many classes, non-bird animals among them.
+    *   Bats arrive in the product while its data model, API and interface are still being shaped.
+*   **Negative:**
+    *   More compute and memory per hour of audio. The BirdNET worker's limit (512 MB in `worker_registry.py`; [ADR-0020](0020-resource-limits-qos.md) names 1 GB) is set again from the Pi 5 measurement.
+    *   Species identifiers and labels change with the model. The species table and the hourly rollups need the model or label-set version, and V3.0's non-bird classes need a category of their own (finding X-09 of the 2026-11-25 bug hunt).
+    *   Two model families to package, to test with golden fixtures and to keep up to date.
+    *   BSG-BAT needs an ONNX file we either check or convert ourselves, and its input sample rate is still to be confirmed.
+*   **On acceptance these documents change:** ADR-0027 (status), the [BatDetect service spec](../services/batdetect.md) (model and runtime), the milestones v0.9.0, v0.15.0 (new) and v1.0.0, and `ROADMAP.md`. `LICENCE` changes when V2.4 leaves the default image.

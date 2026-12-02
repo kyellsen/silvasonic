@@ -101,4 +101,4 @@ Operational tuning that no user sets follows the unit rule (`index_interval_s`, 
 *   **Negative:**
     *   One refactoring across the schema, the ORM models, all services, the microphone profile YAML and the tests. Existing development databases are recreated.
     *   UUIDs are 16 bytes where bigint was 8.
-*   **This is the last change made by editing the init schema.** From the first release on, a schema change needs a versioned migration, because stations in the field cannot be recreated. The tool is decided in its own ADR before v1.0.0.
+*   **This is the last change made by editing the init schema.** From the first release on, a schema change needs a versioned migration, because stations in the field cannot be recreated. [ADR-0039](0039-schema-migrations.md) decides the tool: numbered SQL files.

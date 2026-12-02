@@ -54,7 +54,8 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 - [ ] Scan container images for known vulnerabilities (Trivy or Grype) in CI
 - [ ] Review the Recorder's device access (ADR-0007) against fewer rights; no change that risks recording. The Controller is no longer privileged after v0.13.0
 - [ ] Review Redis access, if ADR-0041 keeps Redis
-- [ ] Decide on the BirdNET model licence (CC BY-NC-SA 4.0) for stations that are sold: licence, alternative model, or user-installed model. Decided before Phase 3, because a different model changes what the trial validates
+- [x] Decide on the BirdNET model licence (CC BY-NC-SA 4.0) for stations that are sold: licence, alternative model, or user-installed model. Decided on 2026-12-02 in ADR-0046: BirdNET+ V3.0 (Apache-2.0) and BSG-BAT (CC BY 4.0) by default, non-commercial models only as an operator's download
+- [ ] Silvasonic's own licence, in the direction of ADR-0046 (permissive by default). Check every incorporated component `LICENCE` lists: on 2026-12-02 no code from BirdNET-Pi was found in the repository, and BirdNET V2.4 leaves the default image once V3.0 is measured (v0.9.0)
 - [ ] Image licences of the species enrichment (Wikipedia, CC BY-SA): attribution shown wherever an image is shown
 - [ ] Licences of the shipped binaries, FFmpeg builds included
 

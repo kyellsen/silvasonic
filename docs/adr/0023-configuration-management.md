@@ -1,6 +1,6 @@
 # ADR-0023: Configuration Management — YAML Seed, DB Settings, Users Table
 
-> **Status:** Accepted • **Date:** 2026-02-23
+> **Status:** Accepted • **Date:** 2026-02-23 • **Amended by:** [ADR-0039](0039-schema-migrations.md) (how a settings field reaches an existing station)
 
 ## 1. Context & Problem
 
@@ -106,6 +106,8 @@ All configuration blobs are parsed and validated via Pydantic `BaseModel` classe
 *   Type safety (latitude must be a float, max_microphones must be an int).
 *   Defaults are defined in one place (the schema), mirrored in the YAML seed.
 *   Invalid configuration is caught at startup, not at runtime.
+
+A field that is added, renamed, removed or given a new default reaches an existing station through a migration file, not through the model's default alone. [ADR-0039](0039-schema-migrations.md) §2 ("Settings rows are migrated in the same files") owns the rules.
 
 ### 2.6. What Does NOT Go in `settings`
 
