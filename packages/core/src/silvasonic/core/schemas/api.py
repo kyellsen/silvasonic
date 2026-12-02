@@ -1,0 +1,352 @@
+"""Response shapes of the Station API, ``/api/v1`` (ADR-0032).
+
+The contract is ``docs/api/openapi.yaml``.  Each model here carries the name
+of the schema it implements there, and every field has the contract's name
+(ADR-0033), so a response serialises straight into the contract's JSON.
+
+Only the shapes the ``api`` service serves are defined, and of those only the
+fields the station can answer today: an optional field the contract allows
+to be absent is left out rather than filled with a guess.  The list of what
+is missing is in ``services/api/README.md``.
+
+Timestamps are aware datetimes and serialise as RFC 3339 in UTC (``…Z``).
+A field the contract marks as an open enum is a plain ``str``: the station
+may report a value the draft does not list yet, and a client must tolerate it.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+
+#: ``info.version`` of the contract these shapes implement.
+API_VERSION = "1.0.0-draft.1"
+
+# --- Enums the contract keeps closed ---------------------------------------
+
+ConnectionState = Literal["connected", "disconnected"]
+EnrollmentState = Literal["pending", "enrolled", "ignored"]
+ReviewState = Literal["unreviewed", "confirmed", "rejected"]
+RetentionLevel = Literal["normal", "warning", "critical", "emergency"]
+ActivityState = Literal["recording", "starting", "stopped", "failed", "unknown"]
+AnalysisStateValue = Literal["pending", "done", "failed", "skipped"]
+
+
+# --- Lists and errors ---------------------------------------------------------
+
+
+class Page[T](BaseModel):
+    """One page of a list: ``{items, next_cursor}``; ``null`` cursor ends it."""
+
+    items: list[T]
+    next_cursor: str | None
+
+
+class ProblemFieldError(BaseModel):
+    """One invalid field of a request (``Problem.errors[]``)."""
+
+    pointer: str = Field(description="JSON Pointer into the body, or the parameter name")
+    code: str
+    detail: str | None = None
+
+
+class Problem(BaseModel):
+    """An RFC 9457 problem document with a stable ``code``."""
+
+    type: str
+    title: str
+    status: int
+    code: str
+    detail: str | None = None
+    instance: str | None = None
+    request_id: str | None = None
+    errors: list[ProblemFieldError] | None = None
+
+
+# --- Meta ----------------------------------------------------------------------
+
+
+class Info(BaseModel):
+    """What this station speaks and whether it still needs setup (``Info``)."""
+
+    api_version: str
+    software_version: str
+    setup_required: bool
+    auth_methods: list[str]
+    capabilities: list[str]
+
+
+class Health(BaseModel):
+    """Liveness of the API itself (``Health``)."""
+
+    status: Literal["ok"] = "ok"
+
+
+# --- Station -------------------------------------------------------------------
+
+
+class Location(BaseModel):
+    """Where the station stands (``Location``)."""
+
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    elevation_m: float | None = None
+
+
+class StationSoftware(BaseModel):
+    """Software the station runs (``Station.software``)."""
+
+    version: str
+    api_version: str
+
+
+class StationHardware(BaseModel):
+    """The computer the station runs on (``Station.hardware``)."""
+
+    model: str | None = None
+    architecture: str | None = None
+    serial_number: str | None = None
+
+
+class Station(BaseModel):
+    """Identity, location and software of the station (``Station``)."""
+
+    id: uuid.UUID
+    name: str
+    location: Location | None
+    timezone: str
+    language: str
+    software: StationSoftware
+    hardware: StationHardware
+    created_at: AwareDatetime
+
+
+# --- Microphones ---------------------------------------------------------------
+
+
+class CaptureConfig(BaseModel):
+    """What the assigned profile makes the microphone record (``CaptureConfig``)."""
+
+    sample_rate_hz: int
+    channels: int
+    sample_format: Literal["S16LE", "S24LE", "S32LE"]
+    segment_duration_s: int
+    raw_enabled: bool
+    processed_enabled: bool
+    gain_db: float
+
+
+class RecordingActivity(BaseModel):
+    """Whether and how a microphone records (``RecordingActivity``)."""
+
+    state: ActivityState
+    last_segment_at: AwareDatetime | None = None
+
+
+class Microphone(BaseModel):
+    """One microphone with its recording state (``Microphone``)."""
+
+    id: uuid.UUID
+    hardware_id: str
+    name: str
+    model: str
+    serial_number: str | None
+    connection_state: ConnectionState
+    first_seen_at: AwareDatetime | None
+    last_seen_at: AwareDatetime | None
+    enrollment_state: EnrollmentState
+    enabled: bool
+    profile_slug: str | None
+    capture: CaptureConfig | None
+    recording: RecordingActivity
+    hardware: dict[str, Any]
+
+
+# --- Recordings ----------------------------------------------------------------
+
+
+class RecordingFile(BaseModel):
+    """One stream of a recording (``RecordingFile``)."""
+
+    available: bool
+    size_bytes: int
+    sample_rate_hz: int
+    audio_url: str | None
+
+
+class AnalysisState(BaseModel):
+    """What one analyzer did with a recording (``AnalysisState``)."""
+
+    state: AnalysisStateValue
+    reason: str | None = None
+    finished_at: AwareDatetime | None = None
+    detection_count: int | None = None
+
+
+class Recording(BaseModel):
+    """One recorded segment (``Recording``)."""
+
+    id: uuid.UUID
+    microphone_id: uuid.UUID
+    started_at: AwareDatetime
+    duration_s: float
+    clock_synced: bool
+    sample_rate_hz: int
+    channels: int
+    raw: RecordingFile
+    processed: RecordingFile | None
+    analysis: dict[str, AnalysisState]
+    detection_count: int
+    uploaded_at: AwareDatetime | None
+    deleted_at: AwareDatetime | None
+    #: Open enum: ``retention``, ``manual``, and ``missing`` from reconciliation.
+    deletion_reason: str | None
+
+
+# --- Detections and species ----------------------------------------------------
+
+
+class DetectionReview(BaseModel):
+    """Review of a detection (``DetectionReview``)."""
+
+    state: ReviewState
+    corrected_species_id: str | None
+    note: str | None
+    reviewed_at: AwareDatetime | None
+    reviewed_by: uuid.UUID | None
+
+
+class Detection(BaseModel):
+    """One classification result (``Detection``)."""
+
+    id: uuid.UUID
+    recording_id: uuid.UUID
+    microphone_id: uuid.UUID
+    #: Open enum (``Analyzer``).
+    analyzer: str
+    species_id: str
+    scientific_name: str
+    common_name: str = Field(description="In the requested language")
+    started_at: AwareDatetime
+    ended_at: AwareDatetime
+    offset_s: float
+    confidence: float
+    clock_synced: bool
+    clip_url: str | None
+    model_version: str | None
+    details: dict[str, Any]
+    review: DetectionReview
+
+
+class SpeciesStats(BaseModel):
+    """Detection statistics of a species over a window (``SpeciesStats``)."""
+
+    detection_count: int
+    first_detected_at: AwareDatetime | None
+    last_detected_at: AwareDatetime | None
+    max_confidence: float | None
+    first_ever_detected_at: AwareDatetime | None
+
+
+class Species(BaseModel):
+    """Portrait of one species (``Species``)."""
+
+    id: str
+    scientific_name: str
+    common_name: str = Field(description="In the requested language")
+    common_names: dict[str, str]
+    #: Open enum (``SpeciesCategory``).
+    category: str
+    analyzers: list[str]
+    description: str | None
+    descriptions: dict[str, str]
+    description_attribution: str | None
+    image_url: str | None
+    image_attribution: str | None
+    reference_url: str | None
+    conservation_status: str | None
+    watched: bool
+    stats: SpeciesStats | None
+
+
+# --- Statistics ----------------------------------------------------------------
+
+
+class StatsSummary(BaseModel):
+    """Headline numbers for a time window (``StatsSummary``)."""
+
+    model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
+
+    from_: AwareDatetime | None = Field(alias="from")
+    to: AwareDatetime | None
+    recording_count: int
+    recorded_duration_s: float
+    detection_count: int
+    species_count: int
+    new_species_count: int
+
+
+class TimelineBucket(BaseModel):
+    """Detections and species in one time bucket (``DetectionTimeline.items[]``)."""
+
+    start: AwareDatetime
+    detection_count: int
+    species_count: int
+
+
+class DetectionTimeline(BaseModel):
+    """Detections and species per time bucket (``DetectionTimeline``)."""
+
+    bucket: str
+    timezone: str
+    items: list[TimelineBucket]
+
+
+class HeatmapCell(BaseModel):
+    """Detections in one hour of one local date (``DetectionHeatmap.items[]``)."""
+
+    date: str = Field(description="Local date, ISO 8601 (YYYY-MM-DD)")
+    hour: int = Field(ge=0, le=23)
+    detection_count: int
+
+
+class DetectionHeatmap(BaseModel):
+    """Detections by hour of day and date (``DetectionHeatmap``)."""
+
+    timezone: str
+    items: list[HeatmapCell]
+
+
+# --- Storage -------------------------------------------------------------------
+
+
+class StorageThresholds(BaseModel):
+    """Disk use at which retention starts each level (``Storage.thresholds``)."""
+
+    warning_percent: float
+    critical_percent: float
+    emergency_percent: float
+
+
+class StorageBreakdown(BaseModel):
+    """What the recordings on disk take (``Storage.breakdown``)."""
+
+    recordings_raw_bytes: int
+    recordings_processed_bytes: int
+
+
+class Storage(BaseModel):
+    """Disk usage, retention level and forecast (``Storage``)."""
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    used_percent: float
+    retention_level: RetentionLevel
+    thresholds: StorageThresholds
+    breakdown: StorageBreakdown
+    growth_bytes_per_day: float | None
+    days_until_cleanup: float | None
+    oldest_recording_at: AwareDatetime | None
