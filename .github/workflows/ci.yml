@@ -40,9 +40,11 @@ jobs:
           sudo apt-get install -y -qq ffmpeg rclone
           # podman-compose ≥1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
           pip install podman-compose
-          # just (command runner)
+          # just (command runner), pinned to the developer machines' version.
+          # Without --tag the script asks api.github.com for the latest release,
+          # which rate-limits shared runners: the step then fails with a 403.
           curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
-            | sudo bash -s -- --to /usr/local/bin
+            | sudo bash -s -- --tag 1.59.0 --to /usr/local/bin
           # hadolint (Containerfile linter)
           sudo curl -fsSL -o /usr/local/bin/hadolint \
             https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
