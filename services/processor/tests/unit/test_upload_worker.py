@@ -178,6 +178,8 @@ async def test_connection_error_aborts_batch(
     assert success is False
     assert mock_encode.call_count == 1
     assert mock_rclone.upload_file.call_count == 1
+    # Audited as a connection failure, which does not count against the recording (P-02)
+    assert mock_log.call_args.kwargs["connection_error"] is True
 
 
 @pytest.mark.unit
