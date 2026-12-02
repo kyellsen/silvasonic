@@ -31,10 +31,10 @@
 *   **Indexer:** Registers new audio files idempotently. Resolves the workspace directory to the microphone (`microphones.workspace_name` → `recordings.microphone_id`), extracts metadata and resolves matching raw file paths. `sample_rate_hz` and `channels` are the microphone's native values from the raw file's header; the processed file is the fallback only when the raw file is missing. It remembers which files are indexed, so each poll queries the database once, in a batch, for the files it has not seen yet; the cost of a cycle does not grow with the segments the disk retains. Each new recording commits on its own. A segment whose name ends in `_unsynced` (clock not synchronised, ADR-0011) is stored with `clock_synced = false`.
 *   **Reconciliation Audit:** Heals split-brain states on startup (e.g., handling files blindly deleted during database outages): a row whose file is gone gets `deleted_at` and `deletion_reason = 'missing'`.
 *   **Upload Worker:** Intelligently batches and compresses pending recordings to lossless formats (e.g., FLAC), then transparently pushes them to configured cloud storage targets via encrypted credentials. It runs while the `cloud_sync` row of the `modules` table is enabled; its tuning (`poll_interval_s`, `bandwidth_limit_bytes_per_s`, `window`) is the `sync` settings section. A successful upload sets `recordings.uploaded_at`.
-*   **Janitor:** Enforces retention thresholds by safely deleting files based on NVMe capacity and synchronization state.
+*   **Janitor:** Enforces retention thresholds by safely deleting files based on NVMe capacity and synchronization state. It also keeps the database file in bounds: it deletes detections older than a configurable horizon in batches and checkpoints the WAL regularly (ADR-0037).
 
 ### Outputs
-*   **Database Rows:** Inserts metadata into recordings and uploads ledgers.
+*   **Database Rows:** Inserts metadata into recordings and uploads ledgers. Deletes detections past the retention horizon; rollups are never touched.
 *   **Filesystem:** Safely purges old files from the Recorder workspace.
 *   **Cloud Storage:** Uploaded compressed audio files.
 
@@ -71,7 +71,7 @@
 ### Application Settings (Dynamic)
 
 > [!NOTE]
-> Managed centrally via DB / Pydantic: the `storage` section of the `settings` table (`warning_percent`, `critical_percent`, `emergency_percent`, `cleanup_interval_s`, `cleanup_batch_files`, `index_interval_s`) and the `sync` section. See [Configuration Architecture](../../docs/adr/0023-configuration-management.md) for factory defaults and developer overrides.
+> Managed centrally via DB / Pydantic: the `storage` section of the `settings` table (`warning_percent`, `critical_percent`, `emergency_percent`, `cleanup_interval_s`, `cleanup_batch_files`, `index_interval_s`, `detection_max_age_days`, `detection_cleanup_batch_rows`, `wal_checkpoint_interval_s`) and the `sync` section. See [Configuration Architecture](../../docs/adr/0023-configuration-management.md) for factory defaults and developer overrides.
 
 ## 6. Technology Stack
 
@@ -97,6 +97,25 @@ The Janitor operates in three escalating modes based on the device's overall NVM
 
 When a file is purged by the Janitor, it performs a **Soft Delete** purely on the database side: the file is explicitly unlinked from disk, but its metadata row is preserved with `deleted_at` and `deletion_reason = 'retention'` for historical auditing. Deletions are processed in configurable, throttled batches to prevent disk thrashing.
 
+### Janitor Database Maintenance
+Every Janitor cycle (`cleanup_interval_s`), whatever the disk usage, the Janitor also looks after the database file (ADR-0037). Both duties are in `silvasonic.processor.database_maintenance`. A failure in either is logged and never stops the Indexer loop: the retention tries again in the next cycle, the checkpoint after the next `wal_checkpoint_interval_s`.
+
+**Detection retention.** Detections that started more than `detection_max_age_days` ago are deleted, oldest first. The default is `null`: the retention is off and every detection is kept. Only rows of `detections` are deleted, whatever their review state; rollups and recordings stay. Detections of a recording made while the clock was not synchronised (`recordings.clock_synced = 0`, ADR-0011) are never deleted: their `started_at` can lie far in the past although they are new.
+
+SQLite has one writer at a time, so the retention never holds the lock for long:
+
+| Rule | Value |
+| --- | --- |
+| Rows per batch, each batch one short transaction | `detection_cleanup_batch_rows` (default 500, at most 1000) |
+| Pause between two batches, so a waiting writer (BirdNET, the Indexer) gets the lock | 50 ms |
+| Batches per Janitor cycle; a backlog is worked off over several cycles | 20 |
+
+With the defaults one cycle deletes at most 10,000 detections. The audio clip of a detection (`{workspace}/{analyzer}/{clip_path}`) is removed before its row, with no transaction open. A detection whose clip cannot be removed stays and is counted as an error, so no clip is left on disk without a row that names it. The detections behind it are still deleted; a batch of which no clip could be removed ends the cycle (`janitor.detection_clips_not_deleted`).
+
+**WAL checkpoint.** Every `wal_checkpoint_interval_s` (default 300, `0` switches it off) and once on the first cycle after start, the Janitor calls `silvasonic.core.database.maintenance.checkpoint_wal`. It runs `wal_checkpoint(PASSIVE)` only: it copies what it can, takes no lock a writer needs and never waits, so no writer ever queues behind it. It does not shrink `silvasonic.db-wal`; once every page is copied, the next writer starts the WAL from its beginning again, so the file stops growing. Pages a reader still needs stay until a later checkpoint. A WAL of 64 MB or more that a checkpoint cannot empty is logged as `janitor.wal_checkpoint_blocked`: some read transaction has been open for a long time.
+
+Deleted detections appear in the Janitor's log summary (`detections_deleted_recent`, `total_detections_deleted`), per ADR-0030.
+
 ### Split-Brain Healing
 Because the **Panic** mode may blindly unlink files when the database is temporarily unreachable, the Processor always starts with a Reconciliation Audit. This compares the actual files on disk against the database ledger and heals any discrepancies (orphaned rows) before beginning standard polling operations.
 
@@ -105,4 +124,5 @@ Because the **Panic** mode may blindly unlink files when the database is tempora
 *   [ADR-0009: Zero-Trust Data Sharing](../../docs/adr/0009-zero-trust-data-sharing.md) — Consumer Principle
 *   [ADR-0011: Audio Recording Strategy](../../docs/adr/0011-audio-recording-strategy.md) — Disk Retention Tiers
 *   [ADR-0018: Worker Pull Orchestration](../../docs/adr/0018-worker-pull-orchestration.md) — Worker Self-Service
+*   [ADR-0037: SQLite as the Station Database](../../docs/adr/0037-sqlite-station-database.md) — Batched Retention, WAL Checkpoint
 *   [User Stories — Processor](../../docs/user_stories/processor.md)

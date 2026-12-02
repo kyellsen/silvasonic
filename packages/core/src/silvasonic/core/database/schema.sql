@@ -1,5 +1,5 @@
 -- Silvasonic station schema (SQLite, ADR-0037), names per ADR-0033.
--- Schema version 1.
+-- Schema version 2 (SCHEMA_VERSION in schema.py; raise both with every change).
 --
 -- Applied by silvasonic.core.database.schema when a connection finds
 -- PRAGMA user_version = 0. The ORM models in silvasonic.core.database.models
@@ -191,6 +191,20 @@ CREATE INDEX ix_detections_label ON detections (label);
 CREATE INDEX ix_detections_species_id ON detections (species_id);
 CREATE INDEX ix_detections_recording_id ON detections (recording_id);
 CREATE INDEX ix_detections_analyzer ON detections (analyzer);
+
+-- Detections per hour, microphone and species: the station's long-term
+-- statistics (ADR-0037). Whoever inserts detections adds them here in the
+-- same transaction (silvasonic.core.database.rollups). No row refers to a
+-- detection or a recording, so the counts stay when old detections go.
+-- The primary key is the table (WITHOUT ROWID): a time range reads it in order.
+CREATE TABLE detection_rollups (
+    -- Start of the UTC hour that holds the detections' started_at
+    hour_started_at INTEGER NOT NULL CHECK (hour_started_at % 3600000000 = 0),
+    microphone_id TEXT NOT NULL REFERENCES microphones (id),
+    species_id TEXT NOT NULL REFERENCES species (id),
+    detection_count INTEGER NOT NULL CHECK (detection_count > 0),
+    PRIMARY KEY (hour_started_at, microphone_id, species_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE uploads (
     id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(

@@ -15,10 +15,11 @@ import soundfile as sf
 import structlog
 from ai_edge_litert.interpreter import Interpreter
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
+from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.species import label_species_id, register_species
-from silvasonic.birdnet.wiki_enricher import enrich_if_needed
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
     CLAIM_LEASE,
@@ -51,6 +52,27 @@ MODEL_DIR = Path(os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/app/models"))
 MODEL_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite"
 META_MODEL_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite"
 LABELS_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
+
+
+def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
+    """Write one clip whole or not at all; ``True`` if ``dest`` now holds it.
+
+    libsndfile writes the header before the samples, so a write that fails
+    half-way (a full disk) leaves a truncated file. The clip is written beside
+    ``dest`` under a hidden temporary name that keeps the extension (the format
+    follows it) and renamed into place only when complete; on any failure the
+    temporary file is removed. A detection whose clip failed is stored without
+    ``clip_path``, so no row could ever lead the Janitor to a partial file.
+    """
+    tmp = dest.with_name(f".{dest.stem}.part{dest.suffix}")
+    try:
+        sf.write(str(tmp), samples, sample_rate)
+        os.replace(tmp, dest)
+        return True
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        log.warning("birdnet.clip_extraction_failed", error=str(e), path=str(dest))
+        return False
 
 
 def _derive_model_version(filename: str) -> str:
@@ -179,6 +201,9 @@ class BirdNETService(SilvaService):
 
         # Initialize Two-Phase Logging stats
         self.stats = BirdnetStats()
+
+        # Wikipedia lookups run in a task of their own, never in the analysis loop
+        self.enrichment = EnrichmentTask(Path(env_settings.WORKSPACE_DIR))
 
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
@@ -389,12 +414,7 @@ class BirdNETService(SilvaService):
                     dest: Path = clip_path,
                     aud: np.ndarray = audio,
                 ) -> bool:
-                    try:
-                        sf.write(str(dest), aud[s_start:s_end], MODEL_SR)
-                        return True
-                    except Exception as e:
-                        log.warning("birdnet.clip_extraction_failed", error=str(e), path=str(dest))
-                        return False
+                    return write_clip(dest, aud[s_start:s_end], MODEL_SR)
 
                 written = await loop.run_in_executor(None, _write_clip)
                 det_clip_path = f"clips/{clip_filename}" if written else None
@@ -504,11 +524,12 @@ class BirdNETService(SilvaService):
     ) -> None:
         """Store the detections and the result of one recording, in one transaction.
 
-        Only this analyzer's entry in ``analysis_state`` changes.
+        The detections are counted in the hourly rollups in that transaction
+        too (ADR-0037).  Only this analyzer's entry in ``analysis_state`` changes.
         """
         async with get_session() as session:
             if detections:
-                session.add_all(detections)
+                await store_detections(session, detections)
             await session.execute(
                 update(Recording)
                 .where(Recording.id == recording_id)
@@ -524,18 +545,21 @@ class BirdNETService(SilvaService):
             await session.commit()
 
     async def _enrich_species(self, labels: set[str]) -> None:
-        """Look up description and picture of each new species on Wikipedia (best effort).
+        """Queue the detected labels for the Wikipedia lookup and return at once.
 
-        Runs after the result is stored: the recording is done whatever
-        happens here, and no database transaction is open during the network
-        calls (``wiki_enricher``).
+        The lookup itself runs in ``self.enrichment``, a task of its own
+        (``enrichment_task``): this loop never awaits a network call, so a
+        station without internet analyses at full speed, and no failure there
+        reaches the loop.
         """
-        workspace = Path(self.env_settings.WORKSPACE_DIR)
-        for label in sorted(labels):
-            try:
-                await enrich_if_needed(label, workspace)
-            except Exception:
-                log.warning("wiki_enrichment_failed", label=label, exc_info=True)
+        self.enrichment.enqueue(labels)
+
+    async def _teardown(self) -> None:
+        """Stop the enrichment task, then the shared infrastructure."""
+        try:
+            await self.enrichment.stop()
+        finally:
+            await super()._teardown()
 
     async def run(self) -> None:
         """Main inference loop."""
@@ -561,6 +585,7 @@ class BirdNETService(SilvaService):
             return
 
         self.health.update_status("birdnet", True, "idle")
+        self.enrichment.start()
 
         # Species masks by BirdNET week, valid for the current location only.
         species_masks: dict[int, tuple[np.ndarray, bool]] = {}
@@ -675,3 +700,4 @@ class BirdNETService(SilvaService):
 
         # Emit final summary on shutdown
         self.stats.emit_final_summary()
+        await self.enrichment.stop()
