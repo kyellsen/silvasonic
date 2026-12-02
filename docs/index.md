@@ -69,14 +69,18 @@
 - [ADR-0030: Database Runtime Resilience (Soft-Fail Loops)](adr/0030-database-resilience.md)
 - [ADR-0030: Logging Cadence & Stats Extensibility](adr/0030-logging-cadence-and-stats.md)
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](adr/0031-runtime-tuning-snapshot-refresh.md)
-- [ADR-0032: API-First Station Contract](adr/0032-api-first-station-contract.md) *(proposed)*
+- [ADR-0032: API-First Station Contract](adr/0032-api-first-station-contract.md)
 - [ADR-0033: Unified Naming and Global Identifiers](adr/0033-unified-naming-and-global-identifiers.md)
 - [ADR-0034: Authentication and Authorization](adr/0034-authentication-and-authorization.md) *(proposed)*
 - [ADR-0035: HTTPS and Certificates](adr/0035-https-and-certificates.md) *(proposed)*
-- [ADR-0036: Svelte Single-Page Application on the Station API](adr/0036-svelte-spa-frontend.md) *(proposed)*
+- [ADR-0036: Svelte Single-Page Application on the Station API](adr/0036-svelte-spa-frontend.md)
 - [ADR-0037: SQLite as the Station Database](adr/0037-sqlite-station-database.md)
 - [ADR-0038: Connection Classes and the Upload Path](adr/0038-connection-classes-and-upload-path.md) *(proposed)*
+- [ADR-0039: Schema Migrations as Numbered SQL Files](adr/0039-schema-migrations.md)
+- [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(proposed)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
+- [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
+- [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 
 ## Development
 
@@ -97,6 +101,7 @@
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: HTTPS, Tailscale
 - [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor & Quadlets: systemd units
 - [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates
+- [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services

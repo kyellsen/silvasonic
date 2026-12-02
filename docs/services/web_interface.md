@@ -1,6 +1,6 @@
 # Web Interface
 
-> **Tier:** 1 (Infrastructure) · **Status:** Planned — v0.9.0 · **Port:** 8000
+> **Status:** planned — v0.11.0 ([Milestone](../development/milestones/milestone_0_11_0.md)) · **Served by:** the Gateway, as static files; no container and no port of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md))
 > **Prototype:** The `web-mock` service (since v0.2.0, Port 8001) implements the full UI shell with mock data. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md).
 
 The Web-Interface is the local management console for the Silvasonic recording station. It provides a real-time system dashboard, device management, service configuration, and live audio monitoring — all from a browser, without SSH.
@@ -9,60 +9,42 @@ The Web-Interface is the local management console for the Silvasonic recording s
 
 ## 1. Architecture & Technology Stack
 
-### 1.1 Core Philosophy — "Fast & Light"
+### 1.1 Core Philosophy (TO-BE)
 
-The frontend follows the **"Fast & Light" philosophy** ([ADR-0003](../adr/0003-frontend-architecture.md)): Server-Side Rendering (FastAPI + Jinja2), HTMX for DOM swaps, Alpine.js for client-side interactivity.
+The Web-Interface is a single-page application: a static SvelteKit build that the Gateway serves ([ADR-0036](../adr/0036-svelte-spa-frontend.md)). It reads and changes the station through the Station API, `/api/v1`, and nothing else ([ADR-0032](../adr/0032-api-first-station-contract.md)). The server-rendered design of [ADR-0003](../adr/0003-frontend-architecture.md) (FastAPI + Jinja2 + HTMX) is superseded.
 
-### 1.2 Backend Stack
+### 1.2 Backend
 
-| Layer      | Technology                         |
-| ---------- | ---------------------------------- |
-| Framework  | FastAPI + Uvicorn                  |
-| Templating | Jinja2                             |
-| Database   | SQLAlchemy 2.0+ (async), aiosqlite |
-| API Docs   | Swagger / OpenAPI (auto-generated) |
+None of its own. Everything the interface shows or changes goes through the [API service](api.md).
 
 ### 1.3 Frontend Stack
 
-| Layer               | Technology          | Version |
-| ------------------- | ------------------- | ------- |
-| CSS Framework       | Tailwind CSS        | 4.x     |
-| UI Components       | DaisyUI             | 5.x     |
-| Typography          | Geist / Geist Mono  | latest  |
-| Icons               | Lucide (inline SVG) | latest  |
-| Data Visualization  | Apache ECharts      | 5.x     |
-| Audio Visualization | Wavesurfer.js       | 7.x     |
+The stack is [ADR-0036](../adr/0036-svelte-spa-frontend.md)'s; the look is in [UI, UX & Design System](../arch/frontend_design_system.md).
 
 ### 1.4 State Management & Data Flow
 
-**Management API (REST & Swagger):**
-- The FastAPI application automatically generates an interactive Swagger/OpenAPI documentation (accessible via `/docs`).
-- It acts as the exclusive management API for administrators (Device/Profile CRUD, configuration).
+**Data access (TO-BE):** The Station API only ([ADR-0032](../adr/0032-api-first-station-contract.md)). The interface never reads the database, Redis or the filesystem; media arrives as URLs the API serves.
 
-**Read+Subscribe Pattern (Observability):**
-- Status: reads `silvasonic:status:*` keys for initial state, subscribes to `silvasonic:status` channel via SSE for live updates.
-- Logs: subscribes to `silvasonic:logs` channel via SSE to stream container logs into the footer console ([ADR-0022](../adr/0022-live-log-streaming.md)).
+**Live data (TO-BE):** Status, events and logs arrive as Server-Sent Events from the API. The API is the subscriber of the [Read+Subscribe Pattern](../arch/messaging_patterns.md#4-read-subscribe-pattern); the interface subscribes to the API's streams.
 
 **State Reconciliation Pattern (Control):**
 - The Web-Interface does **not** orchestrate containers directly.
-- It writes desired state to the database, then publishes a `silvasonic:nudge` signal to Redis.
+- It sends changes to the API, which writes desired state to the database and sends the Reconcile-Nudge ([ADR-0032](../adr/0032-api-first-station-contract.md)).
 - The Controller picks up the nudge and performs the actual container lifecycle actions ([ADR-0017](../adr/0017-service-state-management.md)).
 
 ### 1.5 Operational Constraints
 
-- **Database First, No Filesystem Scanning:** Recording and detection lists come exclusively from the database.
-- **Media Serving:** The `:ro` filesystem mount serves individual known files (WAV playback, spectrogram images) by their database-recorded path only.
-- **Stateless Container:** All state lives in the database and Redis. The container is freely restartable.
+- **Contract only:** Lists, media and live data come from `/api/v1`; how the API keeps them (database first, no filesystem scanning) is the [API service](api.md)'s concern.
+- **No server state:** The interface is static files; all state lives behind the API.
 
 ---
 
 ## 2. Design System
 
-- **Theme:** Custom DaisyUI themes (`silvadark` / `silvalight`), each module has its own accent color token.
+- **Look:** Shared design tokens and components per [UI, UX & Design System](../arch/frontend_design_system.md) and [ADR-0036](../adr/0036-svelte-spa-frontend.md).
 - **Typography:** Geist for UI text, Geist Mono for data values and log output.
-- **Icons:** Lucide, inline SVG in Jinja2 templates.
 - **Data Visualization (TO-BE):** Apache ECharts for time-series, heatmaps, histograms. Wavesurfer.js v7 with Regions plugin for BirdNET/BatDetect annotation overlay, Timeline, Minimap, pre-computed peaks.
-- **Offline:** All assets bundled in the container image. No CDN at runtime.
+- **Offline:** All assets are part of the static build. No CDN at runtime.
 
 ---
 
@@ -97,7 +79,7 @@ Five fixed zones: Header, Sidebar Nav, Main Content, Inspector (right), Footer. 
 
 ## 4. Page Blueprints
 
-> **Implementation reference:** All pages below are prototyped in `web-mock/templates/`. The mock uses `mock_data.py`; the real interface replaces these with async DB queries route-by-route.
+> **Implementation reference:** All pages below are prototyped in `web-mock/templates/` with `mock_data.py`. The real interface draws the same data from the Station API ([ADR-0032](../adr/0032-api-first-station-contract.md)).
 
 ### 4.1 Dashboard
 
@@ -150,19 +132,9 @@ Updates require REC = IDLE.
 
 ---
 
-## 5. Migration Path: Web-Mock → Web-Interface (v0.9.0)
+## 5. Migration Path: Web-Mock → Web-Interface
 
-The `web-mock` service is the **clonable base** for this service. Migration steps:
-
-1. **Clone:** `cp -r services/web-mock → services/web-interface`. Rename package to `silvasonic-web-interface`, update port to `8000`.
-2. **Delete `mock_data.py`:** All mock data is replaced by async DB queries.
-3. **Replace route-by-route:** Each route changes one line — `mock_data.X` → `await db_query(session)`. Templates, static assets, and routing remain unchanged.
-4. **SSE Console:** Replace `FAKE_LOG_LINES` cycling generator with real `SUBSCRIBE silvasonic:logs` from Redis.
-5. **Conditional Sidebar:** Add DB-driven module visibility (show Birds/Bats/Weather only when enabled in Settings → Modules).
-6. **Retire web-mock:** Move to `profiles: ["dev"]` in compose or remove entirely.
-
-> [!NOTE]
-> The `ServiceContext` lifespan, `get_station()`, `get_settings()`, and `POST /settings/general` are **already production-ready** in the web-mock and can be kept as-is.
+The former path — clone `web-mock` and replace its mock data route by route — is void under [ADR-0036](../adr/0036-svelte-spa-frontend.md); the application is built anew and `web-mock` is retired once it covers its views ([Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 7).
 
 ---
 
@@ -177,7 +149,9 @@ The `web-mock` service is the **clonable base** for this service. Migration step
 
 ## 7. See Also
 
-- [ADR-0003: Frontend Architecture](../adr/0003-frontend-architecture.md)
+- [ADR-0036: Svelte Single-Page Application on the Station API](../adr/0036-svelte-spa-frontend.md)
+- [ADR-0032: API-First Station Contract](../adr/0032-api-first-station-contract.md)
+- [ADR-0003: Frontend Architecture](../adr/0003-frontend-architecture.md) — superseded by ADR-0036
 - [ADR-0017: Service State Management](../adr/0017-service-state-management.md)
 - [ADR-0021: Frontend Design System](../adr/0021-frontend-design-system.md)
 - [ADR-0022: Live Log Streaming](../adr/0022-live-log-streaming.md)

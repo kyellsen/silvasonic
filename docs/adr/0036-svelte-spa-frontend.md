@@ -1,6 +1,6 @@
 # ADR-0036: Svelte Single-Page Application on the Station API
 
-> **Status:** Proposed • **Date:** 2026-11-10 (stack aligned with Arbosphere on 2026-11-12) • **Supersedes on acceptance:** [ADR-0003](0003-frontend-architecture.md) • **Amends on acceptance:** [ADR-0021](0021-frontend-design-system.md)
+> **Status:** Accepted (accepted by Kyell on 2026-12-02) • **Date:** 2026-11-10 (stack aligned with Arbosphere on 2026-11-12) • **Supersedes:** [ADR-0003](0003-frontend-architecture.md) • **Amends:** [ADR-0021](0021-frontend-design-system.md)
 
 ## 1. Context & Problem
 
@@ -68,4 +68,4 @@ Silvasonic is one of two products of the same hand. Arbosphere, Kyell's tree-dat
     *   The look depends on a package outside this repository. The application pins a tagged release of it.
     *   Silvasonic no longer has a brand colour that fills buttons: it shares the family's action blue and is told apart by its area colour. `web-mock` gave each service module an accent hue; the application shows one area colour per screen, and species groups appear as data colours in charts and legends.
     *   A stack change in one product now raises the question for the other.
-*   **On acceptance these documents change:** ADR-0003 (status), ADR-0021 (component layer, HTMX notes), `docs/arch/frontend_design_system.md` (DaisyUI themes become tokens), `AGENTS.md` §5 (Web and Frontend rows), `docs/services/web_interface.md`, `docs/arch/frontend_features.md` (HTMX and SSE wording), US-WI02, `docs/glossary.md` (Web-Interface, Web-Mock).
+*   **On acceptance these documents changed:** ADR-0003 (status), ADR-0021 (component layer, HTMX notes), `docs/arch/frontend_design_system.md` (DaisyUI themes become tokens), `AGENTS.md` §5 (Web and Frontend rows), `docs/services/web_interface.md`, `docs/arch/frontend_features.md` (HTMX and SSE wording), US-WI02, `docs/glossary.md` (Web-Interface, Web-Mock).

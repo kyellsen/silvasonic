@@ -1,6 +1,9 @@
 # ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js
 
-> **Status:** Accepted • **Date:** 2026-02-23 • **Amendment pending:** [ADR-0036](0036-svelte-spa-frontend.md) (*Proposed*) replaces DaisyUI with shadcn-svelte on `bits-ui` and the emerald themes with shared design tokens in cornflower blue and magenta; Tailwind CSS, Geist, Lucide, ECharts and Wavesurfer.js stay
+> **Status:** Accepted, amended by [ADR-0036](0036-svelte-spa-frontend.md) (2026-12-02) • **Date:** 2026-02-23
+
+> [!NOTE]
+> **Amended by [ADR-0036](0036-svelte-spa-frontend.md).** No longer valid for the application: DaisyUI as its component layer (replaced by shadcn-svelte on `bits-ui`), the `silvalight` / `silvadark` palette (replaced by the shared design tokens of `arbo_design`), and the notes on HTMX and Alpine.js below. Still valid: Tailwind CSS, Geist, Lucide, ECharts and Wavesurfer.js. DaisyUI and HTMX remain only in the development tools `web-mock` and `db-viewer`. The text below is kept as decided on 2026-02-23.
 
 ## 1. Context & Problem
 

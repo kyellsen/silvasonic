@@ -32,6 +32,8 @@ config/
 deploy/
 docs/
 packages/
+# Frozen click prototypes the interface specifications were decided on
+prototypes/
 scripts/
 services/
 tests/
