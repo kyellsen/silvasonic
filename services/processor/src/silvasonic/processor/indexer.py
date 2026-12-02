@@ -5,13 +5,25 @@ Lists the Recorder workspace for promoted WAV files in
 extracts metadata via ``soundfile``, and registers new recordings in
 the ``recordings`` table.
 
-Idempotent: checks for existing entries by ``processed_path`` (dual-stream)
-or ``raw_path`` (raw-only) before insert.
-Never touches ``.buffer/`` directories (only promoted, complete segments).
+**One row per segment.**  Both streams of a segment carry the same name
+(ADR-0011) and the raw stream is always recorded, so a segment is named by
+its raw path, ``{workspace}/data/raw/{name}``, whichever file arrives
+first.  ``recordings.raw_path`` is unique.  The Recorder promotes the two
+files independently, so either may be listed first:
 
-``sample_rate_hz`` and ``channels`` are the microphone's native values, read
-from the raw file's header; the processed file is the fallback only when the
-raw file is missing.
+*   A segment is registered once both files are there, or the raw file
+    alone where the workspace has no processed files (a raw-only
+    microphone).
+*   A half that waits longer than ``PAIR_GRACE_S`` for the other is
+    registered alone: the raw file without ``processed_path``, or the
+    processed file with its own header as the fallback for the native
+    values and ``raw_size_bytes = 0``.
+*   A file that arrives for a row that lacks it completes that row: the
+    processed path, or the raw file's native ``sample_rate_hz``,
+    ``channels`` and size.  A row never keeps the processed file's 48 kHz
+    because the processed file was seen first.
+
+Never touches ``.buffer/`` directories (only promoted, complete segments).
 
 Cost per cycle: an :class:`IndexerState`, kept by the caller for the life of
 the process, remembers per stream directory which files are indexed and the
@@ -36,14 +48,16 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple, cast
 
 import soundfile as sf
 import structlog
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.processor.modules.indexer_stats import IndexerStats
-from sqlalchemy import bindparam, insert, select, text
+from sqlalchemy import bindparam, select, text, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -72,6 +86,10 @@ _RACY_MTIME_NS = 2_000_000_000
 #: modification time says.
 MAX_LISTING_AGE_S = 60.0
 
+#: How long (seconds) one file of a dual-stream segment waits for the other
+#: before its segment is registered with what is there.
+PAIR_GRACE_S = 30.0
+
 
 @dataclass
 class WavMeta:
@@ -89,16 +107,27 @@ _EXISTS_BATCH_SIZE = 1000
 
 @dataclass
 class IndexResult:
-    """Result of a single indexing run."""
+    """Result of a single indexing run.
+
+    Attributes:
+        new: Segments registered.
+        completed: Rows that got the file they lacked.
+        skipped: Segments already in the database, or of an unregistered microphone.
+        waiting: Segments of which one file waits for the other.
+        errors: Files that failed.
+        error_details: Their relative paths.
+    """
 
     new: int = 0
     skipped: int = 0
     errors: int = 0
     error_details: list[str] = field(default_factory=list)
+    completed: int = 0
+    waiting: int = 0
 
 
 class Candidate(NamedTuple):
-    """A promoted file the Indexer has not seen in the database yet."""
+    """A promoted file of a workspace's stream."""
 
     workspace: str
     stream: str
@@ -108,6 +137,40 @@ class Candidate(NamedTuple):
     def rel_path(self) -> str:
         """Path relative to the recordings directory, as the database stores it."""
         return f"{self.workspace}/data/{self.stream}/{self.name}"
+
+
+class Segment(NamedTuple):
+    """A segment with at least one file the database does not hold yet."""
+
+    workspace: str
+    name: str
+    #: Streams whose file is on disk and not yet in the database.
+    new: frozenset[str]
+    #: Streams whose file is on disk.
+    present: frozenset[str]
+    #: The workspace's processed directory holds files: a dual-stream microphone.
+    dual_stream: bool
+    #: Seconds since the Indexer first saw this segment incomplete.
+    waited_s: float = 0.0
+
+    @property
+    def raw_path(self) -> str:
+        """The segment's identity: its raw file's path (``recordings.raw_path``)."""
+        return Candidate(self.workspace, RAW, self.name).rel_path
+
+    @property
+    def processed_path(self) -> str:
+        """Where its processed file is, or would be."""
+        return Candidate(self.workspace, PROCESSED, self.name).rel_path
+
+    def path(self, stream: str) -> str:
+        """The relative path of the file of ``stream``."""
+        return Candidate(self.workspace, stream, self.name).rel_path
+
+    @property
+    def complete(self) -> bool:
+        """Both files are there, or the raw file of a raw-only microphone."""
+        return RAW in self.present and (PROCESSED in self.present or not self.dual_stream)
 
 
 @dataclass
@@ -144,9 +207,17 @@ class IndexerState:
         listings: Directory listings taken so far, for tests and diagnosis.
     """
 
-    def __init__(self) -> None:
-        """Start with nothing known: the first cycle checks every file once."""
+    def __init__(self, pair_grace_s: float = PAIR_GRACE_S) -> None:
+        """Start with nothing known: the first cycle checks every file once.
+
+        Args:
+            pair_grace_s: How long one file of a dual-stream segment waits
+                for the other.
+        """
         self._directories: dict[tuple[str, str], _StreamDirectory] = {}
+        #: Monotonic time each incomplete segment was first seen.
+        self._first_seen: dict[tuple[str, str], float] = {}
+        self.pair_grace_s = pair_grace_s
         self.broken: set[str] = set()
         self.listings = 0
 
@@ -191,41 +262,63 @@ class IndexerState:
         for key in self._directories.keys() - present:
             del self._directories[key]
 
-    def candidates(self) -> list[Candidate]:
-        """Return the files to check against the database, oldest name first.
+    def segments(self, now: float | None = None) -> list[Segment]:
+        """Return the segments with a file to register, oldest name first.
 
-        The processed file is the primary artifact of a dual-stream segment:
-        its raw counterpart is no candidate of its own.  Broken files are left
-        out.
+        Broken files are left out, as if they were not there.
         """
-        found: list[Candidate] = []
-        for (workspace, stream), directory in self._directories.items():
-            processed = self._directories.get((workspace, PROCESSED))
-            for name in directory.pending:
-                if stream == RAW and processed is not None:
-                    if name in processed.known:
-                        # Indexed through its processed file
-                        directory.known.add(name)
+        now = time.monotonic() if now is None else now
+        found: list[Segment] = []
+        first_seen: dict[tuple[str, str], float] = {}
+        for workspace in sorted({workspace for workspace, _ in self._directories}):
+            directories = {
+                stream: self._directories.get((workspace, stream)) for stream in _STREAMS
+            }
+            processed = directories[PROCESSED]
+            dual_stream = processed is not None and bool(processed.known or processed.pending)
+            names: set[str] = set()
+            for directory in directories.values():
+                if directory is not None:
+                    names |= directory.pending
+            for name in names:
+                new: set[str] = set()
+                present: set[str] = set()
+                for stream, directory in directories.items():
+                    if directory is None:
                         continue
-                    if name in processed.pending:
+                    if Candidate(workspace, stream, name).rel_path in self.broken:
                         continue
-                candidate = Candidate(workspace, stream, name)
-                if candidate.rel_path not in self.broken:
-                    found.append(candidate)
-        for directory in self._directories.values():
-            directory.pending -= directory.known
-        found.sort(key=lambda c: (c.name, c.workspace, c.stream))
+                    if name in directory.pending:
+                        new.add(stream)
+                        present.add(stream)
+                    elif name in directory.known:
+                        present.add(stream)
+                if not new:
+                    continue
+                key = (workspace, name)
+                first_seen[key] = self._first_seen.get(key, now)
+                found.append(
+                    Segment(
+                        workspace,
+                        name,
+                        frozenset(new),
+                        frozenset(present),
+                        dual_stream,
+                        now - first_seen[key],
+                    )
+                )
+        self._first_seen = first_seen
+        found.sort(key=lambda segment: (segment.name, segment.workspace))
         return found
 
-    def mark_known(self, candidate: Candidate) -> None:
-        """Record that ``candidate``'s recording is in the database."""
-        for stream in _STREAMS if candidate.stream == PROCESSED else (RAW,):
-            directory = self._directories.get((candidate.workspace, stream))
-            if directory is not None and (
-                stream == candidate.stream or candidate.name in directory.pending
-            ):
-                directory.known.add(candidate.name)
-                directory.pending.discard(candidate.name)
+    def mark_known(self, segment: Segment, streams: frozenset[str] | None = None) -> None:
+        """Record that the database holds ``streams`` (default: all new) of ``segment``."""
+        for stream in segment.new if streams is None else streams:
+            directory = self._directories.get((segment.workspace, stream))
+            if directory is not None:
+                directory.known.add(segment.name)
+                directory.pending.discard(segment.name)
+        self._first_seen.pop((segment.workspace, segment.name), None)
 
     def is_known(self, rel_path: str) -> bool:
         """Whether the file at ``rel_path`` is known to be indexed."""
@@ -298,38 +391,129 @@ def extract_metadata(wav_path: Path) -> WavMeta:
     )
 
 
-async def _already_indexed(session: AsyncSession, rel_paths: list[str]) -> set[str]:
-    """Return the paths among ``rel_paths`` that the recordings table already holds.
+class _ExistingRow(NamedTuple):
+    """What the Indexer needs to know of a segment's row."""
 
-    A path counts as indexed when it equals a row's ``raw_path`` or
-    ``processed_path``.  One query per ``_EXISTS_BATCH_SIZE`` paths, served
-    by the indexes on both columns.
+    processed_path: str | None
+    raw_size_bytes: int
+
+
+async def _existing_rows(session: AsyncSession, raw_paths: list[str]) -> dict[str, _ExistingRow]:
+    """Return the rows of the segments ``raw_paths``, by raw path.
+
+    One query per ``_EXISTS_BATCH_SIZE`` paths, served by the unique index
+    on ``raw_path``.
     """
-    found: set[str] = set()
-    for i in range(0, len(rel_paths), _EXISTS_BATCH_SIZE):
+    found: dict[str, _ExistingRow] = {}
+    for i in range(0, len(raw_paths), _EXISTS_BATCH_SIZE):
         rows = await session.execute(
             text(
-                "SELECT raw_path, processed_path FROM recordings "
-                "WHERE raw_path IN :paths OR processed_path IN :paths"
+                "SELECT raw_path, processed_path, raw_size_bytes FROM recordings "
+                "WHERE raw_path IN :paths"
             ).bindparams(bindparam("paths", expanding=True)),
-            {"paths": rel_paths[i : i + _EXISTS_BATCH_SIZE]},
+            {"paths": raw_paths[i : i + _EXISTS_BATCH_SIZE]},
         )
-        for raw_path, processed_path in rows.all():
-            found.add(raw_path)
-            if processed_path is not None:
-                found.add(processed_path)
+        for raw_path, processed_path, raw_size_bytes in rows.all():
+            found[raw_path] = _ExistingRow(processed_path, int(raw_size_bytes or 0))
     return found
 
 
-def _read_metadata(wav_path: Path, raw_file: Path | None) -> tuple[WavMeta, WavMeta | None]:
-    """Read the indexed file's header and, if given and present, the raw file's.
+class _UnreadableFileError(Exception):
+    """The header of one file of a segment could not be read."""
+
+    def __init__(self, rel_path: str) -> None:
+        super().__init__(rel_path)
+        self.rel_path = rel_path
+
+
+def _read_metadata(
+    recordings_dir: Path, segment: Segment, streams: frozenset[str]
+) -> dict[str, WavMeta]:
+    """Read the headers of ``segment``'s files of ``streams``.
 
     Blocking file I/O: the Indexer runs it in a worker thread.
+
+    Raises:
+        _UnreadableFileError: Naming the file that failed, from the error.
     """
-    meta = extract_metadata(wav_path)
-    if raw_file is None or not raw_file.exists():
-        return meta, None
-    return meta, extract_metadata(raw_file)
+    meta: dict[str, WavMeta] = {}
+    for stream in sorted(streams):
+        try:
+            meta[stream] = extract_metadata(recordings_dir / segment.path(stream))
+        except Exception as exc:
+            raise _UnreadableFileError(segment.path(stream)) from exc
+    return meta
+
+
+async def _insert(
+    session: AsyncSession,
+    segment: Segment,
+    microphone_id: uuid.UUID,
+    meta: dict[str, WavMeta],
+) -> bool:
+    """Register ``segment`` with the files in ``meta``; ``False`` if its row exists.
+
+    The raw header carries the microphone's native rate and channels; the
+    processed header is the fallback while the raw file is missing.
+    """
+    raw = meta.get(RAW)
+    processed = meta.get(PROCESSED)
+    native = raw if raw is not None else processed
+    if native is None:  # pragma: no cover - a segment has at least one file
+        raise ValueError(f"no file of segment {segment.raw_path}")
+    statement = (
+        sqlite_insert(Recording)
+        .values(
+            started_at=parse_timestamp(segment.name),
+            microphone_id=microphone_id,
+            raw_path=segment.raw_path,
+            processed_path=segment.processed_path if processed is not None else None,
+            duration_s=(processed or native).duration_s,
+            sample_rate_hz=native.sample_rate_hz,
+            channels=native.channels,
+            raw_size_bytes=raw.size_bytes if raw is not None else 0,
+            processed_size_bytes=processed.size_bytes if processed is not None else 0,
+            clock_synced=is_clock_synced(segment.name),
+        )
+        .on_conflict_do_nothing(index_elements=["raw_path"])
+    )
+    result = await session.execute(statement)
+    await session.commit()
+    return cast("CursorResult[Any]", result).rowcount != 0
+
+
+async def _complete(
+    session: AsyncSession, segment: Segment, row: _ExistingRow, meta: dict[str, WavMeta]
+) -> None:
+    """Give ``segment``'s row the files of ``meta`` it lacks."""
+    values: dict[str, object] = {}
+    raw = meta.get(RAW)
+    processed = meta.get(PROCESSED)
+    if raw is not None and row.raw_size_bytes == 0:
+        values.update(
+            sample_rate_hz=raw.sample_rate_hz,
+            channels=raw.channels,
+            raw_size_bytes=raw.size_bytes,
+        )
+    if processed is not None and row.processed_path is None:
+        values.update(
+            processed_path=segment.processed_path,
+            processed_size_bytes=processed.size_bytes,
+        )
+    await session.execute(
+        update(Recording).where(Recording.raw_path == segment.raw_path).values(**values)
+    )
+    await session.commit()
+
+
+def _lacking(segment: Segment, row: _ExistingRow) -> frozenset[str]:
+    """The new files of ``segment`` that its existing ``row`` does not hold."""
+    lacking: set[str] = set()
+    if RAW in segment.new and row.raw_size_bytes == 0:
+        lacking.add(RAW)
+    if PROCESSED in segment.new and row.processed_path is None:
+        lacking.add(PROCESSED)
+    return frozenset(lacking)
 
 
 async def index_recordings(
@@ -339,16 +523,16 @@ async def index_recordings(
     state: IndexerState | None = None,
     stats: IndexerStats | None = None,
 ) -> IndexResult:
-    """List the workspace and register new WAV files in the recordings table.
+    """List the workspace and register new segments in the recordings table.
 
-    Idempotent: existing entries (by ``processed_path`` or ``raw_path``
-    for raw-only microphones) are skipped.
+    Idempotent: a segment's row is found by its raw path; a file that row
+    already holds is skipped, a file it lacks completes it.
 
     Uses ``microphones.workspace_name`` to resolve the filesystem directory
     name to the microphone's ``id``.
 
-    Each new recording is committed on its own, so a failing file never
-    rolls back the ones indexed before it in the same cycle.  Directory
+    Each segment is committed on its own, so a failing file never rolls
+    back the segments registered before it in the same cycle.  Directory
     listings and header reads run in worker threads, so a large workspace
     never blocks the event loop.
 
@@ -361,123 +545,111 @@ async def index_recordings(
         stats: Two-Phase Logging stats object
 
     Returns:
-        IndexResult with counts of new, skipped, and errored files.
+        IndexResult with counts of new, completed, skipped, waiting and errored segments.
     """
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
-    candidates = state.candidates()
-    if not candidates:
+    segments = state.segments()
+    if not segments:
         return result
 
-    in_db = await _already_indexed(session, [c.rel_path for c in candidates])
+    existing = await _existing_rows(session, [segment.raw_path for segment in segments])
     # Release the read transaction: metadata extraction below must not hold the database write
     # lock (ADR-0037).  Nothing was written.
     await session.rollback()
     microphone_ids: dict[str, uuid.UUID | None] = {}
 
-    for candidate in candidates:
-        rel_path = candidate.rel_path
-
-        if rel_path in in_db:
-            state.mark_known(candidate)
-            result.skipped += 1
-            if stats:
-                stats.record_skipped()
-            continue
-
-        try:
-            workspace_name = candidate.workspace
-
-            # Resolve microphone: look up by workspace_name (cross-service contract)
-            if workspace_name not in microphone_ids:
-                microphone_row = await session.execute(
-                    select(Microphone.id)
-                    .where(Microphone.workspace_name == workspace_name)
-                    .limit(1)
-                )
-                row = microphone_row.fetchone()
-                microphone_ids[workspace_name] = row[0] if row is not None else None
-                await session.rollback()  # release the lock before file I/O
-            microphone_id = microphone_ids[workspace_name]
-            if microphone_id is None:
+    for segment in segments:
+        row = existing.get(segment.raw_path)
+        if row is not None:
+            streams = _lacking(segment, row)
+            if not streams:
+                state.mark_known(segment)
                 result.skipped += 1
                 if stats:
                     stats.record_skipped()
-                log.info(
-                    "indexer.microphone_not_registered",
-                    file=rel_path,
-                    workspace_name=workspace_name,
-                )
                 continue
+        elif not segment.complete and segment.waited_s < state.pair_grace_s:
+            # One file of the pair is promoted, the other will follow
+            result.waiting += 1
+            continue
+        else:
+            streams = segment.present
 
-            timestamp = parse_timestamp(candidate.name)
-            clock_synced = is_clock_synced(candidate.name)
+        microphone_id: uuid.UUID | None = None
+        try:
+            if row is None:
+                # Resolve microphone: look up by workspace_name (cross-service contract)
+                workspace_name = segment.workspace
+                if workspace_name not in microphone_ids:
+                    microphone_row = await session.execute(
+                        select(Microphone.id)
+                        .where(Microphone.workspace_name == workspace_name)
+                        .limit(1)
+                    )
+                    found = microphone_row.fetchone()
+                    microphone_ids[workspace_name] = found[0] if found is not None else None
+                    await session.rollback()  # release the lock before file I/O
+                microphone_id = microphone_ids[workspace_name]
+                if microphone_id is None:
+                    result.skipped += 1
+                    if stats:
+                        stats.record_skipped()
+                    log.info(
+                        "indexer.microphone_not_registered",
+                        file=segment.raw_path,
+                        workspace_name=workspace_name,
+                    )
+                    continue
 
-            # Resolve file paths for both streams
-            if candidate.stream == RAW:
-                # Raw-only microphone: no processed file
-                rel_raw = rel_path
-                rel_processed = None
-                raw_file = None
-            else:
-                # Dual-stream microphone: processed is primary, derive raw
-                rel_processed = rel_path
-                rel_raw = Candidate(workspace_name, RAW, candidate.name).rel_path
-                raw_file = recordings_dir / rel_raw
-            meta, raw_meta = await asyncio.to_thread(
-                _read_metadata, recordings_dir / rel_path, raw_file
-            )
-            if candidate.stream == RAW:
-                raw_size_bytes = meta.size_bytes
-                processed_size_bytes = 0
-                native = meta
-            else:
-                processed_size_bytes = meta.size_bytes
-                # The raw header carries the microphone's native rate
-                native = raw_meta if raw_meta is not None else meta
-                raw_size_bytes = raw_meta.size_bytes if raw_meta is not None else 0
-
-            # Insert new recording
-            await session.execute(
-                insert(Recording).values(
-                    started_at=timestamp,
-                    microphone_id=microphone_id,
-                    raw_path=rel_raw,
-                    processed_path=rel_processed,
-                    duration_s=meta.duration_s,
-                    sample_rate_hz=native.sample_rate_hz,
-                    channels=native.channels,
-                    raw_size_bytes=raw_size_bytes,
-                    processed_size_bytes=processed_size_bytes,
-                    clock_synced=clock_synced,
-                )
-            )
-            await session.commit()
-            state.mark_known(candidate)
-            result.new += 1
-            if stats:
-                stats.record_indexed(
-                    rel_path=rel_path,
-                    microphone_id=microphone_id,
-                    duration_s=meta.duration_s,
-                )
-            else:
+            meta = await asyncio.to_thread(_read_metadata, recordings_dir, segment, streams)
+            if row is None and microphone_id is not None:
+                if not segment.complete:
+                    log.warning(
+                        "indexer.segment_incomplete",
+                        raw_path=segment.raw_path,
+                        present=sorted(segment.present),
+                        waited_s=round(segment.waited_s, 1),
+                    )
+                if await _insert(session, segment, microphone_id, meta):
+                    result.new += 1
+                    if stats:
+                        stats.record_indexed(
+                            rel_path=segment.raw_path,
+                            microphone_id=microphone_id,
+                            duration_s=next(iter(meta.values())).duration_s,
+                        )
+                    else:
+                        log.info(
+                            "indexer.indexed",
+                            file=segment.raw_path,
+                            microphone_id=str(microphone_id),
+                        )
+                else:
+                    result.skipped += 1
+            elif row is not None:
+                await _complete(session, segment, row, meta)
+                result.completed += 1
                 log.info(
-                    "indexer.indexed",
-                    file=rel_path,
-                    microphone_id=str(microphone_id),
-                    duration_s=meta.duration_s,
+                    "indexer.segment_completed", raw_path=segment.raw_path, added=sorted(streams)
                 )
+            state.mark_known(segment)
 
-        except Exception:
+        except Exception as exc:
             await session.rollback()
-            result.errors += 1
-            result.error_details.append(rel_path)
-            state.broken.add(rel_path)
-            if stats:
-                stats.record_error(rel_path)
+            # A file that cannot be read is broken alone: its partner may
+            # still be registered on its own once the grace period is over.
+            if isinstance(exc, _UnreadableFileError):
+                broken = [exc.rel_path]
             else:
-                log.exception("indexer.error", file=rel_path)
+                broken = [segment.path(stream) for stream in sorted(streams)]
+            result.errors += 1
+            result.error_details.extend(broken)
+            state.broken.update(broken)
+            if stats:
+                stats.record_error(broken[0])
+            else:
+                log.exception("indexer.error", file=broken[0])
 
     return result

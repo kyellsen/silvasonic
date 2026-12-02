@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import wave
 from pathlib import Path
+from typing import Any
 
 import pytest
 from silvasonic.core.database.session import (
@@ -317,7 +318,7 @@ class TestIndexerIntegration:
             await _seed_microphone(session, "mic-01")
 
         # Create a corrupt WAV file
-        corrupt_dir = tmp_path / "mic-01" / "data" / "processed"
+        corrupt_dir = tmp_path / "mic-01" / "data" / "raw"
         corrupt_dir.mkdir(parents=True, exist_ok=True)
         corrupt_wav = corrupt_dir / "2026-01-01T00-00-00Z_10s_1a2b3c4d_00000000.wav"
         corrupt_wav.write_bytes(b"NOT_A_WAV")
@@ -355,8 +356,10 @@ class TestIndexerIntegration:
         _create_wav(ws / "processed" / both, sample_rate_hz=48000)
         _create_wav(ws / "processed" / processed_only, sample_rate_hz=48000)
 
+        # The raw file of the second segment is overdue: no grace period left
+        state = indexer.IndexerState(pair_grace_s=0)
         async with factory() as session:
-            result = await indexer.index_recordings(session, tmp_path)
+            result = await indexer.index_recordings(session, tmp_path, state=state)
         assert result.new == 2
 
         async with factory() as session:
@@ -370,3 +373,105 @@ class TestIndexerIntegration:
         assert values == [(384000, 2, True), (48000, 1, False)]
 
         await engine.dispose()
+
+
+_ROWS_SQL = """
+    SELECT raw_path, processed_path, sample_rate_hz, channels, raw_size_bytes > 0,
+           processed_size_bytes > 0
+    FROM recordings
+"""
+
+
+@pytest.mark.integration
+class TestOneRowPerSegment:
+    """A segment is one row, whichever of its files is listed first (P-03)."""
+
+    NAME = "2026-01-01T05-00-10Z_1s_1a2b3c4d_00000001.wav"
+    RAW = f"ultra-01/data/raw/{NAME}"
+    PROCESSED = f"ultra-01/data/processed/{NAME}"
+
+    @pytest.fixture
+    async def factory(self, station_db: Path, tmp_path: Path) -> Any:
+        """A station with a dual-stream microphone that already has one segment."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            await _seed_microphone(session, "ultra-01")
+        earlier = "2026-01-01T05-00-00Z_1s_1a2b3c4d_00000000.wav"
+        _create_wav(tmp_path / "ultra-01/data/raw" / earlier, sample_rate_hz=384000)
+        _create_wav(tmp_path / "ultra-01/data/processed" / earlier)
+        yield factory
+        await engine.dispose()
+
+    async def _cycle(self, factory: Any, tmp_path: Path, state: indexer.IndexerState) -> Any:
+        async with factory() as session:
+            return await indexer.index_recordings(session, tmp_path, state=state)
+
+    async def _rows(self, factory: Any) -> list[tuple[Any, ...]]:
+        async with factory() as session:
+            rows = await session.execute(text(_ROWS_SQL + " WHERE raw_path = :p"), {"p": self.RAW})
+            return [tuple(row) for row in rows.fetchall()]
+
+    @pytest.mark.parametrize("first", ["raw", "processed"])
+    async def test_either_order_gives_one_complete_row(
+        self, factory: Any, tmp_path: Path, first: str
+    ) -> None:
+        """The first file waits for its partner; the pair becomes one row."""
+        state = indexer.IndexerState()
+        await self._cycle(factory, tmp_path, state)
+        rates = {"raw": 384000, "processed": 48000}
+        second = "processed" if first == "raw" else "raw"
+
+        _create_wav(tmp_path / "ultra-01/data" / first / self.NAME, sample_rate_hz=rates[first])
+        waiting = await self._cycle(factory, tmp_path, state)
+        _create_wav(tmp_path / "ultra-01/data" / second / self.NAME, sample_rate_hz=rates[second])
+        paired = await self._cycle(factory, tmp_path, state)
+
+        assert (waiting.new, waiting.waiting) == (0, 1)
+        assert (paired.new, paired.waiting, paired.errors) == (1, 0, 0)
+        assert await self._rows(factory) == [(self.RAW, self.PROCESSED, 384000, 1, True, True)]
+
+    async def test_late_processed_file_completes_the_row(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """A raw file registered alone after the grace period gets its processed file later."""
+        state = indexer.IndexerState(pair_grace_s=0)
+        _create_wav(tmp_path / "ultra-01/data/raw" / self.NAME, sample_rate_hz=384000)
+        alone = await self._cycle(factory, tmp_path, state)
+        _create_wav(tmp_path / "ultra-01/data/processed" / self.NAME)
+        later = await self._cycle(factory, tmp_path, indexer.IndexerState(pair_grace_s=0))
+
+        assert alone.new == 2  # the earlier segment and this one
+        assert (later.new, later.completed) == (0, 1)
+        assert await self._rows(factory) == [(self.RAW, self.PROCESSED, 384000, 1, True, True)]
+
+    async def test_late_raw_file_corrects_the_native_rate(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """A processed file registered alone keeps no 48 kHz once its raw file arrives."""
+        state = indexer.IndexerState(pair_grace_s=0)
+        _create_wav(tmp_path / "ultra-01/data/processed" / self.NAME)
+        await self._cycle(factory, tmp_path, state)
+        assert await self._rows(factory) == [(self.RAW, self.PROCESSED, 48000, 1, False, True)]
+
+        _create_wav(tmp_path / "ultra-01/data/raw" / self.NAME, sample_rate_hz=384000, channels=2)
+        later = await self._cycle(factory, tmp_path, state)
+
+        assert later.completed == 1
+        assert await self._rows(factory) == [(self.RAW, self.PROCESSED, 384000, 2, True, True)]
+
+    async def test_schema_refuses_a_second_row_for_a_segment(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """``raw_path`` is unique: a second row for the same segment is refused."""
+        from sqlalchemy.exc import IntegrityError
+
+        await self._cycle(factory, tmp_path, indexer.IndexerState())
+        insert = text(
+            "INSERT INTO recordings (started_at, microphone_id, raw_path, duration_s, "
+            "sample_rate_hz, raw_size_bytes) SELECT 0, microphone_id, raw_path, 1.0, 48000, 1 "
+            "FROM recordings LIMIT 1"
+        )
+        async with factory() as session:
+            with pytest.raises(IntegrityError):
+                await session.execute(insert)
