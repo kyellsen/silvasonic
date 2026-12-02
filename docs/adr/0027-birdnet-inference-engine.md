@@ -1,7 +1,7 @@
 # ADR-0027: BirdNET Inference Engine
 
 ## Status
-Accepted
+Accepted, amended by [ADR-0046](0046-permissive-analysis-models.md) (2026-12-02): the model becomes BirdNET+ V3.0, run through the `birdnet` package on ONNX Runtime. The reasons below (no TensorFlow, a small image) stay the yardstick.
 
 ## Context
 Milestone 0.8.0 requires an on-device avian species classification worker for the Raspberry Pi 5. We evaluated two approaches:

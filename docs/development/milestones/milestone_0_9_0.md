@@ -2,9 +2,9 @@
 
 > **Target:** v0.9.0 — The schema and database engine the station keeps from v1.0.0 on, and versioned migrations from this release on
 >
-> **Status:** ⏳ Planned (naming and SQLite done; rollups, detection retention and species enrichment on `feat/v0.9.0-data-foundation`; ADR-0039 proposed)
+> **Status:** 🔨 In Progress (naming, SQLite, rollups, detection retention and species enrichment on `dev` since 2026-12-02; ADR-0039 and ADR-0046 accepted; migrations and the model switch open)
 >
-> **References:** [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0030](../../adr/0030-database-resilience.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
+> **References:** [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0030](../../adr/0030-database-resilience.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
 > **User Stories:** `n/a` (foundation for [API](../../user_stories/api.md) and [Dashboard](../../user_stories/dashboard.md))
 
@@ -33,7 +33,8 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [x] ADR-0033 (naming and global identifiers) accepted
 - [x] Accept or reject ADR-0037 (SQLite); on acceptance set ADR-0026 to *Superseded* and carry out the document changes ADR-0037 lists
 - [x] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Accepted on 2026-12-02; questions 4 and 8 of its §5 stay open
-- [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on the v0.8.1 measurement
+- [x] ADR-0046: permissive analysis models, BirdNET+ V3.0 for birds, bats in the MVP (accepted on 2026-12-02)
+- [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on a measurement. Measurement device available since 2026-12-02: Raspberry Pi 5, 8 GB, 500 GB NVMe (not yet set up)
 - [ ] ADR-0040: storage classes and the hardware floor, superseding ADR-0015 (SD card allowed for 48 kHz stations, SSD required for ultrasonic recording)
 
 ---
@@ -81,7 +82,22 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 ---
 
-## Phase 5: Species Reference Data
+## Phase 5: Analysis Models (ADR-0046)
+
+**Goal:** The schema that freezes with this release already knows which model produced a result, and the bird model is the permissive one.
+
+### Tasks
+
+- [ ] Every detection records model, version, SHA-256 of the weights and licence; species and rollups carry the label set they come from
+- [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09), so non-bird classes and bats get their own group
+- [ ] Read and record the Acceptable Use Policy of BirdNET+ V3.0
+- [ ] BirdNET worker on BirdNET+ V3.0 through the `birdnet` package on ONNX Runtime, without TensorFlow; V2.4 selectable by a setting
+- [ ] Golden test fixtures for the bird model: reference recordings with expected species and a score tolerance
+- [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU) and set the worker's limits from it (ADR-0020)
+
+---
+
+## Phase 6: Species Reference Data
 
 **Goal:** Detected species carry a description and image for the interface.
 
@@ -94,7 +110,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 ---
 
-## Phase 6: Release
+## Phase 7: Release
 
 ### Tasks
 

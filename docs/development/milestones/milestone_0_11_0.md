@@ -90,7 +90,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 ### Tasks
 
 - [ ] Detection timeline and top species (ECharts, themed from `arbo_design`; ADR-0036), from the rollups of v0.9.0
-- [ ] Species pages with description and image (v0.9.0 Phase 5)
+- [ ] Species pages with description and image (v0.9.0 Phase 6)
 
 ---
 
