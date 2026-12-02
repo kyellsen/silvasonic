@@ -259,17 +259,40 @@ class TestOffline:
             task.enqueue({BLACKBIRD, ROBIN})
             await _settle(60)
 
-        # Robin: three failures, then through; Blackbird: the pause starts over
+        # A failed label goes to the end of the queue: Robin, Blackbird and
+        # Robin fail, Blackbird gets through, and the pause starts over for Robin
         assert pauses.seconds == [60.0, 120.0, 240.0, 60.0]
         assert [call.args[0] for call in enrichment_io.lookup.await_args_list] == [
             ROBIN,
-            ROBIN,
-            ROBIN,
+            BLACKBIRD,
             ROBIN,
             BLACKBIRD,
-            BLACKBIRD,
+            ROBIN,
+            ROBIN,
         ]
         assert task.pending == ()
+
+    async def test_a_title_that_keeps_failing_does_not_hold_up_the_others(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """A server error for one title must not stall every other label."""
+
+        async def lookup(label: str, *_args: Any, **_kwargs: Any) -> WikiEnrichmentResult:
+            if label == ROBIN:
+                raise WikiUnreachableError("HTTP 503 from en.wikipedia.org")
+            return WikiEnrichmentResult(settled=True)
+
+        enrichment_io.lookup.side_effect = lookup
+        pauses = _Pauses()
+        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD, ROBIN})
+            await _settle(20)
+            await task.stop()
+
+        looked_up = [call.args[0] for call in enrichment_io.lookup.await_args_list]
+        assert looked_up[:2] == [ROBIN, BLACKBIRD]
+        assert task.pending == (ROBIN,)
 
     async def test_pause_never_exceeds_the_maximum(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace

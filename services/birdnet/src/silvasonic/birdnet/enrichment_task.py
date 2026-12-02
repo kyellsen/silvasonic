@@ -14,9 +14,11 @@ internet analyses at full speed: only this task waits.
     and one whose lookup stayed incomplete (no article, no usable picture)
     not before the enricher's retry interval has passed.  So a label detected
     in every recording costs the station database nothing.
-*   **Offline.**  When Wikipedia cannot be reached the label stays queued and
-    the task sleeps, one minute doubling up to one hour, until a lookup gets
-    through again.
+*   **Offline.**  When Wikimedia gives no usable answer (no connection, a
+    server error, a rate limit) the label stays queued and the task sleeps,
+    one minute doubling up to one hour, until a lookup gets through again.
+    The label moves to the end of the queue, so one title that keeps failing
+    does not hold up the others.
 *   **Failures stay here.**  Any other error is logged and costs the label
     its place in the queue; the next detection of the species or the next
     start queues it again.  Nothing raised here reaches the analysis loop.
@@ -148,7 +150,9 @@ class EnrichmentTask:
                 async with asyncio.timeout(LOOKUP_TIMEOUT_S):
                     result = await enrich_if_needed(label, self._workspace_dir)
             except (WikiUnreachableError, TimeoutError) as exc:
-                # Offline: keep the label, try again later
+                # Not now: keep the label, at the end of the queue, and try again later
+                self._pending.pop(label, None)
+                self._pending[label] = None
                 self._backoff_s = min(max(self._backoff_s * 2, BACKOFF_START_S), BACKOFF_MAX_S)
                 log.info(
                     "wiki_unreachable",

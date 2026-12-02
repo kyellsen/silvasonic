@@ -111,7 +111,16 @@ _SPACE = re.compile(r"\s+")
 
 
 class WikiUnreachableError(Exception):
-    """Wikipedia could not be reached: the station is offline or the site is down."""
+    """Wikimedia gave no usable answer for now.
+
+    The station is offline, or a Wikimedia server is down or rate-limits us.
+    The caller backs off and asks again; it never counts as a finished lookup.
+    """
+
+
+def _unavailable(status_code: int) -> bool:
+    """Whether an HTTP status says "not now" rather than "not there"."""
+    return status_code in (408, 429) or 500 <= status_code <= 599
 
 
 @dataclass
@@ -236,7 +245,8 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
 
     Raises:
         WikiUnreachableError: No answer at all (no route, DNS failure,
-            timeout).  Not retried here: the caller decides when to try again.
+            timeout), a server error, or a rate limit that outlasts the short
+            retries here.  The caller decides when to try again.
     """
     title = scientific_name.replace(" ", "_")
     url = _WIKI_API.format(lang=lang, title=title)
@@ -251,6 +261,9 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
             ) as client:
                 resp = await client.get(url)
                 if resp.status_code == 429:
+                    if attempt == retries - 1:
+                        msg = f"HTTP 429 from {lang}.wikipedia.org"
+                        raise WikiUnreachableError(msg)
                     # Rate limited — back off
                     wait = 2.0 * (attempt + 1)
                     log.warning(
@@ -261,6 +274,9 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     )
                     await asyncio.sleep(wait)
                     continue
+                if _unavailable(resp.status_code):
+                    msg = f"HTTP {resp.status_code} from {lang}.wikipedia.org"
+                    raise WikiUnreachableError(msg)
                 if resp.status_code != 200:
                     log.warning(
                         "wiki_fetch_failed",
@@ -281,6 +297,9 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     ),
                     "short_description": plain_text(data.get("description", "")),
                 }
+
+        except WikiUnreachableError:
+            raise
 
         except httpx.TransportError as exc:
             raise WikiUnreachableError(f"{type(exc).__name__}: {exc}") from exc
@@ -303,6 +322,10 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
 
     Returns ``None`` for a file not on Commons, on failure, or when Commons
     names no licence: such a picture cannot be shown with its attribution.
+
+    Raises:
+        WikiUnreachableError: Commons gave no answer, a server error or a
+            rate limit.  The caller decides when to try again.
     """
     if not _is_commons(image_url):
         return None
@@ -320,11 +343,19 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
             timeout=15.0,
         ) as client:
             resp = await client.get(_COMMONS_API, params=params)
+        if _unavailable(resp.status_code):
+            msg = f"HTTP {resp.status_code} from Commons"
+            raise WikiUnreachableError(msg)
         if resp.status_code != 200:
             log.warning("commons_metadata_failed", url=image_url, status=resp.status_code)
             return None
         pages = resp.json().get("query", {}).get("pages", {})
         info = next(iter(pages.values()), {}).get("imageinfo", [{}])[0]
+    except WikiUnreachableError:
+        raise
+    except httpx.TransportError as exc:
+        msg = f"Commons: {type(exc).__name__}: {exc}"
+        raise WikiUnreachableError(msg) from exc
     except Exception:
         log.exception("commons_metadata_error", url=image_url)
         return None
@@ -362,6 +393,10 @@ async def _download_image(url: str, dest_path: Path) -> bool:
 
     Returns:
         True if the picture is in place.
+
+    Raises:
+        WikiUnreachableError: The server gave no answer, a server error or a
+            rate limit.  The caller decides when to try again.
     """
     part_path = dest_path.with_name(dest_path.name + _PART_SUFFIX)
     try:
@@ -375,6 +410,9 @@ async def _download_image(url: str, dest_path: Path) -> bool:
             ) as client,
             client.stream("GET", url) as resp,
         ):
+            if _unavailable(resp.status_code):
+                msg = f"HTTP {resp.status_code} for a picture from Wikimedia"
+                raise WikiUnreachableError(msg)
             if resp.status_code != 200:
                 log.warning("image_download_failed", url=url, status=resp.status_code)
                 return False
@@ -406,6 +444,13 @@ async def _download_image(url: str, dest_path: Path) -> bool:
         os.replace(part_path, dest_path)
         log.info("image_downloaded", url=url, dest=str(dest_path), size_kb=size // 1024)
         return True
+
+    except WikiUnreachableError:
+        raise
+
+    except httpx.TransportError as exc:
+        msg = f"picture download: {type(exc).__name__}: {exc}"
+        raise WikiUnreachableError(msg) from exc
 
     except Exception:
         log.exception("image_download_error", url=url)
@@ -528,8 +573,11 @@ async def enrich_if_needed(
         WikiEnrichmentResult with what the row now holds.
 
     Raises:
-        WikiUnreachableError: Wikipedia gave no answer.  Nothing was written
-            and the lookup does not count: the next call asks again.
+        WikiUnreachableError: Wikimedia gave no usable answer for now (no
+            answer, a server error, a rate limit).  The lookup does not count:
+            the next call asks again.  If the summaries came through and only
+            Commons or the picture failed, their descriptions are written
+            first; otherwise nothing is written.
     """
     # Parse label: "Turdus merula_Eurasian Blackbird" → scientific_name
     scientific_name = split_label(label)[0].strip()
@@ -603,9 +651,17 @@ async def enrich_if_needed(
             }
 
     source_data = by_lang["en"] or by_lang["de"]
-    picture = (
-        await _fetch_picture(source_data, species.id, workspace_dir, force) if source_data else None
-    )
+    picture = None
+    unavailable: WikiUnreachableError | None = None
+    if source_data:
+        try:
+            picture = await _fetch_picture(source_data, species.id, workspace_dir, force)
+        except WikiUnreachableError as exc:
+            # Commons or the picture server failed for now: keep what the
+            # summaries gave, and do not count the lookup, so the caller backs
+            # off and the next call asks again
+            unavailable = exc
+            _next_attempt.pop(species.id, None)
 
     # 3. Write what was found in one short transaction
     values: dict[str, Any] = {}
@@ -640,6 +696,9 @@ async def enrich_if_needed(
             )
             await session.commit()
         log.info("wiki_species_updated", species=scientific_name)
+
+    if unavailable is not None:
+        raise unavailable
 
     result.settled = bool(
         (result.descriptions.get("en") or result.descriptions.get("de")) and result.image_path

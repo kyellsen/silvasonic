@@ -334,6 +334,64 @@ class TestFetchers:
         ):
             await fetch_wiki_summary("Turdus merula", "en")
 
+    @pytest.mark.parametrize("status_code", [500, 502, 503, 504])
+    async def test_server_error_is_reported_as_unreachable(self, status_code: int) -> None:
+        """A server error says "not now", not "no article": it must not count as a lookup."""
+        client = _fake_client(_fake_response(status_code))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError, match=str(status_code)),
+        ):
+            await fetch_wiki_summary("Turdus merula", "en")
+
+        assert client.get.await_count == 1
+
+    async def test_rate_limit_that_lasts_is_reported_as_unreachable(self) -> None:
+        client = _fake_client(_fake_response(429))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError, match="429"),
+        ):
+            await fetch_wiki_summary("Turdus merula", "en")
+
+        # The short retries here come first
+        assert client.get.await_count == 3
+
+    async def test_rate_limit_that_ends_gives_the_summary(self) -> None:
+        client = _fake_client(_fake_response(429))
+        client.get = AsyncMock(
+            side_effect=[_fake_response(429), _fake_response(200, _WIKI_BLACKBIRD_RESPONSE)]
+        )
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            result = await fetch_wiki_summary("Turdus merula", "en")
+
+        assert result is not None
+        assert result["wiki_page_url"] == "https://en.wikipedia.org/wiki/Common_blackbird"
+
+    @pytest.mark.parametrize("status_code", [429, 500, 503])
+    async def test_commons_server_error_is_unreachable(self, status_code: int) -> None:
+        client = _fake_client(_fake_response(status_code))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError, match=str(status_code)),
+        ):
+            await fetch_commons_attribution(COMMONS_IMAGE)
+
+    async def test_commons_without_connection_is_unreachable(self) -> None:
+        client = _fake_client(_fake_response(200, _COMMONS_RESPONSE))
+        client.get = AsyncMock(side_effect=httpx.ConnectError("no route to host"))
+        with (
+            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            pytest.raises(WikiUnreachableError, match="ConnectError"),
+        ):
+            await fetch_commons_attribution(COMMONS_IMAGE)
+
+    async def test_commons_file_that_is_gone_gives_nothing(self) -> None:
+        """A missing file is an answer: no picture, and the lookup counts."""
+        client = _fake_client(_fake_response(404))
+        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+            assert await fetch_commons_attribution(COMMONS_IMAGE) is None
+
     async def test_commons_author_falls_back_to_credit(self) -> None:
         response = {
             "query": {
@@ -613,7 +671,7 @@ class TestEnrichStores:
         db = FakeDatabase(row)
 
         def german_fails(lang: str) -> dict[str, Any] | None:
-            # A 429 or a server error for one language ends as None
+            # No article in one language (404) ends as None
             return _summary(lang) if lang == "en" else None
 
         result, _ = await _run(db, tmp_path, summary=german_fails)
@@ -677,6 +735,46 @@ class TestUnreachable:
         result, fetch = await _run(db, tmp_path, summary=_summary)
         assert fetch.await_count == 2
         assert result.descriptions["en"] == "Blackbird (en)."
+
+    @pytest.mark.parametrize("failing", ["commons", "download"])
+    async def test_picture_not_reachable_keeps_the_texts_and_asks_again(
+        self, tmp_path: Path, failing: str
+    ) -> None:
+        """Commons or the picture server is down: keep the summaries, do not count the lookup."""
+        db = FakeDatabase(_species_row())
+        fetch, patches = _patched(db, summary=_summary)
+
+        async def unreachable(*_args: Any) -> Any:
+            raise WikiUnreachableError("HTTP 503 from Commons")
+
+        target = (
+            "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution"
+            if failing == "commons"
+            else "silvasonic.birdnet.wiki_enricher._download_image"
+        )
+        swap = 2 if failing == "commons" else 3
+        patches = (*patches[:swap], patch(target, side_effect=unreachable), *patches[swap + 1 :])
+
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            pytest.raises(WikiUnreachableError),
+        ):
+            await enrich_if_needed(BLACKBIRD, tmp_path)
+
+        (write,) = db.writes
+        assert write["descriptions"] == {"en": "Blackbird (en).", "de": "Blackbird (de)."}
+        assert "image_path" not in write
+        assert "turdus-merula" not in wiki_enricher._next_attempt
+        assert not (tmp_path / "wiki" / "img" / "turdus-merula.jpg").exists()
+
+        # Back again: asked at once, no six-hour wait, and now with the picture
+        result, fetch = await _run(db, tmp_path, summary=_summary)
+        assert fetch.await_count == 2
+        assert result.image_path is not None
+        assert result.settled
 
     async def test_one_language_unreachable_keeps_nothing(self, tmp_path: Path) -> None:
         db = FakeDatabase(_species_row())
@@ -880,13 +978,31 @@ class TestDownload:
         assert dest.read_bytes() == b"1234567890"
 
     async def test_interrupted_transfer_leaves_no_file(self, tmp_path: Path) -> None:
-        """A truncated file would count as the picture for ever."""
+        """A truncated file would count as the picture for ever.
+
+        A lost connection is no verdict on the picture: the caller backs off
+        and asks again instead of counting the lookup.
+        """
         dest = self._dest(tmp_path)
         server = FakeImageServer(
             dest, [b"\xff\xd8half", httpx.ReadError("connection reset by peer")]
         )
 
-        assert not await self._download(server)
+        with pytest.raises(WikiUnreachableError, match="ReadError"):
+            await self._download(server)
+
+        assert list(dest.parent.iterdir()) == []
+
+    @pytest.mark.parametrize("status_code", [429, 500, 503])
+    async def test_server_error_for_the_picture_is_unreachable(
+        self, tmp_path: Path, status_code: int
+    ) -> None:
+        """A rate limit or a server error says "not now", not "no picture"."""
+        dest = self._dest(tmp_path)
+        server = FakeImageServer(dest, [b"busy"], status_code=status_code, content_type="text/html")
+
+        with pytest.raises(WikiUnreachableError, match=str(status_code)):
+            await self._download(server)
 
         assert list(dest.parent.iterdir()) == []
 
