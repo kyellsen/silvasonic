@@ -149,11 +149,23 @@ class TestUnlinkClips:
         assert failed == []
 
     def test_path_traversal_blocked(self, tmp_path: Path) -> None:
-        """A clip_path that leaves the workspace is neither unlinked nor cleared."""
+        """A clip_path that leaves the workspace is neither unlinked nor cleared, but reported."""
         removed, failed = _unlink_clips(tmp_path, [_clip("../../etc/passwd")])
 
         assert removed == []
-        assert failed == []
+        assert [clip.clip_path for clip, _ in failed] == ["../../etc/passwd"]
+
+    def test_clip_in_another_workspace_is_not_unlinked(self, tmp_path: Path) -> None:
+        """A path into the recorder's workspace names no clip: the recording stays (S-03)."""
+        recording = tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav"
+        recording.parent.mkdir(parents=True)
+        recording.write_bytes(b"RIFF")
+
+        removed, failed = _unlink_clips(tmp_path, [_clip("../recorder/mic/data/raw/seg.wav")])
+
+        assert recording.exists()
+        assert removed == []
+        assert len(failed) == 1
 
     def test_oserror_fails_only_that_clip(self, tmp_path: Path) -> None:
         """A clip that cannot be removed is reported; the others are removed."""
