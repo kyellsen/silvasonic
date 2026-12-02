@@ -90,7 +90,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 - [ ] Every detection records model, version, SHA-256 of the weights and licence; species and rollups carry the label set they come from
 - [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09), so non-bird classes and bats get their own group
-- [ ] Read and record the Acceptable Use Policy of BirdNET+ V3.0
+- [x] Read and record the Acceptable Use Policy of BirdNET+ V3.0 (guidance, no added licence conditions; recorded in ADR-0046 on 2026-12-02)
 - [ ] BirdNET worker on BirdNET+ V3.0 through the `birdnet` package on ONNX Runtime, without TensorFlow; V2.4 selectable by a setting
 - [ ] Golden test fixtures for the bird model: reference recordings with expected species and a score tolerance
 - [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU) and set the worker's limits from it (ADR-0020)
