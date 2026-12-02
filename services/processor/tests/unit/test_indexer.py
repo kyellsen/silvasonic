@@ -12,6 +12,7 @@ import uuid
 import wave
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -34,10 +35,21 @@ def _create_wav(
 
 
 def _candidates(recordings_dir: Path, state: indexer.IndexerState | None = None) -> list[Path]:
-    """List the workspace the way a cycle does and return the candidates' paths."""
+    """List the workspace the way a cycle does; return the new files of every segment."""
     state = state if state is not None else indexer.IndexerState()
     state.refresh(recordings_dir)
-    return [recordings_dir / c.rel_path for c in state.candidates()]
+    return [
+        recordings_dir / segment.path(stream)
+        for segment in state.segments()
+        for stream in sorted(segment.new)
+    ]
+
+
+def _compiled_params(statement: Any) -> dict[str, Any]:
+    """The bound parameters of an INSERT or UPDATE the indexer sent."""
+    from sqlalchemy.dialects import sqlite
+
+    return statement.compile(dialect=sqlite.dialect()).params
 
 
 @pytest.mark.unit
@@ -91,10 +103,10 @@ class TestScanWorkspace:
 
         state = indexer.IndexerState()
         state.refresh(recordings_dir)
-        (candidate,) = state.candidates()
+        (segment,) = state.segments()
 
-        assert candidate.stream == indexer.RAW
-        assert candidate.rel_path == (
+        assert segment.new == {indexer.RAW}
+        assert segment.raw_path == (
             "mic-01/data/raw/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
         )
 
@@ -165,7 +177,7 @@ class TestClockMarker:
 
     async def test_marker_reaches_the_insert(self, tmp_path: Path) -> None:
         """The indexer stores the flag with the recording."""
-        dev_dir = tmp_path / "mic-01" / "data" / "processed"
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
         dev_dir.mkdir(parents=True)
         _create_wav(dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000_unsynced.wav")
 
@@ -179,7 +191,7 @@ class TestClockMarker:
         result = await indexer.index_recordings(session, tmp_path)
 
         assert result.new == 1
-        insert_params = session.execute.await_args_list[-1].args[0].compile().params
+        insert_params = _compiled_params(session.execute.await_args_list[-1].args[0])
         assert insert_params["clock_synced"] is False
         assert insert_params["microphone_id"] == MIC_ID
 
@@ -214,16 +226,18 @@ class TestCandidatePath:
 class TestNativeSampleRate:
     """sample_rate_hz and channels are the microphone's native values."""
 
-    async def _insert_params(self, tmp_path: Path) -> dict[str, object]:
+    async def _insert_params(
+        self, tmp_path: Path, state: indexer.IndexerState | None = None
+    ) -> dict[str, object]:
         session = AsyncMock()
         exists_result = MagicMock()
         exists_result.all.return_value = []
         microphone_result = MagicMock()
         microphone_result.fetchone.return_value = (MIC_ID,)
         session.execute = AsyncMock(side_effect=[exists_result, microphone_result, MagicMock()])
-        result = await indexer.index_recordings(session, tmp_path)
+        result = await indexer.index_recordings(session, tmp_path, state=state)
         assert result.new == 1
-        return session.execute.await_args_list[-1].args[0].compile().params
+        return _compiled_params(session.execute.await_args_list[-1].args[0])
 
     async def test_dual_stream_stores_raw_rate(self, tmp_path: Path) -> None:
         """Raw at 384 kHz stereo, processed at 48 kHz mono → 384000 Hz, 2 channels."""
@@ -241,12 +255,12 @@ class TestNativeSampleRate:
         assert params["raw_path"] == f"mic-01/data/raw/{name}"
 
     async def test_missing_raw_falls_back_to_processed(self, tmp_path: Path) -> None:
-        """Without the raw file the processed file's header is the fallback."""
+        """Once the raw file is overdue the processed file's header is the fallback."""
         name = "2026-03-26T01-35-00Z_1s_1a2b3c4d_00000000.wav"
         (tmp_path / "mic-01" / "data" / "processed").mkdir(parents=True)
         _create_wav(tmp_path / "mic-01/data/processed" / name, sample_rate_hz=48000)
 
-        params = await self._insert_params(tmp_path)
+        params = await self._insert_params(tmp_path, indexer.IndexerState(pair_grace_s=0))
 
         assert params["sample_rate_hz"] == 48000
         assert params["channels"] == 1
@@ -280,6 +294,7 @@ class TestIdempotency:
             (
                 "mic-01/data/raw/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav",
                 "mic-01/data/processed/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav",
+                96044,
             )
         ]
 
@@ -305,7 +320,7 @@ class TestMicrophoneExistenceCheck:
         must skip the file (not crash with FK violation) and count it
         as skipped — it's a transient timing issue, not a data problem.
         """
-        dev_dir = tmp_path / "mic-01" / "data" / "processed"
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
         dev_dir.mkdir(parents=True)
         _create_wav(dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
 
@@ -363,7 +378,7 @@ class TestSkipFiles:
 # ===================================================================
 
 
-def _exists_result(rows: list[tuple[str, str | None]]) -> MagicMock:
+def _exists_result(rows: list[tuple[str, str | None, int]]) -> MagicMock:
     result = MagicMock()
     result.all.return_value = rows
     return result
@@ -381,7 +396,7 @@ class TestCyclesStayCheap:
 
     async def test_known_files_cost_no_query(self, tmp_path: Path) -> None:
         """Once indexed, a file is skipped without touching the DB."""
-        dev_dir = tmp_path / "mic-01" / "data" / "processed"
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
         dev_dir.mkdir(parents=True)
         _create_wav(dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
 
@@ -393,9 +408,7 @@ class TestCyclesStayCheap:
 
         first = await indexer.index_recordings(session, tmp_path, state=state)
         assert first.new == 1
-        assert state.is_known(
-            "mic-01/data/processed/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
-        )
+        assert state.is_known("mic-01/data/raw/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
 
         session.execute.reset_mock()
         second = await indexer.index_recordings(session, tmp_path, state=state)
@@ -431,12 +444,12 @@ class TestCyclesStayCheap:
         os.utime(dev_dir, ns=(old, old))
         state = indexer.IndexerState()
         state.refresh(tmp_path)
-        assert state.candidates() == []
+        assert state.segments() == []
 
         _create_wav(dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
         state.refresh(tmp_path)
 
-        assert [c.name for c in state.candidates()] == [
+        assert [s.name for s in state.segments()] == [
             "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
         ]
 
@@ -471,11 +484,11 @@ class TestCyclesStayCheap:
         """Many unseen files that the DB already holds cost a single query."""
         dev_dir = tmp_path / "mic-01" / "data" / "processed"
         dev_dir.mkdir(parents=True)
-        rows: list[tuple[str, str | None]] = []
+        rows: list[tuple[str, str | None, int]] = []
         for seq in range(50):
             name = f"2026-03-26T01-35-{seq:02d}Z_10s_1a2b3c4d_{seq:08d}.wav"
             _create_wav(dev_dir / name)
-            rows.append((f"mic-01/data/raw/{name}", f"mic-01/data/processed/{name}"))
+            rows.append((f"mic-01/data/raw/{name}", f"mic-01/data/processed/{name}", 96044))
 
         session = AsyncMock()
         session.execute = AsyncMock(return_value=_exists_result(rows))
@@ -485,27 +498,28 @@ class TestCyclesStayCheap:
 
         assert result.skipped == 50
         assert session.execute.await_count == 1
-        assert state.candidates() == []
+        assert state.segments() == []
 
     async def test_deleted_files_leave_the_state(self, tmp_path: Path) -> None:
         """Files the Janitor removed are dropped, so the state stays bounded."""
-        dev_dir = tmp_path / "mic-01" / "data" / "processed"
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
         dev_dir.mkdir(parents=True)
         wav = dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
         _create_wav(wav)
         state = indexer.IndexerState()
         state.refresh(tmp_path)
-        (candidate,) = state.candidates()
-        state.mark_known(candidate)
+        (segment,) = state.segments()
+        state.mark_known(segment)
+        assert state.is_known(segment.raw_path)
 
         wav.unlink()
         state.refresh(tmp_path)
 
-        assert not state.is_known(candidate.rel_path)
+        assert not state.is_known(segment.raw_path)
 
     async def test_failing_file_keeps_earlier_inserts(self, tmp_path: Path) -> None:
         """Each insert commits on its own; a later failure rolls back only itself."""
-        dev_dir = tmp_path / "mic-01" / "data" / "processed"
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
         dev_dir.mkdir(parents=True)
         good = "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
         bad = "2026-03-26T01-35-10Z_10s_1a2b3c4d_00000001.wav"
@@ -527,8 +541,8 @@ class TestCyclesStayCheap:
         # failing file's own rollback, which comes last.
         assert session.rollback.await_count == 3
         assert session.method_calls[-1] == call.rollback()
-        assert state.is_known(f"mic-01/data/processed/{good}")
-        assert state.broken == {f"mic-01/data/processed/{bad}"}
+        assert state.is_known(f"mic-01/data/raw/{good}")
+        assert state.broken == {f"mic-01/data/raw/{bad}"}
 
 
 # ===================================================================
@@ -639,8 +653,8 @@ class TestRawOnlyMicrophoneDiscovery:
             "behringer_uphoria, focusrite_scarlett)."
         )
 
-    def test_scan_workspace_deduplicates_dual_stream(self, tmp_path: Path) -> None:
-        """When both raw and processed exist, only processed is returned.
+    def test_scan_workspace_pairs_dual_stream(self, tmp_path: Path) -> None:
+        """When both raw and processed exist, they form one segment (P-03).
 
         This prevents double-indexing for dual-stream microphones.
         """
@@ -654,6 +668,9 @@ class TestRawOnlyMicrophoneDiscovery:
         _create_wav(processed_dir / filename)
         _create_wav(raw_dir / filename)
 
-        result = _candidates(tmp_path)
+        state = indexer.IndexerState()
+        state.refresh(tmp_path)
+        (segment,) = state.segments()
 
-        assert result == [processed_dir / filename]
+        assert segment.new == segment.present == {indexer.RAW, indexer.PROCESSED}
+        assert segment.complete
