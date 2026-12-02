@@ -99,7 +99,9 @@ class RcloneClient:
         """
         import configparser
 
-        parser = configparser.ConfigParser()
+        # No interpolation: a "%" is a value's own character, as in a
+        # percent-encoded WebDAV URL (bug hunt P-11), not a reference.
+        parser = configparser.ConfigParser(interpolation=None)
         parser["myremote"] = {"type": str(self.settings.remote_type)}
         for key, value in self.decrypted_config.items():
             if "pass" in key.lower():
