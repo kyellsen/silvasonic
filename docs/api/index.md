@@ -1,6 +1,6 @@
 # Station API
 
-> **Status:** TO-BE — design draft, decided in [ADR-0032](../adr/0032-api-first-station-contract.md) (*Proposed*). **AS-IS:** the [API service](../services/api.md) implements a read-only slice of it; which operations, is pinned in `services/api/tests/unit/test_contract_coverage.py`.
+> **Status:** TO-BE — the draft of the contract that [ADR-0032](../adr/0032-api-first-station-contract.md) (*accepted on 2026-12-02*) makes binding. **AS-IS:** the [API service](../services/api.md) implements a read-only slice of it; which operations, is pinned in `services/api/tests/unit/test_contract_coverage.py`.
 
 The Station API is the one contract through which the dashboard, a fleet server and any other client read and change a station.
 
@@ -8,7 +8,7 @@ The Station API is the one contract through which the dashboard, a fleet server 
 *   **Why it exists and what follows from it:** [ADR-0032](../adr/0032-api-first-station-contract.md).
 *   **Names and identifiers:** [ADR-0033](../adr/0033-unified-naming-and-global-identifiers.md).
 *   **Sessions, tokens and roles:** [ADR-0034](../adr/0034-authentication-and-authorization.md).
-*   **The service that will implement it:** [API service](../services/api.md).
+*   **The service that implements it:** [API service](../services/api.md) (a read-only slice so far).
 
 ## Reading the draft
 
