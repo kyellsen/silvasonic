@@ -523,3 +523,64 @@ async def test_invalid_remote_config_error_omits_decrypted_values(
     )
     assert secret not in rendered
     assert "input_value" not in rendered
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_file_vanishing_before_encoding_skips_only_that_file(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_encode: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """A WAV the Janitor removes between check and encoding ends nothing (bug hunt P-14)."""
+    gone = tmp_path / "gone.wav"
+    gone.touch()
+    kept = tmp_path / "kept.wav"
+    kept.touch()
+    mock_find.return_value = [
+        PendingUpload(uuid.UUID(int=1), gone, "mic1", "", datetime.now(UTC), "prof1"),
+        PendingUpload(uuid.UUID(int=2), kept, "mic1", "", datetime.now(UTC), "prof1"),
+    ]
+    flac = tmp_path / "kept.flac"
+    flac.touch()
+
+    async def encode(wav: Path, _out: Path) -> Path:
+        if wav == gone:
+            wav.unlink()
+            raise RuntimeError(f"File not found: {wav}")
+        return flac
+
+    mock_encode.side_effect = encode
+    mock_rclone = AsyncMock()
+    mock_rclone.upload_file.return_value = RcloneResult(
+        success=True,
+        bytes_transferred=10,
+        error_message=None,
+        duration_s=0.1,
+        is_connection_error=False,
+    )
+    mock_rclone_cls.return_value = mock_rclone
+    settings = SyncSettings(
+        remote_type="s3",
+        remote_config={
+            "access_key_id": "d",
+            "secret_access_key": "d",
+            "region": "d",
+            "endpoint": "d",
+            "acl": "private",
+        },
+    )
+
+    success = await worker._process_batch("my-station", settings, b"dummy-key")
+
+    assert success is True
+    mock_rclone.upload_file.assert_awaited_once()
+    # Only the kept file's attempt is audited; the vanished one is no failure
+    assert mock_log.call_count == 1
+    assert mock_log.call_args.args[1] == uuid.UUID(int=2)
