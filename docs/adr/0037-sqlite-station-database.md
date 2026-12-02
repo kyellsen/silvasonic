@@ -72,7 +72,7 @@ ADR-0026 chose TimescaleDB for the station. It rejected SQLite for two reasons: 
     *   The claim in BirdNET (and later BatDetect) is rewritten with a lease.
     *   Nobody can reach the database from another machine any more (`psql`, DBeaver, Grafana). Inspection runs on the station (`sqlite3`, the DB-Viewer) or through the API.
     *   A long write transaction now blocks every other writer, so the engine no longer guards against it. `silvasonic.core.database` logs any write transaction above a threshold.
-    *   A long read transaction keeps the WAL from being checkpointed, and the WAL grows until it ends. Dashboard queries stay short, and the Janitor checkpoints regularly (`wal_checkpoint(TRUNCATE)`).
+    *   A long read transaction keeps the WAL from being checkpointed, and the WAL grows until it ends. Dashboard queries stay short, and the Janitor checkpoints regularly (`wal_checkpoint(PASSIVE)`, which never holds up a writer).
     *   A model shared with the fleet server must work on both dialects, and its tests run against both.
 *   **Timing:** the switch lands with ADR-0033's schema rewrite, before v1.0.0. No station then ever holds a PostgreSQL database that would need migrating to SQLite.
 *   **On acceptance these documents change:**

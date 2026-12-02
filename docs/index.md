@@ -17,7 +17,7 @@
 - [Port Allocation](arch/port_allocation.md)
 - [Microphone Profiles](arch/microphone_profiles.md)
 - [Lifecycle Configuration](arch/lifecycle-configuration.md)
-- [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md)
+- [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md) · [Web Interface Shell](arch/web_interface_shell.md)
 - [Station API contract](api/index.md) *(draft)*
 
 ## Services

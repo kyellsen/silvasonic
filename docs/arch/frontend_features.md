@@ -8,57 +8,9 @@
 
 ## Shell (Global UI — all pages)
 
-### Header
-| Feature | Description |
-| --------- | ------------- |
-| Sidebar Toggle | Collapse/expand sidebar |
-| Logo → Dashboard | Clicking logo navigates to dashboard |
-| Notification Dropdown 🔔 | Dropdown with active alerts (level: error/warn/info, timestamp) |
-| REC Indicator | Pulsing display: `REC N` — number of active recorders |
-| Upload Indicator | Cloud icon with upload sync status |
-| Dark/Light Mode Toggle 🌗 | Toggle between `silvadark` / `silvalight` theme (localStorage) |
-| Inspector Toggle | Collapse/expand right panel |
-| User Menu (Avatar) | Dropdown: "Signed in as...", User Settings, **Sign Out** |
+The frame around every page — header, menu, inspector, player bar, time range, theme, the phone shell — is specified in **[Shell and Interaction Model](web_interface_shell.md)**. It replaces the shell of `web-mock` that this section used to list (footer status strip, console panel, a default inspector content per page).
 
-### Sidebar Navigation
-| Feature | Description |
-| --------- | ------------- |
-| System Group | Dashboard, Recorders, Processor, Cloud Sync — always visible |
-| Module Group | Livesound, Birds, Bats, Weather — **only if enabled** (DB-driven) |
-| Settings / About | Pinned to the bottom of the sidebar |
-
-### Footer Status Strip
-| Feature | Description |
-| --------- | ------------- |
-| Console Toggle | Expandable panel for live log stream |
-| System Metrics | Storage %, CPU %, RAM %, Temperature °C, Uptime in h — color-coded |
-| Device Name + Version | Station ID and software version |
-
-### Console Panel (Log Stream)
-| Feature | Description |
-| --------- | ------------- |
-| Service Filter Dropdown | Filter log stream by service (Controller, Recorder, ...) |
-| SSE Live Stream | Real-time log output via Server-Sent Events |
-| Auto-Scroll | Automatically scroll to the latest entry |
-
-### Inspector Panel (right) — Context-Aware
-
-The Inspector **always shows context-dependent details** about the currently selected object of the active page. On page change, the content automatically updates to the default context of that page.
-
-| Page | Default (no object selected) | On object selection |
-| ------ | ------------------------------ | --------------------------- |
-| **Dashboard** | Service Status List: all services with status (running/down), current task info | — (no selectable objects) |
-| **Recorders** | Quick preview: active/inactive recorders, total recording time | **Recorder Card →** Profile details, ALSA device, workspace, segment duration, gain, enrollment status, watchdog restarts |
-| **Recorders** | *(Selection)* | **Audio Preview →** Wavesurfer.js waveform + spectrogram of the last recording |
-| **Processor** | Indexer summary: files today, total stock, last cleanup | **File Row →** File details: path, duration, sample rate, channels, size, upload/analysis status |
-| **Cloud Sync** | Queue total, throughput, last upload | **Sync Detail →** Target details: URL, auth, queue, latest errors, retries |
-| **Birds** | Species summary: total species, detections today | **Species Card →** Species profile: image, name (en + sci), taxonomy, frequency, confidence |
-| **Birds** | *(Analyzer Tab)* | **Detection Row →** Wavesurfer.js spectrogram + annotation region, confidence value, recording link |
-| **Bats** | Species summary (analog to Birds) | **Species Card →** Species profile + ultrasound spectrogram |
-| **Bats** | *(Analyzer Tab)* | **Detection Row →** Spectrogram overlay (analog to Birds) |
-| **Weather** | Current metrics compact | **Chart Data Point →** Detailed values at timestamp + correlated species detections |
-| **Livesound** | Stream status: listeners, bitrate, latency | **Recorder Selection →** Live waveform, peak value, stream URL (copyable) |
-| **Settings / About** | — (Inspector empty or hidden) | — |
+> **The page sections below predate that shell.** They still list the pages of `web-mock`; the [mapping to the new navigation](web_interface_shell.md#8-navigation-colour-and-charts) says where each went. Revising them page by page is a task of [Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 1.
 
 ---
 

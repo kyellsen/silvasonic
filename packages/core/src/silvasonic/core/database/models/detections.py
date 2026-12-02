@@ -5,7 +5,7 @@ from typing import Any
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.core.ids import uuid7
-from sqlalchemy import JSON, Float, ForeignKey, Text, Uuid, text
+from sqlalchemy import JSON, Float, ForeignKey, Integer, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 
@@ -46,3 +46,24 @@ class Detection(Base):
     reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id"), nullable=True
     )
+
+
+class DetectionRollup(Base):
+    """Number of detections in one hour, per microphone and species (ADR-0037).
+
+    The station's long-term statistics.  ``silvasonic.core.database.rollups``
+    writes a row in the transaction that inserts the detections it counts;
+    the row stays when those detections are deleted.
+    """
+
+    __tablename__ = "detection_rollups"
+    __table_args__ = ({"sqlite_with_rowid": False},)
+
+    # Start of the UTC hour that holds the detections' started_at
+    hour_started_at: Mapped[datetime] = mapped_column(UTCDateTime(), primary_key=True)
+    microphone_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("microphones.id"), primary_key=True
+    )
+    species_id: Mapped[str] = mapped_column(Text, ForeignKey("species.id"), primary_key=True)
+
+    detection_count: Mapped[int] = mapped_column(Integer, nullable=False)
