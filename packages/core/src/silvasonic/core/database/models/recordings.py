@@ -29,9 +29,7 @@ class Recording(Base):
 
     # One row per segment: the raw path names it (ADR-0011), both are unique
     raw_path: Mapped[str] = mapped_column(Text, nullable=False, index=True, unique=True)
-    processed_path: Mapped[str | None] = mapped_column(
-        Text, nullable=True, index=True, unique=True
-    )
+    processed_path: Mapped[str | None] = mapped_column(Text, nullable=True, index=True, unique=True)
 
     duration_s: Mapped[float] = mapped_column(Float, nullable=False)
     # Native rate of the microphone (raw stream), not of the indexed file
