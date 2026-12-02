@@ -198,6 +198,7 @@ class UploadWorker:
                         result.success,
                         result.error_message,
                         result.duration_s,
+                        connection_error=result.is_connection_error,
                     )
                     await session.commit()
 

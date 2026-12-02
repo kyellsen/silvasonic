@@ -44,6 +44,19 @@ class RcloneResult:
     is_connection_error: bool
 
 
+#: Phrases of rclone's stderr that say the remote was never reached.
+_CONNECTION_ERROR_MARKERS = (
+    "timeout",
+    "dial tcp",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+    "no such host",
+    "temporary failure in name resolution",
+)
+
+
 class RcloneClient:
     """Client for executing rclone commands."""
 
@@ -147,10 +160,7 @@ class RcloneClient:
             err_output = stderr.decode("utf-8", errors="replace")
 
             if proc.returncode != 0:
-                is_conn_error = any(
-                    x in err_output.lower()
-                    for x in ["timeout", "dial tcp", "connection refused", "network is unreachable"]
-                )
+                is_conn_error = any(x in err_output.lower() for x in _CONNECTION_ERROR_MARKERS)
 
                 log.error(
                     "rclone.upload.failed",
