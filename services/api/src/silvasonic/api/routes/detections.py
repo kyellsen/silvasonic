@@ -1,0 +1,172 @@
+"""Detections: ``GET /detections`` and ``GET /detections/{detection_id}``."""
+
+import uuid
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Query
+from silvasonic.api.deps import Session, detection_clip_url
+from silvasonic.api.localization import parse_accept_language, pick
+from silvasonic.api.pagination import SortOrder, fetch_page
+from silvasonic.api.params import (
+    DEFAULT_LIMIT,
+    AcceptLanguage,
+    Cursor,
+    From,
+    Limit,
+    ListParam,
+    MinConfidence,
+    To,
+    check_range,
+    parse_choices,
+    parse_uuids,
+    split_list,
+)
+from silvasonic.api.problems import not_found
+from silvasonic.core.database.models import Detection, Recording, Species
+from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.schemas import api as v1
+from sqlalchemy import Integer, Select, select, type_coerce
+
+router = APIRouter(tags=["Detections"])
+
+DetectionSort = Literal["-started_at", "started_at", "-confidence"]
+
+REVIEW_STATES = ("unreviewed", "confirmed", "rejected")
+
+_STARTED_US = type_coerce(Detection.started_at, Integer)
+
+SORT_ORDERS: Mapping[str, SortOrder] = {
+    "-started_at": SortOrder(
+        "-started_at", (_STARTED_US, Detection.id), (True, True), (int, uuid.UUID)
+    ),
+    "started_at": SortOrder(
+        "started_at", (_STARTED_US, Detection.id), (False, False), (int, uuid.UUID)
+    ),
+    "-confidence": SortOrder(
+        "-confidence", (Detection.confidence, Detection.id), (True, True), (float, uuid.UUID)
+    ),
+}
+
+
+def sort_key(sort: str, detection: Detection) -> tuple[int | float, uuid.UUID]:
+    """The position of ``detection`` in the order ``sort``, for the cursor."""
+    if sort == "-confidence":
+        return (detection.confidence, detection.id)
+    return (to_epoch_us(detection.started_at), detection.id)
+
+
+def statement() -> Select[Any]:
+    """Detections with their recording's microphone and their species.
+
+    A detection without ``species_id`` (a label the species table does not
+    know) cannot be shown: the contract requires a species.  It is left out.
+    """
+    return (
+        select(
+            Detection,
+            Recording.microphone_id,
+            Recording.started_at.label("recording_started_at"),
+            Recording.clock_synced,
+            Species.scientific_name,
+            Species.common_names,
+        )
+        .join(Recording, Recording.id == Detection.recording_id)
+        .join(Species, Species.id == Detection.species_id)
+    )
+
+
+def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
+    """The contract's representation of one detection row."""
+    detection: Detection = row.Detection
+    name = pick(row.common_names or {}, languages)
+    model_version = (detection.details or {}).get("model_version")
+    return v1.Detection(
+        id=detection.id,
+        recording_id=detection.recording_id,
+        microphone_id=row.microphone_id,
+        analyzer=detection.analyzer,
+        species_id=str(detection.species_id),
+        scientific_name=row.scientific_name,
+        common_name=name[1] if name is not None else row.scientific_name,
+        started_at=detection.started_at,
+        ended_at=detection.ended_at,
+        offset_s=(detection.started_at - row.recording_started_at).total_seconds(),
+        confidence=detection.confidence,
+        clock_synced=row.clock_synced,
+        clip_url=detection_clip_url(detection.id) if detection.clip_path else None,
+        model_version=model_version if isinstance(model_version, str) else None,
+        details=dict(detection.details or {}),
+        review=v1.DetectionReview(
+            state=detection.review_state,  # ty: ignore[invalid-argument-type]
+            corrected_species_id=detection.corrected_species_id,
+            note=detection.review_note,
+            reviewed_at=detection.reviewed_at,
+            reviewed_by=detection.reviewed_by,
+        ),
+    )
+
+
+@router.get("/detections", response_model=v1.Page[v1.Detection])
+async def list_detections(
+    session: Session,
+    from_: From = None,
+    to: To = None,
+    species_id: ListParam = None,
+    analyzer: ListParam = None,
+    microphone_id: ListParam = None,
+    recording_id: Annotated[uuid.UUID | None, Query()] = None,
+    min_confidence: MinConfidence = None,
+    review_state: ListParam = None,
+    sort: Annotated[DetectionSort, Query()] = "-started_at",
+    limit: Limit = DEFAULT_LIMIT,
+    cursor: Cursor = None,
+    accept_language: AcceptLanguage = None,
+) -> v1.Page[v1.Detection]:
+    """Classification results, newest first by default."""
+    check_range(from_, to)
+    microphones = parse_uuids("microphone_id", microphone_id)
+    reviews = parse_choices("review_state", review_state, REVIEW_STATES)
+    species = split_list(species_id)
+    analyzers = split_list(analyzer)  # an open enum: an unknown value matches nothing
+
+    query = statement()
+    if from_ is not None:
+        query = query.where(Detection.started_at >= from_)
+    if to is not None:
+        query = query.where(Detection.started_at < to)
+    if species:
+        query = query.where(Detection.species_id.in_(species))
+    if analyzers:
+        query = query.where(Detection.analyzer.in_(analyzers))
+    if microphones:
+        query = query.where(Recording.microphone_id.in_(microphones))
+    if recording_id is not None:
+        query = query.where(Detection.recording_id == recording_id)
+    if min_confidence is not None:
+        query = query.where(Detection.confidence >= min_confidence)
+    if reviews:
+        query = query.where(Detection.review_state.in_(reviews))
+
+    languages = parse_accept_language(accept_language)
+    items, next_cursor = await fetch_page(
+        session,
+        query,
+        SORT_ORDERS[sort],
+        limit=limit,
+        cursor=cursor,
+        key_of=lambda row: sort_key(sort, row.Detection),
+        item_of=lambda row: detection_of(row, languages),
+    )
+    return v1.Page[v1.Detection](items=items, next_cursor=next_cursor)
+
+
+@router.get("/detections/{detection_id}", response_model=v1.Detection)
+async def get_detection(
+    session: Session, detection_id: uuid.UUID, accept_language: AcceptLanguage = None
+) -> v1.Detection:
+    """One detection."""
+    row = (await session.execute(statement().where(Detection.id == detection_id))).first()
+    if row is None:
+        raise not_found("detection", detection_id)
+    return detection_of(row, parse_accept_language(accept_language))

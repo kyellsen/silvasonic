@@ -1,0 +1,287 @@
+"""Statistics: summary, detection timeline and heatmap.
+
+The detection counts come from ``detection_rollups`` (ADR-0037): detections
+per UTC hour, microphone and species, kept when detection retention deletes
+the detections themselves.  What an hourly counter cannot answer is refused
+with ``422`` rather than approximated:
+
+*   ``min_confidence`` — the rollups keep no confidence.
+*   A ``from`` or ``to`` that is not on a whole UTC hour.
+*   A time zone whose offset is not a whole number of hours, where a local
+    day or hour does not consist of whole UTC hours.
+
+The rollups count every detection with a species, including those rejected
+in review later.  The species of a detection is the analyzer's, not a
+review's correction.
+"""
+
+import uuid
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Query
+from silvasonic.api.deps import Session
+from silvasonic.api.params import (
+    From,
+    ListParam,
+    MinConfidence,
+    To,
+    check_range,
+    parse_timezone,
+    parse_uuids,
+    split_list,
+)
+from silvasonic.api.problems import invalid_parameter
+from silvasonic.api.routes.station import STATION_TIMEZONE
+from silvasonic.core.database.models import DetectionRollup, Recording, Species
+from silvasonic.core.database.rollups import HOUR_US
+from silvasonic.core.database.types import from_epoch_us, to_epoch_us
+from silvasonic.core.schemas import api as v1
+from sqlalchemy import ColumnElement, Integer, func, select, type_coerce
+
+router = APIRouter(tags=["Statistics"])
+
+Bucket = Literal["hour", "day", "week", "month"]
+
+_hour_us = type_coerce(DetectionRollup.hour_started_at, Integer)
+_UNANSWERABLE = "not_supported"
+
+
+def refuse_min_confidence(min_confidence: float | None) -> None:
+    """Refuse ``min_confidence``: the hourly rollups keep no confidence.
+
+    Raises:
+        ApiError: 422 if ``min_confidence`` is given.
+    """
+    if min_confidence is not None:
+        raise invalid_parameter(
+            "min_confidence",
+            _UNANSWERABLE,
+            "Detection statistics are counted per hour without confidence "
+            "(detection_rollups); they cannot be filtered by it.",
+        )
+
+
+def hour_aligned(name: str, moment: datetime | None) -> int | None:
+    """Return ``moment`` in epoch microseconds, refusing one inside an hour.
+
+    Raises:
+        ApiError: 422 if ``moment`` is not on a whole UTC hour.
+    """
+    if moment is None:
+        return None
+    epoch_us = to_epoch_us(moment)
+    if epoch_us % HOUR_US:
+        raise invalid_parameter(
+            name,
+            "not_on_hour",
+            f"'{name}' must be on a whole hour (UTC): detections are counted per hour.",
+        )
+    return epoch_us
+
+
+def rollup_conditions(
+    start_us: int | None,
+    end_us: int | None,
+    species: Sequence[str],
+    analyzers: Sequence[str],
+    microphones: Sequence[uuid.UUID],
+) -> list[ColumnElement[bool]]:
+    """The ``WHERE`` of a query on ``detection_rollups`` for the given filters."""
+    conditions: list[ColumnElement[bool]] = []
+    if start_us is not None:
+        conditions.append(_hour_us >= start_us)
+    if end_us is not None:
+        conditions.append(_hour_us < end_us)
+    if species:
+        conditions.append(DetectionRollup.species_id.in_(species))
+    if analyzers:
+        # A species belongs to the one analyzer that reports it (species.analyzer).
+        conditions.append(
+            DetectionRollup.species_id.in_(
+                select(Species.id).where(Species.analyzer.in_(analyzers))
+            )
+        )
+    if microphones:
+        conditions.append(DetectionRollup.microphone_id.in_(microphones))
+    return conditions
+
+
+def local_hour(hour_us: int, zone: ZoneInfo) -> datetime:
+    """The local time at which the UTC hour ``hour_us`` starts.
+
+    Raises:
+        ApiError: 422 if that is not a whole local hour (offset of 30 or 45 min).
+    """
+    local = from_epoch_us(hour_us).astimezone(zone)
+    if local.minute or local.second:
+        raise invalid_parameter(
+            "timezone",
+            _UNANSWERABLE,
+            f"{zone.key} is not a whole number of hours from UTC; "
+            "hourly counts cannot be split at its local hours.",
+        )
+    return local
+
+
+def bucket_start(local: datetime, bucket: str, zone: ZoneInfo) -> datetime:
+    """The start (UTC) of the local ``bucket`` that holds the local time ``local``."""
+    if bucket == "hour":
+        return local.astimezone(UTC)
+    day = local.date()
+    if bucket == "week":
+        day -= timedelta(days=day.weekday())  # ISO weeks start on Monday
+    elif bucket == "month":
+        day = day.replace(day=1)
+    return datetime.combine(day, time(0), tzinfo=zone).astimezone(UTC)
+
+
+def timeline(
+    rows: Sequence[tuple[int, str, int]], bucket: str, zone: ZoneInfo
+) -> list[v1.TimelineBucket]:
+    """Sum ``(hour_us, species_id, count)`` rows into buckets; empty buckets are left out."""
+    counts: dict[datetime, int] = defaultdict(int)
+    species: dict[datetime, set[str]] = defaultdict(set)
+    starts: dict[int, datetime] = {}
+    for hour_us, species_id, count in rows:
+        start = starts.get(hour_us)
+        if start is None:
+            start = starts[hour_us] = bucket_start(local_hour(hour_us, zone), bucket, zone)
+        counts[start] += count
+        species[start].add(species_id)
+    return [
+        v1.TimelineBucket(
+            start=start, detection_count=counts[start], species_count=len(species[start])
+        )
+        for start in sorted(counts)
+    ]
+
+
+def heatmap(rows: Sequence[tuple[int, int]], zone: ZoneInfo) -> list[v1.HeatmapCell]:
+    """Sum ``(hour_us, count)`` rows into local date and hour cells."""
+    cells: dict[tuple[date, int], int] = defaultdict(int)
+    for hour_us, count in rows:
+        local = local_hour(hour_us, zone)
+        cells[(local.date(), local.hour)] += count
+    return [
+        v1.HeatmapCell(date=day.isoformat(), hour=hour, detection_count=cells[(day, hour)])
+        for day, hour in sorted(cells)
+    ]
+
+
+@router.get("/stats/summary", response_model=v1.StatsSummary)
+async def get_stats_summary(
+    session: Session,
+    from_: From = None,
+    to: To = None,
+    min_confidence: MinConfidence = None,
+) -> v1.StatsSummary:
+    """Headline numbers for a window: recordings, detections, species, new species."""
+    check_range(from_, to)
+    refuse_min_confidence(min_confidence)
+    start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
+
+    recordings = select(func.count(), func.coalesce(func.sum(Recording.duration_s), 0.0))
+    if from_ is not None:
+        recordings = recordings.where(Recording.started_at >= from_)
+    if to is not None:
+        recordings = recordings.where(Recording.started_at < to)
+    recording_count, recorded_s = (await session.execute(recordings)).one()
+
+    conditions = rollup_conditions(start_us, end_us, (), (), ())
+    detection_count, species_count = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(DetectionRollup.detection_count), 0),
+                func.count(func.distinct(DetectionRollup.species_id)),
+            ).where(*conditions)
+        )
+    ).one()
+
+    first_hours = (
+        select(func.min(_hour_us).label("first_us")).group_by(DetectionRollup.species_id).subquery()
+    )
+    new_species = select(func.count()).select_from(first_hours)
+    if start_us is not None:
+        new_species = new_species.where(first_hours.c.first_us >= start_us)
+    if end_us is not None:
+        new_species = new_species.where(first_hours.c.first_us < end_us)
+    new_species_count = (await session.execute(new_species)).scalar_one()
+
+    return v1.StatsSummary(
+        from_=from_,
+        to=to,
+        recording_count=recording_count,
+        recorded_duration_s=float(recorded_s),
+        detection_count=detection_count,
+        species_count=species_count,
+        new_species_count=new_species_count,
+    )
+
+
+@router.get("/stats/detections/timeline", response_model=v1.DetectionTimeline)
+async def get_detection_timeline(
+    session: Session,
+    bucket: Annotated[Bucket, Query()],
+    from_: From = None,
+    to: To = None,
+    timezone: Annotated[str | None, Query()] = None,
+    species_id: ListParam = None,
+    analyzer: ListParam = None,
+    microphone_id: ListParam = None,
+    min_confidence: MinConfidence = None,
+) -> v1.DetectionTimeline:
+    """Detections and distinct species per hour, day, week or month (local time)."""
+    check_range(from_, to)
+    refuse_min_confidence(min_confidence)
+    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    conditions = rollup_conditions(
+        hour_aligned("from", from_),
+        hour_aligned("to", to),
+        split_list(species_id),
+        split_list(analyzer),
+        parse_uuids("microphone_id", microphone_id),
+    )
+    result = await session.execute(
+        select(_hour_us, DetectionRollup.species_id, func.sum(DetectionRollup.detection_count))
+        .where(*conditions)
+        .group_by(_hour_us, DetectionRollup.species_id)
+    )
+    rows: list[Any] = list(result.tuples())
+    return v1.DetectionTimeline(
+        bucket=bucket, timezone=zone.key, items=timeline(rows, bucket, zone)
+    )
+
+
+@router.get("/stats/detections/heatmap", response_model=v1.DetectionHeatmap)
+async def get_detection_heatmap(
+    session: Session,
+    from_: From = None,
+    to: To = None,
+    timezone: Annotated[str | None, Query()] = None,
+    species_id: ListParam = None,
+    analyzer: ListParam = None,
+    microphone_id: ListParam = None,
+    min_confidence: MinConfidence = None,
+) -> v1.DetectionHeatmap:
+    """Detections by local date and hour of day; cells without detections are left out."""
+    check_range(from_, to)
+    refuse_min_confidence(min_confidence)
+    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    conditions = rollup_conditions(
+        hour_aligned("from", from_),
+        hour_aligned("to", to),
+        split_list(species_id),
+        split_list(analyzer),
+        parse_uuids("microphone_id", microphone_id),
+    )
+    result = await session.execute(
+        select(_hour_us, func.sum(DetectionRollup.detection_count))
+        .where(*conditions)
+        .group_by(_hour_us)
+    )
+    rows: list[Any] = list(result.tuples())
+    return v1.DetectionHeatmap(timezone=zone.key, items=heatmap(rows, zone))
