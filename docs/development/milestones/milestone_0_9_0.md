@@ -107,6 +107,8 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [x] Run enrichment as its own background task instead of inside the analysis loop, so a station without internet never waits on it
 - [x] Store author and licence of each image before the interface shows it
 - [ ] Back off on every Wikimedia failure, not only on the two summary lookups: today a Commons or picture failure, HTTP 429 or 5xx counts as a finished lookup
+  - Analysis of 2026-12-02: 429 and 5xx on the summaries, and transport errors, 429 and 5xx at Commons and the picture download, raise `WikiUnreachableError`, so the enrichment task backs off and the lookup does not count; descriptions already fetched are written first
+  - Watch: after a failure the task retries the label at the head of its queue, so a title that keeps answering 5xx would stall every other label. Move it to the end instead; `TestOffline` in `services/birdnet/tests/unit/test_enrichment_task.py` fixes today's order
 
 ---
 
