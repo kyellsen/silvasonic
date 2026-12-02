@@ -1,5 +1,5 @@
 from silvasonic.core.database.models.base import Base
-from silvasonic.core.database.models.detections import Detection
+from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.profiles import MicrophoneProfile
 from silvasonic.core.database.models.recordings import Recording, Upload
 from silvasonic.core.database.models.species import Species
@@ -14,6 +14,7 @@ from silvasonic.core.database.models.weather import WeatherObservation
 __all__ = [
     "Base",
     "Detection",
+    "DetectionRollup",
     "Microphone",
     "MicrophoneProfile",
     "Module",

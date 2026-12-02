@@ -132,7 +132,10 @@ class TestTailDetection:
 
         with (
             patch("silvasonic.birdnet.service.sf.read", return_value=(audio, MODEL_SR)),
-            patch("silvasonic.birdnet.service.sf.write"),
+            patch(
+                "silvasonic.birdnet.service.sf.write",
+                side_effect=lambda p, *_a, **_k: Path(p).touch(),
+            ),
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=loop),
         ):
             detections = await service._process_recording(

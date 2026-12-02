@@ -28,19 +28,27 @@ species id.
 Enrichment is best effort.  It needs the ``species`` row that BirdNET
 registers with the first detection of a label (``silvasonic.birdnet.species``),
 skips sound classes that are not species, and asks Wikipedia about one species
-at most once per ``_RETRY_INTERVAL_S`` until the row is complete.
+at most once per ``RETRY_INTERVAL_S`` until the row is complete.
+
+Nothing here is called from the analysis loop: the lookups run in a task of
+their own (``silvasonic.birdnet.enrichment_task``).  When Wikipedia cannot be
+reached at all, ``WikiUnreachableError`` tells that task to back off; it is
+not counted as a lookup, so the species is asked about again as soon as the
+station is online.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import structlog
@@ -72,18 +80,38 @@ _WIKI_IMG_DIR = Path("wiki/img")
 # Default thumbnail width to download (good balance: card + hero banner)
 _THUMB_WIDTH = 800
 
+# Raster formats a Wikimedia thumbnail comes in.  SVG is left out on purpose:
+# it can carry script, and the thumbnail of an SVG original is a PNG.
+_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+
+# Upper size of one cached picture.  An 800 px thumbnail is a few hundred kB
+# as JPEG and seldom above 2 MB as PNG; 8 MiB leaves room for a tall PNG and
+# still bounds what a wrong or hostile answer can take from memory and disk.
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+# A download in progress is ``<picture>.part`` beside the picture.  No
+# ``species.image_path`` names such a file, so what a crash leaves of one is
+# never taken for the picture; the next download of it starts it afresh.
+_PART_SUFFIX = ".part"
+
 # Rate limiting: minimum seconds between Wikipedia API calls
 _MIN_REQUEST_INTERVAL_S = 0.5
 
 # A species whose lookup failed or stayed incomplete (no article, no picture,
 # station offline) is not looked up again before this much time has passed.
-_RETRY_INTERVAL_S = 6 * 3600.0
+RETRY_INTERVAL_S = 6 * 3600.0
 
 # species id -> monotonic time of the earliest next lookup (per process)
 _next_attempt: dict[str, float] = {}
 
 _TAG = re.compile(r"<[^>]+>")
+# A "<" that would open a tag, comment or declaration: before a letter, "/", "!" or "?"
+_TAG_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SPACE = re.compile(r"\s+")
+
+
+class WikiUnreachableError(Exception):
+    """Wikipedia could not be reached: the station is offline or the site is down."""
 
 
 @dataclass
@@ -109,11 +137,50 @@ class WikiEnrichmentResult:
     image_license: str | None = None
     image_license_url: str | None = None
     wiki_urls: dict[str, str | None] = field(default_factory=lambda: {"en": None, "de": None})
+    # True when nothing is left to look up: the row has a description and a
+    # picture, or is a sound class that no article describes
+    settled: bool = False
 
 
 def plain_text(markup: str) -> str:
-    """Reduce HTML to plain text: tags removed, entities decoded, spaces collapsed."""
-    return _SPACE.sub(" ", html.unescape(_TAG.sub(" ", markup))).strip()
+    """Reduce HTML to plain text: entities decoded, tags removed, spaces collapsed.
+
+    Entities are decoded *before* tags are removed, so ``&lt;script&gt;`` is
+    removed as the tag it stands for instead of being stored as one.  Both
+    steps repeat until the text no longer changes: markup encoded twice, or a
+    tag split by another, would survive a single pass.  Each pass that changes
+    anything shortens the text, so the loop ends.
+
+    A tag that is never closed (``<img src=x onerror=…`` at the end of the
+    text) is not matched by the tag pattern; its ``<`` is dropped afterwards,
+    so no ``<`` that could open a tag reaches the database.  A ``<`` before a
+    digit or a space (``< 5 cm``) stays.
+    """
+    text = markup
+    while (reduced := _TAG.sub(" ", html.unescape(text))) != text:
+        text = reduced
+    return _SPACE.sub(" ", _TAG_OPEN.sub("", text)).strip()
+
+
+def _http_url(value: object) -> str | None:
+    """``value`` if it is an absolute http(s) URL, otherwise ``None``.
+
+    Whatever Wikimedia names as a link is stored and shown as one later, so a
+    ``javascript:`` or ``data:`` URL, a relative one, or one with white space
+    or control characters in it counts as missing.
+    """
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if any(char.isspace() or not char.isprintable() for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return url
 
 
 def _is_commons(url: str | None) -> bool:
@@ -166,6 +233,10 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
     Returns:
         Dict with keys: extract (plain text), thumbnail_url, original_image_url,
         wiki_page_url, short_description. Or None on failure.
+
+    Raises:
+        WikiUnreachableError: No answer at all (no route, DNS failure,
+            timeout).  Not retried here: the caller decides when to try again.
     """
     title = scientific_name.replace(" ", "_")
     url = _WIKI_API.format(lang=lang, title=title)
@@ -205,11 +276,14 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     "extract": plain_text(data.get("extract", "")),
                     "thumbnail_url": (data.get("thumbnail") or {}).get("source"),
                     "original_image_url": (data.get("originalimage") or {}).get("source"),
-                    "wiki_page_url": (data.get("content_urls", {}).get("desktop") or {}).get(
-                        "page"
+                    "wiki_page_url": _http_url(
+                        (data.get("content_urls", {}).get("desktop") or {}).get("page")
                     ),
                     "short_description": plain_text(data.get("description", "")),
                 }
+
+        except httpx.TransportError as exc:
+            raise WikiUnreachableError(f"{type(exc).__name__}: {exc}") from exc
 
         except Exception:
             log.exception(
@@ -261,53 +335,87 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
         return plain_text(str((meta.get(key) or {}).get("value", "")))
 
     license_name = value("LicenseShortName")
-    page_url = info.get("descriptionurl")
+    page_url = _http_url(info.get("descriptionurl"))
     if not license_name or not page_url:
         log.warning("commons_license_unknown", url=image_url)
         return None
     return ImageAttribution(
         author=value("Artist") or value("Credit") or "Unknown",
         license=license_name,
-        license_url=value("LicenseUrl") or None,
-        page_url=str(page_url),
+        license_url=_http_url(value("LicenseUrl")),
+        page_url=page_url,
     )
 
 
 async def _download_image(url: str, dest_path: Path) -> bool:
-    """Download an image from Wikimedia and save to disk.
+    """Download an image from Wikimedia and put it in place whole, or not at all.
+
+    The body is streamed to ``<dest_path>.part`` in the same directory and
+    renamed over the destination only once it is complete and on disk.  A
+    file at ``dest_path`` is therefore always a whole picture, and a refetch
+    that fails leaves the old one alone.  An answer that is not a raster
+    image, is empty or exceeds ``_MAX_IMAGE_BYTES`` is refused.
 
     Args:
         url: Image URL (should be a Wikimedia thumb URL)
         dest_path: Absolute path to save the image (in workspace)
 
     Returns:
-        True if download succeeded.
+        True if the picture is in place.
     """
+    part_path = dest_path.with_name(dest_path.name + _PART_SUFFIX)
     try:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-        async with httpx.AsyncClient(
-            headers={"User-Agent": _USER_AGENT},
-            follow_redirects=True,
-            timeout=30.0,
-        ) as client:
-            resp = await client.get(url)
+        async with (
+            httpx.AsyncClient(
+                headers={"User-Agent": _USER_AGENT},
+                follow_redirects=True,
+                timeout=30.0,
+            ) as client,
+            client.stream("GET", url) as resp,
+        ):
             if resp.status_code != 200:
                 log.warning("image_download_failed", url=url, status=resp.status_code)
                 return False
+            content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type not in _IMAGE_TYPES:
+                log.warning("image_download_not_an_image", url=url, content_type=content_type)
+                return False
+            announced = resp.headers.get("content-length", "")
+            if announced.isdigit() and int(announced) > _MAX_IMAGE_BYTES:
+                log.warning("image_download_too_large", url=url, size=int(announced))
+                return False
 
-            dest_path.write_bytes(resp.content)
-            log.info(
-                "image_downloaded",
-                url=url,
-                dest=str(dest_path),
-                size_kb=len(resp.content) // 1024,
-            )
-            return True
+            size = 0
+            with part_path.open("wb") as part:
+                async for chunk in resp.aiter_bytes():
+                    size += len(chunk)
+                    if size > _MAX_IMAGE_BYTES:
+                        log.warning("image_download_too_large", url=url, size=size)
+                        return False
+                    part.write(chunk)
+                # On disk before the rename: a power cut must not leave an
+                # empty file under the picture's name
+                part.flush()
+                os.fsync(part.fileno())
+
+        if size == 0:
+            log.warning("image_download_empty", url=url)
+            return False
+        os.replace(part_path, dest_path)
+        log.info("image_downloaded", url=url, dest=str(dest_path), size_kb=size // 1024)
+        return True
 
     except Exception:
         log.exception("image_download_error", url=url)
         return False
+
+    finally:
+        # Gone already after the rename; otherwise a partial file, also when
+        # the task was cancelled mid-download
+        with contextlib.suppress(OSError):
+            part_path.unlink(missing_ok=True)
 
 
 def _cached(species: Species, workspace_dir: Path, scientific_name: str) -> WikiEnrichmentResult:
@@ -364,6 +472,32 @@ async def _fetch_picture(
     return image_path, attribution
 
 
+async def labels_to_enrich(analyzer: str = ANALYZER) -> list[str]:
+    """Labels of the analyzer's species that still lack a description or a picture.
+
+    One short read.  Sound classes that are not species are left out.
+    """
+    async with get_session() as session:
+        rows = (
+            await session.execute(
+                select(Species.label, Species.descriptions, Species.image_path)
+                .where(Species.analyzer == analyzer, Species.category != "other")
+                .order_by(Species.label)
+            )
+        ).all()
+
+    def described(descriptions: Any) -> bool:
+        return isinstance(descriptions, dict) and bool(
+            descriptions.get("en") or descriptions.get("de")
+        )
+
+    return [
+        label
+        for label, descriptions, image_path in rows
+        if not image_path or not described(descriptions)
+    ]
+
+
 async def enrich_if_needed(
     label: str,
     workspace_dir: Path,
@@ -392,6 +526,10 @@ async def enrich_if_needed(
 
     Returns:
         WikiEnrichmentResult with what the row now holds.
+
+    Raises:
+        WikiUnreachableError: Wikipedia gave no answer.  Nothing was written
+            and the lookup does not count: the next call asks again.
     """
     # Parse label: "Turdus merula_Eurasian Blackbird" → scientific_name
     scientific_name = split_label(label)[0].strip()
@@ -417,30 +555,34 @@ async def enrich_if_needed(
     if not force:
         if species.category == "other":
             # A sound class such as an engine or speech: no article describes it
+            result.settled = True
             return result
 
         has_description = bool(result.descriptions.get("en") or result.descriptions.get("de"))
         if has_description and result.image_path:
             log.debug("wiki_cache_hit", species=scientific_name)
+            result.settled = True
             return result
 
         if time.monotonic() < _next_attempt.get(species.id, 0.0):
             return result
 
-    _next_attempt[species.id] = time.monotonic() + _RETRY_INTERVAL_S
-
     # 2. Network, with no database transaction open
     log.info("wiki_fetching", species=scientific_name)
-    by_lang = dict(
-        zip(
-            ("en", "de"),
-            await asyncio.gather(
-                fetch_wiki_summary(scientific_name, "en"),
-                fetch_wiki_summary(scientific_name, "de"),
-            ),
-            strict=True,
-        )
+    outcomes = await asyncio.gather(
+        fetch_wiki_summary(scientific_name, "en"),
+        fetch_wiki_summary(scientific_name, "de"),
+        return_exceptions=True,
     )
+    by_lang: dict[str, dict[str, Any] | None] = {}
+    for lang, outcome in zip(("en", "de"), outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            # Unreachable (or broken): nothing is written, and the retry
+            # interval does not start, so the next call asks again
+            raise outcome
+        by_lang[lang] = outcome
+    # Wikipedia answered: from here on this counts as a lookup
+    _next_attempt[species.id] = time.monotonic() + RETRY_INTERVAL_S
     await asyncio.sleep(_MIN_REQUEST_INTERVAL_S)  # be polite to the API
 
     descriptions: dict[str, str] = {}
@@ -448,12 +590,14 @@ async def enrich_if_needed(
     for lang, data in by_lang.items():
         if not data:
             continue
-        if data.get("wiki_page_url"):
-            result.wiki_urls[lang] = data["wiki_page_url"]
-        if data.get("extract") and data.get("wiki_page_url"):
+        # Checked here as well: this is where the URL is stored
+        page_url = _http_url(data.get("wiki_page_url"))
+        if page_url:
+            result.wiki_urls[lang] = page_url
+        if data.get("extract") and page_url:
             descriptions[lang] = data["extract"]
             sources[lang] = {
-                "url": data["wiki_page_url"],
+                "url": page_url,
                 "license": TEXT_LICENSE,
                 "license_url": TEXT_LICENSE_URL,
             }
@@ -466,10 +610,12 @@ async def enrich_if_needed(
     # 3. Write what was found in one short transaction
     values: dict[str, Any] = {}
     if descriptions:
-        values["descriptions"] = descriptions
-        values["description_sources"] = sources
-        result.descriptions = descriptions
-        result.description_sources = sources
+        # Merged per language: one that gave no answer this time (429, server
+        # error) keeps the description and the source stored earlier
+        result.descriptions = {**result.descriptions, **descriptions}
+        result.description_sources = {**result.description_sources, **sources}
+        values["descriptions"] = result.descriptions
+        values["description_sources"] = result.description_sources
     if picture is not None:
         image_path, attribution = picture
         values.update(
@@ -495,4 +641,7 @@ async def enrich_if_needed(
             await session.commit()
         log.info("wiki_species_updated", species=scientific_name)
 
+    result.settled = bool(
+        (result.descriptions.get("en") or result.descriptions.get("de")) and result.image_path
+    )
     return result

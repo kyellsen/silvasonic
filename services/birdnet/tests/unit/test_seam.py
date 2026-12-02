@@ -144,7 +144,10 @@ class TestSeamWindow:
         recording.started_at = T0
 
         with (
-            patch("silvasonic.birdnet.service.sf.write"),
+            patch(
+                "silvasonic.birdnet.service.sf.write",
+                side_effect=lambda p, *_a, **_k: Path(p).touch(),
+            ),
             patch(
                 "silvasonic.birdnet.service.asyncio.get_running_loop",
                 return_value=_inline_loop(),
@@ -175,7 +178,10 @@ class TestSeamWindow:
 
         with (
             patch("silvasonic.birdnet.service.sf.read", return_value=(current, MODEL_SR)),
-            patch("silvasonic.birdnet.service.sf.write"),
+            patch(
+                "silvasonic.birdnet.service.sf.write",
+                side_effect=lambda p, *_a, **_k: Path(p).touch(),
+            ),
             patch(
                 "silvasonic.birdnet.service.asyncio.get_running_loop",
                 return_value=_inline_loop(),

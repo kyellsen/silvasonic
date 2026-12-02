@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from redis import Redis
+from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.test_utils.helpers import wait_for_log
 from testcontainers.core.container import DockerContainer
 
@@ -42,7 +43,7 @@ class TestServiceHealth:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
         finally:
             con.close()
-        assert version == 1
+        assert version == SCHEMA_VERSION
         assert "recordings" in tables
 
     def test_controller_healthy(self, controller_container: DockerContainer) -> None:
