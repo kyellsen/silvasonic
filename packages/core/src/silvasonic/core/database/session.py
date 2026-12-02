@@ -16,8 +16,14 @@ transaction runs at a time: keep them short, and never hold one open
 across inference, file I/O or a network call.  A transaction that holds
 the lock longer than ``SLOW_TRANSACTION_S`` is logged.
 
+A service that only reads (the API) opens its engine with
+``read_only=True`` instead: its transactions start with a plain ``BEGIN``,
+which in WAL mode reads a snapshot without taking any lock, and
+``query_only = ON`` refuses every write on its connections.  Its reads then
+never queue behind, or hold up, the services that write.
+
 The first connection to a new file creates the schema
-(:mod:`silvasonic.core.database.schema`).
+(:mod:`silvasonic.core.database.schema`), whether or not it is read-only.
 
 Engine and session factory are created on first use, not at import time.
 For **integration tests**, create an engine for a temporary file with
@@ -100,14 +106,38 @@ def _configure_connection(dbapi_connection: Any, _connection_record: Any) -> Non
     ensure_schema(dbapi_connection)
 
 
+def _configure_read_only_connection(dbapi_connection: Any, connection_record: Any) -> None:
+    """Configure a connection as every other, then refuse writes on it.
+
+    ``query_only`` comes after the schema check, so a reader that is the
+    first to open a new file still creates the schema.
+    """
+    _configure_connection(dbapi_connection, connection_record)
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA query_only = ON")
+    finally:
+        cursor.close()
+
+
 def _begin(connection: Connection) -> None:
     """Start every transaction with the write lock."""
     connection.exec_driver_sql("BEGIN IMMEDIATE")
     connection.info[_BEGIN_KEY] = time.monotonic()
 
 
+def _begin_read(connection: Connection) -> None:
+    """Start a read transaction: a snapshot, no lock (WAL)."""
+    connection.exec_driver_sql("BEGIN")
+    connection.info[_BEGIN_KEY] = time.monotonic()
+
+
 def _end(connection: Connection) -> None:
-    """Log a transaction that held the write lock too long."""
+    """Log a transaction that was open too long.
+
+    A writer held the write lock that long; a reader held a WAL snapshot,
+    which keeps a checkpoint from reaching the end of the WAL.
+    """
     started = connection.info.pop(_BEGIN_KEY, None)
     if started is None:
         return
@@ -120,10 +150,18 @@ def _end(connection: Connection) -> None:
         )
 
 
-def create_station_engine(path: Path | str, *, echo: bool = False) -> AsyncEngine:
+def create_station_engine(
+    path: Path | str, *, echo: bool = False, read_only: bool = False
+) -> AsyncEngine:
     """Create an engine for the database file at ``path``.
 
     The parent directory must exist; the file is created on first connect.
+
+    Args:
+        path: The station database file.
+        echo: Log every statement (``SILVASONIC_SQL_ECHO``).
+        read_only: Read without locks and refuse writes, for a service
+            that never writes (see the module docstring).
     """
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{path}",
@@ -132,8 +170,12 @@ def create_station_engine(path: Path | str, *, echo: bool = False) -> AsyncEngin
         connect_args={"timeout": BUSY_TIMEOUT_MS / 1000},
     )
     sync_engine = engine.sync_engine
-    event.listen(sync_engine, "connect", _configure_connection)
-    event.listen(sync_engine, "begin", _begin)
+    if read_only:
+        event.listen(sync_engine, "connect", _configure_read_only_connection)
+        event.listen(sync_engine, "begin", _begin_read)
+    else:
+        event.listen(sync_engine, "connect", _configure_connection)
+        event.listen(sync_engine, "begin", _begin)
     event.listen(sync_engine, "commit", _end)
     event.listen(sync_engine, "rollback", _end)
     return engine

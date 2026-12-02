@@ -119,6 +119,60 @@ class TestStationDatabase:
 
 
 @pytest.mark.integration
+class TestReadOnlyEngine:
+    """``read_only=True`` reads without locks and refuses writes."""
+
+    async def test_first_read_only_connection_creates_schema(self, tmp_path: Path) -> None:
+        """A reader that opens a new file first still leaves the full schema."""
+        engine = create_station_engine(tmp_path / "new.db", read_only=True)
+        async with engine.connect() as conn:
+            version = (await conn.exec_driver_sql("PRAGMA user_version")).scalar_one()
+            query_only = (await conn.exec_driver_sql("PRAGMA query_only")).scalar_one()
+        await engine.dispose()
+
+        assert version == SCHEMA_VERSION
+        assert query_only == 1
+
+    async def test_write_is_refused(self, station_db: Path) -> None:
+        """No statement on a read-only engine can change the database."""
+        engine = create_station_engine(station_db, read_only=True)
+        with pytest.raises(OperationalError, match="readonly"):
+            async with engine.begin() as conn:
+                await conn.exec_driver_sql("INSERT INTO modules (id, updated_at) VALUES ('x', 0)")
+        await engine.dispose()
+
+    async def test_open_read_does_not_block_a_writer(self, tmp_path: Path) -> None:
+        """A writer commits while a reader's transaction is still open."""
+        path = tmp_path / "shared.db"
+        reader = create_station_engine(path, read_only=True)
+        writer = create_station_engine(path)
+        try:
+            async with reader.connect() as read_conn, read_conn.begin():
+                before = (
+                    await read_conn.exec_driver_sql("SELECT count(*) FROM modules")
+                ).scalar_one()
+                # The writer would wait out busy_timeout if the reader held a lock.
+                async with asyncio.timeout(2), writer.begin() as write_conn:
+                    await write_conn.exec_driver_sql(
+                        "INSERT INTO modules (id, updated_at) VALUES ('read_only_probe', 0)"
+                    )
+                # The reader keeps the snapshot it started with.
+                during = (
+                    await read_conn.exec_driver_sql("SELECT count(*) FROM modules")
+                ).scalar_one()
+            async with reader.connect() as read_conn:
+                after = (
+                    await read_conn.exec_driver_sql("SELECT count(*) FROM modules")
+                ).scalar_one()
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+        assert during == before
+        assert after == before + 1
+
+
+@pytest.mark.integration
 class TestCheckDatabaseConnection:
     """Verify ``check_database_connection()`` against a real station database.
 
