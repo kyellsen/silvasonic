@@ -209,7 +209,7 @@ Every User Story and whether its acceptance criteria become visible in the front
 | US-C06 | Manage microphone profiles | Recorders Detail → Profile display, change profile | ✅ |
 | US-C07 | Disable microphone immediately | Recorders → Start/Stop Toggle (enabled=false) | ✅ |
 | US-C08 | Works immediately after installation | ⚙️ Backend-Only (Seeder) — Settings shows result | ✅ indirect |
-| US-C09 | Service logs live in browser | Console Panel (SSE Live Stream + Service Filter) | ✅ |
+| US-C09 | Service logs live in browser | Console Panel (live log stream from the API via SSE + Service Filter) | ✅ |
 | US-C10 | Unknown microphone works immediately | Recorders Grid: Enrollment Badge (enrolled/generic/pending) | ✅ |
 
 ### Recorder (US-R01–R07)
@@ -288,7 +288,7 @@ Every User Story and whether its acceptance criteria become visible in the front
 | Story | Title | Frontend Feature | Covered? |
 |-------|-------|-----------------|------------|
 | US-WI01 | Login & access control | Auth (Login, Session, Brute-Force) | ✅ |
-| US-WI02 | Real-time status without reloading | SSE Live Updates, Console, Footer Metrics | ✅ |
+| US-WI02 | Real-time status without reloading | Live updates from the API's SSE streams, Console, Footer Metrics | ✅ |
 | US-WI03 | Show only enabled modules | Sidebar Module Group (DB-driven) | ✅ |
 
 ---

@@ -32,7 +32,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 - [x] ADR-0033 (naming and global identifiers) accepted
 - [x] Accept or reject ADR-0037 (SQLite); on acceptance set ADR-0026 to *Superseded* and carry out the document changes ADR-0037 lists
-- [ ] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Drafted as *Proposed* on 2026-11-25; accepting or rejecting it is open
+- [x] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Accepted on 2026-12-02; questions 4 and 8 of its §5 stay open
 - [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on the v0.8.1 measurement
 - [ ] ADR-0040: storage classes and the hardware floor, superseding ADR-0015 (SD card allowed for 48 kHz stations, SSD required for ultrasonic recording)
 
@@ -46,7 +46,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 - [x] Schema, ORM models, services, microphone profiles and tests renamed; UUIDv7 identifiers
 - [x] System tests pass after the rename
-- [ ] Settings schema evolution: how a new or renamed field in `settings` reaches an existing station (covered by the migration ADR)
+- [x] Settings schema evolution: how a new or renamed field in `settings` reaches an existing station (decided in ADR-0039 §2; built with Phase 4)
 
 ---
 
@@ -74,9 +74,10 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 ### Tasks
 
-- [ ] Migration tool integrated per its ADR
-- [ ] Baseline migration equals the v0.9.0 schema; the init script is retired or generated from it
+- [ ] Migration runner integrated per ADR-0039: numbered SQL files, one transaction per run, a one-shot step before the database clients, a backup with `VACUUM INTO` first
+- [ ] Baseline migration equals the v0.9.0 schema, with named `CHECK` constraints; `schema.sql` becomes a snapshot generated from the migrations
 - [ ] A test that upgrades a database at the baseline to the current head
+- [ ] What a service does with a database version it refuses (ADR-0039 §5, question 4)
 
 ---
 

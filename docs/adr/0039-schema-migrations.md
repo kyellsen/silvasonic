@@ -1,6 +1,6 @@
 # ADR-0039: Schema Migrations as Numbered SQL Files
 
-> **Status:** Proposed • **Date:** 2026-11-25 • **Amends on acceptance:** [ADR-0023](0023-configuration-management.md), [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0037](0037-sqlite-station-database.md)
+> **Status:** Accepted • **Date:** 2026-11-25 (accepted by Kyell on 2026-12-02) • **Amends:** [ADR-0023](0023-configuration-management.md), [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0037](0037-sqlite-station-database.md)
 
 ## 1. Context & Problem
 
@@ -150,16 +150,32 @@ That step has to fit this engine, this schema and this device:
     *   **Until v0.13.0 a database the Controller refuses stops new Recorders.** The Controller starts the Recorders and reads the database to do so. A running Recorder goes on, but its restart policy gives up after five failures, and after a reboot none comes back without the Controller. A step that failed or never ran therefore costs recordings from the next power loss on, and before v0.14.0 nothing rolls back by itself. Until both milestones are done, an update that carries a migration needs somebody who can reach the station, and the backup of question 5 is not optional.
     *   Something must stop the database clients, the Tier 2 ones included, and run the step before they start, in each way of starting them: compose, Quadlets and the units of v0.13.0. With a one-shot step ordered before them (question 3), the database clients wait for it at every start, even when nothing is pending; ADR-0037 counts starting without such a wait as a gain.
     *   Local tests run on a newer SQLite than the station's, so the upgrade test has to run in an image as well.
-*   **On acceptance these documents change:**
+*   **With the acceptance these documents changed (2026-12-02):**
     *   ADR-0033: its closing sentence points here.
-    *   ADR-0037: "Migrations rebuild tables" names this ADR instead of Alembic's batch mode, and `foreign_keys = ON` "on every connection" gets its one exception, the connection that creates or migrates the schema.
+    *   ADR-0037: "Migrations rebuild tables" names this ADR instead of Alembic's batch mode, and `foreign_keys = ON` "on every connection" got its one exception, the connection that creates or migrates the schema.
     *   ADR-0023: how a settings field is added, renamed and given a new default.
-    *   ADR-0016: only if question 8 is answered with a seeder that updates built-in profiles.
-    *   `services/database/README.md` and the docstring of `silvasonic.core.database.schema`: schema management no longer edits `schema.sql`, and "stops every service" is made true or corrected.
-    *   The v0.9.0 milestone: the ADR-0039 task of Phase 1 and the settings task of Phase 2.
+    *   `services/database/README.md`: schema management names this ADR as the way from v0.9.0 on.
+    *   The v0.9.0 milestone: the ADR-0039 task of Phase 1, the settings task of Phase 2 and the tasks of Phase 4.
     *   The v0.14.0 milestone, Phase 4: the order is stop the database clients, back up, migrate, start, health check. A failed step leads back to the previous images without a restore; a failed health check leads to the restore.
+*   **These change with the runner, not before it** (v0.9.0 Phase 4), because they describe what the code does:
+    *   The "Schema Management" table of `services/database/README.md` and the docstring of `silvasonic.core.database.schema`: schema management no longer edits `schema.sql`, and "stops every service" is made true or corrected.
+    *   ADR-0016: only if question 8 is answered with a seeder that updates built-in profiles.
 
 ## 5. Questions for the Owner
+
+**Answered on 2026-12-02.** Kyell accepted this ADR as it stands (translated: "yes, as described, and accept it") and did not answer the questions one by one. That reads as follows, and he can overrule any line of it:
+
+| Question | Stands as |
+| --- | --- |
+| 1 Runner of our own | accepted: the exception to the house rule holds |
+| 2 Named `CHECK` constraints | yes, in the baseline before the v0.9.0 tag |
+| 3 Who runs the step | the recommendation: a one-shot container ordered before the database clients |
+| 4 A refused version | still open; decided with the service work of v0.9.0 Phase 4 |
+| 5 Backup | the recommendation: the step writes one with `VACUUM INTO` |
+| 6 Rollback by restore | accepted as §2 describes it; the rollout ADR of v0.14.0 states the loss and the procedure |
+| 7 Complete settings rows | the recommendation: complete rows |
+| 8 Built-in profiles | still open; the behaviour stays as it is |
+| 9 `schema.sql` as a generated snapshot | agreed |
 
 1.  **The exception to the house rule.** Is a runner of our own acceptable here? If not, the second choice is Alembic as a revision runner over hand-written SQL (§3), not its batch mode. The v0.9.0 tag sets no deadline for this: the baseline is the same SQL either way, and a later change of tool would stamp the existing databases.
 2.  **Name the `CHECK` constraints in the baseline before the v0.9.0 tag?** It is a few lines of the baseline now and a rebuild of every table after the tag. A violated constraint then reports its name instead of its expression. It does not decide the tool. Recommendation: yes.

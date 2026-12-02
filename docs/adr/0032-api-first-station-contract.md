@@ -1,6 +1,6 @@
 # ADR-0032: API-First Station Contract
 
-> **Status:** Proposed • **Date:** 2026-11-10
+> **Status:** Accepted (accepted by Kyell on 2026-12-02) • **Date:** 2026-11-10
 
 ## 1. Context & Problem
 
