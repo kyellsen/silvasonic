@@ -49,6 +49,7 @@ import structlog
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.settings import StorageSettings
+from silvasonic.processor.clips import resolve_clip
 from silvasonic.processor.modules.janitor_stats import JanitorStats
 from sqlalchemy import TextClause, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -350,8 +351,10 @@ def _unlink_clips(
     """Remove clip files; blocking, run in a thread.
 
     A clip lies at ``{workspace_root}/{analyzer}/{clip_path}``.  A clip that
-    is already gone counts as removed; a path that leaves the workspace is
-    not touched and its row keeps its ``clip_path``.
+    is already gone counts as removed.  A path outside its own analyzer's
+    workspace is refused (:func:`~silvasonic.processor.clips.resolve_clip`):
+    nothing is unlinked, the row keeps its ``clip_path``, and the refusal is
+    logged and returned as a failure.
 
     Returns:
         The detection ids whose clip is gone, and the clips that could not
@@ -359,12 +362,18 @@ def _unlink_clips(
     """
     removed: list[str] = []
     failed: list[tuple[_Clip, OSError]] = []
-    root = workspace_root.resolve()
     for clip in clips:
-        full_path = workspace_root / clip.analyzer / clip.clip_path
+        full_path = resolve_clip(workspace_root, clip.analyzer, clip.clip_path)
+        if full_path is None:
+            log.warning(
+                "janitor.clip_outside_workspace",
+                detection_id=clip.detection_id,
+                analyzer=clip.analyzer,
+                clip_path=clip.clip_path,
+            )
+            failed.append((clip, PermissionError("clip path outside its analyzer's workspace")))
+            continue
         try:
-            if not full_path.resolve().is_relative_to(root):
-                continue
             full_path.unlink()
             removed.append(clip.detection_id)
         except FileNotFoundError:

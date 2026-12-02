@@ -316,6 +316,33 @@ class TestDetectionRetention:
         assert recent_clip.exists()
         assert await _count_detections(factory) == 1
 
+    async def test_clip_path_into_another_workspace_unlinks_nothing(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """A stored clip path that leaves BirdNET's workspace never unlinks a recording (S-03)."""
+        recording_id = await _seed_recording(factory, "ret-s03")
+        recording = tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav"
+        recording.parent.mkdir(parents=True)
+        recording.write_bytes(b"RIFF")
+        database = tmp_path / "database" / "silvasonic.db"
+        database.parent.mkdir()
+        database.write_bytes(b"SQLite")
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=2,
+            started_at=OLD,
+            clip_paths=["../recorder/mic/data/raw/seg.wav", "clips/../../database/silvasonic.db"],
+        )
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert recording.exists()
+        assert database.exists()
+        assert result.clips_deleted == 0
+
     async def test_no_transaction_is_open_while_clips_are_unlinked(
         self,
         factory: Factory,
