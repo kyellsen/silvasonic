@@ -38,8 +38,7 @@ class TestProcessorLifecycle:
         assert service._reconciled_count == 0
 
         # Test phase 3: Indexer runs cleanly
-        errored_files: set[str] = set()
-        await service._run_indexer_cycle(errored_files, MagicMock())
+        await service._run_indexer_cycle(MagicMock())
 
         # Test phase 4: Janitor runs cleanly
         service._janitor_counter = 1
