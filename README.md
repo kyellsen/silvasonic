@@ -183,7 +183,6 @@ Service-specific tests live inside `services/<svc>/tests/`. Cross-cutting tests 
 ## Contact
 
 - 🌐 Website: [silvasonic.de](https://silvasonic.de/)
-- 📧 E-Mail: [io@silvasonic.de](mailto:io@silvasonic.de)
 
 ---
 

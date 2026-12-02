@@ -54,6 +54,7 @@ A Service README is explicitly limited to the structured headers defined in **`s
 - **`docs/development/*.md`**: Global development guidelines (e.g., `testing.md`, `commit.md`, `service_blueprint.md`).
 - **`docs/development/milestones/*.md`**: Granular sprint planning chunks tracking active work. **Rule:** Completed milestones generally serve as historical snapshots. However, they are not rigidly immutable; it is permissible and encouraged to apply minor retroactive updates (e.g., renaming a `just` command or fixing broken links) to prevent confusing discrepancies.
 - **`docs/development/issues/*.md`**: Tracking specific bugs or temporary architectural investigations.
+- **`docs/development/research/*.md`**: Dated surveys of external projects, tools and standards (prior art) that feed ADRs and milestones. Each survey is a snapshot: facts about other projects are AS-IS at its date, and its recommendations stay proposals until an ADR or a milestone adopts them.
 - Scrap ideas or obsolete refactoring notes **MUST** go to the git-ignored `.tmp/` directory or be deleted. Do not bloat the repository with dead notes.
 
 ## 7. AI & Automation Tooling

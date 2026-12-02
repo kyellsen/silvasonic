@@ -135,16 +135,17 @@ class RecorderEnvConfig(BaseSettings):
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
-def _short_suffix(microphone: Microphone) -> str:
+def _device_suffix(microphone: Microphone) -> str:
     """Derive a short, unique suffix from the microphone's hardware identity.
 
     Priority:
     1. Last 4 hex chars of USB serial — globally unique per device.
     2. USB bus path (dots/hyphens replaced) — unique per physical port.
+       Never truncated: the ports of one hub differ only at the end (K-02).
     3. ALSA card index — fallback (unstable across reboots).
 
     Returns:
-        4-character lowercase string, e.g. ``"034f"``, ``"p1d3"``, ``"c002"``.
+        Lowercase string, e.g. ``"034f"``, ``"p1d3"``, ``"p1d1d2"``, ``"c002"``.
     """
     serial = microphone.hardware.get("usb_serial", "") or ""
     if serial:
@@ -152,11 +153,20 @@ def _short_suffix(microphone: Microphone) -> str:
 
     bus = microphone.hardware.get("usb_bus_path", "") or ""
     if bus:
-        # "1-3.2" → "p1d3" (p=port, d=delimiter replacement)
-        return ("p" + bus.replace("-", "d").replace(".", "d"))[:4]
+        # "1-3.2" → "p1d3d2" (p=port, d=delimiter replacement)
+        return "p" + bus.replace("-", "d").replace(".", "d")
 
     card_idx = microphone.hardware.get("alsa_card_index", 0)
     return f"c{card_idx:03d}"
+
+
+def _short_suffix(microphone: Microphone) -> str:
+    """Return the suffix of the original scheme: ``_device_suffix`` cut to 4 characters.
+
+    Hub ports collide in this form (``"1-1.2"`` and ``"1-1.3"`` both give
+    ``"p1d1"``); it only serves to recognise workspace names stored before.
+    """
+    return _device_suffix(microphone)[:4]
 
 
 def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
@@ -173,6 +183,8 @@ def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
         'ultramic-384-evo-034f'
         >>> generate_workspace_name("rode_nt_usb", microphone_with_bus_path)
         'rode-nt-usb-p3d6'
+        >>> generate_workspace_name("rode_nt_usb", microphone_on_hub_port)
+        'rode-nt-usb-p1d1d2'
 
     Args:
         profile_slug: Microphone profile slug (e.g. ``"ultramic_384_evo"``).
@@ -182,8 +194,20 @@ def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
         Podman-safe, human-readable name (lowercase alphanumeric + hyphens).
     """
     safe_slug = _SLUG_RE.sub("-", profile_slug.lower()).strip("-")
-    safe_suffix = _SLUG_RE.sub("", _short_suffix(microphone).lower())
-    return f"{safe_slug}-{safe_suffix}"
+    name = f"{safe_slug}-{_SLUG_RE.sub('', _device_suffix(microphone).lower())}"
+    # The suffix used to be cut to 4 characters. A microphone whose stored
+    # name still has that form keeps it, so its recorder container and
+    # workspace directory (and the indexer's lookup) stay unchanged.
+    legacy_name = f"{safe_slug}-{_SLUG_RE.sub('', _short_suffix(microphone).lower())}"
+    stored = getattr(microphone, "workspace_name", None)
+    if isinstance(stored, str) and stored != name:
+        if stored == legacy_name:
+            return legacy_name
+        # The scan numbered the name because another microphone held it
+        # (upsert_microphone, K-02); the microphone keeps that name.
+        if re.fullmatch(rf"{re.escape(name)}-[0-9]+", stored):
+            return stored
+    return name
 
 
 def generate_recorder_container_name(workspace_name: str) -> str:

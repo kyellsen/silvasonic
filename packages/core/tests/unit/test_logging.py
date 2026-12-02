@@ -90,7 +90,7 @@ class TestConfigureLogging:
                 _sys.modules.pop("rich.logging", None)
 
         mock_rich_handler_cls.assert_called_once_with(
-            rich_tracebacks=True, tracebacks_show_locals=True, show_time=True
+            rich_tracebacks=True, tracebacks_show_locals=False, show_time=True
         )
         mock_handler.setFormatter.assert_called_once()
         root = logging.getLogger()
@@ -225,3 +225,35 @@ class TestDevModeProcessors:
         ed: dict[str, object] = {"event": "test"}
         result = _shorten_logger_name(logging.getLogger(), "", ed)
         assert "logger_name" not in result
+
+
+def _raise_with_secret_local(secret: str) -> None:
+    """Raise while ``secret`` is a local of the failing frame."""
+    raise ValueError(f"failed after {len(secret)} chars")
+
+
+@pytest.mark.unit
+class TestTracebacksWithoutLocals:
+    """Logged tracebacks never print frame locals: they hold keys and credentials (S-01)."""
+
+    @pytest.mark.parametrize("dev_mode", ["false", "true"])
+    def test_logged_exception_omits_frame_locals(
+        self, dev_mode: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A secret held in a local of the raising frame does not reach the log."""
+        import uuid
+
+        from silvasonic.core.logging import configure_logging
+
+        # Built at runtime so no source line shown in a traceback carries it.
+        secret = f"secret-{uuid.uuid4().hex}"
+        with patch.dict(os.environ, {"SILVASONIC_DEVELOPMENT_MODE": dev_mode}):
+            configure_logging("test")
+        try:
+            _raise_with_secret_local(secret)
+        except ValueError:
+            structlog.get_logger().exception("worker.crash")
+        out = capsys.readouterr().out
+        assert "worker.crash" in out
+        assert "ValueError" in out  # the traceback itself is still rendered
+        assert secret not in out

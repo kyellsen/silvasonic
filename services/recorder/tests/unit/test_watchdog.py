@@ -8,10 +8,14 @@ Tests the RecordingWatchdog class including:
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from silvasonic.recorder.watchdog import RecordingWatchdog
+
+if TYPE_CHECKING:
+    from silvasonic.recorder.ffmpeg_pipeline import FFmpegPipeline
 
 
 def _make_pipeline(
@@ -248,3 +252,124 @@ class TestWatchdogStartFailure:
 
         assert watchdog.restart_count == 2
         assert watchdog.is_giving_up is True
+
+
+class _FlakyPipeline:
+    """Fake pipeline that crashes every ``period`` health checks.
+
+    Each health check (one ``is_active`` read) promotes one segment when
+    ``promotes`` is ``True``; otherwise it never delivers a segment.
+    ``start()`` revives it and sets ``shutdown`` after ``stop_after`` starts.
+    """
+
+    returncode = 1
+    ffmpeg_pid = 1
+
+    def __init__(
+        self,
+        *,
+        period: int,
+        promotes: bool,
+        shutdown: asyncio.Event,
+        stop_after: int,
+    ) -> None:
+        self.checks = 0
+        self.promoted = 0
+        self.starts = 0
+        self._period = period
+        self._promotes = promotes
+        self._shutdown = shutdown
+        self._stop_after = stop_after
+        self._crashed = False
+
+    @property
+    def is_active(self) -> bool:
+        self.checks += 1
+        if self._promotes and not self._crashed:
+            self.promoted += 1
+        if self.checks % self._period == 0:
+            self._crashed = True
+        return not self._crashed
+
+    @property
+    def segments_promoted(self) -> int:
+        return self.promoted
+
+    def stop(self) -> None:
+        pass
+
+    def start(self) -> None:
+        self._crashed = False
+        self.starts += 1
+        if self.starts >= self._stop_after:
+            self._shutdown.set()
+
+
+@pytest.mark.unit
+class TestWatchdogStreakReset:
+    """A stable restarted pipeline ends the failure streak (K-06)."""
+
+    async def test_isolated_crashes_never_exhaust_limit(self) -> None:
+        """Crashes separated by healthy, promoting runs never reach max_restarts."""
+        shutdown = asyncio.Event()
+        pipeline = _FlakyPipeline(period=5, promotes=True, shutdown=shutdown, stop_after=8)
+        watchdog = RecordingWatchdog(
+            cast("FFmpegPipeline", pipeline),
+            max_restarts=2,
+            check_interval_s=0.001,
+            stall_timeout_s=60.0,
+            base_backoff_s=0.0001,
+        )
+
+        with patch("silvasonic.recorder.watchdog.log") as log:
+            await watchdog.watch(shutdown)
+
+        assert pipeline.starts == 8
+        assert watchdog.is_giving_up is False
+        # The public count (heartbeat) still totals every restart.
+        assert watchdog.restart_count == 8
+        # Every restart waited the base backoff: the backoff resets too.
+        delays = [
+            c.kwargs["delay_s"] for c in log.info.call_args_list if c.args == ("watchdog.backoff",)
+        ]
+        assert delays == [0.0001] * 8
+        recovered = [c for c in log.info.call_args_list if c.args == ("watchdog.recovered",)]
+        assert len(recovered) == 7
+
+    async def test_crash_loop_without_segments_still_gives_up(self) -> None:
+        """Healthy checks without a promoted segment keep the streak open."""
+        shutdown = asyncio.Event()
+        pipeline = _FlakyPipeline(period=4, promotes=False, shutdown=shutdown, stop_after=100)
+        watchdog = RecordingWatchdog(
+            cast("FFmpegPipeline", pipeline),
+            max_restarts=3,
+            check_interval_s=0.001,
+            stall_timeout_s=60.0,
+            base_backoff_s=0.0001,
+        )
+
+        with (
+            patch("silvasonic.recorder.watchdog.log"),
+            pytest.raises(RuntimeError, match="Watchdog exhausted all 3 restart attempts"),
+        ):
+            await watchdog.watch(shutdown)
+
+        assert pipeline.starts == 3
+        assert watchdog.restart_count == 3
+        assert watchdog.is_giving_up is True
+
+    def test_healthy_check_without_new_segment_keeps_count(self) -> None:
+        """Only a promotion after the restart ends the streak."""
+        pipeline = _make_pipeline(segments_promoted=7)
+        watchdog = RecordingWatchdog(pipeline)
+        watchdog._restart_count = 2
+        watchdog._streak_restarts = 2
+        watchdog._restart_baseline = 7
+
+        watchdog._end_streak_if_stable()
+        assert watchdog._streak_restarts == 2
+
+        type(pipeline).segments_promoted = PropertyMock(return_value=8)
+        watchdog._end_streak_if_stable()
+        assert watchdog._streak_restarts == 0
+        assert watchdog.restart_count == 2  # lifetime total is kept

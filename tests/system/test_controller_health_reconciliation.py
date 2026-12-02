@@ -122,6 +122,9 @@ class TestControllerHealthReconciliation:
             # Mock the hardware/sys evaluators to always desire this single container
             mock_hw_evaluator = Mock()
             mock_hw_evaluator.evaluate = AsyncMock(return_value=[spec])
+            # No spec failed to build: the reconciler hides the Recorders of
+            # these hardware ids from the sync (K-01) and needs a real set.
+            mock_hw_evaluator.failed_hardware_ids = frozenset()
             reconciler._evaluator = mock_hw_evaluator
 
             mock_sys_evaluator = Mock()

@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import asyncio
 import signal
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +99,10 @@ class SilvaService:
         # Subclasses declare which settings sections to monitor.
         # Services without settings sections (e.g. Recorder) leave this empty.
         self._config_sections: list[str] = []
-        self._config_updated_at: dict[str, datetime] = {}
+        # Revision of each section as of the last successful load_config().
+        self._config_revisions: dict[str, int] = {}
+        # Error of the last failed refresh, so a repeat is not warned again.
+        self._config_refresh_error: str | None = None
 
     # ------------------------------------------------------------------
     # Delegated properties — convenience access to shared infrastructure
@@ -157,15 +159,24 @@ class SilvaService:
     async def _refresh_config(self) -> None:
         """Check if config has changed, and re-run load_config() only if needed.
 
-        Compares ``updated_at`` timestamps of the relevant ``settings``
-        rows against a local cache.  Only calls ``load_config()`` when at
-        least one row has been modified since the last check.
+        Compares the ``revision`` of the relevant ``settings`` rows with
+        the revisions of the last successful load.  A database trigger
+        increments ``revision`` on every update, so a change is seen even
+        when the wall clock (``updated_at``) jumped backwards.  Only calls
+        ``load_config()`` when a revision differs or a section appeared
+        or vanished.
+
+        The cache moves forward only after ``load_config()`` succeeded, so
+        a failed load (e.g. ``database is locked``) is retried on the next
+        call instead of being skipped until restart.
 
         Called by workers at the top of each outer-loop iteration,
         *before* claiming the next work item (ADR-0031).
 
         Best-effort: failures are logged and swallowed — the service
-        continues with the previously loaded configuration.
+        continues with the previously loaded configuration.  A failure is
+        retried on every call, so the same error is warned once and then
+        logged at debug level until a refresh succeeds again.
         """
         if not self._config_sections:
             return
@@ -176,30 +187,34 @@ class SilvaService:
             from sqlalchemy import select
 
             async with get_session() as session:
-                stmt = select(SettingsSection.section, SettingsSection.updated_at).where(
+                stmt = select(SettingsSection.section, SettingsSection.revision).where(
                     SettingsSection.section.in_(self._config_sections)
                 )
                 result = await session.execute(stmt)
-                rows = result.all()
+                revisions = {section: revision for section, revision in result.all()}
 
-            changed = False
-            for section, updated_at in rows:
-                if (
-                    section not in self._config_updated_at
-                    or updated_at > self._config_updated_at[section]
-                ):
-                    changed = True
-                self._config_updated_at[section] = updated_at
-
-            if changed:
+            if revisions != self._config_revisions:
                 await self.load_config()
+                self._config_revisions = revisions
                 logger.info(
                     "config_refreshed",
                     service=self.service_name,
-                    sections=[s for s, _ in rows],
+                    sections=list(revisions),
                 )
         except Exception as exc:
-            logger.warning("config_refresh_failed", error=str(exc))
+            # A stored value load_config() rejects fails on every call, at
+            # the worker's loop interval: warn once per distinct error.
+            error = str(exc)
+            if error != self._config_refresh_error:
+                logger.warning("config_refresh_failed", error=error)
+            else:
+                logger.debug("config_refresh_failed", error=error)
+            self._config_refresh_error = error
+            return
+
+        if self._config_refresh_error is not None:
+            logger.info("config_refresh_recovered", service=self.service_name)
+            self._config_refresh_error = None
 
     # ------------------------------------------------------------------
     # Internal lifecycle helpers

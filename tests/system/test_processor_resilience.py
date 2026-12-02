@@ -296,13 +296,16 @@ class TestProcessorResilience:
                 "ON CONFLICT (id) DO UPDATE SET enabled = true",
             )
 
-            # Now set the thresholds to force Defensive Mode (critical)
-            # without hitting Panic (emergency)
+            # Now set the lowest thresholds the schema accepts (1 to 100,
+            # strictly rising): a filesystem that is at least 2 % full is in
+            # Defensive Mode (critical), and Panic (emergency) is out of reach.
+            # Out-of-range values are rejected and the Processor then falls
+            # back to the defaults, under which the Janitor stays idle here.
             seed_storage_settings(
                 db_container,
-                warning_percent=-20.0,
-                critical_percent=-10.0,
-                emergency_percent=101.0,
+                warning_percent=1.0,
+                critical_percent=2.0,
+                emergency_percent=100.0,
                 cleanup_interval_s=2,
                 cleanup_batch_files=5,
                 index_interval_s=2.0,

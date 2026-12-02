@@ -461,3 +461,63 @@ async def test_stop_sets_shutdown_event(worker: UploadWorker) -> None:
     assert not worker._shutdown_event.is_set()
     await worker.stop()
     assert worker._shutdown_event.is_set()
+
+
+@pytest.mark.unit
+async def test_crash_health_status_omits_exception_text(worker: UploadWorker) -> None:
+    """A crash reports only the exception type: its text can quote decrypted settings (S-01)."""
+    secret = f"decrypted-{uuid.uuid4().hex}"
+
+    async def stop_after_sleep(_seconds: int) -> None:
+        worker._shutdown_event.set()
+
+    with (
+        patch.object(
+            worker,
+            "_fetch_config",
+            new_callable=AsyncMock,
+            side_effect=ValueError(f"input_value={secret!r}"),
+        ),
+        patch.object(worker, "_sleep", side_effect=stop_after_sleep),
+    ):
+        await worker.run()
+
+    health = cast("MagicMock", worker.health)
+    health.update_status.assert_called_once_with("upload_worker", False, "crash: ValueError")
+    assert all(secret not in str(c) for c in health.update_status.call_args_list)
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+async def test_invalid_remote_config_error_omits_decrypted_values(
+    mock_find: MagicMock, worker: UploadWorker
+) -> None:
+    """An invalid remote config fails without quoting its decrypted values (S-01).
+
+    pydantic's error text repeats the whole decrypted config, plaintext password
+    included; the crash log renders it and travels on to Redis.
+    """
+    import structlog.tracebacks
+    from cryptography.fernet import Fernet
+    from silvasonic.core.crypto import encrypt_value
+
+    mock_find.return_value = [MagicMock()]
+    key = Fernet.generate_key()
+    secret = f"plaintext-{uuid.uuid4().hex}"
+    # No "url": the WebDAV schema rejects the config after decryption.
+    settings = SyncSettings(
+        remote_type="webdav",
+        remote_config={"user": "station", "pass": encrypt_value(secret, key)},
+    )
+
+    with pytest.raises(ValueError, match=r"invalid remote config: url: Field required") as exc:
+        await worker._process_batch("my-station", settings, key)
+
+    # What the production log renders for this exception, cause chain included.
+    rendered = str(
+        structlog.tracebacks.ExceptionDictTransformer(show_locals=False)(
+            (type(exc.value), exc.value, exc.value.__traceback__)
+        )
+    )
+    assert secret not in rendered
+    assert "input_value" not in rendered

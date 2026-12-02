@@ -121,8 +121,6 @@ class SilvasonicPodmanClient:
         Raises:
             PodmanConnectionError: If all retries are exhausted.
         """
-        from podman import PodmanClient
-
         for attempt in range(1, self._max_retries + 1):
             try:
                 log_fn = log.info if attempt == 1 else log.debug
@@ -132,14 +130,8 @@ class SilvasonicPodmanClient:
                     attempt=attempt,
                     max_retries=self._max_retries,
                 )
-                client = PodmanClient(base_url=self.socket_url)
-                if client.ping():
-                    self._client = client
-                    self._connected = True
-                    log.info("podman.connected", socket=self._socket_path)
-                    return
-                msg = "Podman ping returned False"
-                raise ConnectionError(msg)
+                self._open()
+                return
             except Exception as e:
                 expected = isinstance(e, (ConnectionError, OSError))
                 log.warning(
@@ -160,14 +152,44 @@ class SilvasonicPodmanClient:
         )
         raise PodmanConnectionError(msg)
 
+    def _open(self) -> None:
+        """Make one connection attempt and keep the client if the engine answers.
+
+        Raises:
+            ConnectionError: If the engine's ping returns ``False``.
+        """
+        from podman import PodmanClient
+
+        client = PodmanClient(base_url=self.socket_url)
+        if not client.ping():
+            msg = "Podman ping returned False"
+            raise ConnectionError(msg)
+        self._client = client
+        self._connected = True
+        log.info("podman.connected", socket=self._socket_path)
+
     def ping(self) -> bool:
         """Check if the Podman engine is reachable.
+
+        Without a client (the initial ``connect()`` failed, e.g. because the
+        socket was not up yet), each call makes one fresh connection attempt,
+        so the client recovers as soon as the engine answers.
 
         Returns:
             ``True`` if the engine responds, ``False`` otherwise.
         """
         if self._client is None:
-            return False
+            try:
+                self._open()
+            except Exception as e:
+                log.debug(
+                    "podman.reconnect_failed",
+                    socket=self._socket_path,
+                    error_type=type(e).__name__,
+                )
+                self._connected = False
+                return False
+            return True
         try:
             result: bool = self._client.ping()
             self._connected = result

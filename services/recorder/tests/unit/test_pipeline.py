@@ -161,14 +161,44 @@ class TestFFmpegConfig:
         assert map_count == 1
         assert str(PROCESSED_SAMPLE_RATE) in args
 
-    def test_build_ffmpeg_args_with_gain(self) -> None:
-        """Non-zero gain adds -af volume filter."""
-        cfg = FFmpegConfig(gain_db=12.0)
+    @pytest.mark.parametrize("raw_enabled", [True, False])
+    def test_build_ffmpeg_args_with_gain(self, raw_enabled: bool) -> None:
+        """Gain filters only the Processed output; Raw stays bit-perfect (N-04).
+
+        ``-af`` is an output option and binds to the next output only, so it
+        must sit inside the Processed block, between its ``-map`` and its path.
+        """
+        cfg = FFmpegConfig(gain_db=12.0, raw_enabled=raw_enabled, processed_enabled=True)
         args = cfg.build_ffmpeg_args("hw:1,0", Path("/ws"), run_id="123", mock_source=True)
 
-        assert "-af" in args
-        af_idx = args.index("-af")
-        assert "volume=12.0dB" in args[af_idx + 1]
+        # Split the outputs: each block runs from its -map to its output path.
+        map_indices = [i for i, a in enumerate(args) if a == "-map"]
+        blocks = [
+            args[start : (map_indices[n + 1] if n + 1 < len(map_indices) else len(args))]
+            for n, start in enumerate(map_indices)
+        ]
+        raw_blocks = [b for b in blocks if "/.buffer/raw/" in b[-1]]
+        proc_blocks = [b for b in blocks if "/.buffer/processed/" in b[-1]]
+        assert len(raw_blocks) == (1 if raw_enabled else 0)
+        assert len(proc_blocks) == 1
+
+        # No filter before the first output: it would bind to whichever comes first.
+        assert "-af" not in args[: map_indices[0]]
+        for raw_block in raw_blocks:
+            assert "-af" not in raw_block
+        proc_block = proc_blocks[0]
+        assert proc_block.count("-af") == 1
+        assert proc_block[proc_block.index("-af") + 1] == "volume=12.0dB"
+        assert args.count("-af") == 1
+
+    def test_build_ffmpeg_args_gain_raw_only(self) -> None:
+        """With Processed disabled, a non-zero gain never filters Raw (N-04)."""
+        cfg = FFmpegConfig(gain_db=12.0, raw_enabled=True, processed_enabled=False)
+        args = cfg.build_ffmpeg_args("hw:1,0", Path("/ws"), run_id="123", mock_source=True)
+
+        assert args.count("-map") == 1
+        assert "/.buffer/raw/" in args[-1]
+        assert "-af" not in args
 
     def test_build_ffmpeg_args_no_gain(self) -> None:
         """Zero gain omits -af filter."""
