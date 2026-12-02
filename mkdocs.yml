@@ -96,6 +96,7 @@ nav:
       - Service Blueprint: development/service_blueprint.md
       - Testing Guide: development/testing.md
       - Release Checklist: development/release_checklist.md
+      - "Prior-Art Survey 2026-11": development/research/prior_art_2026_11.md
   - User Stories:
       - Controller: user_stories/controller.md
       - Recorder: user_stories/recorder.md
