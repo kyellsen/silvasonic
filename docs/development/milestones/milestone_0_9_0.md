@@ -61,7 +61,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [x] Hourly rollups per microphone and species, written with each detection (`detection_rollups`, schema version 2)
 - [x] Janitor: batched retention of old detections (off by default), regular passive WAL checkpoint
 - [ ] Decide before the schema freezes whether a rollup row needs more key or columns: detections of recordings with an unsynchronised clock are counted under their stale hour and cannot be told apart later, and the API contract's `min_confidence` filter on statistics cannot be answered from one count per key
-- [ ] Retention and checkpoint follow the clock instead of every Nth Indexer cycle, which can take many seconds on a full disk
+- [x] Retention and checkpoint follow the clock instead of every Nth Indexer cycle, which can take many seconds on a full disk (the Janitor runs in its own task; bug hunt P-01)
 - [ ] Before retention is switched on anywhere: resolve each clip path against its analyzer's own workspace (today a stored path that leaves it could unlink another workspace's file), and decide what happens to a detection whose clip cannot be removed (it stalls the retention) and to reviewed detections (deleted like all others)
 - [x] Remove the `database` container, its port and the `POSTGRES_*` variables
 - [x] Integration tests run against a temporary database file instead of a TimescaleDB container

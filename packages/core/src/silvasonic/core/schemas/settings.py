@@ -82,7 +82,7 @@ class StorageSettings(BaseModel):
     @field_validator("index_interval_s")
     @classmethod
     def _check_index_interval(cls, value: float) -> float:
-        """Require a positive interval: the Processor divides ``cleanup_interval_s`` by it."""
+        """Require a positive interval: the Indexer sleeps this long between cycles."""
         if not value > 0:
             msg = f"must be greater than 0, got {value}"
             raise ValueError(msg)
@@ -91,7 +91,10 @@ class StorageSettings(BaseModel):
     warning_percent: float = Field(70.0, ge=1.0, le=100.0)
     critical_percent: float = Field(80.0, ge=1.0, le=100.0)
     emergency_percent: float = Field(90.0, ge=1.0, le=100.0)
+    #: Seconds between the starts of two Janitor cycles; the Janitor has its own clock.
     cleanup_interval_s: int = Field(60, ge=1)
+    #: Recordings per deletion batch, one short transaction; Housekeeping deletes
+    #: one batch per cycle, Defensive and Panic as many as the disk needs.
     #: At least 1: SQLite reads a negative ``LIMIT`` as unlimited.
     cleanup_batch_files: int = Field(50, ge=1)
     index_interval_s: float = 2.0

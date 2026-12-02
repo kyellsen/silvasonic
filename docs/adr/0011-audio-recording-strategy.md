@@ -84,6 +84,8 @@ We have decided to enforce **Data Capture Integrity** via an escalating retentio
 
 Deletions are limited to `cleanup_batch_files` (default: **50**) files per cleanup cycle to prevent I/O storms and excessive database load. At 10-second segments, this corresponds to ~8 minutes of audio per batch.
 
+*Amended 2026-12-02:* `cleanup_batch_files` is the size of one deletion batch, booked in one short transaction (ADR-0037). Housekeeping deletes one batch per cycle. Defensive and Panic go on batch after batch until the disk is below the Defensive threshold or a time budget is spent, because one batch per cycle can fall behind an ultrasonic microphone on a full disk. The cadence is in the [Processor README](../../services/processor/README.md).
+
 ### Upload-Fallback (Pre-v0.6.0)
 
 When upload is not enabled (the `cloud_sync` row of the `modules` table is switched off or missing), the `uploaded_at` condition in Housekeeping and Defensive modes is skipped. This prevents the Janitor from remaining idle until the Panic threshold is reached. The fallback is logged at `WARNING` level with the key `janitor.cloud_sync_fallback_active`.

@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -57,6 +58,16 @@ log = structlog.get_logger()
 
 #: ``recordings.deletion_reason`` for a deletion by the retention policy.
 DELETION_REASON_RETENTION = "retention"
+
+#: Longest a Defensive or Panic cycle keeps deleting batch after batch
+#: (seconds).  The Janitor runs in its own task, so this bounds how late the
+#: detection retention and the next settings refresh of that task come, not
+#: the Indexer.
+CYCLE_TIME_BUDGET_S = 30.0
+
+#: Pause (seconds) between two batches.  SQLite's lock has no queue: without
+#: a gap the Janitor could take it again before a waiting writer notices.
+BATCH_PAUSE_S = 0.05
 
 # A recording is fully analysed when every analyzer entry in
 # ``analysis_state`` has the state ``done`` (silvasonic.core.schemas.analysis).
@@ -93,6 +104,10 @@ class JanitorResult:
     error_details: list[str] = field(default_factory=list)
     #: Type of the error that ended the cycle early (database, or a bug).
     error: str | None = None
+    #: Batches deleted and booked, each one short transaction.
+    batches: int = 0
+    #: Bytes the deleted recordings took, from their rows.
+    bytes_freed: int = 0
 
 
 async def get_disk_usage(path: Path) -> float:
@@ -110,6 +125,12 @@ async def get_disk_usage(path: Path) -> float:
         return (usage.used / usage.total) * 100.0
 
     return await asyncio.to_thread(_sync_usage)
+
+
+async def get_disk_total(path: Path) -> int:
+    """Return the size in bytes of the filesystem containing *path*."""
+    usage = await asyncio.to_thread(shutil.disk_usage, path)
+    return int(usage.total)
 
 
 def evaluate_mode(disk_pct: float, settings: StorageSettings) -> RetentionMode:
@@ -542,6 +563,85 @@ async def _delete_batch(
     return removed
 
 
+async def _delete_in_batches(
+    session: AsyncSession,
+    recordings_dir: Path,
+    settings: StorageSettings,
+    result: JanitorResult,
+    stats: JanitorStats | None,
+    *,
+    cloud_sync_active: bool,
+    analysis_active: bool,
+    time_budget_s: float,
+) -> None:
+    """Delete batches of ``cleanup_batch_files`` recordings, oldest first.
+
+    Housekeeping deletes up to ``cleanup_batch_files`` recordings per cycle;
+    a recording that fails does not count towards that.  Defensive and Panic
+    must free space faster than recording fills it: they go on batch after
+    batch, with a short pause for other writers in between, while the disk
+    stays at or above the Defensive threshold.  After each batch the usage
+    is measured again and also estimated from the sizes of the recordings
+    deleted, whichever is lower: a file system that frees blocks late (btrfs)
+    must not make the Janitor delete more than needed.  Should the usage fall
+    from Panic into Defensive, the cycle goes on under Defensive's rules.
+
+    A batch continues behind the last row of the previous one, so rows that
+    failed are not read again in the same cycle.
+    """
+    mode = result.mode
+    batch_size = settings.cleanup_batch_files
+    deadline = time.monotonic() + time_budget_s
+    total_bytes = 0  # measured once, when the first batch is booked
+    after: tuple[int, str] | None = None
+
+    while True:
+        limit = batch_size
+        if result.mode == RetentionMode.HOUSEKEEPING:
+            limit = batch_size - result.recordings_deleted
+        rows = await find_deletable(
+            session, mode, limit, cloud_sync_active, analysis_active, after=after
+        )
+        # Release the read transaction before touching files (ADR-0037).
+        # Nothing was written.
+        await session.rollback()
+        if not rows:
+            return
+        removed = await _delete_batch(session, recordings_dir, rows, result, stats)
+        result.batches += 1
+        result.bytes_freed += sum(row.size_bytes for row in removed)
+        after = (rows[-1].started_at_us, rows[-1].id)
+        if not removed:
+            # Not one recording of the batch could be removed: the workspace
+            # is not writable.  The next cycle tries again.
+            return
+
+        if len(rows) < limit:
+            return  # nothing deletable left
+        if result.mode == RetentionMode.HOUSEKEEPING:
+            if result.recordings_deleted >= batch_size:
+                return
+        else:
+            total_bytes = total_bytes or await get_disk_total(recordings_dir)
+            measured = await get_disk_usage(recordings_dir)
+            estimated = result.disk_usage_percent - result.bytes_freed * 100.0 / max(total_bytes, 1)
+            now_mode = evaluate_mode(min(measured, estimated), settings)
+            if now_mode not in (RetentionMode.DEFENSIVE, RetentionMode.PANIC):
+                return
+            if now_mode != mode:
+                # Defensive's rules differ: start again from the oldest row
+                mode, after = now_mode, None
+        if time.monotonic() >= deadline:
+            log.warning(
+                "janitor.cycle_budget_used",
+                mode=mode.value,
+                recordings_deleted=result.recordings_deleted,
+                time_budget_s=time_budget_s,
+            )
+            return
+        await asyncio.sleep(BATCH_PAUSE_S)
+
+
 async def _rollback_quietly(session: AsyncSession) -> None:
     """End a failed transaction; a second failure there changes nothing."""
     try:
@@ -557,6 +657,8 @@ async def run_cleanup(
     mode: RetentionMode | None = None,
     disk_pct: float | None = None,
     stats: JanitorStats | None = None,
+    *,
+    time_budget_s: float = CYCLE_TIME_BUDGET_S,
 ) -> JanitorResult:
     """Execute one Janitor cleanup cycle.
 
@@ -565,6 +667,10 @@ async def run_cleanup(
     3. Find deletable recordings (DB query).
     4. Physically delete files with no transaction open, then soft-delete
        them in one short transaction (:func:`_delete_batch`).
+    5. Housekeeping stops after ``cleanup_batch_files`` recordings.
+       Defensive and Panic go on batch after batch until the disk is below
+       their threshold, nothing deletable is left or ``time_budget_s`` has
+       passed (:func:`_delete_in_batches`).
 
     A database error ends the cycle: it is logged, counted and named in
     ``JanitorResult.error``; batches booked before it stay booked.  In Panic
@@ -577,6 +683,7 @@ async def run_cleanup(
         mode: Optional pre-evaluated retention mode
         disk_pct: Optional pre-evaluated disk usage percentage
         stats: Two-Phase Logging stats object.
+        time_budget_s: Longest a Defensive or Panic cycle keeps deleting.
 
     Returns:
         JanitorResult with mode, deletions, and error counts.
@@ -624,14 +731,16 @@ async def run_cleanup(
             result.analysis_fallback = not analysis_active
             _log_analysis_fallback(result.analysis_fallback)
 
-        rows = await find_deletable(
-            session, mode, settings.cleanup_batch_files, cloud_sync_active, analysis_active
+        await _delete_in_batches(
+            session,
+            recordings_dir,
+            settings,
+            result,
+            stats,
+            cloud_sync_active=cloud_sync_active,
+            analysis_active=analysis_active,
+            time_budget_s=time_budget_s,
         )
-        # Release the read transaction before touching files (ADR-0037).
-        # Nothing was written.
-        await session.rollback()
-        if rows:
-            await _delete_batch(session, recordings_dir, rows, result, stats)
     except SQLAlchemyError as exc:
         await _rollback_quietly(session)
         result.errors += 1
@@ -649,6 +758,8 @@ async def run_cleanup(
         "janitor.cycle_complete",
         mode=mode.value,
         recordings_deleted=result.recordings_deleted,
+        batches=result.batches,
+        bytes_freed=result.bytes_freed,
         errors=result.errors,
         disk_usage_percent=round(disk_pct, 1),
         cloud_sync_fallback=result.cloud_sync_fallback,

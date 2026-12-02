@@ -14,6 +14,7 @@ shutdown.
 """
 
 import asyncio
+import contextlib
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
     from silvasonic.processor.modules.janitor_stats import JanitorStats
 
 log = structlog.get_logger()
+
+#: How often (seconds) the Janitor's loop looks at what is due.
+MAINTENANCE_TICK_S = 1.0
 
 
 class ProcessorService(SilvaService):
@@ -71,10 +75,11 @@ class ProcessorService(SilvaService):
         self._janitor_mode: str = RetentionMode.IDLE.value
         self._cloud_sync_fallback: bool = False
         self._files_deleted_total: int = 0
-        self._janitor_counter: int = 0
-        self._janitor_every_n: int = 1
+        # Monotonic time of the last Janitor cycle's start
+        self._last_cleanup_at: float | None = None
         # Monotonic time of the last WAL checkpoint attempt (ADR-0037)
         self._last_wal_checkpoint_at: float | None = None
+        self._maintenance_task: asyncio.Task[None] | None = None
 
         # Snapshot Refresh: monitor storage settings and tuning (ADR-0031)
         self._config_sections = ["storage"]
@@ -173,30 +178,72 @@ class ProcessorService(SilvaService):
             self.health.update_status("indexer", False, "error")
 
     async def _run_janitor_cycle(self, stats: JanitorStats) -> None:
-        """Run one cycle of the Janitor, respecting the n-cycle interval."""
-        self._janitor_counter += 1
-        if self._janitor_counter >= self._janitor_every_n:
-            self._janitor_counter = 0
+        """Run one Janitor cycle: file retention, then detection retention."""
+        try:
+            jr = await janitor.run_cleanup_safe(self._recordings_dir, self._settings, stats=stats)
+            self._disk_usage_percent = jr.disk_usage_percent
+            self._janitor_mode = jr.mode.value
+            self._cloud_sync_fallback = jr.cloud_sync_fallback
+            self._files_deleted_total += jr.recordings_deleted
+            healthy = jr.errors == 0
+            detail = f"{jr.mode.value} - deleted {jr.recordings_deleted}"
+            if jr.error is not None:
+                detail += f", error: {jr.error}"
+            elif jr.errors:
+                detail += f", {jr.errors} errors"
+            self.health.update_status("janitor", healthy, detail)
+        except Exception:
+            log.exception("processor.janitor_error")
+            self.health.update_status("janitor", False, "error")
+        await self._run_detection_retention(stats)
+
+    async def _run_maintenance_once(self, now: float) -> None:
+        """Run whatever of the Janitor's work is due at monotonic time ``now``.
+
+        The Janitor cycle runs every ``storage.cleanup_interval_s``, counted
+        from the start of the previous one; the WAL checkpoint every
+        ``storage.wal_checkpoint_interval_s``.  Both follow the clock, not the
+        Indexer: a slow Indexer cycle delays neither.
+        """
+        if (
+            self._last_cleanup_at is None
+            or now - self._last_cleanup_at >= self._settings.cleanup_interval_s
+        ):
+            self._last_cleanup_at = now
+            await self._run_janitor_cycle(self._janitor_stats)
+        await self._run_wal_checkpoint()
+        self._janitor_stats.maybe_emit_summary(
+            mode=self._janitor_mode,
+            disk_usage_percent=self._disk_usage_percent,
+            cloud_sync_fallback=self._cloud_sync_fallback,
+        )
+
+    async def _run_maintenance(self) -> None:
+        """The Janitor's own loop, beside the Indexer's, until shutdown.
+
+        Wakes every ``MAINTENANCE_TICK_S`` and runs what is due, so a changed
+        interval takes effect within a tick.  A failure never ends the loop.
+        """
+        while not self._shutdown_event.is_set():
             try:
-                jr = await janitor.run_cleanup_safe(
-                    self._recordings_dir, self._settings, stats=stats
-                )
-                self._disk_usage_percent = jr.disk_usage_percent
-                self._janitor_mode = jr.mode.value
-                self._cloud_sync_fallback = jr.cloud_sync_fallback
-                self._files_deleted_total += jr.recordings_deleted
-                healthy = jr.errors == 0
-                detail = f"{jr.mode.value} - deleted {jr.recordings_deleted}"
-                if jr.error is not None:
-                    detail += f", error: {jr.error}"
-                elif jr.errors:
-                    detail += f", {jr.errors} errors"
-                self.health.update_status("janitor", healthy, detail)
+                await self._run_maintenance_once(time.monotonic())
             except Exception:
-                log.exception("processor.janitor_error")
-                self.health.update_status("janitor", False, "error")
-            await self._run_detection_retention(stats)
-            await self._run_wal_checkpoint()
+                log.exception("processor.maintenance_error")
+            await self._wait_for_shutdown(MAINTENANCE_TICK_S)
+
+    async def _wait_for_shutdown(self, seconds: float) -> None:
+        """Sleep ``seconds``, or less if shutdown is requested."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._shutdown_event.wait(), timeout=seconds)
+
+    def _ensure_maintenance_task(self) -> None:
+        """Start the Janitor's loop, or start it again if it ended unexpectedly."""
+        task = self._maintenance_task
+        if task is not None and not task.done():
+            return
+        if task is not None and not task.cancelled() and task.exception() is not None:
+            log.error("processor.maintenance_task_died", error=repr(task.exception()))
+        self._maintenance_task = asyncio.create_task(self._run_maintenance())
 
     async def _run_detection_retention(self, stats: JanitorStats) -> None:
         """Delete detections past ``storage.detection_max_age_days`` (ADR-0037).
@@ -244,7 +291,8 @@ class ProcessorService(SilvaService):
 
         1. Run Reconciliation Audit once on startup (Split-Brain healing).
         2. Start the UploadWorker as a background task.
-        3. Periodic Indexer loop: scan workspace, register new recordings.
+        3. Start the Janitor's own loop (:meth:`_run_maintenance`).
+        4. Periodic Indexer loop: scan workspace, register new recordings.
         """
         self.health.update_status("processor", True, "running")
 
@@ -276,13 +324,7 @@ class ProcessorService(SilvaService):
         # Start Upload Worker in background
         self._upload_task = asyncio.create_task(self._upload_worker.run())
 
-        # --- Phase 2: Indexer + Janitor polling loop ---
-        self._janitor_every_n = max(
-            1,
-            int(self._settings.cleanup_interval_s / self._settings.index_interval_s),
-        )
-        self._janitor_counter = 0
-
+        # --- Phase 2: Janitor on its own clock, Indexer polling loop ---
         log.info(
             "processor.indexer_started",
             interval=self._settings.index_interval_s,
@@ -291,32 +333,26 @@ class ProcessorService(SilvaService):
         log.info(
             "processor.janitor_started",
             interval=self._settings.cleanup_interval_s,
-            every_n_cycles=self._janitor_every_n,
             batch_size=self._settings.cleanup_batch_files,
         )
 
-        while not self._shutdown_event.is_set():
-            # --- Snapshot Refresh: reload storage settings and tuning (ADR-0031) ---
-            await self._refresh_config()
-            self._janitor_every_n = max(
-                1,
-                int(self._settings.cleanup_interval_s / self._settings.index_interval_s),
-            )
+        try:
+            while not self._shutdown_event.is_set():
+                # --- Snapshot Refresh: reload storage settings and tuning (ADR-0031) ---
+                await self._refresh_config()
+                self._ensure_maintenance_task()
 
-            # --- Indexer (every cycle) ---
-            await self._run_indexer_cycle(self._indexer_stats)
-            self._indexer_stats.maybe_emit_summary()
+                # --- Indexer (every cycle) ---
+                await self._run_indexer_cycle(self._indexer_stats)
+                self._indexer_stats.maybe_emit_summary()
 
-            # --- Janitor (every N cycles) ---
-            await self._run_janitor_cycle(self._janitor_stats)
-            self._janitor_stats.maybe_emit_summary(
-                mode=self._janitor_mode,
-                disk_usage_percent=self._disk_usage_percent,
-                cloud_sync_fallback=self._cloud_sync_fallback,
-            )
-
-            self.health.touch()
-            await asyncio.sleep(self._settings.index_interval_s)
+                self.health.touch()
+                await asyncio.sleep(self._settings.index_interval_s)
+        finally:
+            if self._maintenance_task is not None:
+                self._maintenance_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._maintenance_task
 
         # Emit final shutdown summaries
         self._indexer_stats.emit_final_summary()

@@ -41,8 +41,6 @@ class TestProcessorLifecycle:
         await service._run_indexer_cycle(MagicMock())
 
         # Test phase 4: Janitor runs cleanly
-        service._janitor_counter = 1
-        service._janitor_every_n = 1
         await service._run_janitor_cycle(MagicMock())
 
         # Verify heartbeat metrics are correctly accessible
