@@ -4,7 +4,9 @@ The Processor is an **immutable Tier 1** service responsible for:
 - **Indexer:** Scans Recorder workspace for promoted WAV files, extracts
   metadata, and registers them in the ``recordings`` table.
 - **Janitor:** Monitors disk utilization and enforces the escalating
-  retention policy to prevent storage exhaustion (ADR-0011 §6).
+  retention policy to prevent storage exhaustion (ADR-0011 §6).  It also
+  keeps the database file in bounds: batched retention of old detections
+  and a regular WAL checkpoint (ADR-0037).
 
 Inherits the full ``SilvaService`` managed lifecycle: structured logging,
 health monitoring, Redis heartbeats with liveness watchdog, and graceful
@@ -12,6 +14,7 @@ shutdown.
 """
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,7 +23,7 @@ import structlog
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.core.service import SilvaService
-from silvasonic.processor import indexer, janitor, reconciliation
+from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
 from silvasonic.processor.janitor import RetentionMode
 from silvasonic.processor.settings import ProcessorEnvSettings
 
@@ -67,6 +70,8 @@ class ProcessorService(SilvaService):
         self._files_deleted_total: int = 0
         self._janitor_counter: int = 0
         self._janitor_every_n: int = 1
+        # Monotonic time of the last WAL checkpoint attempt (ADR-0037)
+        self._last_wal_checkpoint_at: float | None = None
 
         # Snapshot Refresh: monitor storage settings and tuning (ADR-0031)
         self._config_sections = ["storage"]
@@ -190,6 +195,49 @@ class ProcessorService(SilvaService):
             except Exception:
                 log.exception("processor.janitor_error")
                 self.health.update_status("janitor", False, "error")
+            await self._run_detection_retention(stats)
+            await self._run_wal_checkpoint()
+
+    async def _run_detection_retention(self, stats: JanitorStats) -> None:
+        """Delete detections past ``storage.detection_max_age_days`` (ADR-0037).
+
+        Off while that setting is ``None``.  A failure is logged and retried
+        in the next Janitor cycle; it never stops the loop.
+        """
+        try:
+            cutoff = database_maintenance.detection_cutoff(
+                datetime.now(UTC), self._settings.detection_max_age_days
+            )
+            if cutoff is None:
+                return
+            result = await database_maintenance.delete_expired_detections(
+                get_session,
+                self._recordings_dir.parent,
+                cutoff=cutoff,
+                batch_rows=self._settings.detection_cleanup_batch_rows,
+            )
+        except Exception:
+            log.exception("processor.detection_retention_error")
+            return
+        stats.record_detections_deleted(
+            detections_deleted=result.detections_deleted,
+            clips_deleted=result.clips_deleted,
+            errors=result.errors,
+            complete=result.complete,
+        )
+
+    async def _run_wal_checkpoint(self) -> None:
+        """Checkpoint the WAL every ``storage.wal_checkpoint_interval_s`` (ADR-0037)."""
+        now = time.monotonic()
+        if not database_maintenance.is_checkpoint_due(
+            self._settings.wal_checkpoint_interval_s, self._last_wal_checkpoint_at, now
+        ):
+            return
+        self._last_wal_checkpoint_at = now
+        try:
+            await database_maintenance.run_wal_checkpoint()
+        except Exception:
+            log.exception("processor.wal_checkpoint_error")
 
     async def run(self) -> None:
         """Main service loop — Reconciliation Audit + Indexer polling.

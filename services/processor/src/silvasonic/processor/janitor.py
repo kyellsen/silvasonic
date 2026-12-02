@@ -26,6 +26,10 @@ logged at WARNING level once per change, not every cycle.
 to avoid I/O storms and excessive DB load.
 
 Every deletion sets ``deleted_at`` and ``deletion_reason = 'retention'``.
+
+The Janitor's work on the database file itself, the batched retention of old
+detections and the WAL checkpoint (ADR-0037), is in
+:mod:`silvasonic.processor.database_maintenance`.
 """
 
 from __future__ import annotations

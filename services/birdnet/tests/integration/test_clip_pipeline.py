@@ -121,7 +121,10 @@ class TestClipPipeline:
                 "silvasonic.birdnet.service.sf.read",
                 return_value=(np.ones(5 * MODEL_SR, dtype=np.float32), MODEL_SR),
             ),
-            patch("silvasonic.birdnet.service.sf.write") as mock_sf_write,
+            patch(
+                "silvasonic.birdnet.service.sf.write",
+                side_effect=lambda p, *_a, **_k: Path(p).touch(),
+            ) as mock_sf_write,
         ):
             assert svc.birdnet_config is not None
             assert svc.station_config is not None

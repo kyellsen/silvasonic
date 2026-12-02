@@ -419,6 +419,10 @@ class TestConfigSchemas:
         assert s.cleanup_interval_s == 60
         assert s.cleanup_batch_files == 50
         assert s.index_interval_s == 2.0
+        # ADR-0037: detection retention is off until a horizon is set
+        assert s.detection_max_age_days is None
+        assert s.detection_cleanup_batch_rows == 500
+        assert s.wal_checkpoint_interval_s == 300
 
     def test_sync_settings_defaults(self) -> None:
         """SyncSettings has correct defaults; the switch lives in modules."""

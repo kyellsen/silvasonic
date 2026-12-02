@@ -70,6 +70,8 @@ The frontend follows the **"Fast & Light" philosophy** ([ADR-0003](../adr/0003-f
 
 ### 3.1 Layout & Navigation
 
+> **Superseded for the v0.11.0 interface:** the regions, the navigation and the rules for inspector, time range and player bar are specified in [Shell and Interaction Model](../arch/web_interface_shell.md). The paragraph below describes the shell of `web-mock`.
+
 Five fixed zones: Header, Sidebar Nav, Main Content, Inspector (right), Footer. Sidebar has two groups: **System** (Dashboard, Recorders, Processor, Cloud Sync) and **Modules** (Livesound, Birds, Bats, Weather). Settings + About pinned to bottom.
 
 > [!IMPORTANT]

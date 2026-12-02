@@ -35,6 +35,7 @@ nav:
       - Web-Interface Service: services/web_interface.md
       - "UI/UX Design System": arch/frontend_design_system.md
       - "Web-Interface Feature Specs": arch/frontend_features.md
+      - "Web-Interface Shell": arch/web_interface_shell.md
       - Icecast Service: services/icecast.md
       - BirdNET Service: services/birdnet.md
       - Weather Service: services/weather.md

@@ -13,7 +13,9 @@ Covers the ProcessorService (SilvaService subclass) including:
 import asyncio
 import json
 import sys
+import time
 import warnings
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -50,6 +52,9 @@ def _make_bare_service() -> Any:
     svc._files_deleted_total = 0
     svc._janitor_counter = 0
     svc._janitor_every_n = 1
+    # Database maintenance: a checkpoint just ran, so none is due in a test
+    # that does not ask for one
+    svc._last_wal_checkpoint_at = time.monotonic()
     return svc
 
 
@@ -104,6 +109,9 @@ class TestStorageSettings:
         assert s.cleanup_interval_s == 60
         assert s.cleanup_batch_files == 50
         assert s.index_interval_s == 2.0
+        assert s.detection_max_age_days is None
+        assert s.detection_cleanup_batch_rows == 500
+        assert s.wal_checkpoint_interval_s == 300
 
     def test_settings_round_trip(self) -> None:
         """Serialize to JSON → deserialize → identical model."""
@@ -285,6 +293,147 @@ class TestProcessorCycles:
 
         status = svc.health.get_status()
         assert status["components"]["janitor"]["healthy"] is False
+
+
+# ---------------------------------------------------------------------------
+# Database maintenance in the Janitor cycle (ADR-0037)
+# ---------------------------------------------------------------------------
+@pytest.mark.unit
+class TestProcessorDatabaseMaintenance:
+    """Detection retention and WAL checkpoint, driven by the Janitor cycle."""
+
+    async def test_janitor_cycle_runs_maintenance_after_cleanup(self) -> None:
+        """A firing Janitor cycle also runs the retention and the checkpoint."""
+        svc = _make_bare_service()
+        svc._run_detection_retention = AsyncMock()
+        svc._run_wal_checkpoint = AsyncMock()
+        stats = MagicMock()
+        with patch(
+            "silvasonic.processor.__main__.janitor.run_cleanup_safe",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError,
+        ):
+            await svc._run_janitor_cycle(stats)
+
+        svc._run_detection_retention.assert_awaited_once_with(stats)
+        svc._run_wal_checkpoint.assert_awaited_once_with()
+
+    async def test_janitor_cycle_skipped_runs_no_maintenance(self) -> None:
+        """Between two Janitor cycles nothing touches the database."""
+        svc = _make_bare_service()
+        svc._janitor_every_n = 30
+        svc._run_detection_retention = AsyncMock()
+        svc._run_wal_checkpoint = AsyncMock()
+
+        await svc._run_janitor_cycle(MagicMock())
+
+        svc._run_detection_retention.assert_not_awaited()
+        svc._run_wal_checkpoint.assert_not_awaited()
+
+    async def test_retention_is_off_by_default(self) -> None:
+        """Without detection_max_age_days no detection is ever deleted."""
+        svc = _make_bare_service()
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",
+            new_callable=AsyncMock,
+        ) as mock_delete:
+            await svc._run_detection_retention(MagicMock())
+
+        mock_delete.assert_not_awaited()
+
+    async def test_retention_passes_cutoff_and_batch_size(self) -> None:
+        """With a horizon set, the cutoff and the batch size reach the retention."""
+        svc = _make_bare_service()
+        svc._settings = StorageSettings(detection_max_age_days=30, detection_cleanup_batch_rows=200)
+        stats = MagicMock()
+        outcome = MagicMock(detections_deleted=7, clips_deleted=2, errors=0, complete=True)
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",
+            new_callable=AsyncMock,
+            return_value=outcome,
+        ) as mock_delete:
+            before = datetime.now(UTC)
+            await svc._run_detection_retention(stats)
+            after = datetime.now(UTC)
+
+        call = mock_delete.await_args
+        assert call is not None
+        assert call.args[1] == Path("/data")
+        assert call.kwargs["batch_rows"] == 200
+        assert before - timedelta(days=30) <= call.kwargs["cutoff"] <= after - timedelta(days=30)
+        stats.record_detections_deleted.assert_called_once_with(
+            detections_deleted=7, clips_deleted=2, errors=0, complete=True
+        )
+
+    @pytest.mark.parametrize("days", [800_000, 10**9, 10**30])
+    async def test_retention_with_a_huge_horizon_deletes_nothing(self, days: int) -> None:
+        """A horizon past any representable date is off: no crash, no deletion."""
+        svc = _make_bare_service()
+        svc._settings = StorageSettings(detection_max_age_days=days)
+        stats = MagicMock()
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",
+            new_callable=AsyncMock,
+        ) as mock_delete:
+            await svc._run_detection_retention(stats)
+
+        mock_delete.assert_not_awaited()
+        stats.record_detections_deleted.assert_not_called()
+
+    async def test_retention_failure_does_not_escape(self) -> None:
+        """A locked database is logged and retried next cycle; the loop goes on."""
+        svc = _make_bare_service()
+        svc._settings = StorageSettings(detection_max_age_days=30)
+        stats = MagicMock()
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("database is locked"),
+        ):
+            await svc._run_detection_retention(stats)
+
+        stats.record_detections_deleted.assert_not_called()
+
+    async def test_checkpoint_runs_when_due_and_remembers_the_time(self) -> None:
+        """First cycle → checkpoint; the attempt time is kept for the next decision."""
+        svc = _make_bare_service()
+        svc._last_wal_checkpoint_at = None
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.run_wal_checkpoint",
+            new_callable=AsyncMock,
+        ) as mock_checkpoint:
+            await svc._run_wal_checkpoint()
+            await svc._run_wal_checkpoint()
+
+        mock_checkpoint.assert_awaited_once_with()
+        assert svc._last_wal_checkpoint_at is not None
+
+    async def test_checkpoint_not_run_when_switched_off(self) -> None:
+        """wal_checkpoint_interval_s = 0 → the Janitor never checkpoints."""
+        svc = _make_bare_service()
+        svc._last_wal_checkpoint_at = None
+        svc._settings = StorageSettings(wal_checkpoint_interval_s=0)
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.run_wal_checkpoint",
+            new_callable=AsyncMock,
+        ) as mock_checkpoint:
+            await svc._run_wal_checkpoint()
+
+        mock_checkpoint.assert_not_awaited()
+
+    async def test_checkpoint_failure_does_not_escape(self) -> None:
+        """A failed checkpoint waits a full interval before the next attempt."""
+        svc = _make_bare_service()
+        svc._last_wal_checkpoint_at = None
+        with patch(
+            "silvasonic.processor.__main__.database_maintenance.run_wal_checkpoint",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("database is locked"),
+        ) as mock_checkpoint:
+            await svc._run_wal_checkpoint()
+            await svc._run_wal_checkpoint()
+
+        mock_checkpoint.assert_awaited_once_with()
 
 
 # ---------------------------------------------------------------------------
