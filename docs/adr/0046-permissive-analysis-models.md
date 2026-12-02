@@ -10,12 +10,16 @@ The prior-art survey of 2026-11 ([prior_art_2026_11.md](../development/research/
 
 | Model or package | Source | Licence | Facts on the page |
 | --- | --- | --- | --- |
-| BirdNET+ V3.0 model files, version 3.0.1 | [Zenodo 24362980](https://zenodo.org/records/24362980), published 2026-11-19 | Apache License 2.0, with an `ACCEPTABLE_USE.txt` (its content was not read) | 11,709 animal species and 16 non-animal classes (V2.4: 6,522); ONNX and LiteRT among the formats |
+| BirdNET+ V3.0 model files, version 3.0.1 | [Zenodo 24362980](https://zenodo.org/records/24362980), published 2026-11-19 | Apache License 2.0, with an Acceptable Use Policy that the licence calls guidance which "does not add conditions" | 11,709 animal species and 16 non-animal classes (V2.4: 6,522); ONNX and LiteRT among the formats |
 | `birdnet` 1.6.0 | [PyPI](https://pypi.org/project/birdnet/), released 2026-11-24 | MIT (code); the V3.0 acoustic model Apache-2.0, "the other models" CC BY-NC-SA 4.0 | runs V3.0 on ONNX Runtime or LiteRT without TensorFlow; classifiers list Python 3.14 |
-| BSG-BAT | [Zenodo 15495676](https://zenodo.org/records/15495676), 2025-06-01 | CC BY 4.0 | 21 European bat species; a PyTorch CNN that reads WAV files |
+| BSG-BAT | [Zenodo 15495676](https://zenodo.org/records/15495676), 2025-06-01; ONNX conversion [tphakala/BSG-BAT](https://huggingface.co/tphakala/BSG-BAT) | CC BY 4.0, the conversion too | 21 European bat species plus a background class; an ensemble of six checkpoints of 83 MB each (one works alone); input a log-mel spectrogram of 1.024 s of 384 kHz mono audio, 9–150 kHz, computed as the original `data384.py` does |
 | BatDetect2 | [LICENSE.md](https://github.com/macaodha/batdetect2/blob/main/LICENSE.md) | CC BY-NC 4.0 | — |
 
-Not checked: the detection quality of V3.0 against V2.4 (the survey quotes a mean average precision of 0.552 against 0.272 on the WABAD benchmark), its cost on the Pi (two to three times the compute per hour of audio and about 0.7 GB of memory, according to third parties), an ONNX conversion of BSG-BAT (the survey names one by a third party), and the sample rate BSG-BAT expects.
+Not checked: the detection quality of V3.0 against V2.4 (the survey quotes a mean average precision of 0.552 against 0.272 on the WABAD benchmark), its cost on the Pi (two to three times the compute per hour of audio and about 0.7 GB of memory, according to third parties), and BSG-BAT's quality and cost on German recordings.
+
+The Acceptable Use Policy (read on 2026-12-02) asks users not to harm wildlife, ecosystems or people with the model: no help to poaching, no locating of endangered or sensitive species for harmful purposes, no military targeting, no covert surveillance of people. It asks to treat outputs as probabilistic, to weigh the risk of publishing where sensitive species are, and to keep predictions apart from verified observations. Derivative applications should use their own name and branding and not imply the BirdNET team's endorsement. It says nothing about commercial use or sold devices. The Apache licence itself asks for a copy of the licence and the notices wherever the weights are passed on.
+
+BSG-BAT covers 21 species. Of the German bats it lacks, among others, *Myotis myotis*, *M. nattereri*, *M. mystacinus*, *M. brandtii*, *M. bechsteinii*, *M. emarginatus* and *M. dasycneme*.
 
 Kyell, 2026-12-02 (translated): freer is better; where the new models perform better, take them; and bats, with their models, must be thought of early and must be in.
 
@@ -25,7 +29,7 @@ Kyell, 2026-12-02 (translated): freer is better; where the new models perform be
 
 *   **Birds.** The BirdNET worker runs BirdNET+ V3.0, through the `birdnet` package (≥ 1.6) on ONNX Runtime. ADR-0027's reasons stay the yardstick: no TensorFlow, no plotting or audio libraries the worker does not use, a small image. If the package's base install brings any of these, the worker loads the ONNX file with ONNX Runtime directly, as ADR-0027 did with LiteRT.
     *   V2.4 stays selectable by a setting until V3.0 has run on the Raspberry Pi 5 beside the Recorder, so the two can be compared on the same recordings. After that it leaves the default image and becomes a model the operator fetches, marked non-commercial.
-    *   The Acceptable Use Policy is read and recorded before V3.0 ships.
+    *   The station follows the Acceptable Use Policy: it ships the licence with the weights, names the model it runs without using BirdNET's branding as its own, and keeps predictions apart from reviewed detections. Where the Atlas later publishes locations, the policy's point on sensitive species applies.
 *   **Bats, in the MVP.** A bat worker is built before v1.0.0 (milestone [v0.15.0](../development/milestones/milestone_0_15_0.md)). Its default model is BSG-BAT (CC BY 4.0), run on ONNX Runtime. BatDetect2 (CC BY-NC 4.0) is an option the operator fetches, never part of an image Silvasonic ships.
     *   The ultrasonic activity trigger runs in the worker, never in the Recorder (Data Capture Integrity).
     *   The worker analyses only recordings whose sample rate covers the model's band, and records why it skipped the others.
@@ -52,5 +56,6 @@ Kyell, 2026-12-02 (translated): freer is better; where the new models perform be
     *   More compute and memory per hour of audio. The BirdNET worker's limit (512 MB in `worker_registry.py`; [ADR-0020](0020-resource-limits-qos.md) names 1 GB) is set again from the Pi 5 measurement.
     *   Species identifiers and labels change with the model. The species table and the hourly rollups need the model or label-set version, and V3.0's non-bird classes need a category of their own (finding X-09 of the 2026-11-25 bug hunt).
     *   Two model families to package, to test with golden fixtures and to keep up to date.
-    *   BSG-BAT needs an ONNX file we either check or convert ourselves, and its input sample rate is still to be confirmed.
+    *   BSG-BAT's input is a spectrogram the original code builds with librosa. The worker must reproduce it exactly, without librosa's numba dependency if that lacks wheels for the station's Python; the result is checked against the original on reference calls.
+    *   BSG-BAT misses several German *Myotis* species. The interface has to say which species the model can report, so an absence is not read as a finding.
 *   **On acceptance these documents change:** ADR-0027 (status), the [BatDetect service spec](../services/batdetect.md) (model and runtime), the milestones v0.9.0, v0.15.0 (new) and v1.0.0, and `ROADMAP.md`. `LICENCE` changes when V2.4 leaves the default image.

@@ -31,11 +31,11 @@ The milestone needs v0.9.0 (data model with taxon groups and model provenance) a
 
 ### Tasks
 
-- [ ] An ONNX file of BSG-BAT: check the third-party conversion against the original PyTorch model on reference calls, or convert it ourselves; record its SHA-256 and licence
-- [ ] The sample rate and window BSG-BAT expects, and which microphone profiles reach them
+- [ ] The ONNX conversion of BSG-BAT ([tphakala/BSG-BAT](https://huggingface.co/tphakala/BSG-BAT), CC BY 4.0, six checkpoints of 83 MB): check it against the original PyTorch models on reference calls; record each file's SHA-256 and licence; decide one checkpoint or the ensemble
+- [ ] The input: a log-mel spectrogram of 1.024 s of 384 kHz mono audio (9–150 kHz, 128 bins, 512 frames, steps of 0.5 s) as the original `data384.py` computes it with librosa. Reproduce it with NumPy, or with a Rust kernel by the rule of ADR-0045, and check it against the original. Which microphone profiles record at 384 kHz
 - [ ] Measure on the Raspberry Pi 5 beside a running Recorder: real-time factor, peak memory, CPU, for one checkpoint and for the ensemble; set the worker's limits from that (ADR-0020)
 - [ ] A model-neutral service name instead of `batdetect` (ADR-0010), since BatDetect2 is no longer the default
-- [ ] Which German bat species the model misses (the survey names *Myotis myotis*, *M. emarginatus*, *M. dasycneme*), and how the interface says so
+- [ ] How the interface says which species the model can report: it misses, among others, *Myotis myotis*, *M. nattereri*, *M. mystacinus*, *M. brandtii*, *M. bechsteinii*, *M. emarginatus* and *M. dasycneme*
 
 ---
 
