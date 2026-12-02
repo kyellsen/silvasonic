@@ -345,6 +345,35 @@ class TestMicrophoneExistenceCheck:
 
 
 @pytest.mark.unit
+class TestUnregisteredMicrophoneThrottle:
+    """A workspace without a registered microphone costs no query and no log per cycle (P-15)."""
+
+    async def test_checked_again_only_after_a_minute(self, tmp_path: Path) -> None:
+        """The second cycle neither queries nor logs; after a minute it checks again."""
+        dev_dir = tmp_path / "ghost-01" / "data" / "raw"
+        dev_dir.mkdir(parents=True)
+        _create_wav(dev_dir / "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[_exists_result([]), _microphone_result(None)])
+        state = indexer.IndexerState()
+
+        with patch.object(indexer.log, "info") as info:
+            first = await indexer.index_recordings(session, tmp_path, state=state)
+            session.execute.reset_mock()
+            second = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert first.skipped == 1
+        assert second.skipped == 0
+        session.execute.assert_not_called()
+        logged = [c.args[0] for c in info.call_args_list]
+        assert logged.count("indexer.microphone_not_registered") == 1
+        later = time.monotonic() + indexer.UNREGISTERED_RECHECK_S
+        assert [s.name for s in state.segments(now=later)] == [
+            "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
+        ]
+
+
+@pytest.mark.unit
 class TestSkipFiles:
     """Verify error blacklist prevents re-processing of failed files."""
 

@@ -162,6 +162,11 @@ class ProcessorService(SilvaService):
             if result.new > 0:
                 self._total_indexed += result.new
                 self._last_indexed_at = datetime.now(UTC)
+            if result.database_error is not None:
+                self.health.update_status(
+                    "indexer", False, f"database error: {result.database_error}"
+                )
+            elif result.new > 0:
                 self.health.update_status("indexer", True, f"indexed {result.new} new")
             elif result.errors > 0:
                 self.health.update_status("indexer", False, f"{result.errors} errors")

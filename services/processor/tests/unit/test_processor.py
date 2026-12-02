@@ -25,7 +25,7 @@ import pytest
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.__main__ import ProcessorService
-from silvasonic.processor.indexer import IndexerState
+from silvasonic.processor.indexer import IndexerState, IndexResult
 from silvasonic.processor.janitor import JanitorResult, RetentionMode
 
 
@@ -232,7 +232,7 @@ class TestProcessorCycles:
             patch(
                 "silvasonic.processor.__main__.indexer.index_recordings",
                 new_callable=AsyncMock,
-                return_value=MagicMock(new=3, errors=0, error_details=[]),
+                return_value=IndexResult(new=3),
             ),
         ):
             mock_ctx = AsyncMock()
@@ -251,7 +251,7 @@ class TestProcessorCycles:
             patch(
                 "silvasonic.processor.__main__.indexer.index_recordings",
                 new_callable=AsyncMock,
-                return_value=MagicMock(new=0, errors=2, error_details=["err1"]),
+                return_value=IndexResult(errors=2, error_details=["err1"]),
             ) as index_recordings,
         ):
             mock_ctx = AsyncMock()
@@ -263,6 +263,24 @@ class TestProcessorCycles:
         )
         status = svc.health.get_status()
         assert status["components"]["indexer"]["healthy"] is False
+
+    async def test_indexer_database_error_turns_health_red(self) -> None:
+        """A database error while indexing is named in the Indexer's health (P-05)."""
+        svc = _make_bare_service()
+        with (
+            patch("silvasonic.processor.__main__.get_session"),
+            patch(
+                "silvasonic.processor.__main__.indexer.index_recordings",
+                new_callable=AsyncMock,
+                return_value=IndexResult(new=2, errors=1, database_error="OperationalError"),
+            ),
+        ):
+            await svc._run_indexer_cycle(MagicMock())
+
+        indexer_status = svc.health.get_status()["components"]["indexer"]
+        assert indexer_status["healthy"] is False
+        assert "OperationalError" in indexer_status["details"]
+        assert svc._total_indexed == 2
 
     async def test_janitor_cycle_success(self) -> None:
         """_run_janitor_cycle updates metrics when running successfully."""

@@ -475,3 +475,49 @@ class TestOneRowPerSegment:
         async with factory() as session:
             with pytest.raises(IntegrityError):
                 await session.execute(insert)
+
+
+@pytest.mark.integration
+class TestTransientDatabaseErrors:
+    """A database error while indexing blocks no file until the next restart (P-05)."""
+
+    @pytest.mark.parametrize("message", ["database is locked", "database or disk is full"])
+    async def test_file_is_retried_in_the_next_cycle(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        message: str,
+    ) -> None:
+        """The insert fails once; the file is not broken and is registered next cycle."""
+        import sqlite3
+
+        from sqlalchemy.exc import OperationalError
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            await _seed_microphone(session, "rode-01")
+        _create_wav(tmp_path / "rode-01/data/raw/2026-01-01T05-00-00Z_10s_1a2b3c4d_00000000.wav")
+        real_insert = indexer._insert
+        calls = 0
+
+        async def failing_once(*args: Any, **kwargs: Any) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OperationalError("INSERT", {}, sqlite3.OperationalError(message))
+            return await real_insert(*args, **kwargs)
+
+        monkeypatch.setattr(indexer, "_insert", failing_once)
+        state = indexer.IndexerState()
+        async with factory() as session:
+            first = await indexer.index_recordings(session, tmp_path, state=state)
+        async with factory() as session:
+            second = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert (first.new, first.errors, first.database_error) == (0, 1, "OperationalError")
+        assert first.error_details == []
+        assert state.broken == set()
+        assert (second.new, second.errors) == (1, 0)
+        await engine.dispose()
