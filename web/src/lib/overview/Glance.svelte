@@ -14,7 +14,6 @@ import { retentionLabel, syncStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
-import { dotLabel } from "#lib/shell/status.ts";
 import Tile from "./Tile.svelte";
 
 let {
@@ -96,7 +95,7 @@ let switchedOn = $derived(
               total: String(data.recording.expected_count),
             })}
           </p>
-          <p class={SUB}>{m.status_microphones()} · {dotLabel(station.dot)}</p>
+          <p class={SUB}>{m.status_microphones()}</p>
           {#if data.recording.last_segment_at}
             <p class={SUB}>
               {m.status_last_segment()}: {formatRelative(
@@ -150,8 +149,13 @@ let switchedOn = $derived(
         unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
       >
         {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.pending_count, i18n.locale)}</p>
-          <p class={SUB}>{m.sync_pending()} · {syncStateLabel(data.state)}</p>
+          {#if data.enabled && data.configured}
+            <p class={NUMBER}>{formatNumber(data.pending_count, i18n.locale)}</p>
+            <p class={SUB}>{m.sync_pending()} · {syncStateLabel(data.state)}</p>
+          {:else}
+            <!-- No upload is set up: a queue would count what nothing will send. -->
+            <p class={NUMBER}>{syncStateLabel(data.state)}</p>
+          {/if}
           {#if data.last_success_at}
             <p class={SUB}>
               {m.sync_last_success()}: {formatRelative(

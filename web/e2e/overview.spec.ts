@@ -161,3 +161,13 @@ test("the page says that it shows time in the device's zone, not the station's",
   await expect(page.getByTestId("zone-note")).toContainText("Europe/Berlin");
   await expect(page.getByTestId("zone-note")).toContainText(recorded.station.timezone);
 });
+
+test("an upload that is switched off shows its state, not a queue", async ({ page }) => {
+  await playBack(page, {
+    ...reported,
+    "/sync": { enabled: false, configured: false, state: "disabled", pending_count: 1385 },
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-upload")).toContainText("Switched off");
+  await expect(page.getByTestId("tile-upload")).not.toContainText("In the queue");
+});

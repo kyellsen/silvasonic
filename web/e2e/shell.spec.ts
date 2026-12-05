@@ -160,3 +160,14 @@ test("there is no bell while the station reports no alerts, and one once it does
   await page.getByRole("button", { name: "Notifications" }).click();
   await expect(page.getByText("No open alerts.")).toBeVisible();
 });
+
+test("the app starts and changes page without an error in the page", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  const nav = page.getByTestId(onPhone(testInfo.project.name) ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: "Station" }).click();
+  await expect(page.getByTestId("microphone-card").first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
