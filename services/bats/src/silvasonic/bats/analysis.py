@@ -20,7 +20,8 @@ from silvasonic.bats.spectrogram import (
     segment,
     window_starts,
 )
-from silvasonic.bats.trigger import active_frames, active_windows
+from silvasonic.bats.trigger import active_windows, frame_levels, window_levels
+from silvasonic.core.schemas.bats import BatsSettings
 
 #: Windows whose segments are built and sent to the model at once.
 CHUNK_WINDOWS = 32
@@ -44,8 +45,11 @@ class RecordingAnalysis:
     n_frames: int
     #: Analysis windows of the recording.
     windows: int
-    #: Windows the activity trigger let through to the model.
-    windows_analysed: int
+    #: Windows the activity trigger found active; these reached the model.
+    windows_active: int
+    #: Level of the strongest window in decibels above the noise floor: the
+    #: highest threshold at which the trigger would still have fired.
+    activity_db: float
 
 
 def read_mono(path: Path) -> FloatArray:
@@ -66,7 +70,7 @@ def read_mono(path: Path) -> FloatArray:
 
 
 def analyse_samples(
-    samples: FloatArray, model: Classifier, min_confidence: float
+    samples: FloatArray, model: Classifier, settings: BatsSettings
 ) -> RecordingAnalysis:
     """Analyse 384 kHz mono audio.
 
@@ -76,14 +80,16 @@ def analyse_samples(
     Args:
         samples: Mono audio at 384 kHz.
         model: The classifier.
-        min_confidence: Probability a species must reach in a window.
+        settings: The trigger's band and threshold, and the probability a
+            species must reach in a window.
 
     Returns:
-        The passes found and how many windows the model saw.
+        The passes found and what the trigger made of the recording.
     """
     mel = mel_power(samples)
     starts = window_starts(len(mel))
-    active = active_windows(active_frames(mel), starts)
+    levels = window_levels(frame_levels(mel, settings.trigger_min_frequency_hz), starts)
+    active = active_windows(levels, settings.trigger_threshold_db)
     analysed = [start for start, is_active in zip(starts, active, strict=True) if is_active]
 
     passes: list[BatPass] = []
@@ -96,17 +102,18 @@ def analyse_samples(
                 for i in range(0, len(analysed), CHUNK_WINDOWS)
             ]
         )
-        passes = merge_windows(analysed, probabilities, min_confidence, len(mel))
+        passes = merge_windows(analysed, probabilities, settings.min_confidence, len(mel))
 
     return RecordingAnalysis(
         passes=passes,
         duration_s=len(samples) / SAMPLE_RATE,
         n_frames=len(mel),
         windows=len(starts),
-        windows_analysed=len(analysed),
+        windows_active=len(analysed),
+        activity_db=max(levels),
     )
 
 
-def analyse_file(path: Path, model: Classifier, min_confidence: float) -> RecordingAnalysis:
+def analyse_file(path: Path, model: Classifier, settings: BatsSettings) -> RecordingAnalysis:
     """Read a recording and analyse it; see :func:`analyse_samples`."""
-    return analyse_samples(read_mono(path), model, min_confidence)
+    return analyse_samples(read_mono(path), model, settings)

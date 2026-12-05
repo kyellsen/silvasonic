@@ -27,7 +27,7 @@ from silvasonic.core.schemas.analysis import (
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
 )
-from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
 
@@ -100,7 +100,7 @@ class BatsService(SilvaService):
                 "total_silent": self.stats.total_silent,
                 "total_skipped": self.stats.total_skipped,
                 "windows_total": self.stats.total_windows,
-                "windows_analysed": self.stats.total_windows_analysed,
+                "windows_active": self.stats.total_windows_active,
             },
             "model": asdict(self._provenance) if self._provenance else None,
         }
@@ -160,9 +160,7 @@ class BatsService(SilvaService):
         """
         config = self.bats_config
         loop = asyncio.get_running_loop()
-        analysis = await loop.run_in_executor(
-            None, analyse_file, audio_path, model, config.min_confidence
-        )
+        analysis = await loop.run_in_executor(None, analyse_file, audio_path, model, config)
 
         detections: list[Detection] = []
         for bat_pass in analysis.passes:
@@ -204,13 +202,19 @@ class BatsService(SilvaService):
             analysis, detections = await self._analyse(recording, audio_path, model)
             if detections:
                 await register_species({detection.label for detection in detections})
-            await finish(ANALYZER, recording.id, AnalysisState.done(len(detections)), detections)
+            state = BatsAnalysisState.analysed(
+                detection_count=len(detections),
+                activity_db=analysis.activity_db,
+                windows=analysis.windows,
+                windows_active=analysis.windows_active,
+            )
+            await finish(ANALYZER, recording.id, state, detections)
             self.stats.record_analyzed(
                 recording.id,
                 time.perf_counter() - started,
                 len(detections),
                 analysis.windows,
-                analysis.windows_analysed,
+                analysis.windows_active,
             )
 
         except UnsupportedSampleRateError as e:

@@ -4,7 +4,7 @@
 >
 > 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)
 
-**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it; it is not yet in the Controller's worker registry, so no station starts it ([What is missing](#what-is-missing)).
+**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it; it is not yet in the Controller's worker registry, so no station starts it ([What is missing](#what-is-missing)).
 **Target:** Started by the Controller like BirdNET, measured on the reference station, with the model provenance in columns of `detections` (v0.9.0 schema).
 
 ---
@@ -29,20 +29,20 @@
 
 *   **Audio files:** Raw recordings at 384 kHz from the Recorder workspace, mounted **read-only** (Consumer Principle, ADR-0009). The worker never reads the 48 kHz Processed stream and never resamples.
 *   **Database queue:** Recordings without a `bats` entry in `analysis_state`, by Worker Pull (ADR-0018).
-*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`. A station without that section runs on the defaults.
+*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults.
 
 ### Processing
 
 *   **Sample rate first.** The model's spectrogram is defined for 384 kHz. A recording whose microphone records at another rate is not analysed: it gets the state `skipped` with the reason `sample_rate_unsupported`, in batches, without opening the file. Should a file be at another rate than its database row says, it is skipped the same way when it is read.
 *   **Spectrogram.** A log-mel spectrogram, 9–150 kHz in 128 mel bins, one frame every 2 ms, computed with NumPy alone to the numbers of the model's own `data384.py` ([`spectrogram.py`](src/silvasonic/bats/spectrogram.py)).
-*   **Activity trigger.** The first stage, in the worker and never in the Recorder. A window reaches the model only if at least two of its frames hold at least two mel bins that exceed their bin's noise floor by 16 dB; the noise floor of a bin is the lower quartile of its power over the recording. A recording without such a window is `done` with no detection and no inference ([`trigger.py`](src/silvasonic/bats/trigger.py)).
+*   **Activity trigger.** The first stage, in the worker and never in the Recorder. Every window gets a level: by how many decibels it rises above the recording's own noise floor. A window is active from `trigger_threshold_db` on, and only active windows reach the model; a recording without one is `done` with no detection and no inference. What the trigger found is stored with the recording, apart from what the model made of it ([Activity trigger](#activity-trigger), [`trigger.py`](src/silvasonic/bats/trigger.py)).
 *   **Model.** Windows of 1.024 s that advance by 0.5 s, plus one aligned to the recording's end so that every frame is analysed. The model answers each window with a probability per species; a species is reported in a window from `min_confidence` on.
 *   **Passes.** Windows of one species that overlap or touch are merged into one detection, a *pass*: from the first window's start to the last window's end, with the highest probability among them. A bat that calls for three seconds is one detection, not six. A pass never crosses a recording.
 *   **Clips.** Each pass is cut out of the raw recording with `clip_padding_s` before and after it: same sample rate, same sample format, no sample changed.
 
 ### Outputs
 
-*   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry.
+*   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
 *   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
 *   **Redis heartbeats:** With the backlog, the counters of the analysis and the model's provenance in the metadata (ADR-0019).
 
@@ -92,6 +92,8 @@
 | `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
 | `thread_count`     | `1`            | Inference threads; read when the model is opened                     |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
+| `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower keeps and analyses more |
+| `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
 
 ---
 
@@ -142,9 +144,54 @@ The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any 
 
 1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over.
 2. **Analyse:** no transaction is open while spectrogram, trigger and model run.
-3. **Finish:** the detections, their hourly counts and the recording's state are written in one transaction (`store_detections`): `done` with the number of detections, `failed` with `file_missing` or `error`, or `skipped` with `sample_rate_unsupported`.
+3. **Finish:** the detections, their hourly counts and the recording's state are written in one transaction (`store_detections`): `done` with the number of detections and the trigger's result, `failed` with `file_missing` or `error`, or `skipped` with `sample_rate_unsupported`.
 
 Marking the recordings of other sample rates and counting the backlog both read every recording without a `bats` entry, so they run every 30 s, not in every poll.
+
+### Activity trigger
+
+The trigger works on the mel power the model's spectrogram is built from, in three steps:
+
+1. **Noise floor.** For each mel bin, the lower quartile of its power over the recording. A steady tone is its own floor; a bat that calls more than half of the time is not.
+2. **Frame level.** The excess over the noise floor, in decibels, that at least two cells of the frame reach. One loud cell does not count.
+3. **Window level.** The level that at least two frames of the window reach.
+
+A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
+
+A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic.core.schemas.bats.BatsAnalysisState`, the general entry with four more keys:
+
+```json
+{"bats": {"state": "done", "reason": null, "finished_at": "2027-05-02T21:14:09Z",
+          "detection_count": 0,
+          "ultrasonic_activity": true, "activity_db": 27.3,
+          "windows": 19, "windows_active": 4}}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `ultrasonic_activity` | The trigger fired on at least one window. The storage rule keeps such a recording (ADR-0040, proposed), whether or not the model names a species in it: a later model can then analyse what today's misses |
+| `activity_db` | Level of the recording's strongest window: the highest threshold at which the trigger would still have fired. It does not depend on the threshold in force |
+| `windows`, `windows_active` | Analysis windows of the recording, and how many of them were active |
+
+The model sees active windows only, so a recording with a detection always has `ultrasonic_activity = true`. A `failed` or `skipped` entry has none of the four keys.
+
+**Counting a night.** Recordings keep their row after the audio is deleted, so the trigger rate of every night stays countable, and `activity_db` tells what another threshold would have kept, without the audio:
+
+```sql
+SELECT date(started_at, '-12 hours') AS night,
+       count(*) AS analysed,
+       sum(json_extract(analysis_state, '$.bats.ultrasonic_activity')) AS triggered,
+       sum(json_extract(analysis_state, '$.bats.activity_db') >= 20.0) AS triggered_at_20_db,
+       sum(json_extract(analysis_state, '$.bats.windows_active')) AS windows_active
+FROM recordings
+WHERE json_extract(analysis_state, '$.bats.state') = 'done'
+GROUP BY night;
+```
+
+`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, and the entry does not say which band it was.
+
+> [!WARNING]
+> Both defaults are not measured on bat calls yet. 9 kHz is the lower edge of the model's band, so nothing the model could see is dropped, and it lets through whatever else sounds there: bush-crickets sing between 10 and 40 kHz from July to October and will trigger in masses. 16 dB is close to what stationary noise reaches by chance: synthetic noise has a median level of 14.7 dB, 5 of 2000 recordings reached 16 dB and none 17 dB, which at 16 dB is about 22 recordings a day and microphone kept for nothing. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) measures both on reference recordings.
 
 ### Detections & Provenance
 

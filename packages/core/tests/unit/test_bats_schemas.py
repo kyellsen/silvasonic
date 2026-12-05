@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 from silvasonic.core import schemas
-from silvasonic.core.schemas.analysis import ANALYZER_MODULES
-from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
+from silvasonic.core.schemas.analysis import ANALYZER_MODULES, AnalysisState
+from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
 
 SHA256 = "42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6"
 
@@ -36,6 +36,7 @@ class TestAnalyzerModules:
     def test_exported(self) -> None:
         assert schemas.BatsSettings is BatsSettings
         assert schemas.BatsDetectionDetails is BatsDetectionDetails
+        assert schemas.BatsAnalysisState is BatsAnalysisState
 
 
 @pytest.mark.unit
@@ -48,6 +49,8 @@ class TestBatsSettings:
         assert settings.clip_padding_s == 0.25
         assert settings.thread_count == 1
         assert settings.processing_order == "oldest_first"
+        assert settings.trigger_threshold_db == 16.0
+        assert settings.trigger_min_frequency_hz == 9000.0
 
     def test_empty_section_is_the_defaults(self) -> None:
         assert BatsSettings.model_validate({}) == BatsSettings()
@@ -61,6 +64,10 @@ class TestBatsSettings:
             {"clip_padding_s": 5.1},
             {"thread_count": 0},
             {"processing_order": "random"},
+            {"trigger_threshold_db": 2.9},
+            {"trigger_threshold_db": 60.1},
+            {"trigger_min_frequency_hz": 8999.0},
+            {"trigger_min_frequency_hz": 100001.0},
         ],
     )
     def test_out_of_range_values_are_refused(self, values: dict[str, object]) -> None:
@@ -69,9 +76,79 @@ class TestBatsSettings:
 
     def test_bounds_are_accepted(self) -> None:
         settings = BatsSettings(
-            min_confidence=0.99, clip_padding_s=5.0, thread_count=4, processing_order="newest_first"
+            min_confidence=0.99,
+            clip_padding_s=5.0,
+            thread_count=4,
+            processing_order="newest_first",
+            trigger_threshold_db=60.0,
+            trigger_min_frequency_hz=100000.0,
         )
         assert settings.thread_count == 4
+        assert BatsSettings(trigger_threshold_db=3.0).trigger_threshold_db == 3.0
+
+
+@pytest.mark.unit
+class TestBatsAnalysisState:
+    """The ``bats`` entry of ``analysis_state`` keeps what the trigger found (ADR-0040)."""
+
+    def test_analysed_with_activity(self) -> None:
+        state = BatsAnalysisState.analysed(
+            detection_count=0, activity_db=23.44, windows=19, windows_active=3
+        )
+        assert (state.state, state.reason, state.detection_count) == ("done", None, 0)
+        assert state.ultrasonic_activity is True
+        assert state.activity_db == 23.4
+        assert (state.windows, state.windows_active) == (19, 3)
+
+    def test_analysed_without_activity(self) -> None:
+        state = BatsAnalysisState.analysed(
+            detection_count=0, activity_db=7.96, windows=19, windows_active=0
+        )
+        assert state.ultrasonic_activity is False
+        assert state.activity_db == 8.0
+
+    def test_stored_entry(self) -> None:
+        """The keys other services read by name."""
+        entry = BatsAnalysisState.analysed(
+            detection_count=2, activity_db=31.0, windows=19, windows_active=5
+        ).to_json()
+        assert set(entry) == {
+            "state",
+            "reason",
+            "finished_at",
+            "detection_count",
+            "ultrasonic_activity",
+            "activity_db",
+            "windows",
+            "windows_active",
+        }
+        assert entry["ultrasonic_activity"] is True
+        assert entry["finished_at"].endswith("Z")
+        assert BatsAnalysisState.model_validate(entry).windows_active == 5
+
+    def test_general_readers_still_read_the_entry(self) -> None:
+        """The Station API reads every entry as an ``AnalysisState``."""
+        entry = BatsAnalysisState.analysed(
+            detection_count=2, activity_db=31.0, windows=19, windows_active=5
+        ).to_json()
+        general = AnalysisState.model_validate(entry)
+        assert (general.state, general.detection_count) == ("done", 2)
+
+    def test_activity_is_required(self) -> None:
+        """A ``done`` entry of this worker without the trigger's result is refused."""
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.done(1)
+        entry = AnalysisState.done(1).to_json()
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate(entry)
+
+    def test_window_counts_are_not_negative(self) -> None:
+        entry = BatsAnalysisState.analysed(
+            detection_count=0, activity_db=1.0, windows=1, windows_active=0
+        ).to_json()
+        for field in ("windows", "windows_active"):
+            with pytest.raises(ValidationError):
+                BatsAnalysisState.model_validate({**entry, field: -1})
 
 
 @pytest.mark.unit

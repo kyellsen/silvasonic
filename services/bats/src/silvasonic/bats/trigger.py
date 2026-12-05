@@ -1,14 +1,27 @@
 """The activity trigger: which analysis windows hold ultrasonic energy at all.
 
-Most ultrasonic recordings hold no bat. The trigger is the first stage of the
-analysis: it looks at the spectrogram the model would get anyway and lets
-only windows with energy above the noise floor through to the model. A
-recording without such a window is done without a single inference.
+Most ultrasonic recordings hold no bat. The trigger looks at the spectrogram
+the model would get anyway and gives every analysis window a level: by how
+many decibels the window rises above the recording's own noise floor. A
+window whose level reaches the threshold is active.
 
-It is a cost saver, never a classifier. Whatever passes it and is no bat
-(a bush-cricket, rain, a switching power supply) is the model's to reject as
-``Background``; what it drops is never seen by the model, so it errs towards
+Two things rest on it:
+
+- **What the model sees.** Only active windows reach the model; a recording
+  without one is done without a single inference.
+- **What a station keeps.** Whether the trigger fired is recorded with every
+  recording, apart from what the model found in it (ADR-0040): a recording
+  with ultrasonic activity is kept, so that a later model can analyse what
+  today's misses.
+
+It is never a classifier. Whatever passes it and is no bat (a bush-cricket,
+rain, a switching power supply) is the model's to reject as ``Background``;
+what it drops is never seen by the model and not kept, so it errs towards
 letting through.
+
+The threshold is a comparison at the very end. The level itself does not
+depend on it, so the level stored with a recording tells what any other
+threshold would have decided.
 
 It runs here, in the worker, never in the Recorder (ADR-0046, Data Capture
 Integrity).
@@ -19,23 +32,43 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
-import numpy.typing as npt
-from silvasonic.bats.spectrogram import LOG_FLOOR, WINDOW_FRAMES, FloatArray
+from silvasonic.bats.spectrogram import (
+    LOG_FLOOR,
+    N_MELS,
+    WINDOW_FRAMES,
+    FloatArray,
+    mel_frequencies,
+)
 
-#: A time-frequency cell is hot when its power exceeds its mel bin's noise
-#: floor by this much. For stationary noise in the narrowest mel bins (one
-#: FFT bin, exponentially distributed power) the floor below is 0.29 times
-#: the mean, so 16 dB is 11 times the mean: one cell in 90,000.
-EXCESS_DB = 16.0
 #: The noise floor of a mel bin is this quantile of its power over the
 #: recording. Calls are short, so a low quantile is the background, a steady
 #: tone included; a quarter rather than the median, so that a horseshoe bat
 #: calling more than half of the time does not become its own noise floor.
 FLOOR_QUANTILE = 0.25
-#: A frame is active with at least this many hot cells.
+#: A frame's level is the excess over the noise floor that at least this many
+#: of its cells reach. For stationary noise in the narrowest mel bins (one
+#: FFT bin, exponentially distributed power) the floor is 0.29 times the
+#: mean, so a single cell exceeds it by 16 dB once in 90,000 cells.
 MIN_BINS = 2
-#: A window is active with at least this many active frames.
+#: A window's level is the level that at least this many of its frames reach.
 MIN_FRAMES = 2
+#: Level of a frame without any power, in place of minus infinity.
+LEVEL_FLOOR_DB = -120.0
+
+
+def band_start(min_frequency_hz: float) -> int:
+    """Return the first mel bin the trigger listens in.
+
+    Args:
+        min_frequency_hz: Lower edge of the trigger's band.
+
+    Returns:
+        Index of the first mel bin whose centre is at or above that
+        frequency, leaving at least ``MIN_BINS`` bins.
+    """
+    centres = mel_frequencies(N_MELS + 2)[1:-1]
+    first = int(np.searchsorted(centres, min_frequency_hz, side="left"))
+    return min(first, N_MELS - MIN_BINS)
 
 
 def noise_floor(mel: FloatArray) -> FloatArray:
@@ -45,32 +78,50 @@ def noise_floor(mel: FloatArray) -> FloatArray:
     return np.partition(by_bin, k, axis=1)[:, k]
 
 
-def active_frames(mel: FloatArray) -> npt.NDArray[np.bool_]:
-    """Tell for each frame whether it holds energy above the noise floor.
+def frame_levels(mel: FloatArray, min_frequency_hz: float) -> FloatArray:
+    """Return for each frame how far it rises above the noise floor.
 
     Args:
         mel: Mel power of the recording, shape ``(frames, mel bins)``.
+        min_frequency_hz: Lower edge of the trigger's band; mel bins below it
+            are not looked at.
 
     Returns:
-        One boolean per frame.
+        One level per frame in decibels: the excess over its mel bin's noise
+        floor that at least ``MIN_BINS`` cells of the frame reach.
     """
-    threshold = np.maximum(noise_floor(mel), LOG_FLOOR) * 10.0 ** (EXCESS_DB / 10.0)
-    return (mel > threshold).sum(axis=1) >= MIN_BINS
+    band = mel[:, band_start(min_frequency_hz) :]
+    if len(band) == 0:
+        return np.empty(0, dtype=np.float32)
+    ratio = band / np.maximum(noise_floor(band), LOG_FLOOR)
+    k = ratio.shape[1] - MIN_BINS
+    reached = np.partition(ratio, k, axis=1)[:, k]
+    levels = 10.0 * np.log10(np.maximum(reached, 10.0 ** (LEVEL_FLOOR_DB / 10.0)))
+    return levels.astype(np.float32, copy=False)
 
 
-def active_windows(active: npt.NDArray[np.bool_], starts: Sequence[int]) -> list[bool]:
-    """Tell for each analysis window whether it holds enough active frames.
+def window_levels(levels: FloatArray, starts: Sequence[int]) -> list[float]:
+    """Return the level of each analysis window.
 
     Args:
-        active: The result of :func:`active_frames`.
+        levels: The result of :func:`frame_levels`.
         starts: Start frame of each window.
 
     Returns:
-        One boolean per window, in the order of ``starts``.
+        One level per window, in the order of ``starts``: the level that at
+        least ``MIN_FRAMES`` of its frames reach.
     """
-    cumulative = np.concatenate([[0], np.cumsum(active)])
-    n = len(active)
-    return [
-        int(cumulative[min(start + WINDOW_FRAMES, n)] - cumulative[start]) >= MIN_FRAMES
-        for start in starts
-    ]
+    result: list[float] = []
+    for start in starts:
+        window = levels[start : start + WINDOW_FRAMES]
+        if len(window) < MIN_FRAMES:
+            result.append(LEVEL_FLOOR_DB)
+            continue
+        k = len(window) - MIN_FRAMES
+        result.append(float(np.partition(window, k)[k]))
+    return result
+
+
+def active_windows(levels: Sequence[float], threshold_db: float) -> list[bool]:
+    """Tell for each window whether its level reaches the threshold."""
+    return [level >= threshold_db for level in levels]

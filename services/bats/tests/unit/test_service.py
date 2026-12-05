@@ -111,7 +111,7 @@ class TestHeartbeat:
         service.stats.total_silent = 6
         service.stats.total_skipped = 300
         service.stats.total_windows = 190
-        service.stats.total_windows_analysed = 31
+        service.stats.total_windows_active = 31
 
         analysis = service.get_extra_meta()["analysis"]
         assert analysis == {
@@ -123,7 +123,7 @@ class TestHeartbeat:
             "total_silent": 6,
             "total_skipped": 300,
             "windows_total": 190,
-            "windows_analysed": 31,
+            "windows_active": 31,
         }
 
     def test_no_division_by_zero(self, tmp_path: Path) -> None:
@@ -364,12 +364,50 @@ class TestHandle:
 
         _, _, state, detections = pull.finish.await_args.args
         assert (state.state, state.detection_count) == ("done", 0)
+        assert state.ultrasonic_activity is False
+        assert (state.windows, state.windows_active) == (19, 0)
+        assert state.activity_db < service.bats_config.trigger_threshold_db
         assert detections == []
         assert model.windows == 0, "the model must not run on a silent recording"
         pull.species.assert_not_called()
         assert service.stats.total_analyzed == 1
         assert service.stats.total_silent == 1
         assert list(service.clips_dir.iterdir()) == []
+
+    async def test_activity_the_model_rejects_is_still_recorded(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """The trigger's result is kept apart from the model's (ADR-0040)."""
+        model = fake_classifier({"Background": 0.99})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [3.0, 3.1])
+        )
+        await service._handle(_recording(), model)
+
+        _, _, state, detections = pull.finish.await_args.args
+        assert detections == []
+        assert (state.state, state.detection_count) == ("done", 0)
+        assert state.ultrasonic_activity is True
+        assert state.windows_active > 0
+        assert service.stats.total_silent == 0
+
+    async def test_trigger_settings_are_applied(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A threshold above the calls' level: no activity, no inference."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        service.bats_config = BatsSettings(trigger_threshold_db=60.0)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [3.0, 3.1])
+        )
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert state.ultrasonic_activity is False
+        assert 16.0 < state.activity_db < 60.0
+        assert model.windows == 0
 
     async def test_pass_becomes_a_detection_with_clip_and_provenance(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
@@ -385,6 +423,10 @@ class TestHandle:
 
         _, _, state, detections = pull.finish.await_args.args
         assert (state.state, state.detection_count) == ("done", 1)
+        assert state.ultrasonic_activity is True
+        assert state.windows == 19
+        assert 0 < state.windows_active < 19
+        assert state.activity_db > service.bats_config.trigger_threshold_db
         (detection,) = detections
         assert detection.recording_id == recording.id
         assert detection.analyzer == "bats"

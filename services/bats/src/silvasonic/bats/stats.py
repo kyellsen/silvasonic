@@ -32,7 +32,7 @@ class BatsStats:
         #: Analysis windows of the recordings analysed, and how many of them
         #: the activity trigger let through to the model.
         self.total_windows = 0
-        self.total_windows_analysed = 0
+        self.total_windows_active = 0
         #: Recordings in which the trigger found no activity at all.
         self.total_silent = 0
         #: Recordings skipped because their sample rate is not the model's.
@@ -55,15 +55,15 @@ class BatsStats:
         duration: float,
         hits: int,
         windows: int,
-        windows_analysed: int,
+        windows_active: int,
     ) -> None:
         """Record a successfully analysed recording."""
         self.total_analyzed += 1
         self.total_hits += hits
         self.total_duration_s += duration
         self.total_windows += windows
-        self.total_windows_analysed += windows_analysed
-        if windows_analysed == 0:
+        self.total_windows_active += windows_active
+        if windows_active == 0:
             self.total_silent += 1
 
         if self.is_startup_phase:
@@ -73,7 +73,7 @@ class BatsStats:
                 duration_s=round(duration, 2),
                 hits=hits,
                 windows=windows,
-                windows_analysed=windows_analysed,
+                windows_active=windows_active,
             )
 
     def record_skipped(self, recordings: int, reason: str) -> None:
