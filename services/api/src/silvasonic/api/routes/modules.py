@@ -3,7 +3,11 @@
 What a module is and where its state comes from: ``silvasonic.api.modules``.
 Switching one is a write (``silvasonic.api.writes``): ``enabled`` and, only
 when it changes, ``updated_at``; the Controller starts or stops the worker,
-and ``state`` follows.
+and ``state`` follows.  A module the API knows but the station has no row
+for cannot run here (``409 module_unavailable``), and the upload is not
+switched on without a target (``409 conflict``): nothing would ever be
+uploaded, and the Janitor, which keeps unuploaded recordings, would delete
+nothing until the disk reached its panic threshold.
 """
 
 from datetime import UTC, datetime
@@ -11,9 +15,9 @@ from datetime import UTC, datetime
 from fastapi import APIRouter
 from silvasonic.api.deps import Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.modules import analyzer_activity, category_of, module_state
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, not_found
 from silvasonic.api.routes.station import StationReading, read_station
-from silvasonic.api.routes.sync import SYNC_MODULE
+from silvasonic.api.routes.sync import SYNC_MODULE, sync_settings
 from silvasonic.api.station_status import (
     NO_HEARTBEAT,
     analyzer_components,
@@ -23,6 +27,7 @@ from silvasonic.api.writes import Writers, audit, write
 from silvasonic.core.database.models import Module
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Modules"])
 
@@ -78,6 +83,11 @@ def views(
     return result
 
 
+async def has_target(session: AsyncSession) -> bool:
+    """Whether the ``sync`` settings name a remote to upload to."""
+    return bool((await sync_settings(session)).remote_type)
+
+
 @router.get("/modules", response_model=v1.Page[v1.Module])
 async def list_modules(
     session: Session,
@@ -129,8 +139,19 @@ async def update_module(
     async with write(writers) as writer:
         stored = await writer.get(Module, module_id)
         if stored is None:
-            raise not_found("module", module_id)
+            raise ApiError(
+                409, "module_unavailable", f"This station cannot run the module {module_id}."
+            )
         old = stored.enabled
+        switching_on = update.enabled and not old
+        if switching_on and module_id == SYNC_MODULE and not await has_target(writer):
+            raise ApiError(
+                409,
+                "conflict",
+                "Set an upload target before switching the upload on: without one "
+                "nothing is uploaded, and no recording is deleted before the disk "
+                "is nearly full.",
+            )
         if old != update.enabled:
             stored.enabled = update.enabled
             stored.updated_at = now
