@@ -15,9 +15,6 @@ import { speciesPath } from "#lib/shell/nav.ts";
 
 let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
 
-/** How many species the list shows; the page holds all of the range's. */
-const SHOWN = 6;
-
 function count(entry: Schemas["Species"]): number {
   return entry.stats?.detection_count ?? 0;
 }
@@ -26,13 +23,12 @@ function count(entry: Schemas["Species"]): number {
 <Panel title={m.overview_top_species()} follows="range">
   <QueryView state={species} lines={5}>
     {#snippet children(page)}
-      {@const top = page.items.slice(0, SHOWN)}
-      {@const most = Math.max(1, ...top.map(count))}
-      {#if top.length === 0}
+      {@const most = Math.max(1, ...page.items.map(count))}
+      {#if page.items.length === 0}
         <p class="text-sm text-muted-foreground">{m.overview_top_species_none()}</p>
       {:else}
         <ol class="space-y-3" data-testid="top-species">
-          {#each top as entry (entry.id)}
+          {#each page.items as entry (entry.id)}
             <li>
               <div class="flex items-baseline justify-between gap-3">
                 <a

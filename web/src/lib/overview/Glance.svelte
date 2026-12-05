@@ -19,31 +19,12 @@ import Tile from "./Tile.svelte";
 
 let {
   summary,
-  species,
   storage,
 }: {
+  /** The headline numbers; detections and species of animal species only. */
   summary: QueryState<Schemas["StatsSummary"]>;
-  /** The animal species of the range, sound classes left out. */
-  species: QueryState<Schemas["SpeciesPage"]>;
   storage: QueryState<Schemas["Storage"]>;
 } = $props();
-
-/** The species counted: all on the page, and `+` where the station has more. */
-function speciesCount(page: Schemas["SpeciesPage"]): string {
-  const count = formatNumber(page.items.length, i18n.locale);
-  return page.next_cursor ? `${count}+` : count;
-}
-
-/** Species heard for the first time ever within the range. */
-function newSpecies(page: Schemas["SpeciesPage"]): number {
-  const { from, to } = range.window;
-  return page.items.filter((entry) => {
-    const first = entry.stats?.first_ever_detected_at;
-    if (!first) return false;
-    const time = new Date(first);
-    return time >= from && time < to;
-  }).length;
-}
 
 const NUMBER = "num text-[1.75rem] leading-none font-semibold";
 const SUB = "text-sm text-muted-foreground";
@@ -63,21 +44,19 @@ let switchedOn = $derived(
       <QueryView state={summary} lines={2}>
         {#snippet children(data)}
           <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
-          {#if species.kind === "ok"}
-            <p class={SUB}>
-              {m.overview_species()}: <span class="num">{speciesCount(species.data)}</span>
-            </p>
-          {/if}
+          <p class={SUB}>
+            {m.overview_species()}: <span class="num">{formatNumber(data.species_count, i18n.locale)}</span>
+          </p>
         {/snippet}
       </QueryView>
     </Tile>
 
     <Tile label={m.overview_species()} follows="range" testid="tile-species">
-      <QueryView state={species} lines={2}>
+      <QueryView state={summary} lines={2}>
         {#snippet children(data)}
-          <p class={NUMBER}>{speciesCount(data)}</p>
+          <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
           <p class={SUB}>
-            {m.overview_new_species()}: <span class="num">{formatNumber(newSpecies(data), i18n.locale)}</span>
+            {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
           </p>
         {/snippet}
       </QueryView>

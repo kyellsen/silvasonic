@@ -2,7 +2,7 @@
 // heard species, the timeline and the heat map, from the recorded answers of
 // a real station; and an empty state for what the API does not serve yet.
 import { expect, type Locator, type Page, test } from "@playwright/test";
-import { onPhone, playBack, recorded } from "./api.ts";
+import { asked, onPhone, playBack, recorded } from "./api.ts";
 import { reported } from "./reported.ts";
 
 const number = new Intl.NumberFormat("en");
@@ -20,13 +20,16 @@ function details(page: Page, phone: boolean): Locator {
 
 test("today's numbers are the ones the API reports", async ({ page }) => {
   await playBack(page);
+  // Detections and species are asked for of animal species only.
+  const numbers = asked(page, "/stats/summary", { category: ANIMALS.join(",") });
   await page.goto("/");
+  await numbers;
   const summary = recorded.summary.today;
   await expect(page.getByTestId("tile-detections")).toContainText(
     number.format(summary.detection_count),
   );
   await expect(page.getByTestId("tile-species")).toContainText(
-    number.format(animals(recorded.species.today).length),
+    number.format(summary.species_count),
   );
   await expect(page.getByTestId("tile-recorded")).toContainText(
     `Recordings: ${number.format(summary.recording_count)}`,
@@ -52,16 +55,15 @@ test("the season shows its detections, species in order and both charts", async 
     recorded.detections.season.items.length,
   );
   const season = animals(recorded.species.season);
-  const names = season.slice(0, 6).map((species) => species.common_name);
+  const names = season.map((species) => species.common_name);
   const rows = page.getByTestId("top-species").getByRole("listitem");
   await expect(rows).toHaveCount(names.length);
   for (const [index, name] of names.entries()) {
     await expect(rows.nth(index)).toContainText(name);
   }
-  // Sound classes, such as an engine, are neither listed nor counted as species.
+  // Sound classes, such as an engine, are not listed as species.
   const sound = recorded.species.season.items.find((item) => !ANIMALS.includes(item.category));
   if (sound) await expect(page.getByTestId("top-species")).not.toContainText(sound.common_name);
-  await expect(page.getByTestId("tile-species")).toContainText(number.format(season.length));
   // Both charts are drawn: an SVG with marks inside each chart region.
   const charts = page.getByRole("application");
   await expect(charts).toHaveCount(2);

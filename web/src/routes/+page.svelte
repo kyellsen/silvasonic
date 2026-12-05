@@ -18,9 +18,6 @@ import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
 
-/** The most species one page of `GET /species` holds. */
-const SPECIES_PAGE = 500;
-
 const summary = new Query<Schemas["StatsSummary"]>();
 const latest = new Query<Schemas["DetectionPage"]>();
 const species = new Query<Schemas["SpeciesPage"]>();
@@ -33,7 +30,13 @@ function load(): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
-  void summary.load(() => call(api.GET("/stats/summary", { params: { query: { from, to } } })));
+  // Detections and species of animal species only: sound classes such as
+  // engines or speech are no species (ANIMAL_CATEGORIES). The recording
+  // figures do not depend on a species.
+  const category = [...ANIMAL_CATEGORIES];
+  void summary.load(() =>
+    call(api.GET("/stats/summary", { params: { query: { from, to, category } } })),
+  );
   void latest.load(() =>
     call(
       api.GET("/detections", {
@@ -41,21 +44,10 @@ function load(): void {
       }),
     ),
   );
-  // Animal species only, all of the range's in one page: the species tile
-  // counts them, the list shows the first. Sound classes such as engines or
-  // speech are no species (ANIMAL_CATEGORIES).
   void species.load(() =>
     call(
       api.GET("/species", {
-        params: {
-          query: {
-            from,
-            to,
-            category: [...ANIMAL_CATEGORIES],
-            limit: SPECIES_PAGE,
-            sort: "-detection_count",
-          },
-        },
+        params: { query: { from, to, category, limit: 6, sort: "-detection_count" } },
       }),
     ),
   );
@@ -102,7 +94,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
 </PageHead>
 
 <div class="space-y-7">
-  <Glance summary={summary.state} species={species.state} storage={storage.state} />
+  <Glance summary={summary.state} storage={storage.state} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <LatestDetections detections={latest.state} />
     <TopSpecies species={species.state} />
