@@ -90,6 +90,23 @@ just ci              # Full CI pipeline (> 4m):
 | Release test audit     | `just test-cov-all`| Combined coverage map for Changed-Path Audit    |
 | With USB mic connected | `just test-hw-all` | Real hardware detection + spawning              |
 
+### Memory and Runtime Cap
+
+Every pytest stage of `just test-*`, `just c`, `just v` and `just ci` runs in
+its own systemd user scope (`scripts/memory_cap.py`): `MemoryMax`
+`SILVASONIC_TEST_MEMORY_MAX` (default `8G`, swap off) and `RuntimeMaxSec`
+`SILVASONIC_TEST_RUNTIME_MAX_S` (default `3600`). The scope is stopped when
+the stage returns, so no worker outlives it; a stage over the cap ends with a
+message instead of the whole session being ended by systemd-oomd. The cap is
+off on CI, whose runner limits the job, and wherever `systemd-run --user
+--scope` does not work; there the stage leads a process group of its own,
+which is ended the same way, on Ctrl-C and on SIGTERM too. Run pytest by
+hand the same way:
+
+```bash
+systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 -- timeout -k 30 <seconds> uv run pytest …
+```
+
 ---
 
 ## 4. Writing Tests

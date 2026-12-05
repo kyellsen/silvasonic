@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from common import ensure_initialized
+from memory_cap import run_capped
 from pipeline import run_pipeline
 from test import cmd_unit
 
@@ -102,7 +103,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
         xml_path.unlink()
 
     cmd = [*cmd_func(), f"--junitxml={xml_path}"]
-    result = subprocess.run(cmd, cwd=PROJECT_ROOT)
+    result = run_capped(cmd, stage=label, cwd=PROJECT_ROOT)
 
     if result.returncode not in (0, 5):
         sys.exit(result.returncode)
