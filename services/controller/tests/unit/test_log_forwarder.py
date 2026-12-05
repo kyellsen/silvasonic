@@ -6,17 +6,32 @@ Covers:
 - Non-JSON fallback wrapping
 - Redis publish fire-and-forget
 - Graceful shutdown
+- One long-lived stream per follow, read by its own daemon thread
+- Start position (bounded tail, ``since``), exactly-once re-attach by timestamp
+- Re-attach backoff and resume points that survive an empty listing
 """
 
 import asyncio
 import json
+import socket
+import struct
+import threading
+import time
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.controller.log_forwarder import (
+    INITIAL_TAIL_LINES,
+    REATTACH_MAX_DELAY_S,
+    RESUME_GRACE_S,
     LogForwarder,
+    _LogStream,
     _parse_log_line,
+    _split_timestamp,
+    _StreamEnd,
 )
 from silvasonic.core.constants import RECONNECT_DELAY_S
 
@@ -311,6 +326,151 @@ class TestLogForwarderShutdown:
         assert len(forwarder._follow_tasks) == 0
 
 
+# ---------------------------------------------------------------------------
+# A logs request over a real socket pair
+# ---------------------------------------------------------------------------
+def _frame(data: bytes) -> bytes:
+    """Wrap data in a libpod multiplexed-stream frame (stdout)."""
+    return struct.pack(">BxxxL", 1, len(data)) + data
+
+
+class _SocketResponse:
+    """A streamed logs response whose body comes through a real socket pair.
+
+    The forwarder reads it with ``podman.api.stream_frames`` like a real one;
+    the test writes frames into the other end.  ``raw.connection.sock`` is
+    the reading socket, so cancellation can shut it down as it does in
+    production.
+    """
+
+    def __init__(self, *, error: BaseException | None = None) -> None:
+        self.sock, self._writer = socket.socketpair()
+        self.raw = SimpleNamespace(read=self._read, connection=SimpleNamespace(sock=self.sock))
+        self.closed = False
+        self._error = error
+
+    def _read(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                if self._error is not None:
+                    raise self._error
+                break
+            data += chunk
+        return data
+
+    def write(self, *lines: bytes) -> None:
+        """Send log lines as frames."""
+        for line in lines:
+            self._writer.sendall(_frame(line))
+
+    def end(self) -> None:
+        """End the stream (the container stopped)."""
+        self._writer.shutdown(socket.SHUT_WR)
+
+    def raise_for_status(self) -> None:
+        """A successful response."""
+
+    def close(self) -> None:
+        """Close both ends."""
+        self.closed = True
+        self.sock.close()
+        self._writer.close()
+
+
+class _FakeContainer:
+    """A container whose every logs request gets a fresh response.
+
+    ``fill`` writes into each new response; by default every request starts
+    at the first line and ends, which is what Podman does without ``since``
+    for a stopped container.  A mock that hands out one shared iterator would
+    hide a forwarder that opens the stream again and again.
+    """
+
+    def __init__(
+        self,
+        lines: list[bytes] | None = None,
+        *,
+        container_id: str = "abc123",
+        end: bool = True,
+        error: BaseException | None = None,
+    ) -> None:
+        self.id = container_id
+        self.responses: list[_SocketResponse] = []
+        self._lines = lines or []
+        self._end = end
+        self._error = error
+        self.client = MagicMock()
+        self.client.get.side_effect = self._get
+
+    def _get(self, path: str, *, stream: bool, params: dict[str, Any]) -> _SocketResponse:
+        assert path == f"/containers/{self.id}/logs"
+        assert stream is True
+        response = _SocketResponse(error=self._error)
+        self.responses.append(response)
+        response.write(*self._lines)
+        if self._end:
+            response.end()
+        return response
+
+    @property
+    def params(self) -> dict[str, Any]:
+        """Query parameters of the last logs request."""
+        return dict(self.client.get.call_args.kwargs["params"])
+
+
+def _container_with_log(lines: list[bytes], *, container_id: str = "abc123") -> _FakeContainer:
+    """Return a container whose every logs request starts at the first line."""
+    return _FakeContainer(lines, container_id=container_id)
+
+
+async def _run_inline(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Stand in for ``asyncio.to_thread``: run the call in the event loop."""
+    return fn(*args, **kwargs)
+
+
+def _capturing_redis() -> tuple[AsyncMock, list[dict[str, Any]]]:
+    """Return a Redis mock and the list its ``publish`` appends payloads to."""
+    published: list[dict[str, Any]] = []
+
+    async def capture(channel: str, data: str) -> int:
+        published.append(json.loads(data))
+        return 0
+
+    redis = AsyncMock()
+    redis.publish = capture
+    return redis, published
+
+
+async def _follow(forwarder: LogForwarder, redis: Any, name: str = "birdnet") -> None:
+    with patch("silvasonic.controller.log_forwarder.asyncio.to_thread", side_effect=_run_inline):
+        await asyncio.wait_for(
+            forwarder._follow_container(
+                name=name, service="birdnet", instance_id="birdnet", redis=redis
+            ),
+            timeout=5,
+        )
+
+
+async def _wait_until(condition: Any, timeout: float = 5.0) -> None:
+    """Poll ``condition()`` until it is true or fail after ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        await asyncio.sleep(0.01)
+
+
+def _reader_threads(name: str = "birdnet") -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == f"logfwd-{name}"]
+
+
+def _ts_line(second: int, nanos: int, text: str) -> bytes:
+    """A log line with libpod's ``timestamps=true`` prefix (UTC)."""
+    stamp = datetime.fromtimestamp(second, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{stamp}.{nanos:09d}Z {text}\n".encode()
+
+
 @pytest.mark.unit
 class TestLogForwarderPublish:
     """Tests for log payload publishing."""
@@ -318,87 +478,32 @@ class TestLogForwarderPublish:
     async def test_publishes_json_log_line(self) -> None:
         """Valid JSON log line is parsed, enriched, and published."""
         forwarder, mock_podman = _make_forwarder()
-
-        mock_container = MagicMock()
-        # container.logs() returns a generator; use iter() to simulate
-        mock_container.logs.return_value = iter(
-            [
-                b'{"event": "Recording started", "level": "info"}\n',
-            ]
+        mock_podman.containers.get.return_value = _container_with_log(
+            [b'{"event": "Recording started", "level": "info"}\n']
         )
-        mock_podman.containers.get.return_value = mock_container
+        redis, published = _capturing_redis()
 
-        mock_redis = AsyncMock()
-        published_payloads: list[str] = []
+        await _follow(forwarder, redis, name="test-container")
 
-        async def capture_publish(channel: str, data: str) -> int:
-            published_payloads.append(data)
-            return 0
-
-        mock_redis.publish = capture_publish
-
-        # to_thread runs containers.get, the opening of the stream and each
-        # read of a line; all of them need synchronous execution here
-        async def fake_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
-
-        with patch(
-            "silvasonic.controller.log_forwarder.asyncio.to_thread",
-            side_effect=fake_to_thread,
-        ):
-            await forwarder._follow_container(
-                name="test-container",
-                service="recorder",
-                instance_id="mic-01",
-                redis=mock_redis,
-            )
-
-        assert len(published_payloads) >= 1
-        payload = json.loads(published_payloads[0])
-        assert payload["service"] == "recorder"
-        assert payload["instance_id"] == "mic-01"
+        assert len(published) == 1
+        payload = published[0]
+        assert payload["service"] == "birdnet"
+        assert payload["container_name"] == "test-container"
         assert payload["message"] == "Recording started"
         assert payload["level"] == "info"
 
     async def test_publishes_non_json_fallback(self) -> None:
         """Non-JSON stdout is wrapped and published with level='raw'."""
         forwarder, mock_podman = _make_forwarder()
-
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter(
-            [
-                b"Python startup banner v3.13\n",
-            ]
+        mock_podman.containers.get.return_value = _container_with_log(
+            [b"Python startup banner v3.13\n"]
         )
-        mock_podman.containers.get.return_value = mock_container
+        redis, published = _capturing_redis()
 
-        mock_redis = AsyncMock()
-        published_payloads: list[str] = []
+        await _follow(forwarder, redis)
 
-        async def capture_publish(channel: str, data: str) -> int:
-            published_payloads.append(data)
-            return 0
-
-        mock_redis.publish = capture_publish
-
-        async def fake_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
-
-        with patch(
-            "silvasonic.controller.log_forwarder.asyncio.to_thread",
-            side_effect=fake_to_thread,
-        ):
-            await forwarder._follow_container(
-                name="test-container",
-                service="recorder",
-                instance_id="mic-01",
-                redis=mock_redis,
-            )
-
-        assert len(published_payloads) >= 1
-        payload = json.loads(published_payloads[0])
-        assert payload["level"] == "raw"
-        assert payload["message"] == "Python startup banner v3.13"
+        assert published[0]["level"] == "raw"
+        assert published[0]["message"] == "Python startup banner v3.13"
 
 
 # ---------------------------------------------------------------------------
@@ -489,76 +594,34 @@ class TestLogForwarderRun:
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
 class TestReadToEndOfStream:
-    """Tests for reading a stream to its end and for a failing ``logs()``."""
+    """Tests for reading a stream to its end and for a failing request."""
 
     async def test_more_lines_than_one_batch_are_all_published(self) -> None:
         """Every line of a stream is published, however many there are."""
         forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _container_with_log(
+            [f"line {i}\n".encode() for i in range(15)]
+        )
+        redis, published = _capturing_redis()
 
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter([f"line {i}\n".encode() for i in range(15)])
-        mock_podman.containers.get.return_value = mock_container
-
-        mock_redis = AsyncMock()
-        published: list[str] = []
-
-        async def capture(channel: str, data: str) -> int:
-            published.append(data)
-            return 0
-
-        mock_redis.publish = capture
-
-        async def fake_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
-
-        with patch(
-            "silvasonic.controller.log_forwarder.asyncio.to_thread",
-            side_effect=fake_to_thread,
-        ):
-            await forwarder._follow_container(
-                name="batch-test",
-                service="recorder",
-                instance_id="mic-01",
-                redis=mock_redis,
-            )
+        await _follow(forwarder, redis)
 
         assert len(published) == 15
 
     async def test_failing_logs_call_ends_the_follow(self) -> None:
-        """An exception from container.logs() ends the follow without raising."""
+        """A failing logs request ends the follow without raising."""
         forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer()
+        container.client.get.side_effect = RuntimeError("container dead")
+        mock_podman.containers.get.return_value = container
 
-        mock_container = MagicMock()
-        # Logs generator raises on iteration
-        mock_container.logs.return_value = iter([])
+        await _follow(forwarder, AsyncMock())
 
-        def raise_on_iter(**kwargs: Any) -> Any:
-            raise RuntimeError("container dead")
-
-        mock_container.logs.side_effect = raise_on_iter
-        mock_podman.containers.get.return_value = mock_container
-
-        mock_redis = AsyncMock()
-
-        async def fake_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
-
-        with patch(
-            "silvasonic.controller.log_forwarder.asyncio.to_thread",
-            side_effect=fake_to_thread,
-        ):
-            # Should not raise — the follow task catches the exception
-            await forwarder._follow_container(
-                name="error-test",
-                service="recorder",
-                instance_id="mic-01",
-                redis=mock_redis,
-            )
-        # No assertion needed — verifying it doesn't raise
+        assert container.client.get.call_count == 1
 
 
 # ---------------------------------------------------------------------------
-# _follow_container error paths (L278-288)
+# _follow_container error paths
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
 class TestFollowContainerErrors:
@@ -567,36 +630,21 @@ class TestFollowContainerErrors:
     async def test_publish_failure_continues(self) -> None:
         """Redis publish failure doesn't crash the follow loop."""
         forwarder, mock_podman = _make_forwarder()
-
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter(
-            [
-                b'{"event": "line1", "level": "info"}\n',
-            ]
+        mock_podman.containers.get.return_value = _container_with_log(
+            [b'{"event": "line1", "level": "info"}\n', b"line2\n"]
         )
-        mock_podman.containers.get.return_value = mock_container
-
-        mock_redis = AsyncMock()
+        attempts: list[str] = []
 
         async def fail_publish(channel: str, data: str) -> None:
+            attempts.append(data)
             raise ConnectionError("Redis disconnected")
 
-        mock_redis.publish = fail_publish
+        redis = AsyncMock()
+        redis.publish = fail_publish
 
-        async def fake_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
+        await _follow(forwarder, redis)
 
-        with patch(
-            "silvasonic.controller.log_forwarder.asyncio.to_thread",
-            side_effect=fake_to_thread,
-        ):
-            # Should not raise — publish failures are caught
-            await forwarder._follow_container(
-                name="publish-fail",
-                service="recorder",
-                instance_id="mic-01",
-                redis=mock_redis,
-            )
+        assert len(attempts) == 2
 
     async def test_follow_cancelled_re_raises(self) -> None:
         """CancelledError in _follow_container is re-raised."""
@@ -673,43 +721,6 @@ class TestParseLogLineEdgeCases:
 # ---------------------------------------------------------------------------
 # One open stream per follow task
 # ---------------------------------------------------------------------------
-async def _run_inline(fn: Any, *args: Any, **kwargs: Any) -> Any:
-    """Stand in for ``asyncio.to_thread``: run the call in the event loop."""
-    return fn(*args, **kwargs)
-
-
-def _capturing_redis() -> tuple[AsyncMock, list[dict[str, Any]]]:
-    """Return a Redis mock and the list its ``publish`` appends payloads to."""
-    published: list[dict[str, Any]] = []
-
-    async def capture(channel: str, data: str) -> int:
-        published.append(json.loads(data))
-        return 0
-
-    redis = AsyncMock()
-    redis.publish = capture
-    return redis, published
-
-
-def _container_with_log(lines: list[bytes], *, container_id: str = "abc123") -> MagicMock:
-    """Return a container whose every ``logs()`` call starts at the first line.
-
-    That is what Podman does without ``since``.  A mock that hands out one
-    shared iterator hides a forwarder that opens the stream again and again.
-    """
-    container = MagicMock()
-    container.id = container_id
-    container.logs.side_effect = lambda **kwargs: iter(lines)
-    return container
-
-
-async def _follow(forwarder: LogForwarder, redis: Any, name: str = "birdnet") -> None:
-    with patch("silvasonic.controller.log_forwarder.asyncio.to_thread", side_effect=_run_inline):
-        await forwarder._follow_container(
-            name=name, service="birdnet", instance_id="birdnet", redis=redis
-        )
-
-
 @pytest.mark.unit
 class TestOneStreamPerFollow:
     """The follow task opens a container's log once and reads it to the end.
@@ -721,84 +732,105 @@ class TestOneStreamPerFollow:
     """
 
     async def test_log_is_requested_once(self) -> None:
-        """A log longer than the old batch size costs one ``logs()`` call."""
+        """A log longer than the old batch size costs one logs request."""
         forwarder, mock_podman = _make_forwarder()
         container = _container_with_log([f"line {i}\n".encode() for i in range(25)])
         mock_podman.containers.get.return_value = container
         redis, _ = _capturing_redis()
 
-        await asyncio.wait_for(_follow(forwarder, redis), timeout=5)
+        await _follow(forwarder, redis)
 
-        assert container.logs.call_count == 1
+        assert container.client.get.call_count == 1
 
     async def test_each_line_is_published_once_in_order(self) -> None:
         """No line is repeated or skipped."""
         forwarder, mock_podman = _make_forwarder()
-        container = _container_with_log([f"line {i}\n".encode() for i in range(25)])
-        mock_podman.containers.get.return_value = container
+        mock_podman.containers.get.return_value = _container_with_log(
+            [f"line {i}\n".encode() for i in range(25)]
+        )
         redis, published = _capturing_redis()
 
-        await asyncio.wait_for(_follow(forwarder, redis), timeout=5)
+        await _follow(forwarder, redis)
 
         assert [p["message"] for p in published] == [f"line {i}" for i in range(25)]
 
-    async def test_line_is_published_before_the_next_is_read(self) -> None:
-        """A line reaches Redis when it is written, not when a batch is full."""
+    async def test_hundred_lines_arriving_over_time_cost_one_request(self) -> None:
+        """Lines written while the stream is open arrive through that stream.
+
+        On the old code this made eleven requests (one per ten lines) and
+        published the first ten lines again and again.
+        """
         forwarder, mock_podman = _make_forwarder()
-        redis, published = _capturing_redis()
-        seen_at_second_read: list[int] = []
-
-        def stream(**kwargs: Any) -> Any:
-            yield b"first\n"
-            seen_at_second_read.append(len(published))
-            yield b"second\n"
-
-        container = MagicMock()
-        container.id = "abc123"
-        container.logs.side_effect = stream
+        container = _FakeContainer(end=False)
         mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
 
-        await asyncio.wait_for(_follow(forwarder, redis), timeout=5)
+        def write_over_time() -> None:
+            while not container.responses:
+                time.sleep(0.005)
+            response = container.responses[0]
+            for start in range(0, 100, 10):
+                response.write(*(f"line {i}\n".encode() for i in range(start, start + 10)))
+                time.sleep(0.02)
+            response.end()
 
-        assert seen_at_second_read == [1]
+        writer = threading.Thread(target=write_over_time, daemon=True)
+        writer.start()
+        await _follow(forwarder, redis)
+        writer.join(timeout=5)
+
+        assert container.client.get.call_count == 1
+        assert [p["message"] for p in published] == [f"line {i}" for i in range(100)]
+
+    async def test_line_is_published_while_the_stream_stays_open(self) -> None:
+        """A line reaches Redis when it is written, not when more follow it."""
+        forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer([b"first\n"], end=False)
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        task = asyncio.create_task(_follow(forwarder, redis))
+        await _wait_until(lambda: len(published) == 1)
+        assert not task.done()
+
+        container.responses[0].write(b"second\n")
+        container.responses[0].end()
+        await task
+
+        assert [p["message"] for p in published] == ["first", "second"]
 
     async def test_blank_lines_are_not_published(self) -> None:
         """A blank line neither ends the follow nor reaches Redis."""
         forwarder, mock_podman = _make_forwarder()
-        container = _container_with_log([b"one\n", b"\n", b"two\n"])
-        mock_podman.containers.get.return_value = container
+        mock_podman.containers.get.return_value = _container_with_log([b"one\n", b"\n", b"two\n"])
         redis, published = _capturing_redis()
 
-        await asyncio.wait_for(_follow(forwarder, redis), timeout=5)
+        await _follow(forwarder, redis)
 
         assert [p["message"] for p in published] == ["one", "two"]
 
     async def test_stream_that_fails_midway_keeps_what_it_read(self) -> None:
         """A read error ends the follow; the lines before it are published."""
         forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer([b"before\n"], error=ConnectionError("podman went away"))
+        mock_podman.containers.get.return_value = container
         redis, published = _capturing_redis()
 
-        def stream(**kwargs: Any) -> Any:
-            yield b"before\n"
-            raise ConnectionError("podman service went away")
-
-        container = MagicMock()
-        container.id = "abc123"
-        container.logs.side_effect = stream
-        mock_podman.containers.get.return_value = container
-
-        await asyncio.wait_for(_follow(forwarder, redis), timeout=5)
+        await _follow(forwarder, redis)
 
         assert [p["message"] for p in published] == ["before"]
-        assert container.logs.call_count == 1
+        assert container.client.get.call_count == 1
 
 
 @pytest.mark.unit
-class TestResumeAfterStreamEnd:
-    """A second follow of the same container does not start at its first line."""
+class TestStartPosition:
+    """Where a (re-)attach starts reading."""
 
-    async def test_first_follow_reads_from_the_first_line(self) -> None:
-        """Without an earlier stream, ``logs()`` gets no ``since``."""
+    async def test_first_follow_asks_for_a_bounded_tail(self) -> None:
+        """Without a resume point, the request asks for the last lines only.
+
+        A Controller restart must not replay hours of a chatty log.
+        """
         forwarder, mock_podman = _make_forwarder()
         container = _container_with_log([b"one\n"])
         mock_podman.containers.get.return_value = container
@@ -806,11 +838,14 @@ class TestResumeAfterStreamEnd:
 
         await _follow(forwarder, redis)
 
-        assert "since" not in container.logs.call_args.kwargs
-        assert container.logs.call_args.kwargs["follow"] is True
+        params = container.params
+        assert params["tail"] == INITIAL_TAIL_LINES
+        assert "since" not in params
+        assert params["follow"] is True
+        assert params["timestamps"] is True
 
     async def test_second_follow_resumes_where_the_first_ended(self) -> None:
-        """The next follow passes the second the last stream ended as ``since``."""
+        """Without timestamps, the next follow resumes at the second of the last line."""
         forwarder, mock_podman = _make_forwarder()
         container = _container_with_log([b"one\n"])
         mock_podman.containers.get.return_value = container
@@ -820,10 +855,11 @@ class TestResumeAfterStreamEnd:
             await _follow(forwarder, redis)
         await _follow(forwarder, redis)
 
-        assert container.logs.call_count == 2
-        assert container.logs.call_args.kwargs["since"] == 1_800_000_000
+        assert container.client.get.call_count == 2
+        assert container.params["since"] == 1_800_000_000
+        assert "tail" not in container.params
 
-    async def test_recreated_container_reads_from_the_first_line(self) -> None:
+    async def test_recreated_container_starts_with_a_tail(self) -> None:
         """A container with a new ID has no resume point."""
         forwarder, mock_podman = _make_forwarder()
         redis, _ = _capturing_redis()
@@ -835,44 +871,263 @@ class TestResumeAfterStreamEnd:
         mock_podman.containers.get.return_value = new
         await _follow(forwarder, redis)
 
-        assert "since" not in new.logs.call_args.kwargs
+        assert "since" not in new.params
+        assert new.params["tail"] == INITIAL_TAIL_LINES
 
     async def test_cancelled_follow_leaves_a_resume_point(self) -> None:
         """A follow cancelled while reading still records where it stopped."""
         forwarder, mock_podman = _make_forwarder()
-        container = _container_with_log([b"one\n"])
+        container = _FakeContainer([b"one\n"], end=False)
         mock_podman.containers.get.return_value = container
-        calls = 0
+        redis, published = _capturing_redis()
 
-        async def cancel_on_first_read(fn: Any, *args: Any, **kwargs: Any) -> Any:
-            nonlocal calls
-            calls += 1
-            if calls == 3:  # get, open, then the first read
-                raise asyncio.CancelledError
-            return fn(*args, **kwargs)
-
-        with (
-            patch(
-                "silvasonic.controller.log_forwarder.asyncio.to_thread",
-                side_effect=cancel_on_first_read,
-            ),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await forwarder._follow_container(
-                name="birdnet", service="birdnet", instance_id="birdnet", redis=AsyncMock()
-            )
+        task = asyncio.create_task(_follow(forwarder, redis))
+        await _wait_until(lambda: len(published) == 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
         assert "abc123" in forwarder._resume_at
 
-    async def test_resume_points_of_removed_containers_are_forgotten(self) -> None:
-        """The sync drops resume points whose container is no longer listed."""
-        forwarder, _ = _make_forwarder(
-            containers=[{"id": "kept", "name": "silvasonic-birdnet", "labels": {}}]
+
+@pytest.mark.unit
+class TestTimestamps:
+    """The timestamp prefix: stripped, and the key for exactly-once re-attach."""
+
+    def test_split_timestamp(self) -> None:
+        """The prefix is parsed to nanoseconds and removed from the line."""
+        ns, text = _split_timestamp("2026-12-05T22:26:17.026658000+01:00 hello world")
+        assert text == "hello world"
+        assert ns == 1_796_505_977_026_658_000
+
+    def test_line_without_parsable_prefix_is_unchanged(self) -> None:
+        """A line without a prefix is returned as it is."""
+        assert _split_timestamp("no prefix here") == (None, "no prefix here")
+        assert _split_timestamp("2026-13-45T99:99:99Z x") == (None, "2026-13-45T99:99:99Z x")
+
+    async def test_prefix_does_not_reach_the_payload(self) -> None:
+        """``message`` and the parsed JSON fields carry the line without prefix."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _container_with_log(
+            [
+                _ts_line(1_800_000_000, 1, '{"event": "started", "level": "info"}'),
+                _ts_line(1_800_000_000, 2, "plain text"),
+            ]
         )
-        forwarder._resume_at = {"kept": 1, "gone": 2}
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+
+        assert [(p["level"], p["message"]) for p in published] == [
+            ("info", "started"),
+            ("raw", "plain text"),
+        ]
+
+    async def test_reattach_neither_loses_nor_repeats_a_line(self) -> None:
+        """The second stream starts at the second of the last forwarded line.
+
+        Lines of that second that were forwarded already are dropped by their
+        timestamp, so every line is published exactly once.
+        """
+        forwarder, mock_podman = _make_forwarder()
+        first = [_ts_line(1_800_000_000, n, f"line {n}") for n in (1, 2, 3)]
+        # ``since`` replays the whole second: lines 1-3 again, then line 4
+        second = [*first, _ts_line(1_800_000_001, 0, "line 4")]
+        container = _FakeContainer(first)
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+        container._lines = second
+        await _follow(forwarder, redis)
+
+        assert container.params["since"] == 1_800_000_000
+        assert [p["message"] for p in published] == ["line 1", "line 2", "line 3", "line 4"]
+
+
+@pytest.mark.unit
+class TestReaderThread:
+    """Each stream has its own daemon thread, and cancellation ends it."""
+
+    async def test_reader_runs_in_its_own_daemon_thread(self) -> None:
+        """The blocking read does not occupy asyncio's default executor."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _FakeContainer([b"one\n"], end=False)
+        redis, published = _capturing_redis()
+
+        task = asyncio.create_task(_follow(forwarder, redis))
+        await _wait_until(lambda: len(published) == 1)
+        threads = _reader_threads()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(threads) == 1
+        assert threads[0].daemon
+
+    async def test_cancel_on_a_silent_stream_ends_the_reader(self) -> None:
+        """Cancelling wakes the blocked read; the thread closes the response."""
+        forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer([b"one\n"], end=False)
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        task = asyncio.create_task(_follow(forwarder, redis))
+        await _wait_until(lambda: len(published) == 1)
+        (reader,) = _reader_threads()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        reader.join(timeout=3)
+        assert not reader.is_alive()
+        assert container.responses[0].closed
+
+    async def test_full_queue_drops_lines_but_keeps_the_end(self) -> None:
+        """Lines beyond the queue bound are dropped; the end marker never is."""
+        loop = asyncio.get_running_loop()
+        stream = _LogStream(_FakeContainer(), {}, name="x", loop=loop)
+        stream.queue = asyncio.Queue(maxsize=2)
+
+        for item in ("a", "b", "c"):
+            stream._offer(item)
+        stream._offer(_StreamEnd(None))
+
+        assert stream.dropped == 2
+        assert stream.queue.get_nowait() == "b"
+        assert isinstance(stream.queue.get_nowait(), _StreamEnd)
+
+
+@pytest.mark.unit
+class TestStreamEndReporting:
+    """A stream that ends or fails is reported once at warning."""
+
+    async def test_failing_stream_is_logged_at_warning(self) -> None:
+        """The warning names the container and the error."""
+        forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer()
+        container.client.get.side_effect = ConnectionError("socket gone")
+        mock_podman.containers.get.return_value = container
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            await _follow(forwarder, AsyncMock())
+
+        mock_log.warning.assert_called_once()
+        event, kwargs = mock_log.warning.call_args.args[0], mock_log.warning.call_args.kwargs
+        assert event == "log_forwarder.stream_ended"
+        assert kwargs["name"] == "birdnet"
+        assert "socket gone" in kwargs["error"]
+
+    async def test_failing_container_lookup_is_logged_at_warning(self) -> None:
+        """A follow that fails before streaming is not hidden at debug."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.side_effect = RuntimeError("no such container")
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            await _follow(forwarder, AsyncMock())
+
+        mock_log.warning.assert_called_once()
+        assert "no such container" in mock_log.warning.call_args.kwargs["error"]
+
+
+_BIRDNET = {"id": "abc123", "name": "silvasonic-birdnet", "labels": {}}
+
+
+@pytest.mark.unit
+class TestReattachBackoff:
+    """A container whose stream ended is attached again after a backoff."""
+
+    async def test_ended_follow_is_not_restarted_on_the_next_poll(self) -> None:
+        """One poll after the end: no new task, so no new logs request."""
+        forwarder, _ = _make_forwarder(containers=[_BIRDNET])
+        finished = MagicMock(spec=asyncio.Task)
+        finished.done.return_value = True
+        forwarder._follow_tasks["silvasonic-birdnet"] = finished
+
+        with patch.object(forwarder, "_follow_container", new_callable=AsyncMock) as follow:
+            await forwarder._sync_follow_tasks(AsyncMock())
+            await forwarder._sync_follow_tasks(AsyncMock())
+
+        follow.assert_not_called()
+        assert "silvasonic-birdnet" not in forwarder._follow_tasks
+        due, delay = forwarder._retry["silvasonic-birdnet"]
+        assert delay == RECONNECT_DELAY_S
+        assert due > time.monotonic()
+
+    async def test_follow_is_restarted_once_the_backoff_has_passed(self) -> None:
+        """When the backoff is due, the next poll attaches again."""
+        forwarder, _ = _make_forwarder(containers=[_BIRDNET])
+        forwarder._retry["silvasonic-birdnet"] = (time.monotonic() - 1, RECONNECT_DELAY_S)
 
         with patch.object(forwarder, "_follow_container", new_callable=AsyncMock):
             await forwarder._sync_follow_tasks(AsyncMock())
             await forwarder._cancel_all_tasks()
 
-        assert forwarder._resume_at == {"kept": 1}
+        assert forwarder._retry["silvasonic-birdnet"][1] == RECONNECT_DELAY_S
+
+    def test_backoff_doubles_up_to_the_cap_and_resets_after_a_long_stream(self) -> None:
+        """Short-lived streams double the delay; a long one starts over."""
+        forwarder, _ = _make_forwarder()
+        name = "silvasonic-birdnet"
+        delays = []
+        for _ in range(6):
+            forwarder._started_at[name] = 100.0
+            forwarder._schedule_retry(name, now=101.0)
+            delays.append(forwarder._retry[name][1])
+        forwarder._started_at[name] = 100.0
+        forwarder._schedule_retry(name, now=100.0 + REATTACH_MAX_DELAY_S)
+
+        assert delays == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+        assert forwarder._retry[name][1] == RECONNECT_DELAY_S
+
+
+@pytest.mark.unit
+class TestResumePointsSurviveAnEmptyListing:
+    """A failed listing (an empty list) must not make every log start over."""
+
+    async def test_empty_listing_keeps_resume_points(self) -> None:
+        """Resume points outlive one empty listing."""
+        forwarder, _ = _make_forwarder(containers=[])
+        forwarder._resume_at = {"abc123": 1_800_000_000}
+        forwarder._last_line_ns = {"abc123": 1_800_000_000_000_000_000}
+
+        await forwarder._sync_follow_tasks(AsyncMock())
+
+        assert forwarder._resume_at == {"abc123": 1_800_000_000}
+        assert "abc123" in forwarder._last_line_ns
+
+    async def test_container_back_in_the_listing_resumes_with_since(self) -> None:
+        """After an empty listing, the container is followed from its resume point."""
+        forwarder, mock_podman = _make_forwarder(containers=[])
+        forwarder._resume_at = {"abc123": 1_800_000_000}
+        await forwarder._sync_follow_tasks(AsyncMock())
+
+        mock_podman.list_managed_containers.return_value = [_BIRDNET]
+        await forwarder._sync_follow_tasks(AsyncMock())
+
+        assert "abc123" not in forwarder._forget_at
+        assert forwarder._stream_params("abc123")["since"] == 1_800_000_000
+
+    async def test_resume_points_are_forgotten_after_the_grace_period(self) -> None:
+        """Containers that stay away lose their resume points eventually."""
+        forwarder, _ = _make_forwarder(containers=[_BIRDNET])
+        forwarder._resume_at = {"abc123": 1, "gone": 2}
+        forwarder._last_line_ns = {"gone": 2_000_000_000}
+        forwarder._forget_at = {"gone": time.monotonic() - 1}
+
+        with patch.object(forwarder, "_follow_container", new_callable=AsyncMock):
+            await forwarder._sync_follow_tasks(AsyncMock())
+            await forwarder._cancel_all_tasks()
+
+        assert forwarder._resume_at == {"abc123": 1}
+        assert forwarder._last_line_ns == {}
+
+    def test_grace_period_is_set_on_first_absence(self) -> None:
+        """The grace period starts when the container first goes missing."""
+        forwarder, _ = _make_forwarder()
+        forwarder._resume_at = {"gone": 2}
+
+        forwarder._expire_resume_points(set(), now=1000.0)
+
+        assert forwarder._forget_at == {"gone": 1000.0 + RESUME_GRACE_S}
+        assert forwarder._resume_at == {"gone": 2}
