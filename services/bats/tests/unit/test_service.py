@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
+from silvasonic.bats.pull import MAX_ATTEMPTS
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.schemas.bats import BatsSettings
@@ -39,12 +40,15 @@ def _service(tmp_path: Path, model: Any = None) -> BatsService:
     return service
 
 
-def _recording(raw_path: str = "mic/data/raw/seg.wav") -> Any:
+def _recording(raw_path: str = "mic/data/raw/seg.wav", attempt: int = 1) -> Any:
     return SimpleNamespace(
         id=uuid.UUID(int=42),
         raw_path=raw_path,
         started_at=datetime(2027, 4, 12, 20, 30, 0, tzinfo=UTC),
         sample_rate_hz=SAMPLE_RATE,
+        analysis_state={
+            "bats": {"state": "running", "claimed_at": "2027-04-12T20:40:00Z", "attempt": attempt}
+        },
     )
 
 
@@ -352,6 +356,33 @@ class TestHandle:
         service = _service(tmp_path, model=model)
         synth.write_wav(tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav", synth.noise(1))
         await service._handle(_recording("mic/data/raw/seg.wav"), model)
+        assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_third_takeover_gives_up(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A recording workers keep dying on becomes ``failed`` instead of a fourth try."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [3.0, 3.1])
+        )
+        await service._handle(_recording(attempt=MAX_ATTEMPTS + 1), model)
+
+        _, _, state = pull.finish.await_args.args
+        assert (state.state, state.reason) == ("failed", "attempts_exhausted")
+        assert model.windows == 0, "the recording must not be analysed again"
+        assert service.stats.total_errors == 1
+
+    async def test_last_attempt_is_still_analysed(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [3.0, 3.1])
+        )
+        await service._handle(_recording(attempt=MAX_ATTEMPTS), model)
         assert pull.finish.await_args.args[2].state == "done"
 
     async def test_recording_without_activity_is_done_without_a_detection(

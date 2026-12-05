@@ -13,7 +13,15 @@ from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateErr
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
 from silvasonic.bats.detections import build_detection, pass_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelProvenance
-from silvasonic.bats.pull import claim_next, count_pending, finish, mark_skipped
+from silvasonic.bats.pull import (
+    MAX_ATTEMPTS,
+    REASON_ATTEMPTS_EXHAUSTED,
+    claim_attempt,
+    claim_next,
+    count_pending,
+    finish,
+    mark_skipped,
+)
 from silvasonic.bats.settings import BatsEnvSettings
 from silvasonic.bats.species import ANALYZER, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
@@ -189,6 +197,16 @@ class BatsService(SilvaService):
 
     async def _handle(self, recording: Recording, model: Classifier) -> None:
         """Analyse a claimed recording and store its result."""
+        attempt = claim_attempt(recording.analysis_state, ANALYZER)
+        if attempt > MAX_ATTEMPTS:
+            # Workers died on it again and again: give up instead of dying once more
+            log.error("bats.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
+            await finish(ANALYZER, recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED))
+            self.stats.record_gave_up()
+            return
+        if attempt > 1:
+            log.warning("bats.claim_taken_over", recording_id=recording.id, attempt=attempt)
+
         # The database stores paths relative to the Recorder workspace
         audio_path = self.recordings_dir / recording.raw_path
         if not audio_path.exists():

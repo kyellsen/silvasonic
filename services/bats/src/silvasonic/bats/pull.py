@@ -19,9 +19,17 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
-from sqlalchemy import ColumnElement, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 
 type Condition = ColumnElement[bool]
+
+#: Claims of one recording before it counts as failed: a worker that dies on
+#: the same recording again and again (killed for memory, a crash in native
+#: code) would otherwise take it up every ``CLAIM_LEASE`` for ever. The claim
+#: after the third takeover writes ``failed`` instead of analysing.
+MAX_ATTEMPTS = 3
+#: Reason of that ``failed`` state.
+REASON_ATTEMPTS_EXHAUSTED = "attempts_exhausted"
 
 
 def _entry(analyzer: str) -> Any:
@@ -39,6 +47,34 @@ def _set_entry(analyzer: str, document: str) -> Any:
     return func.json_set(Recording.analysis_state, f"$.{analyzer}", func.json(document))
 
 
+def _set_claim(analyzer: str, document: str) -> Any:
+    """``analysis_state`` with a new claim that counts the attempts.
+
+    ``attempt`` is one more than the claim it replaces had, and 1 on a
+    recording without an entry; a claim from before attempts were counted
+    was the first. SQLite evaluates the old value before it writes the new
+    entry.
+    """
+    previous = func.coalesce(
+        _field(analyzer, "attempt"), case((_entry(analyzer).is_(None), 0), else_=1)
+    )
+    return func.json_set(
+        Recording.analysis_state,
+        f"$.{analyzer}",
+        func.json(document),
+        f"$.{analyzer}.attempt",
+        previous + 1,
+    )
+
+
+def claim_attempt(analysis_state: dict[str, Any], analyzer: str) -> int:
+    """Return which attempt the analyzer's current claim on a recording is.
+
+    A claim written before attempts were counted is the first.
+    """
+    return int(analysis_state.get(analyzer, {}).get("attempt", 1))
+
+
 async def claim_next(
     analyzer: str, *, newest_first: bool = False, where: Sequence[Condition] = ()
 ) -> Recording | None:
@@ -46,7 +82,9 @@ async def claim_next(
 
     The claim (``AnalysisClaim``) is committed before the analysis starts, so
     the database is free while the model runs. A claim older than
-    ``CLAIM_LEASE`` belongs to a worker that died and is taken over.
+    ``CLAIM_LEASE`` belongs to a worker that died and is taken over; the
+    claim counts the attempts (``attempt``, see :func:`claim_attempt`), so
+    that the caller can give up on a recording it keeps dying on.
 
     Args:
         analyzer: Key of the analyzer in ``analysis_state``.
@@ -76,7 +114,7 @@ async def claim_next(
     statement = (
         update(Recording)
         .where(Recording.id == candidate)
-        .values(analysis_state=_set_entry(analyzer, AnalysisClaim.at(now).to_json_text()))
+        .values(analysis_state=_set_claim(analyzer, AnalysisClaim.at(now).to_json_text()))
         .returning(Recording)
         .execution_options(synchronize_session=False)
     )

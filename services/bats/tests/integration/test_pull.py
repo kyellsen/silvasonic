@@ -8,7 +8,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from silvasonic.bats.pull import claim_next, count_pending, finish, mark_skipped
+from silvasonic.bats.pull import (
+    MAX_ATTEMPTS,
+    claim_attempt,
+    claim_next,
+    count_pending,
+    finish,
+    mark_skipped,
+)
 from silvasonic.bats.species import label_species_id, register_species
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
@@ -129,6 +136,44 @@ class TestClaim:
         assert claimed is not None and claimed.id == recording
         # The new claim is fresh: nobody takes it a second time
         assert await claim_next(ANALYZER) is None
+
+    async def test_takeovers_are_counted(self, station: Any) -> None:
+        """Each claim of a recording is one attempt more than the claim it replaced."""
+        mic = await station.microphone("ultra")
+        recording = await station.recording(mic)
+        stale = CLAIM_LEASE + timedelta(minutes=1)
+
+        attempts = []
+        for _ in range(MAX_ATTEMPTS + 1):
+            claimed = await claim_next(ANALYZER)
+            assert claimed is not None and claimed.id == recording
+            attempts.append(claim_attempt(claimed.analysis_state, ANALYZER))
+            # The worker dies: its claim grows old
+            async with get_session() as session:
+                row = await session.get(Recording, recording)
+                assert row is not None
+                entry = dict(row.analysis_state[ANALYZER])
+                entry["claimed_at"] = AnalysisClaim.timestamp(datetime.now(UTC) - stale)
+                row.analysis_state = {**row.analysis_state, ANALYZER: entry}
+                await session.commit()
+        assert attempts == [1, 2, 3, 4]
+
+    async def test_counted_claim_is_still_a_claim(self, station: Any) -> None:
+        """Readers of a claim (Station API, Janitor) see what they saw before."""
+        mic = await station.microphone("ultra")
+        await station.recording(mic, analysis_state=BIRDNET_DONE)
+        claimed = await claim_next(ANALYZER)
+        assert claimed is not None
+        assert AnalysisClaim.model_validate(claimed.analysis_state[ANALYZER]).state == "running"
+        assert claimed.analysis_state["birdnet"] == BIRDNET_DONE["birdnet"]
+
+    async def test_claim_without_a_counter_is_the_first_attempt(self, station: Any) -> None:
+        """A claim written before attempts were counted."""
+        mic = await station.microphone("ultra")
+        await station.recording(mic, analysis_state=_claimed(CLAIM_LEASE + timedelta(minutes=1)))
+        claimed = await claim_next(ANALYZER)
+        assert claimed is not None
+        assert claim_attempt(claimed.analysis_state, ANALYZER) == 2
 
     async def test_two_workers_never_claim_the_same_recording(self, station: Any) -> None:
         mic = await station.microphone("ultra")
