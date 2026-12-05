@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from silvasonic.core.database import schema as station
 from silvasonic.core.database.schema import (
     STATION_APPLICATION_ID,
     ForeignDatabaseError,
@@ -140,3 +141,17 @@ class TestIdentity:
         with pytest.raises(ForeignDatabaseError):
             ensure_schema(connection, (first, _file(2, "CREATE TABLE b (x TEXT);\n")))
         assert _version(connection) == 1
+
+    def test_a_station_database_is_refused_by_the_fleet_server(self) -> None:
+        connection = _connection()
+        station.ensure_schema(connection)
+        with pytest.raises(ForeignDatabaseError):
+            ensure_schema(connection)
+
+    def test_a_fleet_database_is_refused_by_a_station(self) -> None:
+        connection = _connection()
+        ensure_schema(connection)
+        with pytest.raises(ForeignDatabaseError):
+            station.ensure_schema(connection)
+        with pytest.raises(ForeignDatabaseError):
+            station.migrate(connection)
