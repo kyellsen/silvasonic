@@ -92,7 +92,7 @@
 | `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
 | `thread_count`     | `1`            | Inference threads; read when the model is opened                     |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
-| `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower keeps and analyses more |
+| `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
 | `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
 
 ---
