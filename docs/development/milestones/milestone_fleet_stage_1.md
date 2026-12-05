@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 2 to 4 are built: the fleet server accepts reports, serves them, judges and sends messages. Phase 5's Fleet-Agent is built and delivers to the server in tests; its system tests are open, and the server has no image yet. ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
+> **Status:** 🚧 In progress — Phases 2 to 4 are built: the fleet server accepts reports, serves them, judges and sends messages. Phase 5's Fleet-Agent is built and reports to a fleet server container in the system tests; the hour of failed deliveries is open. The server has an image and a deployment template (Phase 7's part of it). ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -126,7 +126,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [x] Unit (`httpx.MockTransport`): each part becomes `null` when its request fails; the location leaves with two decimals and no elevation; `dropped_count` rises with failures and returns to zero; a `401` slows the loop; no failure ends it; one report is held, never a list
 - [x] Integration: the agent, in front of a stand-in Station API, delivers to the fleet server's application in one process; the station appears with the right state
-- [ ] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged
+- [x] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged (`tests/system/test_fleet_reporting.py`)
 - [ ] System: the agent's container has written no file after an hour of failed deliveries (`podman diff`)
 
 ---
