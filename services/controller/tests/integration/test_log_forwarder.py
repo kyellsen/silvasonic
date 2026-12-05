@@ -22,7 +22,7 @@ import pytest
 from redis.asyncio import Redis
 from silvasonic.controller.log_forwarder import LOGS_CHANNEL, LogForwarder
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 
 def _make_mock_podman(

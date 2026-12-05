@@ -29,7 +29,7 @@ from silvasonic.core.heartbeat import (
 from silvasonic.core.redis import get_redis_connection
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 
 @pytest.mark.integration

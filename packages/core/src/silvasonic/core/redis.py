@@ -47,8 +47,7 @@ async def get_redis_connection(
             decode_responses=decode_responses,
             socket_connect_timeout=socket_connect_timeout,
         )
-        # redis-py types ping() for its sync and async client at once.
-        await redis.ping()  # ty: ignore[invalid-await]
+        await redis.ping()
         logger.info("redis_connected", url=url)
         return redis
     except (ConnectionError, OSError, TimeoutError) as exc:

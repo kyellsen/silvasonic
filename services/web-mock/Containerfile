@@ -1,4 +1,4 @@
-FROM python:3.14-slim-bookworm
+FROM python:3.14-slim-trixie
 
 WORKDIR /app
 
@@ -8,15 +8,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Node.js 24 LTS (Tailwind CSS v4 requires Node >= 20)
+# 2. Node.js 26 LTS (Tailwind CSS v4 requires Node >= 20)
 # hadolint ignore=DL3008
-RUN curl -fsSL https://deb.nodesource.com/setup_24.x -o nodesource_setup.sh \
+RUN curl -fsSL https://deb.nodesource.com/setup_26.x -o nodesource_setup.sh \
     && bash nodesource_setup.sh \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* nodesource_setup.sh
 
 # 3. UV installer (pinned — must match other Containerfiles)
-COPY --from=ghcr.io/astral-sh/uv:0.10.3 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 # 4. Copy workspace files
 COPY pyproject.toml uv.lock ./
@@ -24,7 +24,7 @@ COPY packages/ packages/
 COPY services/web-mock/ services/web-mock/
 
 # 5. Install Python dependencies with uv
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-web-mock
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-web-mock
 
 # 6. Build Tailwind CSS → static output.css (no CDN at runtime)
 WORKDIR /app/services/web-mock

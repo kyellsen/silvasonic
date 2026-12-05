@@ -29,9 +29,9 @@ router = APIRouter(tags=["Recordings"])
 
 RecordingSort = Literal["started_at", "-started_at", "-deleted_at"]
 
-_STARTED_US = type_coerce(Recording.started_at, Integer)
+_STARTED_US = type_coerce(Recording.started_at, Integer())
 # A recording still on disk sorts after every deleted one under -deleted_at.
-_DELETED_US = func.coalesce(type_coerce(Recording.deleted_at, Integer), -1)
+_DELETED_US = func.coalesce(type_coerce(Recording.deleted_at, Integer()), -1)
 
 SORT_ORDERS: Mapping[str, SortOrder] = {
     "-started_at": SortOrder(
@@ -141,7 +141,7 @@ async def enabled_analyzers(session: AsyncSession) -> set[str]:
     return set(rows.scalars())
 
 
-def _statement() -> Select[Any]:
+def _statement() -> Select[*tuple[Any, ...]]:
     detection_count = (
         select(func.count())
         .where(Detection.recording_id == Recording.id)

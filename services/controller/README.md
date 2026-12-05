@@ -84,7 +84,7 @@
 *   **Redis:** `redis-py` (async, for heartbeats + nudge subscription)
 *   **Config:** `pydantic` (Service configuration schemas, Microphone Profiles)
 *   **Core:** Standardized Service Lifecycle Framework (provides unified Health checks and Redis Publishing via `silvasonic-core`)
-*   **Base Image:** `python:3.14-slim-bookworm` (Dockerfile)
+*   **Base Image:** `python:3.14-slim-trixie` (Dockerfile)
 
 ---
 
@@ -212,9 +212,9 @@ current = card_path
 while current != current.parent:
     if (current / "subsystem").is_symlink():
         if Path(os.readlink(current / "subsystem")).name == "usb":
-            vendor_id  = (current / "idVendor").read_text().strip()   # e.g., "2578"
+            vendor_id = (current / "idVendor").read_text().strip()  # e.g., "2578"
             product_id = (current / "idProduct").read_text().strip()  # e.g., "0001"
-            serial     = (current / "serial").read_text().strip()     # may be empty
+            serial = (current / "serial").read_text().strip()  # may be empty
             break
     current = current.parent
 ```

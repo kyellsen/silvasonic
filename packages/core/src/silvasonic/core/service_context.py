@@ -215,8 +215,7 @@ class ServiceContext:
         while True:
             await asyncio.sleep(delay)
             try:
-                # redis-py types ping() for its sync and async client at once.
-                await redis.ping()  # ty: ignore[invalid-await]
+                await redis.ping()
             except Exception as exc:
                 delay = min(delay * 2, _REDIS_RETRY_MAX_S)
                 logger.debug("redis_retry_failed", error=str(exc), next_delay_s=delay)
