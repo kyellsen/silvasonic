@@ -108,7 +108,7 @@
 ## 7. Out of Scope
 
 *   **Does NOT** record audio (Recorder's job).
-*   **Does NOT** classify bats (BatDetect's job — planned).
+*   **Does NOT** classify bats (the job of the Bats service).
 *   **Does NOT** persist raw recordings or manage file lifecycle (Processor's job).
 *   **Does NOT** manage its own container lifecycle (Controller's job).
 *   **Does NOT** compress or upload files (Processor Cloud-Sync-Worker's job).

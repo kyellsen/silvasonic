@@ -16,7 +16,7 @@
 | Activity trigger | **Checked** on synthetic audio; threshold and band edge **open** on recordings | Recorded with every recording, apart from the model's result; 16 dB keeps 0.25 % of pure noise |
 | Which profiles record at 384 kHz | **Checked** | `ultramic_384_evo`, `pettersson_m500`, `audiomoth_usb`; `ultramic_192k` does not |
 | Rust kernel (ADR-0045) | **Checked** | None: NumPy runs the loop natively |
-| Service name | Proposal | `bats` |
+| Service name | Decided 2026-12-05 | `bats` |
 | Species the model does not know | Proposal | The interface names them where it shows bat results |
 
 ## The model and its files
@@ -144,21 +144,22 @@ The spectrogram is defined for 384 kHz; the worker does not resample. Of the pro
 
 None (ADR-0045). The spectrogram and the trigger are array operations NumPy runs natively; there is no loop in Python over samples or frames. The second condition of the rule, a budget missed on the reference station, can only come from the Raspberry Pi measurement.
 
-## Proposal: the service is called `bats`
+## The service is called `bats`
 
-`batdetect` names BatDetect2, which ADR-0046 made an option the operator fetches. The service is built as `bats`: service and module id `bats`, package `silvasonic-bats`, import `silvasonic.bats`, container `silvasonic-bats`, settings section `bats`, analyzer key `bats` in `analysis_state` and `detections.analyzer`, workspace `bats/`. The name says what the service is about and survives a change of model, as `birdnet` does not; the model is named where it belongs, in the provenance of each detection.
+`batdetect` named BatDetect2, which ADR-0046 made an option the operator fetches. The service is `bats`: service and module id `bats`, package `silvasonic-bats`, import `silvasonic.bats`, container `silvasonic-bats`, settings section `bats`, analyzer key `bats` in `analysis_state` and `detections.analyzer`, workspace `bats/`. The name says what the service is about and survives a change of model, as `birdnet` does not; the model is named where it belongs, in the provenance of each detection. Proposed here and decided on 2026-12-05; the documents follow it.
 
-What a rename touches outside the service, none of it changed here:
+Where the old name still stands:
 
-| Where | What |
+| Where | Why |
 | --- | --- |
-| `docs/api/openapi.yaml` | `Analyzer`, `ModuleId` and `SettingsSectionName` list `batdetect`; schema `BatdetectSettings`, key `batdetect` in `Settings` |
-| `services/api/tests` | three test files use `batdetect` as an analyzer value |
-| `docs/` | 17 ADRs, glossary, port allocation, messaging patterns, frontend features, user stories, `VISION.md`, `mkdocs.yml`, service READMEs mention BatDetect as the service |
-| `pyproject.toml` | `services/batdetect` in the workspace's exclude list |
-| `services/web-mock` | templates and mock data |
+| Accepted ADRs | Records of their date. The glossary says that "BatDetect" there is this service |
+| `docs/services/batdetect.md` | A forwarding page to `bats.md`: ADR-0046 links to it |
+| `docs/development/milestones/`, `ROADMAP.md` | Rewritten with the roadmap |
+| `docs/api/openapi.yaml`, `services/api/tests` | Renamed with the Station API contract, on its branch |
+| `services/web-mock`, `prototypes/` | Development tools on their way out |
+| `docs/development/research/prior_art_2026_11.md` | A dated survey |
 
-The contract's `BatdetectSettings` has `min_confidence` and `window`. The worker's settings (`silvasonic.core.schemas.bats.BatsSettings`) are `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db` and `trigger_min_frequency_hz`. An analysis window is not built: the trigger makes a recording without bats cheap, and the BirdNET worker does not implement the contract's `window` either.
+The worker's settings (`silvasonic.core.schemas.bats.BatsSettings`) are `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db` and `trigger_min_frequency_hz`; the contract's section follows them. The analysis time window the contract once had is not built: the trigger makes a recording without bats cheap, and the BirdNET worker implements none either.
 
 ## Proposal: saying what the model does not know
 
@@ -194,7 +195,7 @@ The two recordings at 256 kHz show what the worker does with another sample rate
 
 - **Janitor and `skipped`.** The Janitor's Housekeeping mode deletes a recording when every entry in `analysis_state` is `done`. An entry `skipped` (every bird recording gets one from the bat worker) keeps a recording out of that mode until Defensive mode. And a recording BirdNET has finished counts as fully analysed before the bat worker has seen it. The condition should be: every enabled analyzer has an entry that is `done` or `skipped`.
 - **Worker Pull reads the whole table.** No index covers "no entry of this analyzer", so the claim and the backlog count of each worker walk every recording when nothing is waiting. The bat worker runs its two extra statements every 30 s instead of every poll; a partial index per analyzer would make all of them cheap.
-- **The API contract names the analyzer `batdetect`** (see above).
+- **The API contract named the analyzer `batdetect`**; it is renamed on the Station API's branch (see above).
 - **The Station API does not show the trigger's result.** Its `AnalysisState` has `state`, `reason` and the detection count. A recordings list that says "ultrasonic activity, no species named" needs `ultrasonic_activity` there.
 
 ## Not checked

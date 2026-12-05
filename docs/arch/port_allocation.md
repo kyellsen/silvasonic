@@ -17,7 +17,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 | **Fleet-Agent** (Health) | 9300        | —               | — (internal only)               | ✅ Implemented (ADR-0047) |
 | **Recorder** (Health)  | 9500          | —               | — (internal only)               | ✅ Scaffold         |
 | **BirdNET** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
-| **BatDetect** (Health) | 9500          | —               | — (internal only)               | 📋 Planned     |
+| **Bats** (Health)      | 9500          | —               | — (internal only)               | 🚧 Partial (v0.15.0) |
 | **Weather** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
 | Gateway (Caddy) HTTP   | 80            | 8080            | `SILVASONIC_GATEWAY_HTTP_PORT`  | ✅ Implemented |
 | Gateway (Caddy) HTTPS  | 443           | 8443            | `SILVASONIC_GATEWAY_HTTPS_PORT` | ✅ Implemented |
@@ -42,7 +42,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 ## Health Port Convention
 
 - Services **with an API** (Controller, API): Health is a route on the API port (`/healthy` on `9100`, `8000`)
-- Services **without an API** (Recorder, BirdNET, BatDetect, Weather): Use `silvasonic.core.health` on default port `9500`
+- Services **without an API** (Recorder, BirdNET, Bats, Weather): Use `silvasonic.core.health` on default port `9500`
 - Compose health checks run **inside** the container — no host port needed
 - Multiple recorder instances can all use `9500` internally (container isolation)
 

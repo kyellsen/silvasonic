@@ -100,7 +100,7 @@
 
 *   **Does NOT** record or store audio (Recorder writes to NVMe).
 *   **Does NOT** transcode audio (Recorder encodes Opus before sending).
-*   **Does NOT** perform analysis (BirdNET / BatDetect's job).
+*   **Does NOT** perform analysis (the job of BirdNET and Bats).
 
 ## 9. References
 
