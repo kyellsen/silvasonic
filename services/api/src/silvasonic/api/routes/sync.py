@@ -58,7 +58,7 @@ OPTION_KEYS = ("vendor", "region", "acl", "provider")
 #: Keys of ``remote_config`` that name the server, by preference.
 URL_KEYS = ("url", "endpoint", "host")
 
-_ATTEMPTED_US = type_coerce(Upload.attempted_at, Integer)
+_ATTEMPTED_US = type_coerce(Upload.attempted_at, Integer())
 
 NEWEST_FIRST = SortOrder(
     "-attempted_at", (_ATTEMPTED_US, Upload.id), (True, True), (int, uuid.UUID)

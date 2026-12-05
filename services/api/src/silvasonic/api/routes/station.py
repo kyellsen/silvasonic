@@ -110,7 +110,7 @@ async def get_station(session: Session, response: Response) -> v1.Station:
     )
 
 
-_STARTED_US = type_coerce(Recording.started_at, Integer)
+_STARTED_US = type_coerce(Recording.started_at, Integer())
 
 
 def _waiting_for(analyzer: str) -> ColumnElement[bool]:
@@ -148,7 +148,7 @@ async def microphone_rows(session: AsyncSession) -> list[MicrophoneRow]:
     )
     return [
         MicrophoneRow(microphone, from_epoch_us(int(last)) if last is not None else None)
-        for microphone, last in rows.tuples()
+        for microphone, last in rows
     ]
 
 
