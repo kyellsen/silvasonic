@@ -41,7 +41,7 @@ class ApiSettings(BaseSettings):
     #: Seconds a read of the services' heartbeats may take.
     API_STATUS_TIMEOUT_S: float = 1.0
 
-    #: Seconds the analyzers' reading (both analysis alerts, the status's
+    #: Seconds the analyzers' reading (the analysis alerts, the status's
     #: ``analysis.pending_count``) is reused before the database is read again.
     API_ANALYSIS_REFRESH_S: float = 60.0
 

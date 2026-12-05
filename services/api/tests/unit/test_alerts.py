@@ -157,19 +157,81 @@ class TestAnalysisFailing:
 
 @pytest.mark.unit
 class TestAnalysisStalled:
-    """A recording that waits for an analyzer longer than the archive does."""
+    """An analyzer that finishes nothing while recordings wait."""
 
-    def test_raised_when_the_wait_has_passed(self) -> None:
-        """Since the oldest overdue recording passed the wait; nothing overdue, nothing raised."""
-        oldest = NOW - timedelta(hours=30)
-        overdue = alerts.AnalyzerOutcomes("bats", 0, 0, None, None, oldest, 7)
-        (found,) = conditions(facts(analysis=[overdue]))
+    def outcome(self, **values: Any) -> alerts.AnalyzerOutcomes:
+        defaults: dict[str, Any] = {
+            "oldest_waiting_at": NOW - timedelta(hours=2),
+            "last_finished_at": NOW - timedelta(hours=3),
+            "enabled_at": NOW - timedelta(days=2),
+        }
+        return alerts.AnalyzerOutcomes("bats", 0, 0, None, None, **(defaults | values))
+
+    def judged(self, booted_at: datetime | None = None, **values: Any) -> list[Condition]:
+        return conditions(
+            facts(analysis=[self.outcome(**values)], booted_at=booted_at, read_at=NOW)
+        )
+
+    def test_raised_since_the_last_finish(self) -> None:
+        """Nothing finished for longer than the stall, a recording waiting: raised."""
+        (found,) = self.judged(booted_at=NOW - timedelta(days=5))
         assert found.code == AlertCode.ANALYSIS_STALLED
         assert found.subject == v1.ResourceRef(type="module", id="bats")
-        assert found.since == oldest + alerts.ANALYSIS_WAIT
-        assert found.params == {"oldest_waiting_at": oldest, "overdue_count": 7}
+        assert found.since == NOW - timedelta(hours=3)
+        assert found.params == {
+            "oldest_waiting_at": NOW - timedelta(hours=2),
+            "last_finished_at": NOW - timedelta(hours=3),
+        }
+
+    def test_starts_that_hold_it_back(self) -> None:
+        """A recent finish, switching on or boot hold it back; nothing waiting clears it."""
+        recent = NOW - alerts.ANALYSIS_STALL + timedelta(minutes=1)
+        assert self.judged(last_finished_at=recent) == []
+        assert self.judged(enabled_at=recent) == []
+        assert self.judged(booted_at=recent) == []
+        assert self.judged(oldest_waiting_at=None) == []
+
+    def test_never_finished(self) -> None:
+        """No finish and no other start known: since the oldest waiting recording."""
+        (found,) = self.judged(last_finished_at=None, enabled_at=None)
+        assert found.since == NOW - timedelta(hours=2)
+
+
+@pytest.mark.unit
+class TestAnalysisLagging:
+    """A working analyzer that does not keep up."""
+
+    def test_raised_once_the_lag_has_passed(self) -> None:
+        """Since the oldest lagging recording passed the lag; nothing lagging, nothing raised."""
+        oldest = NOW - timedelta(hours=15)
+        lagging = alerts.AnalyzerOutcomes(
+            "bats", 0, 0, None, None, oldest_lagging_at=oldest, lagging_count=7
+        )
+        (found,) = conditions(facts(analysis=[lagging], read_at=NOW))
+        assert found.code == AlertCode.ANALYSIS_LAGGING
+        assert found.subject == v1.ResourceRef(type="module", id="bats")
+        assert found.since == oldest + alerts.ANALYSIS_LAG
+        assert found.params == {"oldest_waiting_at": oldest, "lagging_count": 7}
+        assert alerts.ANALYSIS_LAG == alerts.ANALYSIS_WAIT / 2
         in_time = alerts.AnalyzerOutcomes("bats", 0, 0, None, None)
-        assert conditions(facts(analysis=[in_time])) == []
+        assert conditions(facts(analysis=[in_time], read_at=NOW)) == []
+
+    def test_a_stalled_analyzer_is_not_also_lagging(self) -> None:
+        """A dead worker lags too; only the stall is raised, as its remedy differs."""
+        dead = alerts.AnalyzerOutcomes(
+            "bats",
+            0,
+            0,
+            None,
+            None,
+            oldest_waiting_at=NOW - timedelta(hours=2),
+            last_finished_at=NOW - timedelta(hours=20),
+            enabled_at=NOW - timedelta(days=2),
+            oldest_lagging_at=NOW - timedelta(hours=20),
+            lagging_count=3,
+        )
+        found = conditions(facts(analysis=[dead], read_at=NOW))
+        assert codes(found) == [AlertCode.ANALYSIS_STALLED]
 
 
 @pytest.mark.unit

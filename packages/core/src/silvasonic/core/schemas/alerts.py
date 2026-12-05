@@ -43,6 +43,9 @@ class AlertCode(StrEnum):
     ANALYSIS_FAILING = "analysis.failing"
     #: A switched-on analyzer finishes nothing while recordings wait (subject: the module).
     ANALYSIS_STALLED = "analysis.stalled"
+    #: A working analyzer does not keep up: recordings wait for it longer than half
+    #: the archive's wait for an analysis (subject: the module).
+    ANALYSIS_LAGGING = "analysis.lagging"
 
 
 #: The severity of every code.
@@ -57,6 +60,7 @@ ALERT_SEVERITY: Mapping[AlertCode, Severity] = MappingProxyType(
         AlertCode.SYNC_FAILING: "warning",
         AlertCode.ANALYSIS_FAILING: "warning",
         AlertCode.ANALYSIS_STALLED: "warning",
+        AlertCode.ANALYSIS_LAGGING: "warning",
     }
 )
 
