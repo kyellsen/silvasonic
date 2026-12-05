@@ -24,7 +24,23 @@ Every image is tagged with its commit, and `latest` is pointed at it on the stat
 
 `just setup` prints the Gateway password once. The station keeps it in `~/silvasonic-setup.log`, readable by the station user only.
 
-To measure another ref, run the playbook again with that ref. It stops the running stack, checks the ref out, transfers its images and starts again. Recordings in `~/silvasonic-data` stay.
+To measure another ref, run the playbook again with that ref. Recordings in `~/silvasonic-data` stay. The stack of the earlier ref keeps recording until the new one is ready to take over:
+
+1.  The new ref's images are built and transferred. Nothing uses them yet.
+2.  The new ref's migration step runs against the station database, from the new image, while the old stack still runs. The step takes the write lock and writes its own backup beside the database ([ADR-0039](../../docs/adr/0039-schema-migrations.md)).
+3.  Only if the step ends with exit code 0 is the old stack stopped, the ref checked out, `latest` pointed at the new images and the stack started. With any other exit code the play fails, names the code and the step's output, and the station keeps running as it was.
+
+A ref from before ADR-0039 has no migration step; the playbook skips step 2 for it.
+
+### Start With an Empty Database
+
+A database the new ref cannot migrate, such as one a development version wrote before the schema baseline, makes step 2 fail with exit code 4. To start the ref with an empty database instead:
+
+```bash
+ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=<ref> -e silvasonic_fresh_database=true
+```
+
+The stack is stopped, the database file and its `-wal` and `-shm` files are renamed to `silvasonic-replaced-<UTC time>.db…` in the same directory, and the new stack creates an empty database. The playbook never moves a database file without this switch. The recordings stay on disk, but the new database does not know them.
 
 ## Measure
 
