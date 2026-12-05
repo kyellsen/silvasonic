@@ -36,6 +36,7 @@ from typing import Any, NamedTuple, cast
 import structlog
 from silvasonic.core.database.maintenance import WalCheckpointResult, checkpoint_wal
 from silvasonic.core.database.types import to_epoch_us
+from silvasonic.processor.clips import resolve_clip
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,8 +52,8 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 #: well below the Controller's patience on a Pi 5.
 MAX_BATCH_ROWS = 1_000
 
-#: Batches one Janitor cycle deletes at most.  The Janitor shares its loop
-#: with the Indexer, so a backlog must not hold a cycle for long.
+#: Batches one Janitor cycle deletes at most.  The file retention of the next
+#: cycle waits behind them, so a backlog must not hold a cycle for long.
 MAX_BATCHES_PER_CYCLE = 20
 
 #: Pause (seconds) between two batches.  SQLite's lock has no queue: without
@@ -210,8 +211,9 @@ async def delete_clips(
     """Remove the clip files of ``rows`` from the analyzer workspaces.
 
     A clip lies at ``{workspace_root}/{analyzer}/{clip_path}``.  A clip that
-    is already gone counts as removed.  A path that leaves the workspace is
-    not touched: it names no file of ours.
+    is already gone counts as removed.  A path outside its own analyzer's
+    workspace is not touched and is logged: it names no clip
+    (:func:`~silvasonic.processor.clips.resolve_clip`).
 
     Returns:
         The number of files removed, and the ids of the detections whose
@@ -225,17 +227,18 @@ async def delete_clips(
         removed = 0
         failed: set[str] = set()
         first_error: tuple[str, str] | None = None
-        root = workspace_root.resolve()
         for row in with_clip:
-            full_path = workspace_root / row.analyzer / str(row.clip_path)
+            full_path = resolve_clip(workspace_root, row.analyzer, str(row.clip_path))
+            if full_path is None:
+                # Never unlinked; the row goes, the file it named stays.
+                log.warning(
+                    "janitor.detection_clip_outside_workspace",
+                    detection_id=row.id,
+                    analyzer=row.analyzer,
+                    clip_path=row.clip_path,
+                )
+                continue
             try:
-                if not full_path.resolve().is_relative_to(root):
-                    log.warning(
-                        "janitor.detection_clip_outside_workspace",
-                        detection_id=row.id,
-                        clip_path=row.clip_path,
-                    )
-                    continue
                 full_path.unlink()
                 removed += 1
             except FileNotFoundError:

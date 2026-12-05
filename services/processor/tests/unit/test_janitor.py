@@ -19,11 +19,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.janitor import (
+    JanitorResult,
     RetentionMode,
+    _Clip,
+    _unlink_clips,
     delete_files,
     evaluate_mode,
     get_disk_usage,
     panic_filesystem_fallback,
+    run_cleanup,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -118,125 +122,70 @@ class TestDeleteFiles:
         assert removed == 0
 
 
-class TestDeleteWorkerClips:
-    """Tests for delete_worker_clips()."""
+def _clip(clip_path: str, detection_id: str = "d1", analyzer: str = "birdnet") -> _Clip:
+    return _Clip(detection_id, "r1", analyzer, clip_path)
 
-    async def test_deletes_physical_files_and_updates_db(self, tmp_path: Path) -> None:
-        """Queried files are unlinked and DB is updated."""
-        from silvasonic.processor.janitor import delete_worker_clips
 
-        session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.fetchall.return_value = [("birdnet", "clips/123.wav")]
-        session.execute.return_value = mock_result
+class TestUnlinkClips:
+    """Tests for _unlink_clips(): the clips of deleted recordings."""
 
-        # Create the file physically
+    def test_deletes_physical_files(self, tmp_path: Path) -> None:
+        """A clip is unlinked and its detection reported as cleared."""
         clip_path = tmp_path / "birdnet" / "clips" / "123.wav"
         clip_path.parent.mkdir(parents=True)
         clip_path.write_bytes(b"\x00")
-        assert clip_path.exists()
 
-        removed = await delete_worker_clips(session, uuid.UUID(int=10), tmp_path)
-        assert removed == 1
+        removed, failed = _unlink_clips(tmp_path, [_clip("clips/123.wav")])
+
+        assert removed == ["d1"]
+        assert failed == []
         assert not clip_path.exists()
 
-        # Check DB update was called
-        assert session.execute.call_count == 2
-        update_call = session.execute.call_args_list[1]
-        assert "UPDATE detections" in str(update_call[0][0])
-        assert update_call[0][1] == {"id": uuid.UUID(int=10), "clip_paths": ["clips/123.wav"]}
+    def test_missing_files_are_graceful(self, tmp_path: Path) -> None:
+        """A clip already gone counts as removed, so its row is cleared."""
+        removed, failed = _unlink_clips(tmp_path, [_clip("clips/missing.wav")])
 
-    async def test_missing_files_are_graceful(self, tmp_path: Path) -> None:
-        """Missing physical files do not crash the cleanup."""
-        from silvasonic.processor.janitor import delete_worker_clips
+        assert removed == ["d1"]
+        assert failed == []
 
-        session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.fetchall.return_value = [("birdnet", "clips/missing.wav")]
-        session.execute.return_value = mock_result
+    def test_path_traversal_blocked(self, tmp_path: Path) -> None:
+        """A clip_path that leaves the workspace is neither unlinked nor cleared, but reported."""
+        removed, failed = _unlink_clips(tmp_path, [_clip("../../etc/passwd")])
 
-        # Do NOT create the file physically
+        assert removed == []
+        assert [clip.clip_path for clip, _ in failed] == ["../../etc/passwd"]
 
-        removed = await delete_worker_clips(session, uuid.UUID(int=10), tmp_path)
-        assert removed == 1
+    def test_clip_in_another_workspace_is_not_unlinked(self, tmp_path: Path) -> None:
+        """A path into the recorder's workspace names no clip: the recording stays (S-03)."""
+        recording = tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav"
+        recording.parent.mkdir(parents=True)
+        recording.write_bytes(b"RIFF")
 
-        # DB update is still called because DB rows existed and missing files
-        # are considered successfully removed
-        assert session.execute.call_count == 2
-        update_call = session.execute.call_args_list[1]
-        assert update_call[0][1] == {"id": uuid.UUID(int=10), "clip_paths": ["clips/missing.wav"]}
+        removed, failed = _unlink_clips(tmp_path, [_clip("../recorder/mic/data/raw/seg.wav")])
 
-    async def test_path_traversal_blocked(self, tmp_path: Path) -> None:
-        """Path traversal clip_path is silently skipped, DB NOT nullified.
+        assert recording.exists()
+        assert removed == []
+        assert len(failed) == 1
 
-        Security contract: A malicious clip_path like '../../etc/passwd'
-        must never resolve outside workspace_root. The guard MUST skip
-        the entry entirely — no unlink, no DB nullification.
-        """
-        from silvasonic.processor.janitor import delete_worker_clips
-
-        session = AsyncMock()
-        mock_result = MagicMock()
-        # Simulate a detection row with a path-traversal clip_path
-        mock_result.fetchall.return_value = [
-            ("birdnet", "../../etc/passwd"),
-        ]
-        session.execute.return_value = mock_result
-
-        removed = await delete_worker_clips(session, uuid.UUID(int=99), tmp_path)
-
-        # Path traversal entry must be skipped entirely
-        assert removed == 0
-        # Only the SELECT query — NO UPDATE query must happen
-        assert session.execute.call_count == 1
-
-    async def test_oserror_causes_partial_nullify_and_raise(self, tmp_path: Path) -> None:
-        """OSError during unlink → partial DB nullification + re-raise.
-
-        Data-integrity contract: If clip A deletes successfully but clip B
-        hits an OSError, the DB must still be updated for clip A (partial
-        nullification), and the OSError must be re-raised so the caller
-        can count it as an error.
-        """
-        from silvasonic.processor.janitor import delete_worker_clips
-
-        session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.fetchall.return_value = [
-            ("birdnet", "clips/ok.wav"),
-            ("birdnet", "clips/broken.wav"),
-        ]
-        session.execute.return_value = mock_result
-
-        # Create first file (will succeed)
+    def test_oserror_fails_only_that_clip(self, tmp_path: Path) -> None:
+        """A clip that cannot be removed is reported; the others are removed."""
         ok_file = tmp_path / "birdnet" / "clips" / "ok.wav"
         ok_file.parent.mkdir(parents=True)
         ok_file.write_bytes(b"\x00")
-
-        # Create second file but make it fail on unlink
-        broken_file = tmp_path / "birdnet" / "clips" / "broken.wav"
-        broken_file.write_bytes(b"\x00")
-
+        (tmp_path / "birdnet" / "clips" / "broken.wav").write_bytes(b"\x00")
         original_unlink = Path.unlink
 
-        def selective_unlink(
-            self_path: Path,
-            missing_ok: bool = False,
-        ) -> None:
+        def selective_unlink(self_path: Path, missing_ok: bool = False) -> None:
             if self_path.name == "broken.wav":
                 raise OSError("Permission denied")
             original_unlink(self_path, missing_ok=missing_ok)
 
-        with (
-            patch.object(Path, "unlink", selective_unlink),
-            pytest.raises(OSError, match="Permission denied"),
-        ):
-            await delete_worker_clips(session, uuid.UUID(int=42), tmp_path)
+        clips = [_clip("clips/broken.wav", "d-broken"), _clip("clips/ok.wav", "d-ok")]
+        with patch.object(Path, "unlink", selective_unlink):
+            removed, failed = _unlink_clips(tmp_path, clips)
 
-        # Partial nullification: DB update was called for ok.wav only
-        assert session.execute.call_count == 2
-        update_call = session.execute.call_args_list[1]
-        assert update_call[0][1] == {"id": uuid.UUID(int=42), "clip_paths": ["clips/ok.wav"]}
+        assert removed == ["d-ok"]
+        assert [clip.detection_id for clip, _ in failed] == ["d-broken"]
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +352,53 @@ class TestRunCleanupSafe:
         assert result.mode == RetentionMode.HOUSEKEEPING
         assert result.recordings_deleted == 0
 
+    async def test_cleanup_error_is_reported_not_swallowed(self) -> None:
+        """An error from run_cleanup with a working DB is counted and named (X-10)."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+        from sqlalchemy.exc import IntegrityError
+
+        mock_ctx = MagicMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+        mock_ctx.__aexit__ = AsyncMock(return_value=False)
+        for pct, mode in ((75.0, RetentionMode.HOUSEKEEPING), (85.0, RetentionMode.DEFENSIVE)):
+            with (
+                patch("silvasonic.processor.janitor.get_disk_usage", return_value=pct),
+                patch("silvasonic.core.database.session.get_session", return_value=mock_ctx),
+                patch(
+                    "silvasonic.processor.janitor.run_cleanup",
+                    side_effect=IntegrityError("UPDATE recordings", {}, Exception("constraint")),
+                ),
+            ):
+                result = await run_cleanup_safe(Path("/data"), StorageSettings())
+
+            assert result.mode == mode
+            assert result.errors == 1
+            assert result.error == "IntegrityError"
+
+    async def test_database_error_inside_the_cycle_reaches_the_result(self) -> None:
+        """run_cleanup's own database error leaves the result unhealthy, never green."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        mock_ctx = MagicMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+        mock_ctx.__aexit__ = AsyncMock(return_value=False)
+        failed = JanitorResult(
+            mode=RetentionMode.DEFENSIVE,
+            disk_usage_percent=85.0,
+            errors=1,
+            error="OperationalError",
+        )
+        with (
+            patch("silvasonic.processor.janitor.get_disk_usage", return_value=85.0),
+            patch("silvasonic.core.database.session.get_session", return_value=mock_ctx),
+            patch("silvasonic.processor.janitor.run_cleanup", return_value=failed),
+            patch("silvasonic.processor.janitor.panic_filesystem_fallback") as fallback,
+        ):
+            result = await run_cleanup_safe(Path("/data"), StorageSettings())
+
+        assert (result.errors, result.error) == (1, "OperationalError")
+        fallback.assert_not_called()
+
     async def test_db_failure_in_defensive_skips_safely(self) -> None:
         """DB failure during Defensive → skips cycle, no data loss."""
         from silvasonic.processor.janitor import run_cleanup_safe
@@ -427,188 +423,126 @@ class TestRunCleanupSafe:
 # ---------------------------------------------------------------------------
 
 
+def _row(rec_id: str, name: str) -> tuple[str, str, str, int, int]:
+    """A row of the deletable query: id, raw, processed, size, started_at."""
+    return (rec_id, f"raw/{name}", f"proc/{name}", 200, 0)
+
+
+def _cycle_session(rows: list[tuple[str, str, str, int, int]], *later: object) -> AsyncMock:
+    """A session for one Housekeeping cycle that finds ``rows`` and no clips."""
+    cloud_sync_result = MagicMock()
+    cloud_sync_result.fetchone.return_value = None
+    analysis_result = MagicMock()
+    analysis_result.fetchone.return_value = (1,)
+    find_result = MagicMock()
+    find_result.fetchall.return_value = rows
+    clips_result = MagicMock()
+    clips_result.fetchall.return_value = []
+    session = AsyncMock()
+    session.execute.side_effect = [
+        cloud_sync_result,
+        analysis_result,
+        find_result,
+        clips_result,
+        *later,
+    ]
+    return session
+
+
 class TestRunCleanupErrorHandling:
-    """Tests for the three except-paths in run_cleanup's inner for-loop.
+    """Failures in a cycle are isolated, counted and reported (P-08, X-10).
 
     Domain invariants:
-    - SQLAlchemyError → rollback + re-raise (split-brain protection)
-    - Generic Exception → error counted, continue to next recording
-    - Worker-clip failure → error counted, recording deletion NOT aborted
+    - a recording whose files cannot be removed counts as an error and is
+      not booked; the others of its batch are deleted and booked
+    - a database error ends the cycle; it is counted and named, never raised
+    - a worker-clip failure is counted, the recording is deleted all the same
     """
 
-    def _mock_session(
-        self,
-        rows: list[tuple[int, str, str | None]],
-    ) -> AsyncMock:
-        """Create a mocked AsyncSession that returns given rows."""
+    async def _run(self, session: AsyncMock) -> JanitorResult:
+        return await run_cleanup(
+            session,
+            Path("/data/recorder"),
+            StorageSettings(),
+            mode=RetentionMode.HOUSEKEEPING,
+            disk_pct=75.0,
+        )
+
+    async def test_database_error_is_reported_not_raised(self) -> None:
+        """A failing query ends the cycle with ``error`` set and one error counted."""
+        from sqlalchemy.exc import OperationalError
+
         session = AsyncMock()
+        session.execute.side_effect = OperationalError("SELECT", {}, Exception("locked"))
 
-        # is_cloud_sync_enabled query → returns False
-        cloud_sync_result = MagicMock()
-        cloud_sync_result.fetchone.return_value = None
-        # find_deletable query → returns rows
-        find_result = MagicMock()
-        find_result.fetchall.return_value = rows
+        result = await self._run(session)
 
-        # is_analysis_enabled query (Housekeeping only) → an analyzer is on
-        analysis_result = MagicMock()
-        analysis_result.fetchone.return_value = (1,)
-
-        session.execute.side_effect = [cloud_sync_result, analysis_result, find_result]
-        return session
-
-    async def test_sqlalchemy_error_triggers_rollback_and_reraise(
-        self,
-    ) -> None:
-        """SQLAlchemyError during soft_delete → rollback + raise.
-
-        Split-brain protection: A DB error MUST abort the entire cycle
-        immediately and roll back the transaction to prevent inconsistency
-        between filesystem state and database state.
-        """
-        from silvasonic.processor.janitor import run_cleanup
-        from sqlalchemy.exc import SQLAlchemyError
-
-        session = self._mock_session([(1, "raw/a.wav", "proc/a.wav")])
-
-        with (
-            patch(
-                "silvasonic.processor.janitor.delete_files",
-                new_callable=AsyncMock,
-            ),
-            patch(
-                "silvasonic.processor.janitor.soft_delete",
-                new_callable=AsyncMock,
-                side_effect=SQLAlchemyError("DB gone"),
-            ),
-            pytest.raises(SQLAlchemyError),
-        ):
-            await run_cleanup(
-                session,
-                Path("/data/recorder"),
-                StorageSettings(),
-                mode=RetentionMode.HOUSEKEEPING,
-                disk_pct=75.0,
-            )
-
-        # Rollback MUST have been called: once to release the read lock before
-        # touching files (ADR-0037), once for the aborted cycle.
-        assert session.rollback.await_count == 2
-        # Commit must NOT have been called (cycle aborted)
+        assert result.error == "OperationalError"
+        assert result.errors == 1
+        assert result.recordings_deleted == 0
+        session.rollback.assert_awaited()
         session.commit.assert_not_awaited()
 
-    async def test_generic_exception_counts_error_and_continues(
-        self,
-    ) -> None:
-        """Generic Exception during delete_files → count error, continue.
+    async def test_failing_booking_is_reported(self) -> None:
+        """The batch's transaction fails after the unlinks: reported, not raised."""
+        from sqlalchemy.exc import OperationalError
 
-        Fault-tolerance: A single recording failure (e.g., stale NFS
-        handle) must not prevent the remaining batch from being cleaned.
-        """
-        from silvasonic.processor.janitor import run_cleanup
-
-        session = self._mock_session(
-            [
-                (1, "raw/a.wav", "proc/a.wav"),
-                (2, "raw/b.wav", "proc/b.wav"),
-            ]
+        session = _cycle_session(
+            [_row("1", "a.wav")], OperationalError("UPDATE", {}, Exception("disk full"))
         )
-        # Re-mock execute to handle all subsequent calls too
-        cloud_sync_result = MagicMock()
-        cloud_sync_result.fetchone.return_value = None
-        find_result = MagicMock()
-        find_result.fetchall.return_value = [
-            (1, "raw/a.wav", "proc/a.wav"),
-            (2, "raw/b.wav", "proc/b.wav"),
-        ]
-        # After find_deletable, soft_delete also calls execute
-        analysis_result = MagicMock()
-        analysis_result.fetchone.return_value = (1,)
-        session.execute = AsyncMock(side_effect=[cloud_sync_result, analysis_result, find_result])
+        with patch(
+            "silvasonic.processor.janitor._unlink_recording_files", return_value=2
+        ) as unlink:
+            result = await self._run(session)
 
-        call_count = 0
+        unlink.assert_called_once()
+        assert result.error == "OperationalError"
+        assert result.errors == 1
+        assert result.recordings_deleted == 0
 
-        async def failing_then_ok(*args: object, **kw: object) -> int:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise RuntimeError("NFS stale handle")
-            return 1
+    async def test_failing_recording_does_not_hold_up_the_others(self) -> None:
+        """A recording whose files cannot be removed is not booked; the others are."""
+        session = _cycle_session([_row("1", "a.wav"), _row("2", "b.wav")], MagicMock())
 
-        with (
-            patch(
-                "silvasonic.processor.janitor.delete_files",
-                new_callable=AsyncMock,
-                side_effect=failing_then_ok,
-            ),
-            patch(
-                "silvasonic.processor.janitor.soft_delete",
-                new_callable=AsyncMock,
-            ),
-            patch(
-                "silvasonic.processor.janitor.delete_worker_clips",
-                new_callable=AsyncMock,
-                return_value=0,
-            ),
+        def failing_first(_dir: Path, raw_path: str, _processed: str | None) -> int:
+            if raw_path == "raw/a.wav":
+                raise PermissionError("read-only")
+            return 2
+
+        with patch(
+            "silvasonic.processor.janitor._unlink_recording_files", side_effect=failing_first
         ):
-            result = await run_cleanup(
-                session,
-                Path("/data/recorder"),
-                StorageSettings(),
-                mode=RetentionMode.HOUSEKEEPING,
-                disk_pct=75.0,
-            )
+            result = await self._run(session)
 
-        # First recording failed, second succeeded
         assert result.recordings_deleted == 1
         assert result.errors == 1
+        assert result.error is None
         assert "proc/a.wav" in result.error_details
-        # Commit is called (partial progress saved)
+        update = session.execute.await_args_list[-1].args
+        assert "UPDATE recordings" in str(update[0])
+        assert update[1]["ids"] == ["2"]
         session.commit.assert_awaited_once()
 
-    async def test_worker_clip_failure_does_not_abort_recording_deletion(
-        self,
-    ) -> None:
-        """Worker-clip error is counted but recording stays deleted.
-
-        Domain invariant: 'A broken worker clip must NEVER prevent
-        recording deletion'. The soft_delete already happened, so the
-        error is just logged and counted.
-        """
-        from silvasonic.processor.janitor import run_cleanup
-
-        session = self._mock_session([(1, "raw/a.wav", "proc/a.wav")])
+    async def test_worker_clip_failure_does_not_abort_recording_deletion(self) -> None:
+        """Worker-clip error is counted but the recording is deleted and booked."""
+        session = _cycle_session([_row("1", "a.wav")], MagicMock())
+        clip = _Clip("d1", "1", "birdnet", "clips/x.wav")
 
         with (
+            patch("silvasonic.processor.janitor._find_clips", return_value=[clip]),
+            patch("silvasonic.processor.janitor._unlink_recording_files", return_value=2),
             patch(
-                "silvasonic.processor.janitor.delete_files",
-                new_callable=AsyncMock,
-                return_value=2,
-            ),
-            patch(
-                "silvasonic.processor.janitor.soft_delete",
-                new_callable=AsyncMock,
-            ),
-            patch(
-                "silvasonic.processor.janitor.delete_worker_clips",
-                new_callable=AsyncMock,
-                side_effect=OSError("clip locked"),
+                "silvasonic.processor.janitor._unlink_clips",
+                return_value=([], [(clip, OSError("clip locked"))]),
             ),
         ):
-            result = await run_cleanup(
-                session,
-                Path("/data/recorder"),
-                StorageSettings(),
-                mode=RetentionMode.HOUSEKEEPING,
-                disk_pct=75.0,
-            )
+            result = await self._run(session)
 
         # Recording WAS deleted despite clip error
         assert result.recordings_deleted == 1
         # But clip error was counted
         assert result.errors == 1
         assert "proc/a.wav" in result.error_details
-        # Commit is called — partial NULLs from clip deletion are preserved
         session.commit.assert_awaited_once()
 
 

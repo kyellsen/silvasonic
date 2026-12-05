@@ -18,8 +18,9 @@ from importlib.resources import files
 from typing import Any
 
 # Raised with every change to schema.sql.  1: the first schema (ADR-0033,
-# ADR-0037).  2: adds detection_rollups (v0.9.0).
-SCHEMA_VERSION = 2
+# ADR-0037).  2: adds detection_rollups (v0.9.0).  3: one recording per
+# segment, raw_path and processed_path unique (v0.9.0).
+SCHEMA_VERSION = 3
 
 
 class SchemaVersionError(RuntimeError):

@@ -1,26 +1,107 @@
 """Reconciliation Audit — Split-Brain healing on Processor startup.
 
 Runs once before the Indexer polling loop begins. Queries all ``recordings``
-rows where ``deleted_at IS NULL`` and verifies the referenced
-``processed_path`` exists on disk.  Rows whose file is gone get
-``deleted_at`` (now) and ``deletion_reason = 'missing'`` to heal
-Split-Brain state caused by Panic-Mode blind deletion (Phase 4) during
-DB outages.
+rows where ``deleted_at IS NULL`` and checks their files on disk.  Rows
+none of whose files remains get ``deleted_at`` (now) and
+``deletion_reason = 'missing'`` to heal Split-Brain state caused by
+Panic-Mode blind deletion during DB outages.
+
+The audit marks a row only when it knows the files are gone (bug hunt
+P-04).  A missing, empty or unreadable recordings directory says nothing
+about the files: an absent mount, a wrong SELinux label or an I/O error
+looks exactly like that, and marking the inventory then would orphan every
+file in it.  So:
+
+*   The audit is skipped if the recordings directory cannot be listed, or
+    holds nothing while the database expects recordings.
+*   A row is judged by listing the directories of its files.  A directory
+    that is missing or cannot be read leaves its rows unjudged.
+*   A row is missing only when none of its files remains; a surviving raw
+    or processed file keeps the row, so it can still be uploaded and
+    deleted.
+*   If every live row would be marked, and there are at least
+    ``IMPLAUSIBLE_MIN_ROWS`` of them, nothing is marked: that is a
+    workspace that is not the one the database describes.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 
 #: ``recordings.deletion_reason`` for a file found missing on disk.
 DELETION_REASON_MISSING = "missing"
+
+#: From this many live rows on, finding all of them missing is not believed.
+IMPLAUSIBLE_MIN_ROWS = 10
+
+#: Rows marked per transaction.
+_UPDATE_BATCH = 500
+
+#: Rows logged one by one; the rest only in the summary.
+_LOGGED_ROWS = 20
+
+
+def _find_missing(
+    recordings_dir: Path, rows: list[tuple[object, str | None, str | None]]
+) -> list[object]:
+    """Return the ids of the rows none of whose files is on disk.
+
+    Blocking: one listing per directory of the rows' files; the audit runs
+    it in a worker thread.  Returns nothing if the recordings directory
+    cannot be trusted (see the module docstring).
+    """
+    try:
+        entries = os.listdir(recordings_dir)
+    except OSError as exc:
+        log.error(
+            "reconciliation.recordings_dir_unreadable",
+            recordings_dir=str(recordings_dir),
+            error=repr(exc),
+            rows=len(rows),
+        )
+        return []
+    if not entries and rows:
+        log.error(
+            "reconciliation.recordings_dir_empty",
+            recordings_dir=str(recordings_dir),
+            rows=len(rows),
+            detail="Recordings directory is empty although recordings are live: not mounted?",
+        )
+        return []
+
+    listings: dict[str, set[str] | None] = {}
+
+    def present(rel_path: str) -> bool | None:
+        """Whether the file is there; ``None`` if its directory cannot be read."""
+        directory, _, name = rel_path.rpartition("/")
+        if directory not in listings:
+            try:
+                listings[directory] = set(os.listdir(recordings_dir / directory))
+            except OSError as exc:
+                listings[directory] = None
+                log.warning(
+                    "reconciliation.directory_unreadable",
+                    directory=directory,
+                    error=repr(exc),
+                )
+        names = listings[directory]
+        return None if names is None else name in names
+
+    missing: list[object] = []
+    for row_id, processed_path, raw_path in rows:
+        found = [present(path) for path in (processed_path, raw_path) if path is not None]
+        if found and all(state is False for state in found):
+            missing.append(row_id)
+    return missing
 
 
 async def run_audit(
@@ -29,10 +110,10 @@ async def run_audit(
 ) -> int:
     """Reconcile database state with filesystem.
 
-    For each recording where ``deleted_at IS NULL``, verify that the
-    primary audio file exists on disk.  For dual-stream microphones this is
-    ``processed_path``; for raw-only microphones it is ``raw_path``.
-    If the file is missing, set ``deleted_at`` and ``deletion_reason = 'missing'``.
+    For each recording where ``deleted_at IS NULL``, check whether any of
+    its files (``processed_path``, ``raw_path``) is still on disk.  If none
+    is, set ``deleted_at`` and ``deletion_reason = 'missing'``.  The checks
+    run in a worker thread, the marks in short transactions.
 
     Args:
         session: Active async DB session.
@@ -48,48 +129,53 @@ async def run_audit(
             WHERE deleted_at IS NULL
         """)
     )
-    rows = result.fetchall()
+    rows = [(row[0], row[1], row[2]) for row in result.fetchall()]
     # Release the read transaction: checking every file on disk must not hold the database write
     # lock (ADR-0037).  Nothing was written.
     await session.rollback()
 
-    missing: list[object] = []
-    for row_id, processed_path, raw_path in rows:
-        if processed_path is None and raw_path is None:
-            continue
+    missing = await asyncio.to_thread(_find_missing, recordings_dir, rows)
 
-        missing_file = None
-        if processed_path is not None and not (recordings_dir / processed_path).exists():
-            missing_file = processed_path
-        elif raw_path is not None and not (recordings_dir / raw_path).exists():
-            missing_file = raw_path
+    if missing and len(missing) == len(rows) and len(rows) >= IMPLAUSIBLE_MIN_ROWS:
+        log.error(
+            "reconciliation.implausible",
+            rows=len(rows),
+            detail=(
+                "Every live recording's files are gone: the workspace is not the one the "
+                "database describes. Nothing is marked."
+            ),
+        )
+        missing = []
 
-        if missing_file is not None:
-            missing.append(row_id)
-            log.warning(
-                "reconciliation.file_missing",
-                recording_id=str(row_id),
-                file=missing_file,
-                reason="reconciliation",
-            )
+    paths = {row_id: processed_path or raw_path for row_id, processed_path, raw_path in rows}
+    for row_id in missing[:_LOGGED_ROWS]:
+        log.warning(
+            "reconciliation.file_missing",
+            recording_id=str(row_id),
+            file=paths[row_id],
+            reason="reconciliation",
+        )
 
-    reconciled = len(missing)
     if missing:
         now = datetime.now(UTC)
-        for row_id in missing:
+        update = text(
+            "UPDATE recordings SET deleted_at = :now, deletion_reason = :reason WHERE id IN :ids"
+        ).bindparams(bindparam("ids", expanding=True))
+        for i in range(0, len(missing), _UPDATE_BATCH):
             await session.execute(
-                text(
-                    "UPDATE recordings SET deleted_at = :now, deletion_reason = :reason "
-                    "WHERE id = :id"
-                ),
-                {"id": row_id, "now": now, "reason": DELETION_REASON_MISSING},
+                update,
+                {
+                    "ids": missing[i : i + _UPDATE_BATCH],
+                    "now": now,
+                    "reason": DELETION_REASON_MISSING,
+                },
             )
-        await session.commit()
+            await session.commit()
 
     log.info(
         "reconciliation.completed",
         total_checked=len(rows),
-        reconciled=reconciled,
+        reconciled=len(missing),
     )
 
-    return reconciled
+    return len(missing)

@@ -1,5 +1,5 @@
 -- Silvasonic station schema (SQLite, ADR-0037), names per ADR-0033.
--- Schema version 2 (SCHEMA_VERSION in schema.py; raise both with every change).
+-- Schema version 3 (SCHEMA_VERSION in schema.py; raise both with every change).
 --
 -- Applied by silvasonic.core.database.schema when a connection finds
 -- PRAGMA user_version = 0. The ORM models in silvasonic.core.database.models
@@ -154,8 +154,10 @@ CREATE TABLE recordings (
 
 CREATE INDEX ix_recordings_started_at ON recordings (started_at);
 CREATE INDEX ix_recordings_microphone_id ON recordings (microphone_id);
-CREATE INDEX ix_recordings_raw_path ON recordings (raw_path);
-CREATE INDEX ix_recordings_processed_path ON recordings (processed_path);
+-- One row per segment: both streams share the segment's name and the raw
+-- stream is always recorded (ADR-0011), so the raw path names the segment.
+CREATE UNIQUE INDEX ix_recordings_raw_path ON recordings (raw_path);
+CREATE UNIQUE INDEX ix_recordings_processed_path ON recordings (processed_path);
 -- Worker Pull: oldest recordings still on disk
 CREATE INDEX ix_recordings_analysis_pending ON recordings (started_at) WHERE deleted_at IS NULL;
 -- Upload Worker: oldest recordings not yet uploaded

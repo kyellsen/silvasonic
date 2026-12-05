@@ -133,7 +133,7 @@ class RecorderService(SilvaService):
 
         # Step 1: Ensure workspace
         workspace = self._cfg.workspace_path
-        ensure_workspace(workspace)
+        ensure_workspace(workspace, segment_duration_s=self._pipeline_config.segment_duration_s)
 
         # Step 2: Resolve device and mock settings
         device = self._cfg.RECORDER_DEVICE

@@ -161,14 +161,21 @@ class UploadWorker:
                 # 1. Encode
                 try:
                     flac_path = await encode_wav_to_flac(item.raw_path, item.raw_path.parent)
-                except (FlacEncodingError, OSError) as e:
+                except (FlacEncodingError, OSError, RuntimeError) as e:
+                    try:
+                        size_bytes = item.raw_path.stat().st_size
+                    except FileNotFoundError:
+                        # Gone since the check above (the Janitor): skip it
+                        # like a missing file, the rest of the batch goes on.
+                        log.warning("upload_worker.file_missing", file=item.raw_path.name)
+                        continue
                     self.stats.record_attempt(False, 0, item.raw_path.name, remote_path, 0.0)
                     await log_upload_attempt(
                         session,
                         item.recording_id,
                         target_filename,
                         remote_path,
-                        item.raw_path.stat().st_size,
+                        size_bytes,
                         False,
                         str(e),
                         0.0,
@@ -198,6 +205,7 @@ class UploadWorker:
                         result.success,
                         result.error_message,
                         result.duration_s,
+                        connection_error=result.is_connection_error,
                     )
                     await session.commit()
 

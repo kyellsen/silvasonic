@@ -40,7 +40,7 @@ class JanitorStats:
 
     def record_deleted(
         self,
-        recording_id: uuid.UUID,
+        recording_id: uuid.UUID | str,
         processed_path: str | None,
         mode: str,
         cloud_sync_fallback: bool,
@@ -56,13 +56,16 @@ class JanitorStats:
                 cloud_sync_fallback=cloud_sync_fallback,
             )
 
-    def record_error(self, recording_id: uuid.UUID, processed_path: str | None) -> None:
-        """Record a deletion error."""
+    def record_error(
+        self, recording_id: uuid.UUID | str, processed_path: str | None, error: str | None = None
+    ) -> None:
+        """Record a deletion error; ``error`` describes it (logged, every time)."""
         self.total_errors += 1
-        log.exception(
+        log.error(
             "janitor.delete_error",
             recording_id=str(recording_id),
             processed_path=processed_path,
+            error=error,
         )
 
     def record_detections_deleted(
