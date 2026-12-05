@@ -278,6 +278,9 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/sync", {}, none
     yield "/sync/uploads", {}, none
     yield "/sync/uploads", {"success": "false", "limit": 1}, none
+    yield "/modules", {}, none
+    yield "/modules/birdnet", {}, none
+    yield "/modules/weather", {}, none
     yield "/alerts", {}, none
     yield "/alerts", {"state": "active", "min_severity": "warning", "limit": 1}, none
 

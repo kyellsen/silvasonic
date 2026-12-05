@@ -44,6 +44,8 @@ SyncState = Literal[
 ]
 SyncTargetState = Literal["off", "no_target", "set"]
 AlertState = Literal["active", "acknowledged", "resolved"]
+#: Open enum: ``unknown`` while the services' heartbeats cannot be read.
+ModuleState = Literal["disabled", "starting", "running", "idle", "failed", "unavailable", "unknown"]
 
 
 def _is_none(value: object) -> bool:
@@ -537,6 +539,34 @@ class Upload(BaseModel):
 
 
 # --- Events and alerts ----------------------------------------------------------
+
+
+class ModuleActivity(BaseModel):
+    """What a module is doing (``Module.activity``); fields depend on the module."""
+
+    model_config = ConfigDict(extra="allow")
+
+    pending_count: int | None = None
+    processed_count: int | None = None
+    error_count: int | None = None
+    average_duration_ms: float | None = None
+    last_activity_at: AwareDatetime | None = None
+    model_version: str | None = None
+
+
+class Module(BaseModel):
+    """An optional feature, whether it is wanted and what it does (``Module``)."""
+
+    #: Open enum (``ModuleId``).
+    id: str
+    #: Open enum: ``analysis``, ``sync``, ``environment``, ``audio``, ``network``.
+    category: str
+    available: bool
+    enabled: bool
+    state: ModuleState
+    message: str | None = None
+    activity: ModuleActivity | None = None
+    updated_at: AwareDatetime
 
 
 class ResourceRef(BaseModel):
