@@ -244,7 +244,9 @@ async def test_full_target_aborts_batch(
 @patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
 @patch("silvasonic.processor.upload_worker.RcloneClient")
 @patch("silvasonic.processor.upload_worker.log_upload_attempt")
+@patch("silvasonic.processor.upload_worker.mark_target_failing", new_callable=AsyncMock)
 async def test_refusal_streak_aborts_batch(
+    mock_mark: AsyncMock,
     mock_log: MagicMock,
     mock_rclone_cls: MagicMock,
     mock_encode: MagicMock,
@@ -284,6 +286,10 @@ async def test_refusal_streak_aborts_batch(
     assert success is False
     assert worker.abort_reason == "target_failing"
     assert mock_rclone.upload_file.call_count == TARGET_FAILURE_STREAK
+    # The streak's refusals are re-marked so that none counts against its recording
+    mock_mark.assert_awaited_once()
+    assert mock_mark.await_args is not None
+    assert len(mock_mark.await_args.args[1]) == TARGET_FAILURE_STREAK
 
 
 @pytest.mark.unit

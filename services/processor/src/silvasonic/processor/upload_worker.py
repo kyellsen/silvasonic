@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
@@ -28,7 +29,11 @@ from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings, TimeWindow
 from silvasonic.processor.modules.archive_selection import FileChoice, select_files
-from silvasonic.processor.modules.audit_logger import log_upload_attempt, settle_recording
+from silvasonic.processor.modules.audit_logger import (
+    log_upload_attempt,
+    mark_target_failing,
+    settle_recording,
+)
 from silvasonic.processor.modules.flac_encoder import FlacEncodingError, encode_wav_to_flac
 from silvasonic.processor.modules.path_builder import build_remote_path
 from silvasonic.processor.modules.rclone_client import RcloneClient
@@ -114,6 +119,8 @@ class UploadWorker:
         #: Why the last batch ended early: ``connection_error``,
         #: ``target_full`` or ``target_failing``.
         self.abort_reason: str | None = None
+        #: Failed attempts of the current streak of refused recordings.
+        self._refusals: list[uuid.UUID] = []
         self._used_bytes = 0
         self._used_period: tuple[datetime, datetime] | None = None
         self._used_synced_at = 0.0
@@ -244,7 +251,7 @@ class UploadWorker:
             )
             # 3. Audit Logging
             size = result.bytes_transferred if result.success else flac_path.stat().st_size
-            await log_upload_attempt(
+            upload_id = await log_upload_attempt(
                 session,
                 item.recording_id,
                 target_filename,
@@ -267,6 +274,9 @@ class UploadWorker:
                 if result.is_target_full
                 else None
             )
+            if not result.success and abort is None:
+                # Refused for no named reason: part of a streak, if one follows
+                self._refusals.append(upload_id)
             return result.success, abort
         finally:
             # Always clean up the temporary FLAC file
@@ -316,6 +326,7 @@ class UploadWorker:
                 raise ValueError(f"invalid remote config: {reasons}") from None
 
             refused_in_a_row = 0
+            self._refusals = []
             for item in pending:
                 if self._shutdown_event.is_set():
                     break
@@ -343,16 +354,26 @@ class UploadWorker:
                     if not uploaded:
                         break
 
-                refused_in_a_row = 0 if settled else refused_in_a_row + 1
+                if settled:
+                    refused_in_a_row = 0
+                    self._refusals = []
+                else:
+                    refused_in_a_row += 1
                 if refused_in_a_row >= TARGET_FAILURE_STREAK:
+                    # The target, not these recordings, is at fault: their
+                    # refusals must not send them into the retry cooldown.
+                    await mark_target_failing(session, self._refusals)
+                    await session.commit()
                     log.warning("upload_worker.target_failing", recordings=refused_in_a_row)
                     self.abort_reason = "target_failing"
                     return False
 
                 if settled:
-                    if not choices:
+                    done = await settle_recording(
+                        session, item.recording_id, had_processed=item.processed_path is not None
+                    )
+                    if done and not choices:
                         self.stats.released_count += 1
-                    await settle_recording(session, item.recording_id)
                     await session.commit()
 
             return True

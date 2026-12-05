@@ -17,7 +17,7 @@ from pathlib import Path
 
 from silvasonic.core.archive import AUDIBLE_MAX_RATE_HZ, BAT_ANALYZER
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
-from silvasonic.processor.modules.audit_logger import CONNECTION_ERROR_KIND, TARGET_FULL_KIND
+from silvasonic.processor.modules.audit_logger import NEUTRAL_KINDS
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,9 +25,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: its next attempt.
 RETRY_COOLDOWN = timedelta(hours=6)
 
+#: The failure kinds that do not count, as SQL literals.
+_NEUTRAL = ", ".join(f"'{kind}'" for kind in NEUTRAL_KINDS)
+
 #: Pending recordings, oldest first.  A failure counts against a recording
-#: unless it never reached the remote (``"kind": "connection"``) or the
-#: target had no room (``"kind": "target_full"``).  A raw
+#: unless its kind says the target, not the recording, was at fault
+#: (``NEUTRAL_KINDS``: unreachable, full, or failing for a streak of them).  A raw
 #: ultrasonic file of a microphone opted in to ``release_silent`` waits for
 #: the bat analysis and keeps its whole recording back, so that one decision
 #: covers both of its files; past the wait it goes up whatever the analysis.
@@ -38,7 +41,7 @@ _PENDING_SQL = f"""
         WHERE success = 0
           AND coalesce(CASE WHEN json_valid(error_message)
                             THEN json_extract(error_message, '$.kind') END, '')
-              NOT IN ('{CONNECTION_ERROR_KIND}', '{TARGET_FULL_KIND}')
+              NOT IN ({_NEUTRAL})
         GROUP BY recording_id
     )
     SELECT r.id, r.raw_path, r.processed_path, r.sample_rate_hz, r.started_at,
@@ -83,10 +86,10 @@ class PendingRecording:
     profile_slug: str | None
     #: State of the bat analyzer's ``analysis_state`` entry, ``None`` if absent.
     bat_state: str | None = None
-    #: The bat worker's activity trigger fired.
-    bat_activity: bool = False
-    #: Detections the bat worker's model found.
-    bat_detection_count: int = 0
+    #: The bat worker's activity trigger fired; ``None`` if the entry lacks it.
+    bat_activity: bool | None = None
+    #: Detections the bat worker's model found; ``None`` if the entry lacks it.
+    bat_detection_count: int | None = None
     #: Streams already uploaded successfully.
     uploaded_streams: set[str] = field(default_factory=set)
     station_name: str = ""
@@ -168,8 +171,10 @@ async def find_pending_uploads(
                 hardware_id=hardware_id,
                 profile_slug=profile_slug,
                 bat_state=bat_state,
-                bat_activity=bool(bat_activity),
-                bat_detection_count=int(bat_detection_count or 0),
+                bat_activity=None if bat_activity is None else bool(bat_activity),
+                bat_detection_count=None
+                if bat_detection_count is None
+                else int(bat_detection_count),
                 uploaded_streams=set(uploaded_streams.split(",")) if uploaded_streams else set(),
             )
         )
