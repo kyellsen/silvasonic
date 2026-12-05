@@ -71,7 +71,7 @@ def redis_container(shared_network: Network) -> Iterator[RedisContainer]:
     Yields:
         A running ``RedisContainer`` instance.
     """
-    redis = RedisContainer("docker.io/library/redis:7.4-alpine")
+    redis = RedisContainer("docker.io/library/redis:8-alpine")
     redis.with_network(shared_network)
     redis.with_network_aliases("silvasonic-redis", "redis")
 

@@ -160,7 +160,7 @@ from `silvasonic.core`:
 All Python service Containerfiles follow this **identical** structure:
 
 ```containerfile
-FROM python:3.14-slim-bookworm
+FROM python:3.14-slim-trixie
 
 WORKDIR /app
 
@@ -171,7 +171,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. UV installer (pinned version!)
-COPY --from=ghcr.io/astral-sh/uv:0.10.3 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 # 3. Copy workspace files
 COPY pyproject.toml uv.lock ./
@@ -198,7 +198,7 @@ CMD ["silvasonic.<name>"]
 
 ### Mandatory Rules
 
-- **Base image:** `python:3.14-slim-bookworm` (mandatory for all services)
+- **Base image:** `python:3.14-slim-trixie` (mandatory for all services)
 - **Build context:** Always the repo root (`.`), never the service directory
 - `curl` is always required (healthcheck)
 - `packages/` is always copied (contains `silvasonic-core`)

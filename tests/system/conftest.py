@@ -135,7 +135,7 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
             "silvasonic-redis",
             "-p",
             "6379",  # random host port (Podman syntax)
-            "docker.io/library/redis:7-alpine",
+            "docker.io/library/redis:8-alpine",
             "redis-server",
             "--save",
             "",
