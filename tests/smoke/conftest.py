@@ -18,6 +18,17 @@ from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 
+
+def _container(image: str) -> DockerContainer:
+    """A testcontainer whose logs go to a file, not the host's default journald.
+
+    journald rate-limits user@1000.service across all containers of the
+    session; ``get_logs()`` then returns nothing and the log checks below
+    (database errors, startup lines) pass or fail without having read a line.
+    """
+    return DockerContainer(image).with_kwargs(log_config={"type": "k8s-file"})
+
+
 # ── Helper ────────────────────────────────────────────────────────────────────
 
 
@@ -75,7 +86,7 @@ def redis_container_smoke(smoke_network: Network) -> Generator[DockerContainer]:
     via the 'test-redis' alias.
     """
     container = (
-        DockerContainer("docker.io/library/redis:8-alpine")
+        _container("docker.io/library/redis:8-alpine")
         .with_exposed_ports(6379)
         .with_command("redis-server --save ''")
         .with_network(smoke_network)
@@ -108,7 +119,7 @@ def controller_container(
     _ = redis_container_smoke
 
     container = (
-        DockerContainer("silvasonic_controller")
+        _container("silvasonic_controller")
         .with_exposed_ports(9100)
         .with_volume_mapping(str(database_dir), "/data/database", "z")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
@@ -145,7 +156,7 @@ def processor_container(
     _ = redis_container_smoke
 
     container = (
-        DockerContainer("silvasonic_processor")
+        _container("silvasonic_processor")
         .with_exposed_ports(9200)
         .with_volume_mapping(str(database_dir), "/data/database", "z")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
@@ -181,7 +192,7 @@ def recorder_container(
     _ = redis_container_smoke
 
     container = (
-        DockerContainer("silvasonic_recorder")
+        _container("silvasonic_recorder")
         .with_exposed_ports(9500)
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
         .with_env("SILVASONIC_SKIP_DEVICE_CHECK", "true")
@@ -210,7 +221,7 @@ def birdnet_container(
     _ = redis_container_smoke
 
     container = (
-        DockerContainer("silvasonic_birdnet")
+        _container("silvasonic_birdnet")
         .with_exposed_ports(9500)
         .with_volume_mapping(str(database_dir), "/data/database", "z")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
@@ -234,7 +245,7 @@ def web_mock_container() -> Generator[DockerContainer]:
     No shared network needed.
     """
     _require_image("silvasonic_web-mock")
-    container = DockerContainer("silvasonic_web-mock").with_exposed_ports(8001)
+    container = _container("silvasonic_web-mock").with_exposed_ports(8001)
     container.start()
     host = container.get_container_host_ip()
     port = int(container.get_exposed_port(8001))
@@ -259,7 +270,7 @@ def db_viewer_container(
     _require_image("silvasonic_db-viewer")
 
     container = (
-        DockerContainer("silvasonic_db-viewer")
+        _container("silvasonic_db-viewer")
         .with_exposed_ports(8002)
         .with_volume_mapping(str(database_dir), "/data/database", "z")
         .with_network(smoke_network)
@@ -306,14 +317,14 @@ def gateway_container(
 
     # Start a web-mock backend that Caddy can proxy to
     backend = (
-        DockerContainer("silvasonic_web-mock")
+        _container("silvasonic_web-mock")
         .with_exposed_ports(8001)
         .with_network(smoke_network)
         .with_network_aliases("web-mock")
     )
     caddyfile = str(Path(__file__).resolve().parents[2] / "services" / "gateway" / "Caddyfile")
     container = (
-        DockerContainer("docker.io/library/caddy:2-alpine")
+        _container("docker.io/library/caddy:2-alpine")
         .with_exposed_ports(80)
         .with_env("SILVASONIC_DOMAIN_NAME", "localhost")
         .with_env("SILVASONIC_GATEWAY_USER", _GATEWAY_TEST_USER)
