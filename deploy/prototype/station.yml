@@ -302,18 +302,26 @@
       changed_when: false
       failed_when: false
 
+    # It runs beside recording Recorders, so it gets the limits compose.yml
+    # gives the service (ADR-0020). --replace: a container of this name left
+    # behind by an interrupted run must not fail the next one.
     - name: Migrate the database with the new images while the old stack runs
       ansible.builtin.command:
         argv:
           - podman
           - run
           - --rm
+          - --replace
           - --name
           - silvasonic-database-migrate-preflight
           - --network
           - none
           - --memory
           - 256m
+          - --cpus
+          - "0.5"
+          - --oom-score-adj
+          - "300"
           - --volume
           - "{{ silvasonic_database | dirname }}:/data/database:z"
           - "localhost/{{ silvasonic_project }}_database-migrate:{{ silvasonic_commit }}"
