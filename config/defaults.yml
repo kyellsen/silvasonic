@@ -136,8 +136,11 @@ bats:
   # Processing order for backlog (oldest_first or newest_first)
   processing_order: "oldest_first"
   # Activity trigger: decibels above the recording's own noise floor from
-  # which a window counts as ultrasonic activity (3-60). Lower keeps and
-  # analyses more. Recordings with activity are the ones a station keeps.
+  # which a window counts as ultrasonic activity (3-60). Lower sends more
+  # windows to the model. Whether a recording had activity is stored with it
+  # as an input of sync.archive.release_silent (ADR-0040), with which a
+  # microphone may leave silent Raw files out of the archive upload; the
+  # Janitor does not read it.
   trigger_threshold_db: 16.0
   # Activity trigger: lower edge (Hz, 9000-100000) of the band it listens in.
   # 9000 is the lower edge of the model's band.

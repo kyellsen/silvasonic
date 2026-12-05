@@ -29,7 +29,7 @@ class BatsSettings(BaseModel):
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
     #: Activity trigger: a window is active when it rises above the
     #: recording's own noise floor by at least this many decibels. Lower
-    #: keeps and analyses more, higher less.
+    #: sends more windows to the model, higher fewer.
     trigger_threshold_db: float = Field(16.0, ge=3.0, le=60.0)
     #: Activity trigger: lower edge of the band it listens in. The default is
     #: the lower edge of the model's band; sound below this frequency neither
