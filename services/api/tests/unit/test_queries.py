@@ -232,9 +232,14 @@ class TestStatistics:
         assert raised.value.errors[0].code == "not_on_hour"
 
     def test_rollup_filters(self) -> None:
-        """An analyzer filter goes through the species, which belong to one analyzer."""
-        sql = _sql(stats.rollup_conditions(0, HOUR_US, ["turdus-merula"], ["birdnet"], [])[3])
-        assert "SELECT species.id FROM species WHERE species.analyzer IN ('birdnet')" in sql
+        """An analyzer filter goes through the model that counted the row, not the species."""
+        conditions = stats.rollup_conditions(
+            0, HOUR_US, ["turdus-merula"], ["birdnet"], [], models=["m-1"]
+        )
+        analyzer, model = _sql(conditions[3]), _sql(conditions[4])
+        assert "detection_rollups.model_id IN (SELECT analysis_models.id" in analyzer
+        assert "WHERE analysis_models.analyzer IN ('birdnet')" in analyzer
+        assert model == "detection_rollups.model_id IN ('m-1')"
 
     def test_half_hour_time_zone_is_refused(self) -> None:
         """India is 5:30 from UTC: its local hours are not UTC hours."""

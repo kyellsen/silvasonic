@@ -948,6 +948,7 @@ paths:
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/CategoryFilter'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StatsSummary'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -967,6 +968,7 @@ paths:
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionTimeline'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -985,6 +987,7 @@ paths:
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionHeatmap'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -1435,6 +1438,7 @@ components:
     SpeciesFilter: {name: species_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
     CategoryFilter: {name: category, in: query, description: 'The species'' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
     AnalyzerFilter: {name: analyzer, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
+    ModelFilter: {name: model_id, in: query, description: 'The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses', schema: {type: array, items: {type: string}}, style: form, explode: false}
     MicrophoneFilter: {name: microphone_id, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Uuid'}}, style: form, explode: false}
     ReviewStateFilter: {name: review_state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/ReviewState'}}, style: form, explode: false}
     AcceptLanguage: {name: Accept-Language, in: header, description: 'Language for `common_name` and `description`; then English, then the scientific name (see Localisation)', schema: {type: string, examples: [de]}}
@@ -2190,7 +2194,7 @@ components:
         recording_count: {type: integer}
         recorded_duration_s: {type: number}
         detection_count: {type: integer}
-        species_count: {type: integer}
+        species_count: {type: integer, description: 'Species (`record_type: species`); sound classes count as detections only'}
         new_species_count: {type: integer, description: Species detected for the first time ever within the window}
     DetectionTimeline:
       type: object
