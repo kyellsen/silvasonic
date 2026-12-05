@@ -18,7 +18,7 @@
 
 ## 2. User Benefit
 
-*   One page shows every station: last contact, microphones recording, days until the disk is cleaned, clock, software version, detections of the day.
+*   One page shows every station: last contact, microphones recording, days until the disk is cleaned, recordings waiting for upload, clock, software version, detections of the day.
 *   A message arrives within about a quarter of an hour when a station is silent or a microphone records nothing, and again when it is back.
 
 ## 3. Core Responsibilities

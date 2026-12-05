@@ -28,7 +28,7 @@ A report is an envelope around documents the Station API already serves:
 | Part | Representation | What it answers |
 | --- | --- | --- |
 | `station` | `Station` (`GET /station`) | Identity, name, software and contract version, hardware model, time zone; the location coarsened (§2.5) |
-| `status` | `StationStatus` (`GET /station/status`) | Clock state, uptime, microphones recording against expected, analysis and upload backlog, state of every component |
+| `status` | `StationStatus` (`GET /station/status`) | Clock state, uptime, microphones recording against expected, the analysis backlog, the upload queue (its state and its length), state of every component |
 | `microphones` | `Microphone[]` (`GET /microphones`) | Per microphone: enabled, enrolled, connected, recording state, time of the last segment |
 | `storage` | `Storage` (`GET /storage`) | Disk use, retention level, days until cleanup |
 | `detection_timeline` | `DetectionTimeline` with `bucket=day` | Detections and species per day: today and the seven days before, in the station's time zone |
@@ -39,6 +39,7 @@ The envelope adds three fields of its own: `id` (a UUIDv7, so a repeated deliver
 *   **The same representations, not a summary of them.** ADR-0032 says a station reports "in the same representations". A field the Station API gains then reaches the fleet without a change to the reporter, the Console draws a reported microphone with the component that draws a local one, and stage 2 adds collections instead of replacing a format.
 *   **A part the station could not produce is `null`.** A station whose database is locked still reports that it is alive and which part is missing. The reporter remembers the last `station` document it read, so an identity is always there.
 *   **Last contact is not reported; it is measured.** The server notes when a report arrives, by its own clock. The difference to `sent_at` is an independent check of the station's clock: a station that believes itself synchronised and is an hour off shows here and nowhere else.
+*   **The upload queue is reported; the archive is not watched.** `status.sync` says whether uploading works and how many recordings wait, and the server keeps both numbers in its history, so a queue that only grows shows. The archive itself is a NAS in the house, out of the server's sight. How long the oldest recording has waited is not in the Station API yet; once `StationStatus.sync` carries it, it arrives here without a change to the reporter.
 *   A report is about 5 KB. At one a minute that is some 7 MB a day, uncompressed. Request compression arrives with the metered uplinks of ADR-0038.
 
 ### 2.2 Direction, cadence and loss
@@ -78,7 +79,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 | --- | --- |
 | The station: id, name, time of the first and the last report | until the station is deleted |
 | The last report, whole | until the next one replaces it |
-| History: one row of numbers per report (state, microphones recording and expected, disk use, days until cleanup, clock state and offset, uptime, dropped count, software version) | 90 days |
+| History: one row of numbers per report (state, microphones recording and expected, disk use, days until cleanup, upload state and queue length, clock state and offset, uptime, dropped count, software version) | 90 days |
 | Detections and species per day | until the station is deleted |
 | Alerts: raised, resolved | until the station is deleted |
 | Station tokens: hash, prefix, name, times | until revoked |
@@ -109,10 +110,25 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 
 ## 3. Options Considered
 
+**What comparable systems do** (read on 2026-12-05 in their repositories and documentation)
+
+| System | How a station's state reaches a server | Key | Without a connection |
+| --- | --- | --- | --- |
+| SPARROW | The station posts JSON over HTTPS every minute: load, memory, disk, uptime, solar and battery values. It fetches its settings itself | One access key shared by all stations, plus a device id; the key lies in a file in clear text | A backlog file, replayed before the next report, with no bound |
+| SPARROW-Comm, its open receiver | The same reports, into FastAPI and SQLite | A key per device, stored as a hash only; a one-time key enrols a device | — |
+| BirdNET-Go | MQTT: `online` when it connects and a last will `offline`; no system values | User and password, or a client certificate | Nothing is published while it reconnects, and nothing is kept |
+| TABMON | No status channel: the server derives a device's state from the files that arrive in cloud storage | A service account on the device | Files stay on the device until they are uploaded |
+| ecoPi | Not documented. Its dashboard shows, per recorder, voltage, CPU temperature, recordings not yet transferred and the last report | Not documented | Not documented |
+
+*   **The station speaks first in every one of them.** This design takes transport and cadence from SPARROW and the hashed key per device from SPARROW-Comm.
+*   **It departs from SPARROW in three places:** it sends the documents of the station's own API where SPARROW sends raw host values, it shares no key between stations, and it keeps no backlog.
+*   **None of them documents an alarm.** ecoPi shows the age of the last report and leaves the looking to a person. The alarm of §2.6 is what this stage adds.
+
 **Transport**
 
 *   **A push monitor as the whole solution** (Healthchecks, Uptime Kuma; item 13 of the [prior-art survey](../development/research/prior_art_2026_11.md)): Rejected as the solution. It yields the silence alarm in an afternoon, and no overview, no state of a microphone and no place for stage 2. It stays the fallback should the build slip past 2027-01-01.
-*   **MQTT:** Rejected. It needs a broker on the server and a second protocol beside HTTP; the survey notes that BirdNET-Go's MQTT uplink drops out with its broker.
+*   **MQTT:** Rejected. It needs a broker on the server and a second protocol beside HTTP. Its last will tells a broker that a station is gone; the server's clock tells the same here without a broker.
+*   **The server reads a station's state from what arrives in the archive** (TABMON): Not available in this stage. It is a second signal that does not depend on the reporter, and it needs an archive the server can see. This one is a NAS in the house. The station reports its upload queue instead (§2.1).
 *   **The server polls the stations over a tailnet:** Rejected. It needs a way in, ties the fleet to one VPN (rejected as the only method in ADR-0034), and Tailscale reaches the station only with v0.12.0.
 *   **A metrics stack** (Prometheus remote write, node exporter): Rejected. Its labels and series are a second vocabulary beside the contract, and the Console could not reuse a single view.
 
@@ -122,7 +138,8 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 
 **Loss**
 
-*   **Buffer on disk and replay:** Rejected. It needs a writable volume, a bound and a cleanup on the device whose first rule is not to risk recording, to deliver data nobody reads.
+*   **Buffer on disk and replay** (SPARROW, without a bound): Rejected. It needs a writable volume, a bound and a cleanup on the device whose first rule is not to risk recording, to deliver data nobody reads.
+*   **A bounded ring of the last reports in memory, replayed after the gap:** Deferred. It would deliver the status history of an outage, which no view of this stage shows. Whether the station kept recording is answered without it: by `dropped_count`, the uptime and each microphone's last segment in the first report after the gap, and in full by the station's own record of what it recorded. The contract leaves room for it: a report has an `id` and a `sent_at`, so the server can later file a late report into the history without a new shape.
 
 **Where the reporter lives**
 
@@ -131,7 +148,9 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 
 **Identity**
 
-*   **A claim code:** the station shows a code, the operator enters it in the Console, the station fetches its token. Deferred. It is the right flow for strangers, with an endpoint that anyone can call and that must be rate-limited; for two stations of one owner it replaces one line in a file.
+*   **One key shared by all stations, plus a device id** (SPARROW): Rejected. A key read from one station speaks for every station, and revoking one station means changing the key on all.
+*   **The tailnet's identity of the node:** Rejected. It ties the fleet to one VPN, as polling over a tailnet does.
+*   **A claim code:** the station shows a code, the operator enters it in the Console, the station fetches its token; SPARROW-Comm's one-time key is the same idea. Deferred. It is the right flow for strangers, with an endpoint that anyone can call and that must be rate-limited; for two stations of one owner it replaces one line in a file.
 *   **A client certificate per station:** Deferred. Stronger than a bearer token, at the price of an authority to run and certificates to renew on unattended devices.
 
 **Alarm channel**
