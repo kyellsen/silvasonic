@@ -236,6 +236,7 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/recordings", {}, none
     yield "/recordings", {"deleted": "include", "limit": 1}, none
     yield "/recordings", {"deleted": "only", "sort": "-deleted_at"}, none
+    yield "/recordings", {"activity": "bats"}, none
     yield f"/recordings/{ids.get('recording', UNKNOWN)}", {}, none
     yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}", {}, none
     yield "/recordings", {"limit": 0}, none

@@ -664,6 +664,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {name: has_detections, in: query, schema: {type: boolean}}
+        - {name: activity, in: query, description: 'Only recordings in which the activity trigger of one of these analyzers fired (`analysis.<analyzer>.activity`), switched on or not; an analyzer without a trigger matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
         - {name: uploaded, in: query, schema: {type: boolean}}
         - {name: deleted, in: query, description: '`exclude` hides recordings whose audio was deleted, `only` lists just those (the deletion log), `include` shows both', schema: {type: string, enum: [exclude, only, include], default: exclude}}
         - {name: clock_synced, in: query, schema: {type: boolean}}
@@ -2017,6 +2018,7 @@ components:
         reason: {type: [string, 'null'], description: 'Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `error`'}
         finished_at: {$ref: '#/components/schemas/NullableTimestamp'}
         detection_count: {type: [integer, 'null']}
+        activity: {type: [boolean, 'null'], description: 'Whether the analyzer''s activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`)'}
     Recording:
       type: object
       required: [id, microphone_id, started_at, duration_s, clock_synced, sample_rate_hz, raw, analysis, detection_count]

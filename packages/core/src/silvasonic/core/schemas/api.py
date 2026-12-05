@@ -296,6 +296,8 @@ class AnalysisState(BaseModel):
     reason: str | None = None
     finished_at: AwareDatetime | None = None
     detection_count: int | None = None
+    #: The analyzer's activity trigger fired; ``None`` without a trigger or a result.
+    activity: bool | None = None
 
 
 class Recording(BaseModel):

@@ -3,6 +3,7 @@
 import uuid
 import wave
 from collections.abc import Collection, Mapping
+from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 import structlog
@@ -12,7 +13,16 @@ from pydantic import ValidationError
 from silvasonic.api.deps import Renderer, Session, Settings, recording_audio_url
 from silvasonic.api.media import IMMUTABLE, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
-from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
+from silvasonic.api.params import (
+    DEFAULT_LIMIT,
+    Cursor,
+    From,
+    Limit,
+    ListParam,
+    To,
+    check_range,
+    split_list,
+)
 from silvasonic.api.problems import ApiError, invalid_parameter, not_found
 from silvasonic.api.spectrogram import etag
 from silvasonic.core.database.models import Detection, Module, Recording
@@ -24,7 +34,18 @@ from silvasonic.core.schemas.analysis import (
 )
 from silvasonic.core.schemas.analysis import AnalysisState as StoredAnalysisState
 from silvasonic.core.schemas.microphones import ANALYSIS_SAMPLE_RATE
-from sqlalchemy import Integer, Select, func, select, type_coerce
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    Select,
+    String,
+    and_,
+    false,
+    func,
+    or_,
+    select,
+    type_coerce,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
@@ -39,6 +60,11 @@ AUDIO_WAV = "audio/wav"
 
 #: Media type of a spectrogram.
 IMAGE_PNG = "image/png"
+
+#: The key of an analyzer's ``done`` entry that says whether its activity
+#: trigger fired: ``BatsAnalysisState.ultrasonic_activity`` in
+#: ``silvasonic.core.schemas.bats``.  An analyzer not listed has no trigger.
+ACTIVITY_KEYS: Mapping[str, str] = MappingProxyType({"bats": "ultrasonic_activity"})
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())
 # A recording still on disk sorts after every deleted one under -deleted_at.
@@ -101,8 +127,34 @@ def analysis_of(
             reason=state.reason,
             finished_at=state.finished_at,
             detection_count=state.detection_count,
+            activity=activity_of(analyzer, entry) if state.state == "done" else None,
         )
     return result
+
+
+def activity_of(analyzer: str, entry: Mapping[str, Any]) -> bool | None:
+    """Whether ``analyzer``'s activity trigger fired, from its stored entry."""
+    key = ACTIVITY_KEYS.get(analyzer)
+    value = entry.get(key) if key is not None else None
+    return value if isinstance(value, bool) else None
+
+
+def activity_found(analyzers: Collection[str]) -> ColumnElement[bool]:
+    """Recordings in which the activity trigger of one of ``analyzers`` fired.
+
+    Only analyzers with a trigger build a JSON path, so a value from the
+    request never reaches one; the others match nothing.
+    """
+    found = [
+        and_(
+            func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String())
+            == "done",
+            func.json_extract(Recording.analysis_state, f"$.{analyzer}.{key}", type_=Integer()) == 1,
+        )
+        for analyzer in sorted(analyzers)
+        if (key := ACTIVITY_KEYS.get(analyzer)) is not None
+    ]
+    return or_(*found) if found else false()
 
 
 def recording_of(
@@ -169,6 +221,7 @@ async def list_recordings(
     to: To = None,
     microphone_id: Annotated[uuid.UUID | None, Query()] = None,
     has_detections: Annotated[bool | None, Query()] = None,
+    activity: ListParam = None,
     uploaded: Annotated[bool | None, Query()] = None,
     deleted: Annotated[Literal["exclude", "only", "include"], Query()] = "exclude",
     clock_synced: Annotated[bool | None, Query()] = None,
@@ -188,6 +241,9 @@ async def list_recordings(
     if has_detections is not None:
         exists = select(Detection.id).where(Detection.recording_id == Recording.id).exists()
         statement = statement.where(exists if has_detections else ~exists)
+    analyzers = split_list(activity)  # an open enum: an unknown value matches nothing
+    if analyzers:
+        statement = statement.where(activity_found(analyzers))
     if uploaded is not None:
         statement = statement.where(
             Recording.uploaded_at.is_not(None) if uploaded else Recording.uploaded_at.is_(None)
