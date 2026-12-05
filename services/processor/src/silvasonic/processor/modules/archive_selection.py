@@ -25,14 +25,15 @@ def judged_silent(recording: PendingRecording, archive: ArchiveSettings) -> bool
     """Whether the raw file stays out: opted-in microphone, bat worker found it silent.
 
     Silent needs a finished analysis whose activity trigger did not fire and
-    whose model found nothing.  A failed, missing or unfinished analysis is
-    not silent: the file goes up.
+    whose model found nothing, both recorded.  A failed, missing or
+    unfinished analysis is not silent, nor is a finished one that lacks
+    either field: unknown is not silent, and the file goes up.
     """
     return (
         recording.hardware_id in archive.release_silent
         and recording.sample_rate_hz > AUDIBLE_MAX_RATE_HZ
         and recording.bat_state == "done"
-        and not recording.bat_activity
+        and recording.bat_activity is False
         and recording.bat_detection_count == 0
     )
 

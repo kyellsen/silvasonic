@@ -279,6 +279,74 @@ class TestReleaseSilent:
         assert _streams(await station.uploads(rec)) == ["processed", "raw"]
 
 
+class TestLateProcessedFile:
+    """A processed file the Indexer adds after the raw file still goes up (ADR-0040)."""
+
+    async def _add_processed(self, station: Station, rec: uuid.UUID, *, reopen: bool) -> None:
+        """What the Indexer does when the late file arrives (``indexer._complete``)."""
+        async with station.factory() as session:
+            raw = (
+                await session.execute(
+                    text("SELECT raw_path FROM recordings WHERE id = :id"), {"id": rec.hex}
+                )
+            ).scalar_one()
+            processed = raw.replace("/raw/", "/processed/")
+            _wav(station.root / processed, 48_000)
+            await session.execute(
+                text(
+                    "UPDATE recordings SET processed_path = :p, processed_size_bytes = 100"
+                    + (", uploaded_at = NULL" if reopen else "")
+                    + " WHERE id = :id"
+                ),
+                {"p": processed, "id": rec.hex},
+            )
+            await session.commit()
+
+    async def _raw_only(self, station: Station) -> uuid.UUID:
+        rec = await station.recording("ultra", NIGHT)
+        async with station.factory() as session:
+            await session.execute(
+                text("UPDATE recordings SET processed_path = NULL WHERE id = :id"), {"id": rec.hex}
+            )
+            await session.commit()
+        return rec
+
+    async def test_after_settling_it_reopens_the_row(self, station: Station, remote: Any) -> None:
+        rec = await self._raw_only(station)
+        await _run(station, _settings())
+        assert await station.settled(rec)
+
+        await self._add_processed(station, rec, reopen=True)
+        await _run(station, _settings())
+
+        assert [s for s, _p, ok in await station.uploads(rec) if ok] == ["raw", "processed"]
+        assert await station.settled(rec)
+
+    async def test_during_the_batch_the_row_stays_open(self, station: Station, mocker: Any) -> None:
+        """The file arrives while the raw file is uploading: the batch must not settle the row."""
+        rec = await self._raw_only(station)
+        arrived = False
+
+        async def upload(_self: Any, local: Path, _remote: str) -> RcloneResult:
+            nonlocal arrived
+            if not arrived:
+                arrived = True
+                await self._add_processed(station, rec, reopen=True)
+            return RcloneResult(True, local.stat().st_size, None, 0.0, False)
+
+        mocker.patch(
+            "silvasonic.processor.modules.rclone_client.RcloneClient.upload_file",
+            side_effect=upload,
+            autospec=True,
+        )
+        await _run(station, _settings())
+        assert not await station.settled(rec)
+
+        await _run(station, _settings())
+        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert await station.settled(rec)
+
+
 class TestBudget:
     """The budget counts what went up and warns; it never holds anything back."""
 
@@ -336,6 +404,49 @@ async def test_full_target_does_not_count_against_the_recording(
     assert len(await station.uploads(recs[0])) == 4
     assert await station.uploads(recs[1]) == []
     assert not await station.settled(recs[0])
+
+
+async def test_refusal_streak_does_not_count_against_the_recordings(
+    station: Station, mocker: Any
+) -> None:
+    """A target refusing everything unnamed ("Failure") holds no recording back."""
+    from silvasonic.processor.modules.work_poller import find_pending_uploads
+    from silvasonic.processor.upload_worker import TARGET_FAILURE_STREAK
+
+    recs = [
+        await station.recording("rode", NIGHT + timedelta(seconds=n))
+        for n in range(TARGET_FAILURE_STREAK + 2)
+    ]
+
+    async def refuse(_self: Any, local: Path, remote_path: str) -> RcloneResult:
+        return RcloneResult(False, 0, "sftp: Failure", 0.0, False)
+
+    mocker.patch(
+        "silvasonic.processor.modules.rclone_client.RcloneClient.upload_file",
+        side_effect=refuse,
+        autospec=True,
+    )
+    worker = _worker(station)
+    for _ in range(4):  # more than max_retries
+        assert await worker._process_batch("Haus Nord", _settings(), TEST_KEY) is False
+    assert worker.abort_reason == "target_failing"
+
+    async with station.factory() as session:
+        kinds = await session.execute(
+            text("SELECT DISTINCT json_extract(error_message, '$.kind') FROM uploads")
+        )
+        assert [k for (k,) in kinds.all()] == ["target_failing"]
+        pending = await find_pending_uploads(session, station.root)
+    assert [p.recording_id for p in pending] == recs  # none in the cooldown
+
+
+async def test_a_bat_entry_without_its_fields_is_not_silent(station: Station, remote: Any) -> None:
+    """``done`` alone (an older worker) is unknown, and unknown is not silent."""
+    rec = await station.recording("ultra", NIGHT, bats={"state": "done"})
+
+    await _run(station, _settings(release_silent=["ultra"]))
+
+    assert _streams(await station.uploads(rec)) == ["processed", "raw"]
 
 
 async def test_partial_upload_is_retried_for_the_missing_file_only(

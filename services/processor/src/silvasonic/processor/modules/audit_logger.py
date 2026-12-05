@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from silvasonic.core.database.models.recordings import Recording, Upload
-from sqlalchemy import update
+from silvasonic.core.ids import uuid7
+from sqlalchemy import CursorResult, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: ``kind`` in an upload's ``error_message`` of an attempt that never reached
@@ -23,6 +25,16 @@ CONNECTION_ERROR_KIND = "connection"
 #: ``kind`` of an attempt the target refused for lack of space (quota, full
 #: disk).  Like a connection error it says nothing about the recording.
 TARGET_FULL_KIND = "target_full"
+
+#: ``kind`` of the refusals of a streak that ended the batch: so many
+#: recordings in a row refused that the target, not each of them, is the
+#: fault (OpenSSH's SFTP server reports a full disk only as "Failure").
+#: Written after the fact (:func:`mark_target_failing`); it does not count.
+TARGET_FAILING_KIND = "target_failing"
+
+#: Kinds of failed attempts that say nothing about the recording and never
+#: count towards the failures that hold it back.
+NEUTRAL_KINDS = (CONNECTION_ERROR_KIND, TARGET_FULL_KIND, TARGET_FAILING_KIND)
 
 
 async def log_upload_attempt(
@@ -38,8 +50,8 @@ async def log_upload_attempt(
     *,
     target_full: bool = False,
     stream: str | None = None,
-) -> None:
-    """Log an upload attempt to the DB.
+) -> uuid.UUID:
+    """Log an upload attempt to the DB and return its id.
 
     Args:
         session: Active DB session (will be flushed but NOT committed here).
@@ -69,6 +81,7 @@ async def log_upload_attempt(
         meta["kind"] = TARGET_FULL_KIND
 
     upload_record = Upload(
+        id=uuid7(),
         recording_id=recording_id,
         filename=filename,
         remote_path=remote_path,
@@ -78,16 +91,46 @@ async def log_upload_attempt(
         stream=stream,
     )
     session.add(upload_record)
+    return upload_record.id
 
 
-async def settle_recording(session: AsyncSession, recording_id: uuid.UUID) -> None:
+async def mark_target_failing(session: AsyncSession, upload_ids: Sequence[uuid.UUID]) -> None:
+    """Re-mark failed attempts as ``"kind": "target_failing"`` (not counted).
+
+    The session is flushed, not committed.
+    """
+    if not upload_ids:
+        return
+    stmt = (
+        update(Upload)
+        .where(Upload.id.in_(list(upload_ids)), Upload.success.is_(False))
+        .values(
+            error_message=func.json_set(
+                func.coalesce(Upload.error_message, "{}"), "$.kind", TARGET_FAILING_KIND
+            )
+        )
+    )
+    await session.execute(stmt)
+
+
+async def settle_recording(
+    session: AsyncSession, recording_id: uuid.UUID, *, had_processed: bool
+) -> bool:
     """Mark a recording settled: the archive owes nothing more for it.
 
     Every file the selection wanted is uploaded, or it wanted none.  The
     Janitor may then delete it in Housekeeping and Defensive (ADR-0040 §2.1).
     The session is flushed, not committed.
+
+    The selection saw the row as it was when the batch began.  A processed
+    file the Indexer added since (``had_processed`` false, ``processed_path``
+    now set) has not gone up: the row stays open, and the next batch sends it.
+
+    Returns:
+        Whether the row was settled.
     """
-    stmt = (
-        update(Recording).where(Recording.id == recording_id).values(uploaded_at=datetime.now(UTC))
-    )
-    await session.execute(stmt)
+    stmt = update(Recording).where(Recording.id == recording_id)
+    if not had_processed:
+        stmt = stmt.where(Recording.processed_path.is_(None))
+    result = await session.execute(stmt.values(uploaded_at=datetime.now(UTC)))
+    return cast("CursorResult[Any]", result).rowcount != 0

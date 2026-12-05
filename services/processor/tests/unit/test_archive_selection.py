@@ -94,8 +94,19 @@ class TestReleaseSilent:
             {**SILENT, "bat_state": "failed"},
             {**SILENT, "bat_state": "skipped"},
             {**SILENT, "bat_state": None},
+            {**SILENT, "bat_activity": None},
+            {**SILENT, "bat_detection_count": None},
         ],
-        ids=["activity", "detection", "running", "failed", "skipped", "no-analysis"],
+        ids=[
+            "activity",
+            "detection",
+            "running",
+            "failed",
+            "skipped",
+            "no-analysis",
+            "done-without-trigger-field",
+            "done-without-count-field",
+        ],
     )
     def test_anything_but_a_silent_verdict_goes_up(self, verdict: dict[str, Any]) -> None:
         """Unknown is not silent: only a finished analysis that found nothing releases."""

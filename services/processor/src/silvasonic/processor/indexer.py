@@ -499,8 +499,13 @@ async def _insert(
 async def _complete(
     session: AsyncSession, segment: Segment, row: _ExistingRow, meta: dict[str, WavMeta]
 ) -> None:
-    """Give ``segment``'s row the files of ``meta`` it lacks."""
-    values: dict[str, object] = {}
+    """Give ``segment``'s row the files of ``meta`` it lacks.
+
+    A row that gains a file owes it to the archive again: ``uploaded_at`` is
+    cleared, so a row settled with its raw file alone goes back to the
+    Upload Worker, which sends only the stream not yet uploaded (ADR-0040).
+    """
+    values: dict[str, object] = {"uploaded_at": None}
     raw = meta.get(RAW)
     processed = meta.get(PROCESSED)
     if raw is not None and row.raw_size_bytes == 0:

@@ -104,8 +104,8 @@ async def test_absent_values_become_defaults(mock_session: AsyncMock, recordings
     assert rec.processed_path is None
     assert rec.profile_slug is None
     assert rec.bat_state is None
-    assert rec.bat_activity is False
-    assert rec.bat_detection_count == 0
+    assert rec.bat_activity is None
+    assert rec.bat_detection_count is None
     assert rec.uploaded_streams == set()
 
 
