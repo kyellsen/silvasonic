@@ -207,6 +207,7 @@ class BatsService(SilvaService):
                 activity_db=analysis.activity_db,
                 windows=analysis.windows,
                 windows_active=analysis.windows_active,
+                trigger_min_frequency_hz=analysis.trigger_min_frequency_hz,
             )
             await finish(ANALYZER, recording.id, state, detections)
             self.stats.record_analyzed(

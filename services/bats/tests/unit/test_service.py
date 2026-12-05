@@ -407,7 +407,24 @@ class TestHandle:
         state = pull.finish.await_args.args[2]
         assert state.ultrasonic_activity is False
         assert 16.0 < state.activity_db < 60.0
+        assert state.trigger_min_frequency_hz == 9000.0
         assert model.windows == 0
+
+    async def test_band_edge_in_force_is_recorded(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """The entry names the band its level belongs to."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        service.bats_config = BatsSettings(trigger_min_frequency_hz=90_000.0)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [3.0, 3.1])
+        )
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert state.trigger_min_frequency_hz == 90_000.0
+        assert state.ultrasonic_activity is False
 
     async def test_pass_becomes_a_detection_with_clip_and_provenance(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

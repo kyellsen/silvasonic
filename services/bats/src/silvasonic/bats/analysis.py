@@ -50,6 +50,8 @@ class RecordingAnalysis:
     #: Level of the strongest window in decibels above the noise floor: the
     #: highest threshold at which the trigger would still have fired.
     activity_db: float
+    #: Lower edge of the band the trigger listened in.
+    trigger_min_frequency_hz: float
 
 
 def read_mono(path: Path) -> FloatArray:
@@ -111,6 +113,7 @@ def analyse_samples(
         windows=len(starts),
         windows_active=len(analysed),
         activity_db=max(levels),
+        trigger_min_frequency_hz=settings.trigger_min_frequency_hz,
     )
 
 
