@@ -1,0 +1,70 @@
+# Station app
+
+> **Status:** partial (since v0.11.0) · **Served by:** the [Gateway](../services/gateway/README.md), as static files; no container and no port of its own
+>
+> **Specification:** [Web Interface](../docs/services/web_interface.md) · [Shell and Interaction Model](../docs/arch/web_interface_shell.md) · [ADR-0036](../docs/adr/0036-svelte-spa-frontend.md)
+
+**AS-IS:** The shell and two views with data from the Station API: *Overview* (summary, latest detections, most heard species, timeline and heat map from the rollups) and *Station* (identity, microphones, storage with its forecast). The app reads the station only through `/api/v1`; it writes nothing yet.
+**Target:** Every page of the specification, sign-in against the API (ADR-0034), live state and media. Milestone: [v0.11.0](../docs/development/milestones/milestone_0_11_0.md).
+
+---
+
+## 1. What is there (AS-IS)
+
+| Part | State |
+| --- | --- |
+| Shell | Header, menu that folds to a rail, inspector (column from 1280 px, drawer below), player bar, command palette; phone shell under 768 px (1024 px on touch) with head, tab bar and bottom sheets |
+| Time range | Presets and a range of your own; in the address (`?range=7d`, `?from=…&to=…`), nothing for *today*. Pages without a time axis show *Now* |
+| Languages | English and German (Paraglide, `messages/`); species names come from the API in the language of `Accept-Language` |
+| Theme | Light and dark follow the device; the toggle overrides it |
+| Overview, Station | Real data, see above |
+| Discover, Timeline, Live, Environment | A page that says it is not built yet |
+| Settings | Language and theme of this browser; station settings wait for the API's writes |
+| Sign-in | None of its own: the Gateway's basic auth, until ADR-0034 is decided |
+
+### What the API does not serve yet
+
+The app asks for these operations of the [contract](../docs/api/openapi.yaml) once; while they answer `404` or `501`, their cards show an empty state that names what is missing, and fill in without a change to the app once they answer.
+
+| Operation | Shown as empty state in |
+| --- | --- |
+| `GET /station/status` | *Recording* tile, station dot in the header, *System* and *Services* under Station → Diagnostics |
+| `GET /sync` | *Upload* tile, *Upload* under Station → Storage and Sync |
+| `GET /stats/recordings/coverage` | *Recording coverage* under the timeline |
+| `GET /alerts` | Notifications in the header |
+| Media (`clip_url` of a detection) | *Play clip* in the details of a detection |
+
+A microphone's recording state is `unknown` from the API until the station reports live state; the card says so and does not guess.
+
+Times are shown and bucketed in the browser's time zone: the station's own zone is a placeholder (`UTC`) until it becomes a setting (`src/lib/range/range.svelte.ts`, `displayZone`).
+
+## 2. Working on it
+
+The package is self-contained: `pnpm` in this directory, Node as `package.json` names it.
+
+| Command | Does |
+| --- | --- |
+| `pnpm install` | Installs the dependencies (`pnpm-lock.yaml`) |
+| `pnpm run dev` | Dev server; proxies `/api` to `SILVASONIC_API_ORIGIN` (default `http://127.0.0.1:8000`, the `api` service of a running stack) |
+| `pnpm run build` | The static build in `build/`, which the Gateway image serves |
+| `pnpm run gate` | The static gate: Biome, design tokens and API types unchanged, `svelte-check` (runes only), unit tests |
+| `pnpm run fix` | Biome with fixes |
+| `pnpm run test:unit` | Vitest, for logic without a browser |
+| `pnpm run test:e2e:container` | Playwright against the build, in desktop and phone viewport, inside the official Playwright image (needs `pnpm run build` first) |
+| `pnpm run gen:api` | `src/lib/api/schema.d.ts` from `docs/api/openapi.yaml`; `gen:api:check` fails when the two differ |
+| `pnpm run design:sync` | Fetches the pinned release of the design tokens into `vendor/arbo-design`; `design:check` verifies the copy |
+| `pnpm run record:api` | Records the answers of a running API into `e2e/recorded/` for the browser tests |
+
+## 3. Design tokens
+
+Colours, type and chart colours come only from the token package `arbo-design` (`tokens.css`, `shadcn.css`, `echarts.json`); no file of the app holds a colour of its own. The package's repository is private, so the image build on a station could not fetch it: the tagged release is copied into `vendor/arbo-design` by `scripts/sync-design.mjs`, which records the tag, the commit and a checksum per file in `RELEASE.json`. A new release is taken by changing the tag in that script and running `pnpm run design:sync`.
+
+## 4. Tests
+
+*   **Unit (Vitest):** time range and zones, buckets of the charts, formats, navigation, theme rule; beside the code as `*.test.ts`.
+*   **Browser (Playwright):** the built app against the recorded answers of a real station (`e2e/recorded/`, played back by `e2e/api.ts` at a fixed clock), once in the wide shell and once in the phone shell. The answers of operations the API does not serve yet are written by hand in the contract's shapes (`e2e/reported.ts`) to show the cards filling in. No station and no stack is needed.
+
+## 5. Out of Scope
+
+*   **Does NOT** read the database, Redis or the filesystem; everything goes through the Station API (ADR-0032).
+*   **Does NOT** render on a server: the build is static files (ADR-0036).

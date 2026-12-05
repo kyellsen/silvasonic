@@ -1,0 +1,59 @@
+{
+  "items": [
+    {
+      "id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "hardware_id": "0869-0389-00000000034F",
+      "name": "UltraMic384K_EVO 16bit r0",
+      "model": "UltraMic384K_EVO 16bit r0",
+      "serial_number": "00000000034F",
+      "connection_state": "connected",
+      "first_seen_at": "2026-12-05T17:37:52.619122Z",
+      "last_seen_at": "2026-12-05T17:44:48.715951Z",
+      "enrollment_state": "enrolled",
+      "enabled": true,
+      "profile_slug": "ultramic_384_evo",
+      "capture": null,
+      "recording": {
+        "state": "unknown",
+        "last_segment_at": "2026-12-05T17:44:38Z"
+      },
+      "hardware": {
+        "alsa_card_index": 2,
+        "alsa_device": "hw:2,0",
+        "alsa_name": "UltraMic384K_EVO 16bit r0",
+        "usb_vendor_id": "0869",
+        "usb_product_id": "0389",
+        "usb_serial": "00000000034F",
+        "usb_bus_path": "3-1.3"
+      }
+    },
+    {
+      "id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "hardware_id": "19f7-0003-port3-6",
+      "name": "RODE NT-USB",
+      "model": "RODE NT-USB",
+      "serial_number": "19f7-0003-port3-6",
+      "connection_state": "connected",
+      "first_seen_at": "2026-12-05T17:40:13.755735Z",
+      "last_seen_at": "2026-12-05T17:44:48.705370Z",
+      "enrollment_state": "enrolled",
+      "enabled": true,
+      "profile_slug": "rode_nt_usb",
+      "capture": null,
+      "recording": {
+        "state": "unknown",
+        "last_segment_at": "2026-12-05T17:44:45Z"
+      },
+      "hardware": {
+        "alsa_card_index": 1,
+        "alsa_device": "hw:1,0",
+        "alsa_name": "RODE NT-USB",
+        "usb_vendor_id": "19f7",
+        "usb_product_id": "0003",
+        "usb_serial": null,
+        "usb_bus_path": "3-6"
+      }
+    }
+  ],
+  "next_cursor": null
+}

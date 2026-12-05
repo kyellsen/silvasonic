@@ -1,0 +1,19 @@
+{
+	"name": "arbo-design",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Design tokens of Kyell's environmental products, as stylesheets",
+	"type": "module",
+	"files": ["css"],
+	"exports": {
+		"./tokens.css": "./css/tokens.css",
+		"./shadcn.css": "./css/shadcn.css",
+		"./daisyui.css": "./css/daisyui.css",
+		"./palette.css": "./css/palette.css",
+		"./tokens.json": "./css/tokens.json",
+		"./echarts.json": "./css/echarts.json",
+		"./uplot.json": "./css/uplot.json",
+		"./uplot.css": "./css/uplot.css"
+	},
+	"packageManager": "pnpm@12.18.0"
+}

@@ -1,0 +1,128 @@
+{
+	"light": {
+		"series": [
+			{
+				"stroke": "#2494e2",
+				"fill": "rgba(36, 148, 226, 0.14)"
+			},
+			{
+				"stroke": "#840074",
+				"fill": "rgba(132, 0, 116, 0.14)"
+			},
+			{
+				"stroke": "#10989f",
+				"fill": "rgba(16, 152, 159, 0.14)"
+			},
+			{
+				"stroke": "#773a00",
+				"fill": "rgba(119, 58, 0, 0.14)"
+			},
+			{
+				"stroke": "#5e3eb6",
+				"fill": "rgba(94, 62, 182, 0.14)"
+			},
+			{
+				"stroke": "#027d51",
+				"fill": "rgba(2, 125, 81, 0.14)"
+			},
+			{
+				"stroke": "#856302",
+				"fill": "rgba(133, 99, 2, 0.14)"
+			},
+			{
+				"stroke": "#659815",
+				"fill": "rgba(101, 152, 21, 0.14)"
+			}
+		],
+		"other": {
+			"stroke": "#393e43"
+		},
+		"axis": {
+			"stroke": "#48525f",
+			"grid": {
+				"stroke": "#d4dae1",
+				"width": 1
+			},
+			"ticks": {
+				"stroke": "#8a929e",
+				"width": 1
+			},
+			"border": {
+				"stroke": "#8a929e",
+				"width": 1
+			}
+		},
+		"ramp": [
+			"#cfe8ff",
+			"#92caff",
+			"#53aafd",
+			"#2d88e2",
+			"#1e69bb",
+			"#204c88",
+			"#23334c"
+		]
+	},
+	"dark": {
+		"series": [
+			{
+				"stroke": "#86c5fa",
+				"fill": "rgba(134, 197, 250, 0.14)"
+			},
+			{
+				"stroke": "#bb5faa",
+				"fill": "rgba(187, 95, 170, 0.14)"
+			},
+			{
+				"stroke": "#90e1e6",
+				"fill": "rgba(144, 225, 230, 0.14)"
+			},
+			{
+				"stroke": "#b07750",
+				"fill": "rgba(176, 119, 80, 0.14)"
+			},
+			{
+				"stroke": "#9889e3",
+				"fill": "rgba(152, 137, 227, 0.14)"
+			},
+			{
+				"stroke": "#5dc291",
+				"fill": "rgba(93, 194, 145, 0.14)"
+			},
+			{
+				"stroke": "#caa555",
+				"fill": "rgba(202, 165, 85, 0.14)"
+			},
+			{
+				"stroke": "#bbdf99",
+				"fill": "rgba(187, 223, 153, 0.14)"
+			}
+		],
+		"other": {
+			"stroke": "#6a6f76"
+		},
+		"axis": {
+			"stroke": "#a1adb7",
+			"grid": {
+				"stroke": "#293240",
+				"width": 1
+			},
+			"ticks": {
+				"stroke": "#596676",
+				"width": 1
+			},
+			"border": {
+				"stroke": "#596676",
+				"width": 1
+			}
+		},
+		"ramp": [
+			"#163045",
+			"#004a7d",
+			"#0166af",
+			"#2582dc",
+			"#58a1f8",
+			"#93c0fe",
+			"#cbdfff"
+		]
+	}
+}

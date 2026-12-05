@@ -1,0 +1,153 @@
+<script lang="ts">
+// The shell (web_interface_shell.md): the frame every page sits in. The wide
+// shell has the header, the menu, the inspector and the player bar; below
+// 768 px (1024 px on touch devices) every region has one counterpart: head,
+// tab bar, bottom sheet, mini player. The page itself stays where it is when
+// the shells change, and page, range and selection are kept.
+import "../app.css";
+import X from "@lucide/svelte/icons/x";
+import { onMount, type Snippet } from "svelte";
+import { Button } from "#lib/components/ui/button/index.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import InspectorContent from "#lib/inspector/InspectorContent.svelte";
+import { inspectorTitle } from "#lib/inspector/title.ts";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import CommandPalette from "#lib/shell/CommandPalette.svelte";
+import Header from "#lib/shell/Header.svelte";
+import Menu from "#lib/shell/Menu.svelte";
+import { entryOf } from "#lib/shell/nav.ts";
+import { overlays } from "#lib/shell/overlays.svelte.ts";
+import PhoneHead from "#lib/shell/PhoneHead.svelte";
+import PlayerBar from "#lib/shell/PlayerBar.svelte";
+import { panels } from "#lib/shell/panels.svelte.ts";
+import RangePanel from "#lib/shell/RangePanel.svelte";
+import Sheet from "#lib/shell/Sheet.svelte";
+import { selection } from "#lib/shell/selection.svelte.ts";
+import { station } from "#lib/shell/station.svelte.ts";
+import TabBar from "#lib/shell/TabBar.svelte";
+import { viewport } from "#lib/shell/viewport.svelte.ts";
+import { afterNavigate } from "$app/navigation";
+import { page } from "$app/state";
+
+let { children }: { children: Snippet } = $props();
+
+let entry = $derived(entryOf(page.url.pathname));
+let area = $derived(entry?.area ?? "silvasonic");
+let title = $derived(entry ? `${entry.label()} · Silvasonic` : "Silvasonic");
+
+onMount(() => {
+  i18n.start();
+  const stop = station.start();
+  const clock = setInterval(() => range.tick(), 60_000);
+  return () => {
+    stop();
+    clearInterval(clock);
+  };
+});
+
+// Leaving the page clears the selection and closes the drawer (§3, §4); a
+// new range on the same page keeps both.
+afterNavigate(({ from, to }) => {
+  if (from && from.url.pathname !== to?.url.pathname) {
+    selection.clear();
+    panels.closeDrawer();
+  }
+});
+
+function onkeydown(event: KeyboardEvent): void {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    overlays.palette = !overlays.palette;
+    return;
+  }
+  // `Esc` closes menus first (they take the key themselves), then clears the
+  // selection (§9).
+  if (event.key === "Escape" && !event.defaultPrevented && selection.current) {
+    selection.clear();
+  }
+}
+</script>
+
+<svelte:head>
+  <title>{title}</title>
+</svelte:head>
+<svelte:window {onkeydown} />
+
+{#key i18n.locale}
+  <div
+    class="flex h-dvh flex-col overflow-hidden"
+    data-area={area}
+    data-shell={viewport.wide ? "wide" : "phone"}
+  >
+    <a
+      href="#main"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:px-4 focus:py-3"
+    >
+      {m.shell_skip_to_content()}
+    </a>
+    {#if viewport.wide}<Header />{:else}<PhoneHead />{/if}
+    <div class="relative flex min-h-0 flex-1">
+      {#if viewport.wide}<Menu />{/if}
+      <main id="main" class="min-w-0 flex-1 overflow-y-auto" tabindex="-1">
+        <div
+          class="mx-auto w-full max-w-[1280px] px-4 pt-4 pb-16 md:px-[22px] md:pt-5 xl:px-7 xl:pt-6"
+        >
+          {@render children()}
+        </div>
+      </main>
+      {#if viewport.wide && panels.inspectorOpen}
+        <aside
+          id="inspector"
+          aria-label={m.inspector_title()}
+          class="flex shrink-0 flex-col overflow-y-auto border-l bg-card {viewport.roomy
+            ? 'w-(--shell-inspector)'
+            : 'absolute inset-y-0 right-0 z-10 w-[min(380px,94vw)] shadow-lg'}"
+          data-mode={viewport.roomy ? "column" : "drawer"}
+          data-testid="inspector"
+        >
+          <div class="flex items-center gap-2 px-4 pt-4">
+            <div class="mr-auto min-w-0">
+              <p class="truncate text-xs text-muted-foreground">{entry?.label() ?? ""}</p>
+              <h2 class="text-lg font-semibold">{inspectorTitle(selection.current)}</h2>
+            </div>
+            {#if selection.current}
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={m.inspector_clear()}
+                onclick={() => selection.clear()}
+              >
+                <X aria-hidden="true" />
+              </Button>
+            {/if}
+          </div>
+          <div class="px-4 pt-3 pb-6">
+            <InspectorContent />
+          </div>
+        </aside>
+      {/if}
+    </div>
+    <PlayerBar />
+    {#if !viewport.wide}<TabBar />{/if}
+  </div>
+
+  {#if !viewport.wide}
+    <Sheet
+      bind:open={
+        () => selection.current !== null,
+        (open) => {
+          if (!open) selection.clear();
+        }
+      }
+      title={inspectorTitle(selection.current)}
+      testid="inspector-sheet"
+    >
+      <InspectorContent />
+    </Sheet>
+    <Sheet bind:open={overlays.range} title={m.range_title()} testid="range-sheet">
+      <RangePanel ondone={() => (overlays.range = false)} />
+    </Sheet>
+  {/if}
+  <CommandPalette />
+{/key}

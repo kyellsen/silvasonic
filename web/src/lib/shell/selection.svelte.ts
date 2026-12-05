@@ -1,0 +1,57 @@
+// The selected thing (web_interface_shell.md §4): places open as pages,
+// things open in the inspector. A selection always shows; selecting the same
+// thing again clears it, `Esc` clears it, leaving the page clears it. The
+// phone shell shows the same content as a bottom sheet.
+import type { Schemas } from "#lib/api/client.ts";
+import type { TimeWindow } from "#lib/range/range.ts";
+import { panels } from "./panels.svelte.ts";
+
+export type Selection =
+  | { kind: "detection"; detection: Schemas["Detection"] }
+  | { kind: "microphone"; microphone: Schemas["Microphone"] }
+  /** A bar of the timeline or a cell of the heat map: a stretch of time with its counts. */
+  | {
+      kind: "period";
+      window: TimeWindow;
+      detectionCount: number;
+      /** Distinct species; the heat map does not count them. */
+      speciesCount: number | null;
+    };
+
+/** What tells two selections apart. */
+export function selectionKey(selection: Selection): string {
+  switch (selection.kind) {
+    case "detection":
+      return `detection:${selection.detection.id}`;
+    case "microphone":
+      return `microphone:${selection.microphone.id}`;
+    case "period":
+      return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}`;
+  }
+}
+
+class SelectionState {
+  current = $state<Selection | null>(null);
+
+  /** The key of the selection, or null; a row compares its own key with it. */
+  get key(): string | null {
+    return this.current ? selectionKey(this.current) : null;
+  }
+
+  /** Selects a thing and shows it; the same thing again clears the selection. */
+  select(selection: Selection): void {
+    if (this.key === selectionKey(selection)) {
+      this.clear();
+      return;
+    }
+    this.current = selection;
+    panels.showInspector();
+  }
+
+  clear(): void {
+    this.current = null;
+  }
+}
+
+/** The app's one selection. */
+export const selection = new SelectionState();

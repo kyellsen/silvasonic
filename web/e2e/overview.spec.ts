@@ -1,0 +1,153 @@
+// The Overview: the numbers of the range, the latest detections, the most
+// heard species, the timeline and the heat map, from the recorded answers of
+// a real station; and an empty state for what the API does not serve yet.
+import { expect, type Locator, type Page, test } from "@playwright/test";
+import { onPhone, playBack, recorded } from "./api.ts";
+import { reported } from "./reported.ts";
+
+const number = new Intl.NumberFormat("en");
+const NO_DETECTIONS = "No detections in this range.";
+
+function details(page: Page, phone: boolean): Locator {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector");
+}
+
+test("today's numbers are the ones the API reports", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/");
+  const summary = recorded.summary.today;
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(summary.detection_count),
+  );
+  await expect(page.getByTestId("tile-species")).toContainText(
+    number.format(summary.species_count),
+  );
+  await expect(page.getByTestId("tile-recorded")).toContainText(
+    `Recordings: ${number.format(summary.recording_count)}`,
+  );
+  const latest = recorded.detections.today.items;
+  await expect(page.getByTestId("latest-detections").getByRole("button")).toHaveCount(
+    latest.length,
+  );
+  await expect(page.getByTestId("latest-detections")).toContainText(latest[0]?.common_name ?? "");
+});
+
+test("the season shows its detections, species in order and both charts", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/?range=season");
+  const summary = recorded.summary.season;
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(summary.detection_count),
+  );
+  await expect(page.getByTestId("tile-recorded")).toContainText(
+    `Recordings: ${number.format(summary.recording_count)}`,
+  );
+  await expect(page.getByTestId("latest-detections").getByRole("button")).toHaveCount(
+    recorded.detections.season.items.length,
+  );
+  const names = recorded.species.season.items.map((species) => species.common_name);
+  const rows = page.getByTestId("top-species").getByRole("listitem");
+  await expect(rows).toHaveCount(names.length);
+  for (const [index, name] of names.entries()) {
+    await expect(rows.nth(index)).toContainText(name);
+  }
+  // Both charts are drawn: an SVG with marks inside each chart region.
+  const charts = page.getByRole("application");
+  await expect(charts).toHaveCount(2);
+  await expect(charts.nth(0).locator("svg path").first()).toBeAttached();
+  await expect(charts.nth(1).locator("svg path").first()).toBeAttached();
+});
+
+test("what the API does not serve yet is an empty state, not an error", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/");
+  for (const [testid, title] of [
+    ["tile-recording", "Live status is not reported yet"],
+    ["tile-upload", "Upload state is not reported yet"],
+    ["coverage", "Recording gaps are not reported yet"],
+  ] as const) {
+    const state = page.getByTestId(testid).locator('[data-state="unavailable"]');
+    await expect(state).toBeVisible();
+    await expect(state).toContainText(title);
+  }
+  // Storage is served: the tile next to them holds a number.
+  await expect(page.getByTestId("tile-storage")).toContainText("%");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("the cards fill in as soon as the operations answer", async ({ page }) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("tile-upload")).toContainText("In the queue");
+  // 5,400 of 6,600 seconds recorded, three gaps.
+  await expect(page.getByTestId("coverage")).toContainText("81.8%");
+  await expect(page.getByTestId("coverage")).toContainText("Gaps: 3");
+  await expect(page.locator('[data-state="unavailable"]')).toHaveCount(0);
+});
+
+test("a detection opens in the details and closes again", async ({ page }, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  const first = recorded.detections.season.items[0];
+  const row = page.getByTestId("latest-detections").getByRole("button").first();
+  await row.click();
+  const shown = details(page, phone).getByTestId("detection-details");
+  await expect(shown).toBeVisible();
+  await expect(shown).toContainText(first?.common_name ?? "");
+  await expect(shown).toContainText(first?.scientific_name ?? "");
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("inspector-sheet")).toHaveCount(0);
+  } else {
+    await expect(row).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("inspector-empty")).toBeVisible();
+  }
+});
+
+test("a clip that the API does not serve yet is named as missing", async ({ page }, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  await page.getByTestId("latest-detections").getByRole("button").first().click();
+  const shown = details(page, phone).getByTestId("detection-details");
+  await shown.getByRole("button", { name: "Play clip" }).click();
+  await expect(shown.locator('[data-state="unavailable"]')).toBeVisible();
+});
+
+test("a bar of the timeline is reached by key and becomes the range", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "keys belong to the wide shell");
+  await playBack(page);
+  await page.goto("/");
+  const timeline = page.getByRole("application").first();
+  await expect(timeline.locator("svg path").first()).toBeAttached();
+  await timeline.focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  const period = page.getByTestId("inspector").getByTestId("period-details");
+  await expect(period).toBeVisible();
+  await period.getByRole("button", { name: "Set as range" }).click();
+  // The last hour of the day in Europe/Berlin, as local time in the address.
+  await expect(page).toHaveURL(/from=2026-12-05T23%3A00&to=2026-12-06T00%3A00/);
+});
+
+test("a range with nothing in it says so", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/?range=7d");
+  await expect(page.getByTestId("tile-detections")).toContainText("0");
+  await expect(page.getByRole("main")).toContainText(NO_DETECTIONS);
+  await expect(page.getByTestId("latest-detections")).toHaveCount(0);
+});
+
+test("an unreachable station is told, with the page still there", async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-12-05T18:50:00Z"));
+  await page.route("**/api/v1/**", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+});

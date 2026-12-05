@@ -1,0 +1,112 @@
+<script lang="ts">
+// A microphone in the inspector (web_interface_shell.md §4): state, level,
+// profile, restarts, and what the station read from the device. Its settings
+// join once the API takes writes (`PATCH /microphones/{id}`).
+import type { Schemas } from "#lib/api/client.ts";
+import Facts from "#lib/components/Facts.svelte";
+import StateDot from "#lib/components/StateDot.svelte";
+import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
+import { formatNumber } from "#lib/format/number.ts";
+import { formatDateTime } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import {
+  connectionLabel,
+  enrollmentLabel,
+  recordingStateLabel,
+  recordingTone,
+} from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+
+let { microphone }: { microphone: Schemas["Microphone"] } = $props();
+
+let activity = $derived(microphone.recording);
+let capture = $derived(microphone.capture ?? null);
+
+function time(value: string | null | undefined): string | null {
+  return value ? formatDateTime(new Date(value), i18n.locale, range.zone) : null;
+}
+</script>
+
+<div class="space-y-4" data-testid="microphone-details">
+  <div>
+    <h3 class="text-xl font-semibold">{microphone.name}</h3>
+    <p class="text-muted-foreground">{microphone.model}</p>
+  </div>
+
+  <p class="flex items-center gap-2 text-base">
+    <StateDot tone={activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
+    {recordingStateLabel(activity.state)}
+  </p>
+  {#if activity.failure_reason}
+    <p class="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger-text">
+      {activity.failure_reason}
+    </p>
+  {/if}
+
+  <Facts
+    rows={[
+      { term: m.microphone_switched(), value: microphone.enabled ? m.switch_on() : m.switch_off() },
+      { term: m.microphone_connection(), value: connectionLabel(microphone.connection_state) },
+      { term: m.microphone_enrollment(), value: enrollmentLabel(microphone.enrollment_state) },
+      { term: m.microphone_last_segment(), value: time(activity.last_segment_at) },
+      {
+        term: m.microphone_level(),
+        value:
+          activity.level_dbfs === null || activity.level_dbfs === undefined
+            ? null
+            : `${formatNumber(activity.level_dbfs, i18n.locale, 1)} dBFS`,
+      },
+      {
+        term: m.microphone_restarts(),
+        value:
+          activity.restart_count === undefined
+            ? null
+            : activity.restart_limit === undefined
+              ? String(activity.restart_count)
+              : m.count_of({
+                  count: String(activity.restart_count),
+                  total: String(activity.restart_limit),
+                }),
+      },
+    ]}
+  />
+
+  <section>
+    <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>
+    <Facts
+      rows={[
+        { term: m.microphone_profile(), value: microphone.profile_slug, mono: true },
+        {
+          term: m.microphone_sample_rate(),
+          value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,
+        },
+        { term: m.microphone_channels(), value: capture ? String(capture.channels) : null },
+        { term: m.microphone_format(), value: capture?.sample_format, mono: true },
+        {
+          term: m.microphone_segment(),
+          value: capture ? formatDuration(capture.segment_duration_s, i18n.locale) : null,
+        },
+        {
+          term: m.microphone_gain(),
+          value:
+            capture?.gain_db === undefined
+              ? null
+              : `${formatNumber(capture.gain_db, i18n.locale, 1)} dB`,
+        },
+      ]}
+    />
+  </section>
+
+  <section>
+    <h4 class="mb-1 text-sm font-medium">{m.microphone_device()}</h4>
+    <Facts
+      rows={[
+        { term: m.microphone_hardware_id(), value: microphone.hardware_id, mono: true },
+        { term: m.microphone_serial(), value: microphone.serial_number, mono: true },
+        { term: m.microphone_first_seen(), value: time(microphone.first_seen_at) },
+        { term: m.microphone_last_seen(), value: time(microphone.last_seen_at) },
+      ]}
+    />
+  </section>
+</div>
