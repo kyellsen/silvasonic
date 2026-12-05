@@ -5,7 +5,7 @@ from typing import Any
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.core.ids import uuid7
-from sqlalchemy import JSON, Float, ForeignKey, Integer, Text, Uuid, text
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 
@@ -51,13 +51,15 @@ class Detection(Base):
 
 
 class DetectionRollup(Base):
-    """Number of detections in one hour, per microphone, species and model (ADR-0037).
+    """Detections per hour, microphone, species, model, clock state and band (ADR-0037).
 
     The station's long-term statistics.  ``silvasonic.core.database.rollups``
     writes a row in the transaction that inserts the detections it counts;
     the row stays when those detections are deleted.  The model is part of
     the key, so counts of two models are told apart for good, and it names
-    the label set the species comes from (ADR-0046).
+    the label set the species comes from (ADR-0046).  Clock state and
+    confidence band keep what the counts cannot regain once the detections
+    are gone.
     """
 
     __tablename__ = "detection_rollups"
@@ -70,5 +72,9 @@ class DetectionRollup(Base):
     )
     species_id: Mapped[str] = mapped_column(Text, ForeignKey("species.id"), primary_key=True)
     model_id: Mapped[str] = mapped_column(Text, ForeignKey("analysis_models.id"), primary_key=True)
+    # The recording's clock state (``recordings.clock_synced``)
+    clock_synced: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    # The tenth of the confidence, 0 to 9 (``rollups.confidence_band``)
+    confidence_band: Mapped[int] = mapped_column(Integer, primary_key=True)
 
     detection_count: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -322,12 +322,24 @@ class TestBaseline:
                 "settings_value_json",
             ),
             (
-                "INSERT INTO detection_rollups VALUES (1, 'm', 's', 'model', 1)",
+                "INSERT INTO detection_rollups VALUES (1, 'm', 's', 'model', 1, 9, 1)",
                 "detection_rollups_hour_started_at_full_hour",
             ),
             (
-                "INSERT INTO detection_rollups VALUES (3600000000, 'm', 's', 'model', 0)",
+                "INSERT INTO detection_rollups VALUES (3600000000, 'm', 's', 'model', 1, 9, 0)",
                 "detection_rollups_detection_count_positive",
+            ),
+            (
+                "INSERT INTO detection_rollups VALUES (3600000000, 'm', 's', 'model', 2, 9, 1)",
+                "detection_rollups_clock_synced_bool",
+            ),
+            (
+                "INSERT INTO detection_rollups VALUES (3600000000, 'm', 's', 'model', 1, 10, 1)",
+                "detection_rollups_confidence_band_tenth",
+            ),
+            (
+                "INSERT INTO detection_rollups VALUES (3600000000, 'm', 's', 'model', 1, -1, 1)",
+                "detection_rollups_confidence_band_tenth",
             ),
             (
                 "INSERT INTO analysis_models (id, analyzer, name, version, weights_sha256, "
