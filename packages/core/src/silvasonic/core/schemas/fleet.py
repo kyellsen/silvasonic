@@ -1,0 +1,162 @@
+"""Shapes of the Fleet API, stage 1 (ADR-0047) — a proposal, used by no service yet.
+
+The contract is ``docs/api/fleet-openapi.yaml``.  Each model carries the name
+of the schema it implements there, and every field the contract's name
+(ADR-0033).
+
+A station's report is an envelope around documents the Station API serves,
+so the station shapes come from :mod:`silvasonic.core.schemas.api` and are
+not defined a second time.  The ``fleet-agent`` on the station builds a
+:class:`StationReport`; the fleet server validates one and answers with the
+remaining models.
+
+``StationReport.status`` is the contract's ``StationStatus``.  Its model is
+not in ``silvasonic.core.schemas.api`` on this branch yet (it arrives with
+``GET /station/status``); until then the document is carried as it was read.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any, Literal
+
+from pydantic import AwareDatetime, BaseModel, Field
+
+from . import api as v1
+
+#: ``info.version`` of the contract these shapes implement.
+FLEET_API_VERSION = "1.0.0-draft.1"
+
+#: What every station token starts with; ``sst_`` is a station's own API
+#: token (ADR-0034), ``sft_`` lets a station report to a fleet server.
+STATION_TOKEN_PREFIX = "sft_"
+
+#: Decimals of latitude and longitude that leave the station (ADR-0047 §2.5).
+LOCATION_DECIMALS = 2
+
+#: Days of ``detection_timeline`` in a report: today and the seven before.
+TIMELINE_DAYS = 8
+
+Severity = Literal["info", "warning", "critical"]
+AlertState = Literal["active", "acknowledged", "resolved"]
+
+
+# --- What a station sends ------------------------------------------------------
+
+
+class StationReport(BaseModel):
+    """The station's own documents at one moment (``StationReport``).
+
+    A part the station could not produce is ``None``.  ``station`` is always
+    there: the reporter remembers the last one it read.
+    """
+
+    id: uuid.UUID = Field(description="UUIDv7 chosen by the station; makes delivery idempotent")
+    sent_at: AwareDatetime
+    station: v1.Station
+    #: The contract's ``StationStatus``, as ``GET /station/status`` served it.
+    status: dict[str, Any] | None
+    microphones: list[v1.Microphone] | None
+    storage: v1.Storage | None
+    detection_timeline: v1.DetectionTimeline | None
+    dropped_count: int = Field(ge=0)
+
+
+# --- What the fleet server makes of it -----------------------------------------
+
+
+class AlertCounts(BaseModel):
+    """Active alerts by severity (``AlertCounts``)."""
+
+    critical_count: int
+    warning_count: int
+
+
+class FleetStation(BaseModel):
+    """One station with its last report (``FleetStation``)."""
+
+    id: uuid.UUID
+    name: str
+    #: Open enum (``FleetStationState``): ``ok``, ``degraded``, ``error``, ``silent``.
+    state: str
+    first_report_at: AwareDatetime
+    last_report_at: AwareDatetime
+    silent_since: AwareDatetime | None
+    clock_offset_s: float | None
+    alerts: AlertCounts
+    report: StationReport
+
+
+class ReportSample(BaseModel):
+    """The numbers the server keeps of one past report (``ReportSample``)."""
+
+    received_at: AwareDatetime
+    sent_at: AwareDatetime
+    #: Open enum (``FleetStationState``).
+    state: str
+    clock_offset_s: float | None
+    dropped_count: int
+    recording_count: int | None = None
+    expected_count: int | None = None
+    clock_synced: bool | None = None
+    uptime_s: int | None = None
+    used_percent: float | None = None
+    days_until_cleanup: float | None = None
+    software_version: str | None = None
+
+
+# --- Alerts --------------------------------------------------------------------
+
+
+class ResourceRef(BaseModel):
+    """What an alert is about (the station contract's ``ResourceRef``)."""
+
+    type: str
+    id: str
+
+
+class FleetAlert(BaseModel):
+    """A condition the fleet server found (``FleetAlert``).
+
+    The station contract's ``Alert`` with the station it concerns.  Stage 1
+    raises ``station.silent`` and ``recording.stalled``.
+    """
+
+    id: uuid.UUID
+    station_id: uuid.UUID
+    #: Open enum.
+    code: str
+    severity: Severity
+    state: AlertState
+    subject: ResourceRef | None = None
+    params: dict[str, Any]
+    raised_at: AwareDatetime
+    acknowledged_at: AwareDatetime | None = None
+    acknowledged_by: uuid.UUID | None = None
+    resolved_at: AwareDatetime | None = None
+
+
+# --- Station tokens ------------------------------------------------------------
+
+
+class StationToken(BaseModel):
+    """A credential one station reports with, without its secret (``StationToken``)."""
+
+    id: uuid.UUID
+    name: str
+    token_prefix: str
+    station_id: uuid.UUID | None
+    created_at: AwareDatetime
+    last_used_at: AwareDatetime | None
+
+
+class StationTokenCreate(BaseModel):
+    """Request for a new station token (``StationTokenCreate``)."""
+
+    name: str = Field(min_length=1, max_length=100)
+
+
+class StationTokenCreated(StationToken):
+    """A new station token with its secret, shown once (``StationTokenCreated``)."""
+
+    token: str
