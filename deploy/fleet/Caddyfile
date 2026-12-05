@@ -1,0 +1,21 @@
+# Caddy in front of the fleet server (profile "proxy"). Edit the two marked
+# lines; Caddy obtains the certificate for the name by itself.
+#
+# Stations deliver without a login; everything else needs one. Make the
+# hash with:  podman run --rm docker.io/library/caddy:2-alpine caddy hash-password
+
+fleet.example.org {  # <- the server's DNS name
+	@station path /api/v1/reports /api/v1/info /api/v1/health
+	handle @station {
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		basic_auth {
+			operator <bcrypt hash from caddy hash-password>  # <- user and hash
+		}
+		reverse_proxy 127.0.0.1:8001
+	}
+	log {
+		output stdout
+	}
+}

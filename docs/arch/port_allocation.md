@@ -14,6 +14,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 | **Web-Mock** (Dev UI)  | 8001          | 8001            | `SILVASONIC_WEB_MOCK_PORT`      | ✅ Implemented |
 | **API** (Station API)  | 8000          | 8000            | `SILVASONIC_API_PORT`           | 🚧 Partial (v0.10.0) |
 | **Processor**          | 9200          | 9200            | `SILVASONIC_PROCESSOR_PORT`     | ✅ Implemented  |
+| **Fleet-Agent** (Health) | 9300        | —               | — (internal only)               | ✅ Implemented (ADR-0047) |
 | **Recorder** (Health)  | 9500          | —               | — (internal only)               | ✅ Scaffold         |
 | **BirdNET** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
 | **BatDetect** (Health) | 9500          | —               | — (internal only)               | 📋 Planned     |

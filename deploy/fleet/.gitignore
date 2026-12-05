@@ -1,0 +1,4 @@
+# What a running deployment keeps beside the template.
+.env
+data/
+caddy/

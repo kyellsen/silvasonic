@@ -1,0 +1,65 @@
+# ==============================================================================
+# Silvasonic fleet server (ADR-0047) — template for a server or a home machine
+#
+# Everything the server keeps sits in the directory of this file:
+#   compose.yml   this file
+#   .env          the settings, with the channels' secrets (from .env.example)
+#   Caddyfile     only with the profile "proxy"
+#   data/         the database: station tokens, stations, alerts, history
+#   caddy/        only with the profile "proxy": Caddy's certificates
+# Copy the stopped directory to another machine and the stations report
+# there with the tokens they have (services/fleet/README.md, "Moving").
+#
+# Before the first start:
+#   mkdir -p data caddy && cp .env.example .env    # then edit .env
+#   podman build -t localhost/silvasonic-fleet:latest \
+#       -f services/fleet/Containerfile <checkout>
+#
+# Host network: the server binds its two listeners on the machine itself,
+# so the listener for reading and administration stays on the machine's
+# loopback (127.0.0.1:8001) and nothing else reaches it. The public listener
+# binds to SILVASONIC_FLEET_SERVER_HOST: 127.0.0.1 behind the proxy, or the
+# machine's addresses where stations reach it directly (LAN, tailnet).
+# ==============================================================================
+
+name: silvasonic-fleet
+
+services:
+  fleet:
+    container_name: silvasonic-fleet
+    image: localhost/silvasonic-fleet:latest
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    environment:
+      SILVASONIC_FLEET_SERVER_DB_PATH: /data/fleet/fleet.db
+    volumes:
+      - ./data:/data/fleet:z
+    healthcheck:
+      # 503 when the watch has stopped or alarms have not left for 15 minutes.
+      test: [ "CMD", "curl", "-fsS", "http://127.0.0.1:${SILVASONIC_FLEET_SERVER_PORT:-8000}/api/v1/health" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Limits for a machine with other duties (brain): measured with two
+    # stations, see services/fleet/README.md §4.
+    mem_limit: 256m
+    cpus: 0.5
+
+  # Profile "proxy": HTTPS and the login for people, on a machine with a
+  # public name. Needs inbound 80 and 443 and, rootless, the host setting
+  # net.ipv4.ip_unprivileged_port_start=80.
+  proxy:
+    container_name: silvasonic-fleet-proxy
+    profiles: [ "proxy" ]
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - ./caddy:/data:z
+    depends_on:
+      - fleet
+    mem_limit: 128m
+    cpus: 0.5
