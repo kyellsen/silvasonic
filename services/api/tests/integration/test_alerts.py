@@ -5,7 +5,8 @@ from typing import Any
 
 import httpx
 import pytest
-from silvasonic.core.database.models import SettingsSection
+from silvasonic.api.host import HostProbe
+from silvasonic.core.database.models import Module, SettingsSection
 from silvasonic.core.schemas.alerts import alert_id
 
 from ._factories import (
@@ -41,8 +42,7 @@ async def _troubled(station: Station, status: StaticStatus) -> dict[str, Any]:
     await station.add(profile())
     mic = microphone(profile_slug="ultramic_384_evo")
     await station.add(mic)
-    analysed = {"birdnet": {"state": "done", "finished_at": "2026-11-09T06:01:00Z"}}
-    rec = recording(mic, T0, analysis_state=analysed)
+    rec = recording(mic, T0)
     await station.add(rec)
     await station.add(
         upload(rec, T0 + timedelta(hours=1)),
@@ -240,87 +240,161 @@ class TestAlerts:
 
 
 #: A recording for the stall tests: (made this long ago, its ``birdnet`` entry).
-#: An entry is ``None`` (waiting), ``"done"``, ``"running"`` (a claim) or
-#: ``"deleted"`` (no entry, audio gone).
-type Made = tuple[timedelta, str | None]
+#: An entry is ``None`` (waiting), ``("done", finished this long ago)`` or
+#: ``("running", claimed this long ago)``.
+type Made = tuple[timedelta, tuple[str, timedelta] | None]
 
-H = timedelta(hours=1)
+H, M = timedelta(hours=1), timedelta(minutes=1)
+
+
+async def _analysis_station(
+    station: Station,
+    monkeypatch: pytest.MonkeyPatch,
+    made: list[Made],
+    *,
+    analyzer_on: bool = True,
+    switched: timedelta = 2 * 24 * H,
+    uptime: timedelta = 5 * 24 * H,
+) -> datetime:
+    """A station with BirdNET switched ``switched`` ago and the recordings ``made``."""
+    monkeypatch.setattr(HostProbe, "uptime_s", staticmethod(lambda: uptime.total_seconds()))
+    await station.identity(latitude=53.55, longitude=9.99)
+    await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+    now = datetime.now(UTC)
+    await station.add(Module(id="birdnet", enabled=analyzer_on, updated_at=now - switched))
+    mic = microphone(enabled=False)
+    await station.add(mic)
+
+    def entry(value: tuple[str, timedelta] | None) -> dict[str, Any]:
+        if value is None:
+            return {}
+        state, ago = value
+        moment = (now - ago).isoformat().replace("+00:00", "Z")
+        if state == "running":
+            return {"birdnet": {"state": "running", "claimed_at": moment}}
+        return {"birdnet": {"state": state, "finished_at": moment, "detection_count": 0}}
+
+    await station.add(
+        *(recording(mic, now - ago, analysis_state=entry(value)) for ago, value in made)
+    )
+    return now
 
 
 @pytest.mark.integration
 class TestAnalysisStalled:
-    """A recording that waits for a switched-on analyzer longer than the archive does."""
+    """An analyzer that finishes nothing while recordings wait for it."""
 
-    async def _station(
-        self, station: Station, made: list[Made], *, analyzer_on: bool = True
-    ) -> datetime:
-        await station.identity(latitude=53.55, longitude=9.99)
-        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
-        await station.modules(birdnet=analyzer_on)
-        mic = microphone(enabled=False)
-        await station.add(mic)
-        now = datetime.now(UTC)
-
-        def made_at(ago: timedelta, entry: str | None) -> Any:
-            moment = (now - ago).isoformat().replace("+00:00", "Z")
-            if entry == "done":
-                state = {"birdnet": {"state": "done", "finished_at": moment}}
-            elif entry == "running":
-                state = {"birdnet": {"state": "running", "claimed_at": moment}}
-            else:
-                state = {}
-            deleted = now if entry == "deleted" else None
-            return recording(mic, now - ago, analysis_state=state, deleted_at=deleted)
-
-        await station.add(*(made_at(ago, entry) for ago, entry in made))
-        return now
-
-    async def test_dead_worker(self, client: httpx.AsyncClient, station: Station) -> None:
-        """Since the oldest waiting recording passed the archive's wait; how many have."""
-        made: list[Made] = [(31 * H, "done"), (30 * H, None), (26 * H, None), (2 * H, None)]
-        now = await self._station(station, made)
+    async def test_dead_worker(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Recordings wait for an hour or more, the last finish was three hours ago."""
+        made: list[Made] = [(4 * H, ("done", 3 * H)), (2 * H, None), (H, None), (5 * M, None)]
+        now = await _analysis_station(station, monkeypatch, made)
         items = (await client.get(ALERTS)).json()["items"]
         (stalled,) = [item for item in items if item["code"] == "analysis.stalled"]
         assert stalled["subject"] == {"type": "module", "id": "birdnet"}
         assert stalled["severity"] == "warning"
-        assert abs((_when(stalled["raised_at"]) - (now - 6 * H)).total_seconds()) < 1
-        oldest = _when(stalled["params"]["oldest_waiting_at"])
-        assert abs((oldest - (now - 30 * H)).total_seconds()) < 1
-        assert stalled["params"]["overdue_count"] == 2
+        assert abs((_when(stalled["raised_at"]) - (now - 3 * H)).total_seconds()) < 1
+        params = stalled["params"]
+        assert abs((_when(params["oldest_waiting_at"]) - (now - 2 * H)).total_seconds()) < 1
+        assert abs((_when(params["last_finished_at"]) - (now - 3 * H)).total_seconds()) < 1
         status = (await client.get("/api/v1/station/status")).json()
         assert status["alerts"]["warning_count"] == 1
-        assert status["analysis"]["pending_count"] == 3
 
     @pytest.mark.parametrize(
-        ("made", "analyzer_on", "raised"),
+        ("made", "options", "raised"),
         [
-            ([(30 * H, None), (26 * H, None), (H, None)], True, True),
-            ([(25 * H, None), (20 * H, "done"), (H, "done")], True, True),
-            ([(30 * H, "running"), (H, "done")], True, True),
-            ([(30 * H, "done"), (26 * H, "done")], True, False),
-            ([(30 * H, None), (26 * H, None)], False, False),
-            ([(30 * H, "done"), (20 * H, None), (H, None)], True, False),
-            ([(30 * H, "deleted"), (H, "done")], True, False),
+            ([(4 * H, ("done", 3 * H)), (2 * H, None), (H, None)], {}, True),
+            ([(3 * H, ("done", 3 * H)), (2 * H, ("done", 2 * H))], {}, False),
+            ([(2 * H, None), (H, None)], {"analyzer_on": False}, False),
+            ([(3 * H, ("done", 5 * M)), (2 * H, None), (H, None)], {}, False),
+            ([(3 * H, None), (2 * H, None), (H, ("done", 5 * M))], {}, False),
+            ([(50 * H, ("done", 5 * M)), (49 * H, None), (2 * H, None)], {}, False),
+            ([(2 * H, None), (H, None)], {"switched": 5 * M}, False),
+            ([(9 * H, ("done", 8 * H)), (2 * H, None)], {"uptime": 5 * M}, False),
+            ([(4 * H, ("done", 3 * H)), (2 * H, ("running", M)), (H, None)], {}, True),
+            ([(30 * H, ("done", 29 * H)), (26 * H, None)], {}, False),
         ],
         ids=[
             "dead-worker",
-            "slower-than-real-time",
-            "claim-older-than-the-wait",
             "recorder-stopped",
             "analyzer-off",
-            "slow-but-in-time",
-            "deleted-before-analysis",
+            "slow-worker-oldest-first",
+            "slow-worker-newest-first",
+            "backlog-older-than-a-day",
+            "just-switched-on",
+            "just-booted",
+            "claims-without-finishing",
+            "waiting-only-older-than-a-day",
         ],
     )
     async def test_when_analysis_stalled_is_raised(
         self,
         client: httpx.AsyncClient,
         station: Station,
+        monkeypatch: pytest.MonkeyPatch,
         made: list[Made],
-        analyzer_on: bool,
+        options: dict[str, Any],
         raised: bool,
     ) -> None:
-        """Only a recording on disk, waiting for a switched-on analyzer for more than a day."""
-        await self._station(station, made, analyzer_on=analyzer_on)
+        """Only an analyzer that is on, has finished nothing for the stall, and has work."""
+        await _analysis_station(station, monkeypatch, made, **options)
         codes = [item["code"] for item in (await client.get(ALERTS)).json()["items"]]
         assert ("analysis.stalled" in codes) is raised
+
+
+@pytest.mark.integration
+class TestAnalysisLagging:
+    """A working analyzer whose oldest waiting recording is older than half the archive's wait."""
+
+    async def test_slow_worker(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finishing recordings, but two made 15 and 14 hours ago still wait."""
+        made: list[Made] = [(16 * H, ("done", 5 * M)), (15 * H, None), (14 * H, None), (H, None)]
+        now = await _analysis_station(station, monkeypatch, made)
+        items = (await client.get(ALERTS)).json()["items"]
+        assert [item["code"] for item in items] == ["analysis.lagging"]
+        (lagging,) = items
+        assert lagging["subject"] == {"type": "module", "id": "birdnet"}
+        assert lagging["severity"] == "warning"
+        assert abs((_when(lagging["raised_at"]) - (now - 3 * H)).total_seconds()) < 1
+        oldest = _when(lagging["params"]["oldest_waiting_at"])
+        assert abs((oldest - (now - 15 * H)).total_seconds()) < 1
+        assert lagging["params"]["lagging_count"] == 2
+        status = (await client.get("/api/v1/station/status")).json()
+        assert status["alerts"]["warning_count"] == 1
+        assert status["analysis"]["pending_count"] == 3
+
+    @pytest.mark.parametrize(
+        ("made", "options", "code"),
+        [
+            ([(16 * H, ("done", 5 * M)), (15 * H, None), (H, None)], {}, "analysis.lagging"),
+            ([(16 * H, ("done", 5 * M)), (15 * H, ("running", M))], {}, "analysis.lagging"),
+            ([(16 * H, ("done", 5 * M)), (10 * H, None), (H, None)], {}, None),
+            ([(16 * H, ("done", 5 * M)), (15 * H, None)], {"switched": 14 * H}, None),
+            ([(16 * H, ("done", 5 * M)), (15 * H, None)], {"analyzer_on": False}, None),
+            ([(20 * H, ("done", 19 * H)), (15 * H, None), (H, None)], {}, "analysis.stalled"),
+        ],
+        ids=[
+            "slow-worker",
+            "old-claim",
+            "within-the-lag",
+            "backlog-from-before-switching-on",
+            "analyzer-off",
+            "dead-worker-is-stalled",
+        ],
+    )
+    async def test_when_analysis_lagging_is_raised(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        monkeypatch: pytest.MonkeyPatch,
+        made: list[Made],
+        options: dict[str, Any],
+        code: str | None,
+    ) -> None:
+        """Only recordings since the switching on count, and a dead worker is stalled instead."""
+        await _analysis_station(station, monkeypatch, made, **options)
+        codes = [item["code"] for item in (await client.get(ALERTS)).json()["items"]]
+        assert codes == ([code] if code else [])

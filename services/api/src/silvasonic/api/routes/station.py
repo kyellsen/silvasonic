@@ -2,6 +2,7 @@
 
 import platform
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -13,7 +14,8 @@ import structlog
 from fastapi import APIRouter, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
-    ANALYSIS_WAIT,
+    ANALYSIS_LAG,
+    ANALYSIS_STALL,
     ANALYSIS_WINDOW,
     AnalysisReading,
     AnalyzerOutcomes,
@@ -25,6 +27,7 @@ from silvasonic.api.alerts import (
 )
 from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.host import HostProbe
 from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.recordings import enabled_analyzers
@@ -172,25 +175,93 @@ def _waiting_for(analyzer: str) -> ColumnElement[bool]:
 ANALYSIS_LOOKBACK = timedelta(hours=24)
 
 
-async def waiting(
-    session: AsyncSession, enabled: set[str], now: datetime
-) -> tuple[int, dict[str, tuple[datetime | None, int]]]:
-    """Recordings on disk waiting for an enabled analyzer, in one pass.
+#: The states an analyzer ends a recording with.
+FINAL_STATES = ("done", "skipped", "failed")
 
-    Returns the count waiting for at least one of them, and per analyzer the
-    oldest that has waited longer than ``ANALYSIS_WAIT`` and how many have.
-    A month of five microphones' 10-s segments takes about 1 s on the
-    workstation for two analyzers — what the waiting count alone took on
-    every status request before; ``OutcomeCache`` reads it once a minute.
+#: ``julianday`` of the Unix epoch.
+_UNIX_EPOCH_JD = 2440587.5
+
+
+def _from_julianday(value: float) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=value - _UNIX_EPOCH_JD)
+
+
+async def stall_facts(
+    session: AsyncSession, analyzer: str, now: datetime
+) -> tuple[datetime | None, datetime | None]:
+    """The oldest recording waiting for ``analyzer`` past ``ANALYSIS_STALL``, and its last finish.
+
+    Waiting recordings are looked for among those made in
+    ``ANALYSIS_LOOKBACK``: while the Recorder runs, a dead worker leaves
+    some there; a Recorder that stopped longer ago is ``recording.stalled``.
+    A working worker finishes recordings where it pulls them: the oldest
+    waiting one (``oldest_first``) or the newest (``newest_first``).  So the
+    newest ``finished_at`` is on the recording just before the oldest
+    waiting one — however old a backlog it drains — or on one after it.
+    Nothing else is read when no recording waits.  A day of five
+    microphones costs about 20 ms on the workstation.
     """
-    if not enabled:
+    oldest = (
+        await session.execute(
+            select(_STARTED_US)
+            .where(
+                Recording.deleted_at.is_(None),
+                _waiting_for(analyzer),
+                to_epoch_us(now - ANALYSIS_LOOKBACK) < _STARTED_US,
+                to_epoch_us(now - ANALYSIS_STALL) >= _STARTED_US,
+            )
+            .order_by(_STARTED_US)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if oldest is None:
+        return None, None
+    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String())
+    finished = func.julianday(
+        func.json_extract(Recording.analysis_state, f"$.{analyzer}.finished_at", type_=String())
+    )
+    final = state.in_(FINAL_STATES)
+    before = (
+        await session.execute(
+            select(finished)
+            .where(final, oldest > _STARTED_US)
+            .order_by(_STARTED_US.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    after = (
+        await session.execute(select(func.max(finished)).where(final, oldest <= _STARTED_US))
+    ).scalar_one()
+    last = max((value for value in (before, after) if value is not None), default=None)
+    return (
+        from_epoch_us(int(oldest)),
+        _from_julianday(float(last)) if last is not None else None,
+    )
+
+
+async def waiting(
+    session: AsyncSession, switched_on: Mapping[str, datetime | None], now: datetime
+) -> tuple[int, dict[str, tuple[datetime | None, int]]]:
+    """Recordings on disk waiting for a switched-on analyzer, in one pass.
+
+    ``switched_on`` maps each switched-on analyzer to when it was switched on,
+    if known.  Returns the count waiting for at least one of them, and per
+    analyzer the oldest recording made since its switching on that has
+    waited longer than ``ANALYSIS_LAG``, and how many have.  A month of five
+    microphones' 10-s segments takes about 1 s on the workstation for two
+    analyzers — what the waiting count alone took on every status request
+    before; ``OutcomeCache`` reads it once a minute.
+    """
+    if not switched_on:
         return 0, {}
-    analyzers = sorted(enabled)
-    overdue_before = to_epoch_us(now - ANALYSIS_WAIT)
+    analyzers = sorted(switched_on)
+    lagging_before = to_epoch_us(now - ANALYSIS_LAG)
     columns: list[Any] = [func.count(case((or_(*map(_waiting_for, analyzers)), 1)))]
     for analyzer in analyzers:
-        overdue = and_(_waiting_for(analyzer), overdue_before >= _STARTED_US)
-        columns += [func.min(case((overdue, _STARTED_US))), func.count(case((overdue, 1)))]
+        lagging = and_(_waiting_for(analyzer), lagging_before >= _STARTED_US)
+        if (since := switched_on[analyzer]) is not None:
+            lagging = and_(lagging, to_epoch_us(since) <= _STARTED_US)
+        columns += [func.min(case((lagging, _STARTED_US))), func.count(case((lagging, 1)))]
     row = (await session.execute(select(*columns).where(Recording.deleted_at.is_(None)))).one()
     per_analyzer = {
         analyzer: (
@@ -205,10 +276,20 @@ async def waiting(
 async def analysis_reading(
     session: AsyncSession, enabled: set[str], now: datetime
 ) -> AnalysisReading:
-    """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``, and what waits."""
+    """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``, and what waits.
+
+    An analyzer was switched on at its module's ``updated_at``: whoever writes
+    the row stamps it (a database trigger on every change of ``enabled`` is
+    planned), and a later change that left it on only moves the start
+    forward, hiding an older backlog — never raising one.
+    """
     since = (now - ANALYSIS_WINDOW).astimezone(UTC).isoformat()
     made_after = to_epoch_us(now - ANALYSIS_LOOKBACK)
-    pending_count, overdue = await waiting(session, enabled, now)
+    switched_on: dict[str, datetime | None] = {}
+    for analyzer in sorted(enabled):
+        module = await session.get(Module, analyzer)
+        switched_on[analyzer] = module.updated_at if module is not None else None
+    pending_count, lagging = await waiting(session, switched_on, now)
     outcomes: list[AnalyzerOutcomes] = []
     for analyzer in sorted(enabled):
         entry = f"$.{analyzer}"
@@ -232,7 +313,8 @@ async def analysis_reading(
             else:
                 failed.append((datetime.fromisoformat(row_finished), row_reason))
         failed.sort(key=lambda item: item[0])
-        oldest_overdue, overdue_count = overdue[analyzer]
+        oldest_waiting, last_finished = await stall_facts(session, analyzer, now)
+        oldest_lagging, lagging_count = lagging[analyzer]
         outcomes.append(
             AnalyzerOutcomes(
                 analyzer=analyzer,
@@ -240,8 +322,11 @@ async def analysis_reading(
                 done_count=done_count,
                 first_failed_at=failed[0][0] if failed else None,
                 last_reason=failed[-1][1] if failed else None,
-                oldest_overdue_at=oldest_overdue,
-                overdue_count=overdue_count,
+                oldest_waiting_at=oldest_waiting,
+                last_finished_at=last_finished,
+                enabled_at=switched_on[analyzer],
+                oldest_lagging_at=oldest_lagging,
+                lagging_count=lagging_count,
             )
         )
     return AnalysisReading(outcomes=outcomes, pending_count=pending_count)
@@ -280,6 +365,7 @@ async def read_station(
     settings: ApiSettings,
     heartbeats: Heartbeats,
     cache: OutcomeCache,
+    host: HostProbe,
 ) -> StationReading:
     """Read microphones, storage, upload state, analyzers and the station's settings."""
     now = datetime.now(UTC)
@@ -309,6 +395,8 @@ async def read_station(
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
         analysis=analysis.outcomes,
+        booted_at=now - timedelta(seconds=uptime) if (uptime := host.uptime_s()) else None,
+        read_at=now,
     )
     return StationReading(
         station=station, enabled=enabled, facts=facts, pending_count=analysis.pending_count
@@ -326,7 +414,7 @@ async def get_station_status(
 ) -> v1.StationStatus:
     """Is everything running: recording, analysis, upload, storage and the computer."""
     now = datetime.now(UTC)
-    reading = await read_station(session, settings, heartbeats, outcomes)
+    reading = await read_station(session, settings, heartbeats, outcomes, host)
     facts, enabled, station = reading.facts, reading.enabled, reading.station
     storage, rows, sync, synced = facts.storage, facts.rows, facts.sync, facts.clock_synced
 

@@ -24,13 +24,25 @@ history).  The codes and their severities are
     ``params.failed_count``, ``params.last_reason``).  ``skipped`` counts
     neither way, or the recordings an analyzer passes over would hide a
     failure; the first ``done`` clears it.
-*   ``analysis.stalled`` — the oldest recording on disk that waits for a
-    switched-on analyzer is older than :data:`ANALYSIS_WAIT`, the time the
-    Upload Worker waits for an analysis before it archives a recording
-    without one (ADR-0040): the worker is dead, or slower than real time
+*   ``analysis.stalled`` — a switched-on analyzer has finished nothing
+    (``done``, ``skipped`` or ``failed``) for :data:`ANALYSIS_STALL` while a
+    recording on disk, made in the last day but longer ago than that, waits
+    for it: its worker is dead or stuck, since a working one finishes
+    recordings of any age
     (subject: the module; ``params.oldest_waiting_at``,
-    ``params.overdue_count``).  A Recorder that stops leaves nothing new
-    waiting: that is ``recording.stalled``.
+    ``params.last_finished_at``).  Its switching on and the station's boot
+    count as a start, so a worker loading its model, or a backlog after a
+    restart, does not raise it.  A Recorder that stops leaves nothing
+    waiting: that is ``recording.stalled``.  The remedy is a restart.
+*   ``analysis.lagging`` — a switched-on analyzer works (it is not
+    ``analysis.stalled``), but the oldest recording on disk made since its
+    last switching on that still waits for it is older than
+    :data:`ANALYSIS_LAG`: it does not keep up, and after
+    :data:`ANALYSIS_WAIT` the Upload Worker archives such recordings without
+    their analysis (ADR-0040) (subject: the module;
+    ``params.oldest_waiting_at``, ``params.lagging_count``).  A backlog from
+    before the switching on does not count.  The remedy is resource limits
+    or hardware.
 
 **Identity.**  ``id`` is a UUIDv5 of the station, the code and the subject
 (``alert_id`` in core): the same while the condition holds, across restarts
@@ -40,8 +52,10 @@ of the API, and the same again if it returns.
 condition held: the start of a stalled microphone's newest segment (or when
 it was first seen), the later of the last change to the location and to
 BirdNET's switch, the first upload that failed after the last success, the
-oldest failure of a failing analyzer in the window, the moment the oldest
-recording waiting for a stalled analyzer passed :data:`ANALYSIS_WAIT`.
+oldest failure of a failing analyzer in the window, the latest of a stalled
+analyzer's last finished analysis, its switching on and the station's boot,
+the moment the oldest recording waiting for a lagging analyzer passed
+:data:`ANALYSIS_LAG`.
 Where the station knows no such time, it is when this API process first
 saw the condition; that resets when the API restarts.
 """
@@ -51,7 +65,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from silvasonic.api.activity import activity_of, expected_to_record
@@ -68,12 +82,23 @@ ANALYSIS_WINDOW = timedelta(minutes=30)
 #: Failures in the window, with no success, that make ``analysis.failing``.
 ANALYSIS_FAILURES = 20
 
-#: How long a recording may wait for a switched-on analyzer before that
-#: analyzer is ``analysis.stalled``: the default of the archive's
-#: ``sync.archive.analysis_wait_h`` (ADR-0040), after which the Upload Worker
-#: archives a recording without its analysis — up to 38 GB a day of
-#: ultrasound.  A constant until that setting reaches this branch.
+#: How long a switched-on analyzer may finish nothing, while a recording older
+#: than this waits, before it is ``analysis.stalled``.  A restart of the stack
+#: and the model's loading take minutes; a backlog does not count, since a
+#: working worker finishes something whatever the backlog's size.  Half an
+#: hour is far inside the day the Upload Worker waits for an analysis.
+ANALYSIS_STALL = timedelta(minutes=30)
+
+#: How long the Upload Worker waits for an analysis before it archives a
+#: recording without it: the default of the archive's
+#: ``sync.archive.analysis_wait_h`` (ADR-0040) — for ultrasound up to 38 GB a
+#: day.  A constant until that setting reaches this branch.
 ANALYSIS_WAIT = timedelta(hours=24)
+
+#: How long a recording may wait for a working analyzer before it is
+#: ``analysis.lagging``: half the archive's wait, so there is time to act
+#: before recordings are archived unanalysed.
+ANALYSIS_LAG = ANALYSIS_WAIT / 2
 
 #: Severities, most urgent first.
 SEVERITY_RANK: Mapping[str, int] = {"critical": 0, "warning": 1, "info": 2}
@@ -109,9 +134,16 @@ class AnalyzerOutcomes:
         done_count: Analyses that ended ``done``.
         first_failed_at: The oldest of the failures.
         last_reason: The ``reason`` of the newest failure.
-        oldest_overdue_at: Start of the oldest recording on disk that has
-            waited for the analyzer longer than :data:`ANALYSIS_WAIT`.
-        overdue_count: The recordings that have.
+        oldest_waiting_at: Start of the oldest recording on disk that waits for
+            the analyzer and was made at least :data:`ANALYSIS_STALL` ago.
+        last_finished_at: The newest ``finished_at`` of the analyzer, looked
+            for where a working worker writes it: beside the oldest waiting
+            recording and after it.  Only read when a recording waits.
+        enabled_at: When the analyzer's module was last switched.
+        oldest_lagging_at: Start of the oldest recording on disk, made since
+            ``enabled_at``, that has waited for the analyzer longer than
+            :data:`ANALYSIS_LAG`.
+        lagging_count: The recordings that have.
     """
 
     analyzer: str
@@ -119,8 +151,11 @@ class AnalyzerOutcomes:
     done_count: int
     first_failed_at: datetime | None
     last_reason: str | None
-    oldest_overdue_at: datetime | None = None
-    overdue_count: int = 0
+    oldest_waiting_at: datetime | None = None
+    last_finished_at: datetime | None = None
+    enabled_at: datetime | None = None
+    oldest_lagging_at: datetime | None = None
+    lagging_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -151,6 +186,10 @@ class StationFacts:
     location_missing_since: datetime | None
     #: Per switched-on analyzer, how its analyses ended in :data:`ANALYSIS_WINDOW`.
     analysis: Sequence[AnalyzerOutcomes] = ()
+    #: When the station's computer booted, if known.
+    booted_at: datetime | None = None
+    #: When the facts were read; the stalled analyzers are judged against it.
+    read_at: datetime | None = None
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
@@ -206,19 +245,53 @@ def conditions(facts: StationFacts) -> list[Condition]:
                     outcome.first_failed_at,
                 )
             )
-        if outcome.oldest_overdue_at is not None:
+        stalled = stalled_since(outcome, facts.booted_at, facts.read_at or datetime.now(UTC))
+        if stalled is not None:
             found.append(
                 Condition(
                     AlertCode.ANALYSIS_STALLED,
                     v1.ResourceRef(type="module", id=outcome.analyzer),
                     {
-                        "oldest_waiting_at": outcome.oldest_overdue_at,
-                        "overdue_count": outcome.overdue_count,
+                        "oldest_waiting_at": outcome.oldest_waiting_at,
+                        "last_finished_at": outcome.last_finished_at,
                     },
-                    outcome.oldest_overdue_at + ANALYSIS_WAIT,
+                    stalled,
+                )
+            )
+        elif outcome.oldest_lagging_at is not None:
+            # A dead worker lags too; it is told apart, as its remedy differs.
+            found.append(
+                Condition(
+                    AlertCode.ANALYSIS_LAGGING,
+                    v1.ResourceRef(type="module", id=outcome.analyzer),
+                    {
+                        "oldest_waiting_at": outcome.oldest_lagging_at,
+                        "lagging_count": outcome.lagging_count,
+                    },
+                    outcome.oldest_lagging_at + ANALYSIS_LAG,
                 )
             )
     return found
+
+
+def stalled_since(
+    outcome: AnalyzerOutcomes, booted_at: datetime | None, now: datetime
+) -> datetime | None:
+    """Since when an analyzer with a waiting recording has finished nothing, if stalled.
+
+    The start is the latest of its last finished analysis, its switching on
+    and the station's boot; it is stalled once that lies
+    :data:`ANALYSIS_STALL` back.
+    """
+    if outcome.oldest_waiting_at is None:
+        return None
+    starts = [
+        moment
+        for moment in (outcome.last_finished_at, outcome.enabled_at, booted_at)
+        if moment is not None
+    ]
+    since = max(starts, default=outcome.oldest_waiting_at)
+    return since if now - since >= ANALYSIS_STALL else None
 
 
 class OutcomeCache:
