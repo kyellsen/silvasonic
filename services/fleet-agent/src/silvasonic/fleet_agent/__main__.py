@@ -8,7 +8,9 @@ mount and no Podman socket, so nothing it does can reach recording.
 Inherits the ``SilvaService`` lifecycle: structured logging, the health
 endpoint, Redis heartbeats and graceful shutdown.  The health endpoint
 stays ``ok`` while the fleet server is unreachable: the agent is working
-as it should, and the station has nothing to repair.
+as it should, and the station has nothing to repair.  With an address or
+a token that does not do, the service stays up, says so once in the log
+and in its health, and sends nothing.
 """
 
 import asyncio
@@ -22,7 +24,7 @@ from silvasonic.core.service import SilvaService
 from silvasonic.fleet_agent.agent import Agent
 from silvasonic.fleet_agent.collect import Collector
 from silvasonic.fleet_agent.deliver import Courier
-from silvasonic.fleet_agent.settings import FleetAgentSettings
+from silvasonic.fleet_agent.settings import FleetAgentSettings, load_settings
 
 logger = structlog.get_logger()
 
@@ -43,17 +45,20 @@ class FleetAgentService(SilvaService):
     service_port = 9300  # Static default — overridden in __init__
 
     def __init__(self, settings: FleetAgentSettings | None = None) -> None:
-        """Initialize with settings from the environment.
+        """Initialize with ``settings``, or with those of the environment.
 
-        Raises:
-            pydantic.ValidationError: If address or token are missing or wrong.
+        Settings from the environment that do not do leave the service
+        running without reporting; see :meth:`run`.
         """
-        self._settings = settings or FleetAgentSettings()  # from the environment
-        self.service_port = self._settings.AGENT_PORT
+        if settings is None:
+            service, self._settings, self._refused = load_settings()
+        else:
+            service, self._settings, self._refused = settings, settings, None
+        self.service_port = service.AGENT_PORT
         super().__init__(
             instance_id="fleet-agent",
-            redis_url=self._settings.REDIS_URL,
-            heartbeat_interval=self._settings.HEARTBEAT_INTERVAL_S,
+            redis_url=service.REDIS_URL,
+            heartbeat_interval=service.HEARTBEAT_INTERVAL_S,
         )
         self._agent: Agent | None = None
 
@@ -70,9 +75,16 @@ class FleetAgentService(SilvaService):
                 await asyncio.wait_for(self._shutdown_event.wait(), min(left, TOUCH_EVERY_S))
 
     async def run(self) -> None:
-        """Report until shutdown."""
+        """Report until shutdown; without usable settings, wait for it."""
         settings = self._settings
         self.health.update_status("main", True, "running")
+        if settings is None:
+            reason = f"not configured: {self._refused}"
+            logger.error("fleet_agent.not_configured", reason=self._refused)
+            self.health.update_status("fleet", False, reason, required=False)
+            while not self._shutdown_event.is_set():
+                await self._sleep(3600)
+            return
         async with (
             httpx.AsyncClient(
                 base_url=settings.STATION_API_URL, timeout=STATION_API_TIMEOUT_S

@@ -57,7 +57,7 @@
 
 | Variable / Mount                       | Description                                                                 | Default / Example           |
 | -------------------------------------- | --------------------------------------------------------------------------- | --------------------------- |
-| `SILVASONIC_FLEET_URL`                 | Address of the fleet server. Without it the service does not start, and `scripts/compose.py` leaves the profile `fleet` off | `https://fleet.example.org` |
+| `SILVASONIC_FLEET_URL`                 | Address of the fleet server. Without it `scripts/compose.py` leaves the profile `fleet` off and the service does not run | `https://fleet.example.org` |
 | `SILVASONIC_FLEET_TOKEN`               | The station token (`sft_…`), created on the fleet server. **A secret**: never logged, never shown in an error | — |
 | `SILVASONIC_FLEET_REPORT_INTERVAL_S`   | Seconds between reports, ±10 % jitter; at least 60                          | `60`                        |
 | `SILVASONIC_FLEET_ALLOW_HTTP`          | Accept `http://` for a server in the station's own network: a loopback or private address, `localhost`, or a name without a dot: a home machine in the LAN, or a desk test | `false` |
@@ -65,7 +65,7 @@
 | `SILVASONIC_FLEET_AGENT_PORT`          | Port of the health endpoint (pinned in `compose.yml`)                       | `9300`                      |
 | `SILVASONIC_REDIS_URL`                 | Redis for the heartbeat                                                     | `redis://redis:6379/0`      |
 
-No mounts.
+No mounts. The container gets these variables and no others: `compose.yml` names each one and takes its value from `.env`, so the station's keys and passwords there stay out of the one container that connects to the internet.
 
 ### Application Settings (Dynamic)
 
@@ -87,8 +87,9 @@ None. When the Station app can write settings, address and token move into a `fl
 
 ## 8. Implementation Details (Domain Specific)
 
-*   **The answers of the fleet server.** `204` delivered. `401` and `409` (a token that is unknown, revoked or bound to another station) wait 15 minutes, since nothing changes before someone acts. `429` and `503` wait the `Retry-After` the server sends, between 1 second and 15 minutes. Anything else, and no answer at all, waits the interval. Every one of them is a dropped report except `204`.
-*   **Nothing ends the loop.** A turn that fails in any way is logged and the next one follows. A failure is logged once when it starts (`fleet_agent.not_delivered`, with its reason and status) and once when it ends (`fleet_agent.delivering_again`, with the count of dropped reports); a Station API document likewise (`fleet_agent.read_failed`, `fleet_agent.read_recovered`).
+*   **The answers of the fleet server.** `204` delivered. `401` and `409` (a token that is unknown, revoked or bound to another station) wait 15 minutes, since nothing changes before someone acts. `429` and `503` wait the `Retry-After` the server sends, but never less than the interval and at most 15 minutes: every turn reads the Station API, and a fault of the fleet must not make the station read its own API more often. Anything else, and no answer at all, waits the interval. Every one of them is a dropped report except `204`.
+*   **Nothing ends the loop.** A turn that fails in any way is logged and the next one follows. A turn may take 50 seconds, reading and delivering included; one that takes longer is a lost report (`timeout`), so a server that answers a byte at a time cannot stop the loop. Of the server's answer only the first 64 KiB are read.
+*   **Settings that do not do stop nothing.** With `SILVASONIC_FLEET_URL` set and the token missing or wrong, or a plain `http://` address that is not allowed, the service stays up, logs `fleet_agent.not_configured` once with the names of the refused settings (never a value), shows the same in the details of its health component `fleet`, and sends nothing. A container that exited would be restarted without pause. A failure is logged once when it starts (`fleet_agent.not_delivered`, with its reason and status) and once when it ends (`fleet_agent.delivering_again`, with the count of dropped reports); a Station API document likewise (`fleet_agent.read_failed`, `fleet_agent.read_recovered`).
 *   **Health stays `ok` while the fleet server is unreachable.** The component `fleet` is not required: the agent is doing what it should, and the station has nothing to repair. Its details say why the last report did not arrive.
 *   **Plain HTTP is refused** unless `ALLOW_HTTP` is set and the host is in the station's own network: the token would cross the internet readable.
 *   **The jitter** of ±10 % keeps a fleet from answering a restart of its server in one wave.
