@@ -937,12 +937,17 @@ paths:
       tags: [Statistics]
       operationId: getStatsSummary
       summary: Headline numbers for a time window
+      description: >-
+        `category` narrows the detection and species figures to species of those categories,
+        e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the
+        recording figures do not depend on a species and stay as they are.
       x-maturity: core
       x-required-role: viewer
       parameters:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StatsSummary'}}}}
         default: {$ref: '#/components/responses/Problem'}
