@@ -1,13 +1,17 @@
 """The ``model`` setting picks the model the worker runs (ADR-0046).
 
 The worker loads the model at the start, loads another when the setting
-changes, and keeps the one in use when the other fails to load.  A model at
-another rate than the Recorder's 48 kHz hears the same audio, resampled.
+changes, and goes back to the one in use when the other fails to load.  It
+falls back to V2.4 rather than stand, holds one model at a time, and does not
+try a failed value again until the setting changes.  A model at another rate
+than the Recorder's 48 kHz hears the same audio, resampled.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +22,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 from silvasonic.birdnet.labels import read_label_table
-from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 
@@ -152,9 +156,9 @@ class FakeSessionCtx:
 
 
 async def _run_two_recordings(
-    service: BirdNETService, switch_to: str
-) -> tuple[AsyncMock, MagicMock]:
-    """Run the loop over two recordings; the setting changes after the first.
+    service: BirdNETService, switch_to: str, recordings: int = 2, process: Any = None
+) -> tuple[Any, MagicMock]:
+    """Run the loop over ``recordings`` recordings; the setting changes after the first.
 
     Returns:
         The mocks that stood in for ``_process_recording`` and
@@ -169,7 +173,7 @@ async def _run_two_recordings(
     async def claim() -> Any:
         nonlocal claims
         claims += 1
-        if claims == 2:
+        if claims == recordings:
             service._shutdown_event.set()
         return recording
 
@@ -182,7 +186,7 @@ async def _run_two_recordings(
             assert service.birdnet_config is not None
             service.birdnet_config = service.birdnet_config.model_copy(update={"model": switch_to})
 
-    process = AsyncMock(return_value=[])
+    process = process or AsyncMock(return_value=[])
     with (
         patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
         patch.object(service, "_refresh_config", side_effect=refresh),
@@ -208,19 +212,19 @@ class TestModelSetting:
         self, service: BirdNETService, model_runtime: SimpleNamespace, model_registration: AsyncMock
     ) -> None:
         """Its files are verified, its labels read and its row registered before any claim."""
-        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-12k")
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         service._shutdown_event.set()
 
         await service.run()
 
         model = model_runtime.load_engine.call_args.args[0]
-        assert model is BIRDNET_PLUS_V3_0_12K
+        assert model is BIRDNET_PLUS_V3_0_10K_BNL
         model_runtime.read_label_table.assert_called_once()
-        assert model_runtime.read_label_table.call_args.args[0] is BIRDNET_PLUS_V3_0_12K
-        model_registration.assert_awaited_once_with(BIRDNET_PLUS_V3_0_12K)
-        assert service.model is BIRDNET_PLUS_V3_0_12K
-        assert service.model_id == BIRDNET_PLUS_V3_0_12K.acoustic.id
-        assert service.geo_model_id == BIRDNET_PLUS_V3_0_12K.geo.id
+        assert model_runtime.read_label_table.call_args.args[0] is BIRDNET_PLUS_V3_0_10K_BNL
+        model_registration.assert_awaited_once_with(BIRDNET_PLUS_V3_0_10K_BNL)
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+        assert service.model_id == BIRDNET_PLUS_V3_0_10K_BNL.acoustic.id
+        assert service.geo_model_id == BIRDNET_PLUS_V3_0_10K_BNL.geo.id
 
     async def test_a_changed_setting_loads_the_other_model(
         self, service: BirdNETService, model_runtime: SimpleNamespace, model_registration: AsyncMock
@@ -229,31 +233,137 @@ class TestModelSetting:
         old, new = MagicMock(name="v24"), MagicMock(name="v30")
         model_runtime.load_engine.side_effect = [old, new]
 
-        process, mask = await _run_two_recordings(service, "birdnet-plus-3.0-12k")
+        process, mask = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
 
         assert [c.args[2] for c in process.call_args_list] == [old, new]
-        assert service.model is BIRDNET_PLUS_V3_0_12K
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
         assert [c.args[0] for c in model_registration.await_args_list] == [
             BIRDNET_V2_4,
-            BIRDNET_PLUS_V3_0_12K,
+            BIRDNET_PLUS_V3_0_10K_BNL,
         ]
         # Same week both times: only a cleared cache builds the mask again
         assert mask.call_count == 2
 
-    async def test_a_model_that_fails_to_load_leaves_the_old_one_running(
+    async def test_a_model_that_fails_to_load_brings_the_old_one_back(
         self, service: BirdNETService, model_runtime: SimpleNamespace, model_registration: AsyncMock
     ) -> None:
-        """Analysis goes on with the model in use; the masks stay as they were."""
-        old = MagicMock(name="v24")
-        model_runtime.load_engine.side_effect = [old, RuntimeError("no such file")]
+        """The old model was released for the new one: it is loaded again, analysis goes on."""
+        old, again = MagicMock(name="v24"), MagicMock(name="v24 again")
+        model_runtime.load_engine.side_effect = [old, RuntimeError("no such file"), again]
 
-        process, mask = await _run_two_recordings(service, "birdnet-plus-3.0-12k")
+        process, mask = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
 
-        assert [c.args[2] for c in process.call_args_list] == [old, old]
+        assert [c.args[2] for c in process.call_args_list] == [old, again]
         assert service.model is BIRDNET_V2_4
         assert service.model_id == BIRDNET_V2_4.acoustic.id
+        assert service.failed_model == "birdnet-plus-3.0-10k-bnl"
+        assert [c.args[0] for c in model_registration.await_args_list] == [
+            BIRDNET_V2_4,
+            BIRDNET_V2_4,
+        ]
+        # The masks went with the released model and are built again
+        assert mask.call_count == 2
+
+    async def test_a_failed_value_is_not_tried_again_until_the_setting_changes(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """Every try reads and hashes hundreds of megabytes: one try per value of the setting."""
+        model_runtime.load_engine.side_effect = [
+            MagicMock(name="v24"),
+            RuntimeError("no such file"),
+            MagicMock(name="v24 again"),
+        ]
+
+        await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl", recordings=4)
+
+        assert model_runtime.load_engine.call_count == 3
+        assert service.model is BIRDNET_V2_4
+
+    async def test_a_changed_setting_clears_the_failed_value(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """Set to the running model, the failed value is forgotten; set back, it is tried again."""
+        service.failed_model = "birdnet-plus-3.0-10k-bnl"
+        new = MagicMock(name="bnl")
+        model_runtime.load_engine.side_effect = [MagicMock(name="v24"), new]
+
+        process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
+
+        # The start (setting birdnet-2.4) cleared it, so the change loads BNL
+        assert process.call_args_list[-1].args[2] is new
+        assert service.failed_model is None
+
+    async def test_the_old_model_is_released_before_the_new_one_loads(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """Old and new together would exceed the 512 MB limit: one model at a time."""
+
+        class Engine:
+            """An engine nothing else refers to."""
+
+        engines: list[weakref.ref[Engine]] = []
+        held_at_load: list[tuple[bool, bool, bool]] = []
+
+        def load(*_args: Any) -> Engine:
+            gc.collect()
+            held_at_load.append(
+                (
+                    any(ref() is not None for ref in engines),
+                    service.label_table is not None,
+                    service.range_model is not None,
+                )
+            )
+            engine = Engine()
+            engines.append(weakref.ref(engine))
+            return engine
+
+        model_runtime.load_engine.side_effect = load
+
+        async def process(*_args: Any) -> list[Any]:
+            service.range_model = MagicMock(name="range model of the model in use")
+            return []
+
+        await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl", process=process)
+
+        assert held_at_load == [(False, False, False), (False, False, False)]
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestFallbackAtStart:
+    """A value the settings accept but the worker cannot load does not stop the analysis."""
+
+    async def test_falls_back_to_v24_and_says_so(
+        self, service: BirdNETService, model_runtime: SimpleNamespace, model_registration: AsyncMock
+    ) -> None:
+        """No crash loop: V2.4 runs, the error is logged once, the value waits for a change."""
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        model_runtime.load_engine.side_effect = [RuntimeError("not in the image"), MagicMock()]
+        service._shutdown_event.set()
+
+        with patch("silvasonic.birdnet.service.log") as log:
+            await service.run()
+
+        assert service.model is BIRDNET_V2_4
+        assert service.failed_model == "birdnet-plus-3.0-10k-bnl"
         model_registration.assert_awaited_once_with(BIRDNET_V2_4)
-        assert mask.call_count == 1
+        [fallback] = [c for c in log.error.call_args_list if c.args[0] == "birdnet.model_fallback"]
+        assert fallback.kwargs["model"] == "birdnet-plus-3.0-10k-bnl"
+        assert fallback.kwargs["error"] == "not in the image"
+        assert service.health.get_status()["components"]["birdnet"]["healthy"] is True
+
+    async def test_ends_only_when_v24_itself_does_not_load(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """Without any model there is nothing to run: the worker ends and says why."""
+        model_runtime.load_engine.side_effect = RuntimeError("no model files")
+
+        with patch("silvasonic.birdnet.service.asyncio.sleep", new=AsyncMock()):
+            await service.run()
+
+        assert model_runtime.load_engine.call_count == 1
+        assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
 
 
 @pytest.mark.unit
@@ -264,7 +374,7 @@ class TestTheModelsOwnClasses:
     async def test_another_model_gets_its_own_range_model(self, service: BirdNETService) -> None:
         """The range model of the old model is dropped; the next mask loads the new one."""
         service.range_model = MagicMock(name="old range model")
-        await service._activate_model("birdnet-plus-3.0-12k")
+        await service._activate_model("birdnet-plus-3.0-10k-bnl")
         assert service.range_model is None
 
     async def test_mask_by_the_range_model_position_of_each_class(

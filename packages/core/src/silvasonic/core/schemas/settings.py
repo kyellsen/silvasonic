@@ -195,8 +195,11 @@ class SyncSettings(BaseModel):
 
 #: The acoustic models the BirdNET worker can run, by the value of its
 #: ``model`` setting; each one's files are pinned in ``silvasonic.birdnet.models``
-#: (ADR-0046).
-BirdnetModelKey = Literal["birdnet-2.4", "birdnet-plus-3.0-12k", "birdnet-plus-3.0-10k-bnl"]
+#: (ADR-0046).  The 12K build of V3.0 is pinned there but not offered: about
+#: 700 MB at its peak (x86_64) is above the worker's 512 MB limit, so a
+#: station that chose it would run into the OOM killer.  It returns once a
+#: measurement on the Pi says it fits.
+BirdnetModelKey = Literal["birdnet-2.4", "birdnet-plus-3.0-10k-bnl"]
 
 
 class BirdnetSettings(BaseModel):

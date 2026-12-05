@@ -234,6 +234,9 @@ class BirdNETService(SilvaService):
         self.geo_model_id = self.model.geo.id
         self.label_table: LabelTable | None = None
         self.range_model: RangeModel | None = None
+        # A ``model`` value that could not be loaded: not tried again until
+        # the setting changes, since every try reads and hashes the files.
+        self.failed_model: str | None = None
         self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / "clips"
@@ -624,6 +627,62 @@ class BirdNETService(SilvaService):
         log.info("birdnet.model_loaded", model=key, classes=len(table.labels))
         return engine, table.names
 
+    async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
+        """Load ``key``; V2.4 when it cannot be loaded, so the analysis never stands.
+
+        A value the settings accept can still fail to load: its files are
+        not in the image, or its row in ``analysis_models`` differs.  Ending
+        the worker would only make the Controller start it into the same
+        failure.  The fallback is logged once, as an error, with the reason.
+
+        Raises:
+            Exception: Only when V2.4 itself cannot be loaded.
+        """
+        try:
+            return await self._activate_model(key)
+        except Exception as exc:
+            if key == BIRDNET_V2_4.key:
+                raise
+            reason = str(exc)
+        log.error("birdnet.model_fallback", model=key, running_on=BIRDNET_V2_4.key, error=reason)
+        return await self._activate_model(BIRDNET_V2_4.key)
+
+    def _release_model(self) -> None:
+        """Drop this object's references to the model in use before another one loads.
+
+        Old and new together would exceed the worker's memory limit.  The
+        engine itself is held by ``run()``, which drops it as well.
+        """
+        self.label_table = None
+        self.range_model = None
+        gc.collect()
+
+    async def _switch_model(
+        self, wanted: str, previous: str
+    ) -> tuple[AcousticEngine, list[str]] | None:
+        """Load ``wanted`` after the model in use was released; ``previous`` if that fails.
+
+        A failed value is kept in ``failed_model`` until the setting changes.
+
+        Returns:
+            The engine and its labels, or None when not even V2.4 loads.
+        """
+        error: str | None = None
+        try:
+            return await self._activate_model(wanted)
+        except Exception as exc:
+            error = str(exc)
+        # Outside the except block: its traceback would keep a half-loaded
+        # model alive while the previous one loads again.
+        gc.collect()
+        self.failed_model = wanted
+        log.error("birdnet.model_change_failed", model=wanted, running_on=previous, error=error)
+        try:
+            return await self._activate_or_fall_back(previous)
+        except Exception as exc:
+            log.error("birdnet.init_failed", error=str(exc))
+            return None
+
     async def _enrich_species(self, labels: set[str]) -> None:
         """Queue the detected labels for the Wikipedia lookup and return at once.
 
@@ -665,7 +724,7 @@ class BirdNETService(SilvaService):
         self.health.update_status("birdnet", True, "initializing native engine")
 
         try:
-            engine, labels = await self._activate_model(self.birdnet_config.model)
+            engine, labels = await self._activate_or_fall_back(self.birdnet_config.model)
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
             self.health.update_status("birdnet", False, str(e))
@@ -673,6 +732,8 @@ class BirdNETService(SilvaService):
             # Crash fast
             return
 
+        if self.model.key != self.birdnet_config.model:
+            self.failed_model = self.birdnet_config.model
         self.health.update_status("birdnet", True, "idle")
         self.enrichment.start()
 
@@ -687,18 +748,23 @@ class BirdNETService(SilvaService):
             prev_lat = self.station_config.latitude if self.station_config else None
             prev_lon = self.station_config.longitude if self.station_config else None
             await self._refresh_config()
-            # Another model: load it, keep the current one if that fails
-            if self.birdnet_config and self.birdnet_config.model != self.model.key:
-                try:
-                    engine, labels = await self._activate_model(self.birdnet_config.model)
-                    species_masks.clear()
-                except Exception as e:
-                    log.error(
-                        "birdnet.model_change_failed",
-                        model=self.birdnet_config.model,
-                        running_on=self.model.key,
-                        error=str(e),
-                    )
+            # Another model: free the one in use, load the new one, and go back
+            # to the old one if that fails.  A failed value waits for the next
+            # change of the setting.
+            wanted = self.birdnet_config.model if self.birdnet_config else self.model.key
+            if wanted != self.failed_model:
+                self.failed_model = None
+            if wanted not in (self.model.key, self.failed_model):
+                previous = self.model.key
+                species_masks.clear()
+                del engine, labels
+                self._release_model()
+                switched = await self._switch_model(wanted, previous)
+                if switched is None:
+                    self.health.update_status("birdnet", False, "no model could be loaded")
+                    await asyncio.sleep(5)
+                    return
+                engine, labels = switched
             # A new location invalidates every cached species mask
             if self.station_config and (
                 self.station_config.latitude != prev_lat

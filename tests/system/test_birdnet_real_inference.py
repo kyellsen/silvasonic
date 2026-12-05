@@ -26,7 +26,7 @@ from unittest.mock import patch
 import pytest
 from silvasonic.birdnet.engine import load_engine
 from silvasonic.birdnet.labels import read_label_table
-from silvasonic.birdnet.models import MODELS, BirdnetModel, verify_files
+from silvasonic.birdnet.models import PINNED, BirdnetModel, verify_files
 from silvasonic.birdnet.service import BirdNETService, birdnet_week
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
@@ -74,7 +74,7 @@ def birdnet_model_dir() -> Path:
     model_dir = Path(
         os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/tmp/birdnet_models"),
     )
-    sentinel = model_dir / MODELS["birdnet-2.4"].acoustic.weights.name
+    sentinel = model_dir / PINNED["birdnet-2.4"].acoustic.weights.name
 
     if sentinel.exists():
         return model_dir
@@ -130,8 +130,9 @@ async def best_detection(
         {"SILVASONIC_INSTANCE_ID": "sys-w", "SILVASONIC_WORKSPACE_DIR": str(workspace)},
     ):
         worker = BirdNETService()
+    # The model is set on the worker below, not through the setting: the 12K
+    # build is pinned and tested, but no station may choose it yet.
     worker.birdnet_config = BirdnetSettings(
-        model=model.key,  # ty: ignore[invalid-argument-type]
         min_confidence=0.1,
         sensitivity=1.0,
         overlap_s=0.0,
@@ -182,7 +183,7 @@ async def test_golden_recording(
     score: float,
 ) -> None:
     """The model hears the reference species, with the golden score."""
-    model = MODELS[model_key]
+    model = PINNED[model_key]
     missing = [
         f.name
         for p in model.models
@@ -201,6 +202,6 @@ async def test_golden_recording(
 
 
 @pytest.mark.system
-def test_every_offered_model_has_golden_recordings() -> None:
-    """A model the setting offers cannot ship without its golden results."""
-    assert set(GOLDEN) == set(MODELS)
+def test_every_pinned_model_has_golden_recordings() -> None:
+    """A pinned model cannot ship without its golden results, selectable or not."""
+    assert set(GOLDEN) == set(PINNED)

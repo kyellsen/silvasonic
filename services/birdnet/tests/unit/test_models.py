@@ -11,6 +11,7 @@ from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_12K,
     BIRDNET_V2_4,
     MODELS,
+    PINNED,
     BirdnetModel,
     ModelFileError,
     PinnedFile,
@@ -135,9 +136,15 @@ class TestCatalogue:
             assert entry.key == key
             assert entry.acoustic.id != entry.geo.id
 
-    def test_the_setting_offers_exactly_the_pinned_models(self) -> None:
+    def test_the_setting_offers_exactly_the_selectable_models(self) -> None:
         """A value of ``model`` the worker cannot run is refused by the settings model."""
         assert set(MODELS) == set(get_args(BirdnetModelKey))
+
+    def test_the_12k_build_is_pinned_but_not_selectable(self) -> None:
+        """About 700 MB at its peak, above the worker's 512 MB: no station may choose it yet."""
+        assert PINNED[BIRDNET_PLUS_V3_0_12K.key] is BIRDNET_PLUS_V3_0_12K
+        assert BIRDNET_PLUS_V3_0_12K.key not in MODELS
+        assert set(MODELS) < set(PINNED)
 
     @pytest.mark.parametrize("entry", [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL])
     def test_v30_runs_on_onnx_at_32_khz_under_apache(self, entry: BirdnetModel) -> None:
@@ -156,5 +163,5 @@ class TestCatalogue:
         assert BIRDNET_PLUS_V3_0_12K.geo_index == "birdnet_id"
 
     def test_no_two_models_share_an_id(self) -> None:
-        ids = [pinned.id for entry in MODELS.values() for pinned in entry.models]
+        ids = [pinned.id for entry in PINNED.values() for pinned in entry.models]
         assert len(ids) == len(set(ids))
