@@ -1,24 +1,35 @@
-"""The FastAPI application of the fleet server (ADR-0047).
+"""The FastAPI applications of the fleet server (ADR-0047).
 
 The server runs on a machine of its own, not on a station: it has no Redis,
 no heartbeat and no Controller.  Logging comes from ``silvasonic.core``; the
 HTTP plumbing (problem documents, request ids, paging) from the ``api``
 service, whose conventions the Fleet API shares.
 
-It terminates no TLS and asks no person for a password.  A reverse proxy in
-front of it does both until ADR-0034 is implemented; the only credential
-the server checks itself is a station's token on ``POST /reports``.
+It serves two applications over one :class:`FleetServer`, each on a
+listener of its own (:mod:`silvasonic.fleet.listeners`):
+
+*   :func:`public_app` answers what a station and an outside monitor need:
+    ``POST /reports``, ``GET /info`` and ``GET /health``.  Every other path
+    does not exist there and answers ``404``.
+*   :func:`admin_app` answers the whole contract: reading, deleting a
+    station, station tokens.  Its listener binds to loopback unless
+    configured otherwise.
+
+So a reverse proxy that forwards more than it should reaches a ``404``,
+not the station list or the token list.  The server terminates no TLS and
+asks no person for a password; the only credential it checks itself is a
+station's token on ``POST /reports``.
 
 Beside the requests one task runs, the watch (:mod:`silvasonic.fleet.watch`):
 it raises and resolves alerts and sends their messages.
 """
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Iterable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from silvasonic.api.problems import ApiError, problem_response, register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
@@ -26,7 +37,7 @@ from silvasonic.core.schemas.fleet import FLEET_API_VERSION
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.notify import Notifier, notifier_from
-from silvasonic.fleet.routes import router
+from silvasonic.fleet.routes import admin_router, public_router
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from sqlalchemy.exc import OperationalError
@@ -46,7 +57,7 @@ def utc_now() -> datetime:
 
 
 async def healthy() -> dict[str, str]:
-    """Liveness probe for the container's healthcheck."""
+    """Liveness probe for the container's healthcheck, on the loopback listener."""
     return {"status": "ok", "service": SERVICE_NAME}
 
 
@@ -63,6 +74,122 @@ async def _database_unavailable(request: Request, exc: OperationalError) -> JSON
     return problem_response(request, problem)
 
 
+class FleetServer:
+    """What both applications share: settings, clock, the database and the watch."""
+
+    def __init__(
+        self,
+        settings: FleetServerSettings | None = None,
+        *,
+        engine: AsyncEngine | None = None,
+        reader: AsyncEngine | None = None,
+        clock: Clock = utc_now,
+        notifier: Notifier | None = None,
+    ) -> None:
+        """Prepare the server; :meth:`running` starts and ends its watch.
+
+        Args:
+            settings: The server's settings; read from the environment if omitted.
+            engine: The engine that writes; one on ``DB_PATH`` if omitted.
+            reader: The read-only engine on the same file; created if omitted.
+            clock: Returns the server's time.  Tests pass one they can set.
+            notifier: Sends the messages; the channels of ``NOTIFY_URLS`` if omitted.
+
+        Raises:
+            ValueError: If ``NOTIFY_URLS`` holds a URL that names no channel.
+        """
+        self.settings = settings or FleetServerSettings()
+        self.notifier = notifier or notifier_from(self.settings.NOTIFY_URLS)
+        self._owned = [candidate is None for candidate in (engine, reader)]
+        self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
+        self._reader = reader or create_fleet_engine(self.settings.DB_PATH, read_only=True)
+        self.clock = clock
+        self.started_at = clock()
+        self.write_sessions = async_sessionmaker(
+            self._engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        self.read_sessions = async_sessionmaker(
+            self._reader, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        self.watch = Watch(
+            write_sessions=self.write_sessions,
+            read_sessions=self.read_sessions,
+            notifier=self.notifier,
+            settings=self.settings,
+            clock=clock,
+            started_at=self.started_at,
+        )
+
+    @asynccontextmanager
+    async def running(self) -> AsyncGenerator[None]:
+        """Run the watch while the block runs; then dispose of the engines it made."""
+        settings = self.settings
+        logger.info(
+            "fleet.ready",
+            api_version=FLEET_API_VERSION,
+            public=f"{settings.HOST}:{settings.PORT}",
+            admin=f"{settings.ADMIN_HOST}:{settings.ADMIN_PORT}",
+            channels=getattr(self.notifier, "channels", []),
+        )
+        if settings.admin_on_every_address:
+            logger.warning(
+                "fleet.admin_on_every_address",
+                admin_host=settings.ADMIN_HOST,
+                hint="reading and administration answer whoever reaches the port",
+            )
+        self.watch.start()
+        try:
+            yield
+        finally:
+            await self.watch.stop()
+            for candidate, is_owned in zip((self._engine, self._reader), self._owned, strict=True):
+                if is_owned:
+                    await candidate.dispose()
+
+
+type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
+
+
+def _application(
+    server: FleetServer, routers: Iterable[APIRouter], lifespan: Lifespan | None = None
+) -> FastAPI:
+    app = FastAPI(
+        title="Silvasonic Fleet API",
+        version=FLEET_API_VERSION,
+        # The contract is docs/api/fleet-openapi.yaml; a generated document
+        # that differs from it would be a second, wrong one (ADR-0032).
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.state.server = server
+    app.state.settings = server.settings
+    app.state.clock = server.clock
+    app.state.started_at = server.started_at
+    app.state.write_sessions = server.write_sessions
+    app.state.sessions = server.read_sessions
+    app.state.watch = server.watch
+    app.add_middleware(RequestIdMiddleware)
+    register_problem_handlers(app)
+    app.exception_handler(OperationalError)(_database_unavailable)
+    for router in routers:
+        app.include_router(router)
+    return app
+
+
+def public_app(server: FleetServer) -> FastAPI:
+    """The application of the public listener: a station's report, info and health."""
+    return _application(server, [public_router])
+
+
+def admin_app(server: FleetServer, *, lifespan: Lifespan | None = None) -> FastAPI:
+    """The application of the loopback listener: the whole contract."""
+    app = _application(server, [admin_router], lifespan)
+    app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)
+    return app
+
+
 def create_app(
     settings: FleetServerSettings | None = None,
     *,
@@ -71,75 +198,17 @@ def create_app(
     clock: Clock = utc_now,
     notifier: Notifier | None = None,
 ) -> FastAPI:
-    """Build the application.
+    """The whole contract as one application that runs its own watch.
 
-    Args:
-        settings: The server's settings; read from the environment if omitted.
-        engine: The engine that writes; one on ``DB_PATH`` if omitted.
-        reader: The read-only engine on the same file; created if omitted.
-        clock: Returns the server's time.  Tests pass one they can set.
-        notifier: Sends the messages; the channels of ``NOTIFY_URLS`` if omitted.
-
-    Raises:
-        ValueError: If ``NOTIFY_URLS`` holds a URL that names no channel.
+    For tests and for trying the server on a workstation.  ``python -m
+    silvasonic.fleet`` serves the two listeners instead; the arguments are
+    those of :class:`FleetServer`, which ``app.state.server`` holds.
     """
-    settings = settings or FleetServerSettings()
-    notifier = notifier or notifier_from(settings.NOTIFY_URLS)
-    owned = [candidate is None for candidate in (engine, reader)]
-    engine = engine or create_fleet_engine(settings.DB_PATH)
-    reader = reader or create_fleet_engine(settings.DB_PATH, read_only=True)
-    started_at = clock()
-    write_sessions = async_sessionmaker(
-        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
-    )
-    read_sessions = async_sessionmaker(
-        reader, class_=AsyncSession, expire_on_commit=False, autoflush=False
-    )
-    watch = Watch(
-        write_sessions=write_sessions,
-        read_sessions=read_sessions,
-        notifier=notifier,
-        settings=settings,
-        clock=clock,
-        started_at=started_at,
-    )
+    server = FleetServer(settings, engine=engine, reader=reader, clock=clock, notifier=notifier)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        logger.info(
-            "fleet.ready",
-            port=settings.PORT,
-            api_version=FLEET_API_VERSION,
-            channels=getattr(notifier, "channels", []),
-        )
-        watch.start()
-        try:
+        async with server.running():
             yield
-        finally:
-            await watch.stop()
-            for candidate, is_owned in zip((engine, reader), owned, strict=True):
-                if is_owned:
-                    await candidate.dispose()
 
-    app = FastAPI(
-        title="Silvasonic Fleet API",
-        version=FLEET_API_VERSION,
-        lifespan=lifespan,
-        # The contract is docs/api/fleet-openapi.yaml; a generated document
-        # that differs from it would be a second, wrong one (ADR-0032).
-        openapi_url=None,
-        docs_url=None,
-        redoc_url=None,
-    )
-    app.state.settings = settings
-    app.state.clock = clock
-    app.state.started_at = started_at
-    app.state.write_sessions = write_sessions
-    app.state.sessions = read_sessions
-    app.state.watch = watch
-    app.add_middleware(RequestIdMiddleware)
-    register_problem_handlers(app)
-    app.exception_handler(OperationalError)(_database_unavailable)
-    app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)
-    app.include_router(router)
-    return app
+    return admin_app(server, lifespan=lifespan)

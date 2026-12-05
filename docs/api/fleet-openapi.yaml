@@ -20,6 +20,11 @@ info:
       token. It can read nothing.
     - **People and the Console** read everything else.
 
+    The fleet server serves them on two listeners. The public one answers
+    `POST /reports`, `GET /info` and `GET /health`, and `404` to every
+    other path. The whole contract is served on a second listener, bound
+    to loopback unless the operator binds it to a private address.
+
     ## Conventions
 
     Those of the Station API (`openapi.yaml`): names, identifiers, time,

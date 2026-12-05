@@ -62,6 +62,7 @@ The envelope adds three fields of its own: `id` (a UUIDv7, so a repeated deliver
 *   **How a station gets it.** The operator creates the token on the server, by command line or in the Console, and puts it into the station's `.env` beside the server's address (`SILVASONIC_FLEET_URL`, `SILVASONIC_FLEET_TOKEN`). It is a credential of the device: it lives on the device, is named after it on the server and is revoked there.
 *   **The first report binds it.** A station has had its own UUIDv7 since first boot ([ADR-0033](0033-unified-naming-and-global-identifiers.md)); the token is bound to the station id of the first report it delivers. The same token arriving with another id is refused (`409 station_mismatch`). To rotate, the operator issues a second token for the station and revokes the first.
 *   **People** read the Console behind one login at the server's reverse proxy, the temporary arrangement the station's own Gateway uses today. When ADR-0034 is implemented its sessions replace that login on both.
+*   **Two listeners, so that a proxy's mistake exposes nothing.** The server answers stations on a public listener that serves `POST /reports`, `GET /info` and `GET /health` and nothing else; every other path is `404` there. Reading the fleet, deleting a station and the station tokens are served on a second listener, bound to loopback unless configured otherwise. With the proxy's login, the proxy forwards to it after the login; with access from the tailnet only, it binds to the machine's tailnet address. A proxy that forwards everything to the public port reaches reports, info and health, and nothing that reads or changes the fleet.
 
 ### 2.4 Who reports: a `fleet-agent` service on the station
 
@@ -189,7 +190,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 | Alarm channel | ntfy for push, e-mail as the second channel | one of the two alone; the others of §3 |
 | Silence period | 15 minutes, for the station and for a microphone | 5 minutes (more false alarms from router restarts), 60 minutes |
 | Location on the server | two decimals | none; one decimal (about 11 km); exact |
-| Access to the Console in stage 1 | the proxy's login on the public name | reachable in the tailnet only, which leaves `POST /reports` as the server's one public path |
+| Access to the Console in stage 1 | the proxy's login on the public name, in front of the second listener | the second listener in the tailnet only, which leaves the public listener as the server's one public path |
 | Report interval | 60 s | 5 minutes: a twelfth of the traffic, and "last contact" goes stale |
 | History | 90 days of rows, daily counts and alerts without limit | 30 days; thinning to hourly rows and keeping a year |
 | Name of the station's service | `fleet-agent` | `reporter` (says the one direction, misfits stage 2 and later) |

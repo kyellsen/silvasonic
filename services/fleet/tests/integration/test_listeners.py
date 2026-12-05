@@ -1,0 +1,172 @@
+"""Two listeners: stations on the public one, reading and administration on loopback."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from silvasonic.fleet.app import FleetServer, public_app
+from silvasonic.fleet.listeners import Listeners
+from silvasonic.fleet.settings import FleetServerSettings
+from silvasonic.fleet.watch import Watch
+from structlog.testing import capture_logs
+
+from ._support import PREFIX, Contract, FakeClock, Fleet, Outbox, bearer, build_report
+
+#: Every operation that reads or changes the fleet, as a request with its ids filled in.
+#: ``{station}`` and ``{token}`` are replaced by ids that exist.
+READ_AND_ADMINISTER = [
+    ("GET", "/stations"),
+    ("GET", "/stations/{station}"),
+    ("DELETE", "/stations/{station}"),
+    ("GET", "/stations/{station}/stats/detections/timeline"),
+    ("GET", "/stations/{station}/reports"),
+    ("GET", "/alerts"),
+    ("POST", "/alerts/0192f0a4-0000-7000-8000-000000000000/acknowledge"),
+    ("GET", "/station-tokens"),
+    ("POST", "/station-tokens"),
+    ("DELETE", "/station-tokens/{token}"),
+]
+
+
+@pytest.fixture
+async def public(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client on the public listener, over the same server as ``client``."""
+    transport = httpx.ASGITransport(app=public_app(app.state.server))
+    async with httpx.AsyncClient(transport=transport, base_url="http://fleet") as http:
+        yield http
+
+
+@pytest.mark.integration
+class TestThePublicListener:
+    @pytest.mark.parametrize(("method", "path"), READ_AND_ADMINISTER)
+    async def test_reading_and_administration_do_not_exist_there(
+        self,
+        public: httpx.AsyncClient,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        method: str,
+        path: str,
+    ) -> None:
+        """Even for a station and a token that exist, and with a body that is valid."""
+        station = await fleet.add("Garten Nord")
+        tokens = (await client.get(PREFIX + "/station-tokens")).json()["items"]
+        url = PREFIX + path.format(station=station.id, token=tokens[0]["id"])
+        body = {"name": "Garten Süd"} if method == "POST" else None
+
+        response = await public.request(method, url, json=body)
+
+        assert response.status_code == 404
+        assert response.headers["content-type"] == "application/problem+json"
+        assert response.json()["code"] == "not_found"
+        assert (await client.get(PREFIX + "/stations")).json()["items"] != []
+
+    async def test_the_container_probe_is_not_there_either(self, public: httpx.AsyncClient) -> None:
+        assert (await public.get("/healthy")).status_code == 404
+
+    async def test_info_and_health_answer_there(
+        self, public: httpx.AsyncClient, contract: Contract
+    ) -> None:
+        for path in ("/info", "/health"):
+            response = await public.get(PREFIX + path)
+            assert response.status_code == 200
+            contract.assert_conforms(response)
+
+    async def test_a_report_delivered_there_is_read_on_the_admin_listener(
+        self,
+        public: httpx.AsyncClient,
+        client: httpx.AsyncClient,
+        watch: Watch,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        outbox: Outbox,
+    ) -> None:
+        """One server behind both: one database, one watch."""
+        report = build_report(example, clock())
+
+        response = await public.post(PREFIX + "/reports", json=report, headers=bearer(secret))
+
+        assert response.status_code == 204
+        [station] = (await client.get(PREFIX + "/stations")).json()["items"]
+        assert station["id"] == report["station"]["id"]
+        clock.advance(minutes=15)
+        await watch.run_once()
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+
+def _settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: Any
+) -> FleetServerSettings:
+    for name in ("HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT"):
+        monkeypatch.delenv(f"SILVASONIC_FLEET_SERVER_{name}", raising=False)
+    # Port 0: the system picks a free port for each listener.
+    defaults: dict[str, Any] = {"DB_PATH": tmp_path / "fleet.db", "PORT": 0, "ADMIN_PORT": 0}
+    return FleetServerSettings(**(defaults | values))
+
+
+async def _started(listeners: Listeners) -> asyncio.Task[None]:
+    task = asyncio.create_task(listeners.serve())
+    async with asyncio.timeout(10):
+        while not listeners.started:
+            assert not task.done(), "the listeners ended before they started"
+            await asyncio.sleep(0.01)
+    return task
+
+
+@pytest.mark.integration
+class TestTwoSockets:
+    """The process as it runs: two ports, one event loop."""
+
+    async def test_the_admin_listener_binds_to_loopback_unless_told_otherwise(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+        try:
+            admin_host, admin_port = Listeners.address(listeners.admin)
+            public_host, public_port = Listeners.address(listeners.public)
+
+            assert admin_host == "127.0.0.1"
+            async with httpx.AsyncClient() as http:
+                on_public = await http.get(f"http://{public_host}:{public_port}{PREFIX}/stations")
+                on_admin = await http.get(f"http://{admin_host}:{admin_port}{PREFIX}/stations")
+                health = await http.get(f"http://{public_host}:{public_port}{PREFIX}/health")
+            assert on_public.status_code == 404
+            assert on_admin.status_code == 200
+            assert on_admin.json()["items"] == []
+            assert health.status_code == 200
+        finally:
+            listeners.stop()
+            await task
+
+    async def test_when_one_listener_ends_the_other_ends_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Half a server, answering stations and unreadable, is not left running."""
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+
+        listeners.admin.should_exit = True
+        async with asyncio.timeout(10):
+            await task
+
+        assert listeners.public.should_exit
+
+    async def test_an_admin_listener_on_every_address_is_logged_at_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Allowed, for a machine whose firewall decides, but never silently."""
+        settings = _settings(tmp_path, monkeypatch, ADMIN_HOST="0.0.0.0")
+        server = FleetServer(settings, notifier=Outbox())
+
+        with capture_logs() as logs:
+            async with server.running():
+                pass
+
+        assert "fleet.admin_on_every_address" in [entry["event"] for entry in logs]
