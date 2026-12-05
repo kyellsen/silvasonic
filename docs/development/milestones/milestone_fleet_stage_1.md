@@ -134,7 +134,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [ ] A second generated client from `docs/api/fleet-openapi.yaml`, checked by the gate like the first
 - [ ] The app asks `GET /info` at start and shows the Console's navigation when `capabilities` contains `fleet`
-- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, clock, software version, detections today
+- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today
 - [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens
 - [ ] Interface text in the message catalogues (English, German)
 - [ ] The static build is copied into the fleet server's image and served by it
