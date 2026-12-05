@@ -68,6 +68,7 @@ A class is a preset of four values:
 *   **The class is a ceiling, not an order.** A separate collection policy says which tiers the owner wants stored centrally, per station or per group. It is separate because at fleet scale the limit is storage, not the link. The station uploads up to the lower of the two:
     *   Data that is wanted but not yet sent waits on the station (Store & Forward, [ADR-0011](0011-audio-recording-strategy.md)).
     *   Data that is not wanted is released to the Janitor as if it were uploaded.
+    *   *Amended 2026-12-05:* for a station without a fleet, [ADR-0040](0040-storage-classes.md) is this collection policy: every stream of every microphone, silent ultrasonic files left out only where the owner opts in, and a byte budget that warns.
 *   **Requests.** A user or the fleet can request a time range of a higher tier. The range is queued as wanted and goes up as soon as the class allows it. A request marked urgent goes up within the budget even on `saver`.
 *   **The station says when it cannot keep up.** It compares what its wanted tiers produce with what its class lets it send. If the class cannot carry that volume on average, the station raises an alert instead of letting the backlog grow until the Janitor deletes unsent data. Two examples:
     *   A station with one 48 kHz and one 384 kHz microphone produces 3.8 Mbit/s. On `balanced` at 5 Mbit/s it keeps pace, but a three-day outage then takes about ten days to catch up.
