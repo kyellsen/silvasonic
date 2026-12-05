@@ -25,7 +25,9 @@ jobs:
     # tier fails in teardown. The last green run was on ubuntu-24.04. Move on
     # once a run on the newer image passes.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Green runs took about 9 min with five images; the merged state builds
+    # four more (gateway with the Station app, bats, fleet, fleet-agent).
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -103,6 +105,12 @@ jobs:
           # Pull large images upfront so testcontainers doesn't timeout
           # during fixture setup (pytest-timeout = 30s).
           podman pull docker.io/library/redis:8-alpine &
+          # Without it the gateway smoke tests skip (tests/smoke/conftest.py).
+          podman pull docker.io/library/caddy:2-alpine &
+          # Build stage of the gateway image (services/gateway/Containerfile).
+          podman pull docker.io/library/node:26-alpine &
+          # SFTP target of the storage tests, pinned by digest like MinIO.
+          podman pull docker.io/atmoz/sftp@sha256:c5fb9e4beb8b7054a4c0b65c5e11df47cc20da95ad6002e88aecff62bab06372 &
           # MinIO's own image is gone; the reference is test_rclone_minio.py's
           # MINIO_IMAGE, Chainguard's build pinned by digest.
           podman pull cgr.dev/chainguard/minio@sha256:053a21cc9dcf3db9f997b5f77f5b5b2973a754631e5369d27aea6341e151d790 &
@@ -115,3 +123,39 @@ jobs:
 
       - name: Run Full Pipeline
         run: just ci
+
+  web:
+    name: Station app (web gate)
+    # The Station app (web/, ADR-0036) is outside `just ci`: its gate is
+    # pnpm's, the one `pnpm run gate` runs on the developer machines.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          # The version comes from the packageManager field.
+          package_json_file: web/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          # The gateway image builds the app with node:26-alpine.
+          node-version: "26"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run the web gate
+        # Lint, design-token copy, generated API types against
+        # docs/api/openapi.yaml, svelte-check, unit tests. No network needed.
+        run: pnpm run gate
