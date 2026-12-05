@@ -9,7 +9,8 @@ per UTC hour, microphone and species, kept when detection retention deletes
 the detections themselves.  What an hourly counter cannot answer is refused
 with ``422`` rather than approximated:
 
-*   ``min_confidence`` — the rollups keep no confidence.
+*   ``min_confidence`` — the rollups keep the confidence only in tenths
+    (``confidence_band``); this API does not filter by it yet.
 *   A ``from`` or ``to`` that is not on a whole UTC hour.
 *   A time zone whose offset is not a whole number of hours, where a local
     day or hour does not consist of whole UTC hours.
@@ -57,7 +58,7 @@ _UNANSWERABLE = "not_supported"
 
 
 def refuse_min_confidence(min_confidence: float | None) -> None:
-    """Refuse ``min_confidence``: the hourly rollups keep no confidence.
+    """Refuse ``min_confidence``: not served from the rollups' confidence bands yet.
 
     Raises:
         ApiError: 422 if ``min_confidence`` is given.
@@ -66,8 +67,8 @@ def refuse_min_confidence(min_confidence: float | None) -> None:
         raise invalid_parameter(
             "min_confidence",
             _UNANSWERABLE,
-            "Detection statistics are counted per hour without confidence "
-            "(detection_rollups); they cannot be filtered by it.",
+            "Detection statistics are counted per hour (detection_rollups); "
+            "this API does not filter them by confidence yet.",
         )
 
 
