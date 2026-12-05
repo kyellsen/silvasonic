@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from fastapi import APIRouter, Response
+from pydantic import ValidationError
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
     ANALYSIS_LAG,
@@ -104,10 +105,30 @@ def _not_set_up() -> ApiError:
     )
 
 
+def settings_of(value: Mapping[str, Any]) -> StationSettings:
+    """The stored ``station`` section, without the fields that fail validation.
+
+    A stored value the model refuses — a latitude beyond ±90°, say — is
+    logged and read as unset, so the station's routes answer instead of
+    failing; an unusable location then shows as a missing one.
+    """
+    stored = dict(value)
+    for _ in range(len(stored) + 1):
+        try:
+            return StationSettings.model_validate(stored)
+        except ValidationError as error:
+            invalid = {str(problem["loc"][0]) for problem in error.errors() if problem["loc"]}
+            logger.warning("api.station_settings_invalid", fields=sorted(invalid))
+            if not invalid & stored.keys():
+                break
+            stored = {key: item for key, item in stored.items() if key not in invalid}
+    return StationSettings()
+
+
 async def station_settings(session: AsyncSession) -> StationSettings:
     """The station's settings; the defaults before the Controller seeds them."""
     row = await session.get(SettingsSection, "station")
-    return StationSettings.model_validate(row.value) if row is not None else StationSettings()
+    return settings_of(row.value) if row is not None else StationSettings()
 
 
 async def station_timezone(session: AsyncSession) -> str:
@@ -133,7 +154,7 @@ async def get_station(session: Session, response: Response) -> v1.Station:
     row = await session.get(SettingsSection, "station")
     if row is None:
         raise _not_set_up()
-    settings = StationSettings.model_validate(row.value)
+    settings = settings_of(row.value)
     if settings.id is None:
         raise _not_set_up()
 
@@ -382,7 +403,7 @@ async def read_station(
     sync = await sync_status(session, heartbeats)
     enabled = await enabled_analyzers(session)
     row = await session.get(SettingsSection, "station")
-    station = StationSettings.model_validate(row.value) if row is not None else StationSettings()
+    station = settings_of(row.value) if row is not None else StationSettings()
     needing = LOCATION_ANALYZERS & enabled
     location_missing = bool(needing) and (station.latitude is None or station.longitude is None)
     changes = [row.updated_at] if row is not None else []

@@ -99,6 +99,21 @@ class TestStation:
         response = await client.get("/api/v1/station")
         assert response.json()["location"] is None
 
+    async def test_stored_location_out_of_bounds(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A stored latitude beyond 90° reads as no location, not as a 500."""
+        await station.identity(latitude=123.0, longitude=9.99, timezone="Europe/Berlin")
+        await station.modules(birdnet=True)
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 200, response.text
+        assert response.json()["location"] is None
+        assert response.json()["timezone"] == "Europe/Berlin"
+        status = await client.get("/api/v1/station/status")
+        assert status.status_code == 200, status.text
+        codes = [item["code"] for item in (await client.get("/api/v1/alerts")).json()["items"]]
+        assert "station.location_missing" in codes
+
     async def test_station_before_the_controller_seeded_it(self, client: httpx.AsyncClient) -> None:
         """No identity yet: 503 with a code and Retry-After, not a made-up station."""
         response = await client.get("/api/v1/station")
