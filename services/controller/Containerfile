@@ -17,7 +17,7 @@ COPY packages/ packages/
 COPY services/controller/ services/controller/
 
 # 4. Abhängigkeiten und Code in einem Rutsch installieren
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-controller
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-controller
 
 # 5. Virtual Environment in den Pfad aufnehmen
 ENV PATH="/app/.venv/bin:$PATH" \

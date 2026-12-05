@@ -20,7 +20,7 @@ COPY packages/ packages/
 COPY services/processor/ services/processor/
 
 # 4. Install with uv
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-processor
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-processor
 
 # 5. Virtual Environment in den Pfad aufnehmen
 ENV PATH="/app/.venv/bin:$PATH" \

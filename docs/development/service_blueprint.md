@@ -179,7 +179,7 @@ COPY packages/ packages/
 COPY services/<name>/ services/<name>/
 
 # 4. Install with uv
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-<name>
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-<name>
 
 # 5. Environment
 ENV PATH="/app/.venv/bin:$PATH" \
