@@ -44,14 +44,16 @@ Because SQLAlchemy requires an explicitly new dictionary assignment to trigger a
 if existing is not None:
     existing.connection_state = "connected"
     existing.last_seen_at = datetime.now(UTC)
-    
+
     # Write updated volatile hardware info
     updated_config = dict(existing.hardware) if existing.hardware else {}
-    updated_config.update({
-        "alsa_card_index": device_info.alsa_card_index,
-        "alsa_device": device_info.alsa_device,
-        "alsa_name": device_info.alsa_name,
-    })
+    updated_config.update(
+        {
+            "alsa_card_index": device_info.alsa_card_index,
+            "alsa_device": device_info.alsa_device,
+            "alsa_name": device_info.alsa_name,
+        }
+    )
     existing.hardware = updated_config
 ```
 

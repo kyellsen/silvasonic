@@ -25,7 +25,7 @@ def _stage_header(num: int, label: str, total_stages: int) -> None:
 def _run_stage(
     num: int,
     label: str,
-    func: Callable[[], None | int],
+    func: Callable[[], int | None],
     total_stages: int,
     critical: bool,
 ) -> StageResult:
@@ -154,7 +154,7 @@ def _print_summary(
 
 
 def run_pipeline(
-    all_stages: list[tuple[str, Callable[[], None | int]]],
+    all_stages: list[tuple[str, Callable[[], int | None]]],
     non_critical_stages: set[str] | None = None,
     always_run_stages: set[str] | None = None,
     skipped_by_default: set[str] | None = None,
@@ -175,7 +175,7 @@ def run_pipeline(
     total_stages = len(all_stages)
     stages: list[StageResult] = []
 
-    def record(label: str, num: int, func: Callable[[], None | int]) -> bool:
+    def record(label: str, num: int, func: Callable[[], int | None]) -> bool:
         """Run a stage and record the result. Returns True if passed."""
         critical = label not in non_critical_stages
         result = _run_stage(num, label, func, total_stages, critical)

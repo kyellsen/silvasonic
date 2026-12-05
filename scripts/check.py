@@ -134,7 +134,7 @@ def main() -> None:
     if not targets:
         targets = ["."]
 
-    all_stages: list[tuple[str, Callable[[], None | int]]] = [
+    all_stages: list[tuple[str, Callable[[], int | None]]] = [
         ("Lock-File Check", make_cmd_runner(["uv", "lock", "--check"])),
         ("Ruff Lint", make_cmd_runner(["uv", "run", "ruff", "check", *targets])),
         ("Type-ignore Syntax", check_type_ignores),

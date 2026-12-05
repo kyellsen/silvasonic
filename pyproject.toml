@@ -56,7 +56,7 @@ dev = [
     "ruff>=0.8.0",
     # The type checker, pinned to one release: a 0.0 checker changes its
     # findings between releases, so an upgrade is a commit of its own.
-    "ty==0.0.98",
+    "ty==1.2.0",
     "yamlfix>=1.19.1",
 
     # -- Testing Core --
