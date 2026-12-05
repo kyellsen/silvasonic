@@ -146,6 +146,11 @@ class FleetServer:
                 admin_host=settings.ADMIN_HOST,
                 hint="reading and administration answer whoever reaches the port",
             )
+        if settings.FORWARDED_ALLOW_IPS.strip() == "*":
+            logger.warning(
+                "fleet.forwarded_headers_from_everyone",
+                hint="any client can write the address it likes into the access log",
+            )
         self.watch.start()
         try:
             yield
