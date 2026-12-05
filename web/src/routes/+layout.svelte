@@ -49,7 +49,10 @@ onMount(() => {
 // Leaving the page clears the selection and closes the drawer (§3, §4); a
 // new range on the same page keeps both.
 afterNavigate(({ from, to }) => {
-  if (from && from.url.pathname !== to?.url.pathname) {
+  // The router can report a navigation without an address (seen on a reload
+  // in the dev server); that is no change of page.
+  const before = from?.url?.pathname;
+  if (before !== undefined && before !== to?.url?.pathname) {
     selection.clear();
     panels.closeDrawer();
   }
