@@ -48,16 +48,16 @@ The second listener asks nobody for a password. It listens on loopback behind th
 
 ### Before the server goes to a public address
 
-**TO-BE.** The review of 2026-12-05 found six faults that matter once anyone on the internet reaches the public listener. In the LAN or the tailnet they wait; on a public address the server does not run until each is fixed and tested:
+**AS-IS.** The review of 2026-12-05 found six faults that matter once anyone on the internet reaches the public listener. Each is fixed and covered by a test:
 
-| Fault | What it allows | The fix |
+| Fault | What it allowed | How the server holds now |
 | --- | --- | --- |
-| `started_at` and the rate limit go by the wall clock | A clock that jumps forward after boot (a Raspberry Pi without a real-time clock) raises a `station.silent` for every station at once; one that jumps back refuses every report with `429` for as long as the jump | A monotonic clock for "has listened one period", and a rate limit that ignores a negative age |
-| A token not yet bound binds to whatever station id its first report names | A token that leaks before it is used overwrites another station's report and keeps it from ever falling silent | A token is bound to its station when it is created, or rebinding is allowed only as an explicit rotation |
-| `NaN`, `Infinity` and integers past 64 bits pass validation | One station's report answers `500` every minute, and the station shows as silent | Refuse non-finite numbers in the JSON parser and bound the integers |
-| Uvicorn trusts `X-Forwarded-For` from everyone | Any client writes the address it likes into the access log | Trust forwarded headers from the proxy's address only, on the public listener |
-| The template's healthcheck asks `127.0.0.1` | A public listener bound to one address shows the container as unhealthy for good | Ask the address the listener binds to |
-| Messages leave one after the other, each channel allowed 30 seconds | A hanging channel beside a working one stalls the watch: 15 waiting alerts keep it from judging for about seven minutes | Send on a time budget per pass, or each channel in its own task, so judging never waits on a message |
+| `started_at` and the rate limit went by the wall clock | A clock that jumps forward after boot (a Raspberry Pi without a real-time clock) raised a `station.silent` for every station at once; one that jumps back refused every report with `429` for as long as the jump | The time listened is counted on the monotonic clock and starts again when the wall clock is stepped; the rate limit ignores a negative age |
+| A token not yet bound bound to whatever station id its first report named | A token that leaked before its use overwrote another station's report and kept it from ever falling silent | An unbound token only brings a station the server does not know (`409 station_mismatch` otherwise); a second token for a known station is created with its id (`--station`) |
+| `NaN`, `Infinity` and integers past 64 bits passed validation | One station's report answered `500` every minute, and the station showed as silent | The JSON parser refuses non-finite numbers and integers outside 64 bits with `422` |
+| Uvicorn trusted `X-Forwarded-For` from everyone | Any client wrote the address it liked into the access log | Forwarded headers count only from `SILVASONIC_FLEET_SERVER_FORWARDED_ALLOW_IPS`, by default the proxy on `127.0.0.1` |
+| The template's healthcheck asked `127.0.0.1` | A public listener bound to one address showed the container as unhealthy for good | The healthcheck asks the address and port the public listener binds to |
+| Messages left one after the other, each channel allowed 30 seconds | A hanging channel beside a working one stalled the watch: 15 waiting alerts kept it from judging for about seven minutes | Sending runs in a task beside the passes, the channels are asked at once, and a channel that did not answer rests five minutes |
 
 ## 3. What each station needs
 
