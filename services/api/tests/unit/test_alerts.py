@@ -157,44 +157,19 @@ class TestAnalysisFailing:
 
 @pytest.mark.unit
 class TestAnalysisStalled:
-    """An analyzer that finishes nothing while recordings wait."""
+    """A recording that waits for an analyzer longer than the archive does."""
 
-    def outcome(self, **values: Any) -> alerts.AnalyzerOutcomes:
-        defaults: dict[str, Any] = {
-            "oldest_waiting_at": NOW - timedelta(hours=2),
-            "last_finished_at": NOW - timedelta(hours=3),
-            "enabled_at": NOW - timedelta(days=2),
-        }
-        return alerts.AnalyzerOutcomes("bats", 0, 0, None, None, **(defaults | values))
-
-    def judged(self, booted_at: datetime | None = None, **values: Any) -> list[Condition]:
-        return conditions(
-            facts(analysis=[self.outcome(**values)], booted_at=booted_at, read_at=NOW)
-        )
-
-    def test_raised_since_the_last_finish(self) -> None:
-        """Nothing finished for longer than the stall, a recording waiting: raised."""
-        (found,) = self.judged(booted_at=NOW - timedelta(days=5))
+    def test_raised_when_the_wait_has_passed(self) -> None:
+        """Since the oldest overdue recording passed the wait; nothing overdue, nothing raised."""
+        oldest = NOW - timedelta(hours=30)
+        overdue = alerts.AnalyzerOutcomes("bats", 0, 0, None, None, oldest, 7)
+        (found,) = conditions(facts(analysis=[overdue]))
         assert found.code == AlertCode.ANALYSIS_STALLED
         assert found.subject == v1.ResourceRef(type="module", id="bats")
-        assert found.since == NOW - timedelta(hours=3)
-        assert found.params == {
-            "oldest_waiting_at": NOW - timedelta(hours=2),
-            "last_finished_at": NOW - timedelta(hours=3),
-        }
-
-    def test_starts_that_hold_it_back(self) -> None:
-        """A recent finish, switching on or boot hold it back; nothing waiting clears it."""
-        recent = NOW - alerts.ANALYSIS_STALL + timedelta(minutes=1)
-        assert self.judged(last_finished_at=recent) == []
-        assert self.judged(enabled_at=recent) == []
-        assert self.judged(booted_at=recent) == []
-        assert self.judged(oldest_waiting_at=None) == []
-
-    def test_never_finished(self) -> None:
-        """No finish and no other start known: since the oldest waiting recording."""
-        (found,) = self.judged(last_finished_at=None, enabled_at=None)
-        assert found.since == NOW - timedelta(hours=2)
+        assert found.since == oldest + alerts.ANALYSIS_WAIT
+        assert found.params == {"oldest_waiting_at": oldest, "overdue_count": 7}
+        in_time = alerts.AnalyzerOutcomes("bats", 0, 0, None, None)
+        assert conditions(facts(analysis=[in_time])) == []
 
 
 @pytest.mark.unit
@@ -205,9 +180,9 @@ class TestOutcomeCache:
         """Fresh: reused. Stale, or other analyzers switched on: read again."""
         reads: list[int] = []
 
-        async def read() -> list[alerts.AnalyzerOutcomes]:
+        async def read() -> alerts.AnalysisReading:
             reads.append(len(reads))
-            return [alerts.AnalyzerOutcomes("bats", len(reads), 0, None, None)]
+            return alerts.AnalysisReading([], pending_count=len(reads))
 
         cache = alerts.OutcomeCache(refresh_s=60)
         first = await cache.get({"bats"}, NOW, read)
@@ -220,9 +195,9 @@ class TestOutcomeCache:
         """``refresh_s=0`` reads on every request."""
         reads: list[None] = []
 
-        async def read() -> list[alerts.AnalyzerOutcomes]:
+        async def read() -> alerts.AnalysisReading:
             reads.append(None)
-            return []
+            return alerts.AnalysisReading([], pending_count=0)
 
         cache = alerts.OutcomeCache(refresh_s=0)
         await cache.get(set(), NOW, read)

@@ -1847,9 +1847,9 @@ components:
             `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer
             finished at least 20 recordings as failed in the last 30 minutes and none as done;
             subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled`
-            (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30
-            minutes while a recording made in the last day, older than that, waits for it; subject: the module;
-            `params.oldest_waiting_at`, `params.last_finished_at`). Raised by the fleet server:
+            (the oldest recording on disk that waits for a switched-on analyzer is older than the
+            archive's wait for an analysis, 24 hours: the worker is dead or slower than real time;
+            subject: the module; `params.oldest_waiting_at`, `params.overdue_count`). Raised by the fleet server:
             `station.silent`.
           examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, analysis.failing, analysis.stalled, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
@@ -1864,8 +1864,7 @@ components:
             `station.location_missing` the later of the last change to the location and to
             BirdNET's switch, for `sync.failing` the first upload that failed after the last
             success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled`
-            the latest of the analyzer's last finished analysis, its switching on and the station's
-            boot. Where the station knows no such time, when the API first saw the
+            the moment the oldest waiting recording passed the archive's wait. Where the station knows no such time, when the API first saw the
             condition; that resets when the API restarts.
         acknowledged_at: {$ref: '#/components/schemas/NullableTimestamp'}
         acknowledged_by: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}

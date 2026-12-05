@@ -87,7 +87,8 @@ class TestStationStatus:
         }
         assert body["analysis"] == {"pending_count": 2}
         assert body["sync"] == {"state": "disabled", "pending_count": None}  # no archive
-        assert body["alerts"] == {"critical_count": 0, "warning_count": 0}
+        # The two recordings waiting for BirdNET were made weeks ago: analysis.stalled.
+        assert body["alerts"] == {"critical_count": 0, "warning_count": 1}
         assert body["storage"]["retention_level"] == "normal"
         assert body["resources"]["cpu_count"] >= 1
         assert body["resources"]["memory_total_bytes"] > 0
