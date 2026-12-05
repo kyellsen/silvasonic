@@ -389,8 +389,10 @@ The Controller forwards Tier 2 container logs to the Web-Interface via Redis Pub
 Service → stdout (structlog JSON) → Controller (podman logs --follow) → PUBLISH silvasonic:logs → Web-Interface (SSE) → Browser
 ```
 
-*   The Controller reads stdout of each managed container via `podman logs --follow`.
-*   Each log line is published as JSON to the `silvasonic:logs` Redis channel.
+*   The Controller reads stdout of each managed container through **one** long-lived `podman logs --follow --timestamps` request, read by a daemon thread of its own (not asyncio's default executor).
+*   The first attach to a container asks for the last 50 lines only; a re-attach starts `since` the last forwarded line and skips, in the replayed overlap only, the lines it already forwarded, so a line is neither lost nor repeated. A running stream is never filtered (bursts with one timestamp and backward clock steps pass). The timestamp prefix is stripped before the line is parsed.
+*   A stream that ends is logged at info, one that fails at warning; either is re-attached after a backoff (5 s, doubling up to 60 s). An empty (possibly failed) container listing cancels no stream, and resume points survive a container's absence from the listing for 10 minutes.
+*   Each log line is published as JSON to the `silvasonic:logs` Redis channel; when a follow task falls 1000 lines behind, further lines are dropped.
 *   **Fire-and-forget:** If no subscriber is connected, log messages are simply discarded (no backpressure, no persistence).
 *   The Web-Interface subscribes and delivers logs to the browser via Server-Sent Events (SSE).
 

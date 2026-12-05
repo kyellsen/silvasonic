@@ -4,8 +4,10 @@ Verifies that the LogForwarder correctly publishes container log lines
 to a real Redis Pub/Sub channel, matching the ADR-0022 payload schema.
 
 Uses the shared ``redis_container`` fixture from ``silvasonic-test-utils``
-(surfaced via root ``conftest.py``).  Podman is mocked — the integration
-boundary under test is LogForwarder → Redis Pub/Sub.
+(surfaced via root ``conftest.py``).  Podman is faked at the HTTP level (a
+logs response over a socket pair) — the integration boundary under test is
+LogForwarder → Redis Pub/Sub.  The real Podman service is covered by
+``test_log_forwarder_podman.py``.
 
 Pattern follows ``test_nudge_subscriber.py``.
 """
@@ -15,6 +17,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import socket
+import struct
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -23,6 +28,45 @@ from redis.asyncio import Redis
 from silvasonic.controller.log_forwarder import LOGS_CHANNEL, LogForwarder
 from silvasonic.test_utils.helpers import build_redis_url
 from testcontainers.community.redis import RedisContainer
+
+
+class _EndedLogResponse:
+    """A logs response holding the given lines, then the end of the stream."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._sock, writer = socket.socketpair()
+        for line in lines:
+            writer.sendall(struct.pack(">BxxxL", 1, len(line)) + line)
+        writer.close()
+        self.raw = SimpleNamespace(
+            read=self._read,
+            shutdown=lambda: self._sock.shutdown(socket.SHUT_RD),
+            connection=SimpleNamespace(sock=self._sock),
+        )
+
+    def _read(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            chunk = self._sock.recv(size - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def raise_for_status(self) -> None:
+        """A successful response."""
+
+    def close(self) -> None:
+        """Close the socket."""
+        self._sock.close()
+
+
+def _container_with_log(lines: list[bytes]) -> MagicMock:
+    """A container whose every logs request returns ``lines`` and ends."""
+    container = MagicMock()
+    container.id = "abc123"
+    container.client.get.side_effect = lambda path, **kwargs: _EndedLogResponse(lines)
+    return container
 
 
 def _make_mock_podman(
@@ -56,8 +100,7 @@ class TestLogForwarderRedis:
         ]
         mock_podman = _make_mock_podman(containers)
 
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter(
+        mock_container = _container_with_log(
             [
                 b'{"event": "Recording started", "level": "info"}\n',
             ]
@@ -115,8 +158,7 @@ class TestLogForwarderRedis:
         ]
         mock_podman = _make_mock_podman(containers)
 
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter(
+        mock_container = _container_with_log(
             [
                 b"Traceback (most recent call last):\n",
             ]
@@ -169,8 +211,7 @@ class TestLogForwarderRedis:
         ]
         mock_podman = _make_mock_podman(containers)
 
-        mock_container = MagicMock()
-        mock_container.logs.return_value = iter(
+        mock_container = _container_with_log(
             [
                 b'{"event": "line1", "level": "info"}\n',
             ]
@@ -258,13 +299,9 @@ class TestLogForwarderRedis:
 
         # Each container returns a unique log line
         def _get_container(name: str) -> MagicMock:
-            mock_c = MagicMock()
-            mock_c.logs.return_value = iter(
-                [
-                    json.dumps({"event": f"Hello from {name}", "level": "info"}).encode() + b"\n",
-                ]
+            return _container_with_log(
+                [json.dumps({"event": f"Hello from {name}", "level": "info"}).encode() + b"\n"]
             )
-            return mock_c
 
         mock_podman.containers.get.side_effect = _get_container
 
@@ -302,10 +339,10 @@ class TestLogForwarderRedis:
                 assert payload["level"] == "info"
                 assert f"Hello from {cname}" in payload["message"]
 
-            # Verify internal state: 3 follow tasks
-            # (some may be done already — count active + done)
-            total_tasks = len(forwarder._follow_tasks)
-            assert total_tasks >= 1, "Should have follow tasks tracked"
+            # Verify internal state: every container is followed, or its
+            # one-line stream has ended and it waits for its re-attach backoff
+            tracked = set(forwarder._follow_tasks) | set(forwarder._retry)
+            assert {c["name"] for c in containers} <= tracked, "Should track every container"
 
             # Remove one container, verify others survive
             remaining = [c for c in containers if c["name"] != containers[0]["name"]]
