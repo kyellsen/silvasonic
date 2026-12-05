@@ -25,7 +25,10 @@ class BatsSettings(BaseModel):
     min_confidence: float = Field(0.5, ge=0.01, le=0.99)
     #: Audio kept before and after a detection in its clip.
     clip_padding_s: float = Field(0.25, ge=0.0, le=5.0)
-    thread_count: int = Field(1, ge=1)
+    #: Inference threads of the model's session, read when the worker starts.
+    #: At most the reference station's four cores; above the worker's CPU
+    #: limit (one CPU, ADR-0020) more threads are only throttled.
+    thread_count: int = Field(1, ge=1, le=4)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
     #: Activity trigger: a window is active when it rises above the
     #: recording's own noise floor by at least this many decibels. Lower

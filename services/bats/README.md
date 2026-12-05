@@ -53,7 +53,7 @@
 
 | Aspect           | Value / Rule                                                                                  |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at restart  |
+| **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at the worker's next start |
 | **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` + its own `analysis_state` entry |
 | **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`) |
 | **State**        | Stateless (clips are output artifacts, not internal state)                                    |
@@ -91,7 +91,7 @@
 | ------------------ | -------------- | -------------------------------------------------------------------- |
 | `min_confidence`   | `0.5`          | Probability a species must reach in a window; 0.5 is the model's own threshold |
 | `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
-| `thread_count`     | `1`            | Inference threads; read when the model is opened                     |
+| `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
 | `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
 | `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |

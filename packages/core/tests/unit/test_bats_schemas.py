@@ -74,6 +74,7 @@ class TestBatsSettings:
             {"clip_padding_s": -0.1},
             {"clip_padding_s": 5.1},
             {"thread_count": 0},
+            {"thread_count": 5},
             {"processing_order": "random"},
             {"trigger_threshold_db": 2.9},
             {"trigger_threshold_db": 60.1},

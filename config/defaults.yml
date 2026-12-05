@@ -134,7 +134,8 @@ bats:
   min_confidence: 0.5
   # Padding (seconds) before and after a bat pass in its clip
   clip_padding_s: 0.25
-  # Number of inference threads
+  # Number of inference threads (1-4), read at the worker's start; above the
+  # worker's CPU limit (one CPU) more threads are only throttled
   thread_count: 1
   # Processing order for backlog (oldest_first or newest_first)
   processing_order: "oldest_first"
