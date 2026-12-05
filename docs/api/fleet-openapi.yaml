@@ -380,6 +380,8 @@ components:
         uptime_s: {type: [integer, 'null'], description: '`status.uptime_s`'}
         used_percent: {type: [number, 'null'], description: '`storage.used_percent`'}
         days_until_cleanup: {type: [number, 'null'], description: '`storage.days_until_cleanup`'}
+        upload_state: {type: [string, 'null'], description: '`status.sync.state`; open enum'}
+        upload_pending_count: {type: [integer, 'null'], description: '`status.sync.pending_count`: recordings waiting for upload'}
         software_version: {type: [string, 'null'], description: '`station.software.version`'}
     ReportSamplePage:
       type: object
@@ -462,6 +464,7 @@ components:
           storage: {total_bytes: 1000000000000, used_bytes: 310000000000, free_bytes: 690000000000, used_percent: 31.0, retention_level: normal}
           recording: {recording_count: 2, expected_count: 2, last_segment_at: '2027-01-01T06:29:50Z'}
           analysis: {pending_count: 3}
+          sync: {state: idle, pending_count: 4}
           alerts: {critical_count: 0, warning_count: 0}
           components:
             - {id: 'capture:0193a000-0000-7000-8000-0000000000a1', kind: capture, state: running, message: null, microphone_id: 0193a000-0000-7000-8000-0000000000a1, updated_at: '2027-01-01T06:29:58Z'}
