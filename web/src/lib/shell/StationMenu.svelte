@@ -9,6 +9,7 @@ import Mic from "@lucide/svelte/icons/mic";
 import StateDot from "#lib/components/StateDot.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.ts";
+import { syncStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";
@@ -71,7 +72,10 @@ let sync = $derived(station.sync.data);
         <span class="block">{m.status_upload()}</span>
         <span class="block text-xs text-muted-foreground">
           {#if sync}
-            {m.status_upload_pending({ count: String(sync.pending_count) })}
+            <!-- Without an archive nothing waits for one: the state says which it is. -->
+            {sync.pending_count === null
+              ? syncStateLabel(sync.state)
+              : m.status_upload_pending({ count: String(sync.pending_count) })}
           {:else}
             {m.status_not_reported()}
           {/if}

@@ -1,7 +1,7 @@
 <script lang="ts">
 // Station › Storage and Sync: how full the disk is, against the thresholds at
-// which retention starts to delete, what fills it, and the forecast. The
-// upload state comes from `GET /sync`, which the station does not offer yet.
+// which clean-up starts to delete, what fills it, and the forecast; the upload
+// to the archive with its attempts; and what clean-up has deleted.
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
@@ -10,13 +10,16 @@ import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDays } from "#lib/format/duration.ts";
-import { formatNumber, formatPercent } from "#lib/format/number.ts";
-import { formatDate, formatDateTime } from "#lib/format/time.ts";
+import { formatPercent } from "#lib/format/number.ts";
+import { formatDate } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { retentionLabel, syncStateLabel } from "#lib/labels.ts";
+import { retentionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
+import DeletedCard from "#lib/station/DeletedCard.svelte";
+import SyncCard from "#lib/station/SyncCard.svelte";
+import UploadsCard from "#lib/station/UploadsCard.svelte";
 
 const storage = new Query<Schemas["Storage"]>();
 
@@ -153,39 +156,8 @@ function bytes(value: number | undefined): string | null {
     </QueryView>
   </Panel>
 
-  <Panel title={m.sync_title()} follows="now" class="lg:col-span-2">
-    <QueryView
-      state={station.sync.state}
-      lines={3}
-      unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
-    >
-      {#snippet children(data)}
-        <Facts
-          rows={[
-            { term: m.sync_state(), value: syncStateLabel(data.state) },
-            {
-              term: m.sync_pending(),
-              // Without an archive nothing waits for one: the row is left out.
-              value:
-                data.pending_count === null ? null : formatNumber(data.pending_count, i18n.locale),
-            },
-            {
-              term: m.sync_pending_size(),
-              value:
-                data.pending_bytes === null || data.pending_bytes === undefined
-                  ? null
-                  : formatBytes(data.pending_bytes, i18n.locale),
-            },
-            {
-              term: m.sync_last_success(),
-              value: data.last_success_at
-                ? formatDateTime(new Date(data.last_success_at), i18n.locale, range.zone)
-                : null,
-            },
-            { term: m.sync_last_error(), value: data.last_error?.message },
-          ]}
-        />
-      {/snippet}
-    </QueryView>
-  </Panel>
+  <SyncCard />
+  <!-- A station that does not report its upload state has no attempts to list either. -->
+  {#if station.sync.state.kind === "ok"}<UploadsCard />{/if}
+  <DeletedCard />
 </div>

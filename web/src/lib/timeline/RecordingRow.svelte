@@ -5,17 +5,27 @@
 import type { Schemas } from "#lib/api/client.ts";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatNumber } from "#lib/format/number.ts";
-import { formatDateTimeExact, formatTimeExact } from "#lib/format/time.ts";
+import { formatDateTime, formatDateTimeExact, formatTimeExact } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { deletionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 
-let { recording }: { recording: Schemas["Recording"] } = $props();
+let {
+  recording,
+  deletion = false,
+}: {
+  recording: Schemas["Recording"];
+  /** A row of the deleted recordings: always dated, with when and by what it was deleted. */
+  deletion?: boolean;
+} = $props();
 
 /** Within a day the time is enough; a longer range needs the date. */
-let withDate = $derived(range.window.to.getTime() - range.window.from.getTime() > 24 * 3_600_000);
+let withDate = $derived(
+  deletion || range.window.to.getTime() - range.window.from.getTime() > 24 * 3_600_000,
+);
 let started = $derived(new Date(recording.started_at));
 // To the second: a station records in short segments.
 let when = $derived(
@@ -53,7 +63,16 @@ let selected = $derived(selection.key === `recording:${recording.id}`);
         {m.recording_detections({ count: formatNumber(recording.detection_count, i18n.locale) })}
       </span>
     {/if}
-    {#if !recording.raw.available && !recording.processed?.available}
+    {#if deletion && recording.deleted_at}
+      <span class="num block">
+        {m.deleted_at({
+          time: formatDateTime(new Date(recording.deleted_at), i18n.locale, range.zone),
+        })}
+      </span>
+      {#if recording.deletion_reason}
+        <span class="block text-muted-foreground">{deletionLabel(recording.deletion_reason)}</span>
+      {/if}
+    {:else if !recording.raw.available && !recording.processed?.available}
       <span class="block text-muted-foreground">{m.recording_deleted()}</span>
     {/if}
     {#if !recording.clock_synced}

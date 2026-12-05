@@ -7,11 +7,13 @@ import { m } from "#lib/paraglide/messages.js";
 import { selectables } from "#lib/shell/nav.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { page } from "$app/state";
+import ComponentDetails from "./ComponentDetails.svelte";
 import CoverageDetails from "./CoverageDetails.svelte";
 import DetectionDetails from "./DetectionDetails.svelte";
 import MicrophoneDetails from "./MicrophoneDetails.svelte";
 import PeriodDetails from "./PeriodDetails.svelte";
 import RecordingDetails from "./RecordingDetails.svelte";
+import UploadDetails from "./UploadDetails.svelte";
 
 let hints = $derived(selectables(page.url.pathname));
 let selected = $derived(selection.current);
@@ -37,6 +39,10 @@ let selected = $derived(selection.current);
   <MicrophoneDetails microphone={selected.microphone} />
 {:else if selected.kind === "recording"}
   <RecordingDetails recording={selected.recording} />
+{:else if selected.kind === "upload"}
+  <UploadDetails upload={selected.upload} />
+{:else if selected.kind === "component"}
+  <ComponentDetails component={selected.component} />
 {:else if selected.kind === "coverage"}
   <CoverageDetails cell={selected.cell} />
 {:else}
