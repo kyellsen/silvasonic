@@ -1,4 +1,4 @@
-"""Shapes of the Fleet API, stage 1 (ADR-0047) — a proposal, used by no service yet.
+"""Shapes of the Fleet API, stage 1 (ADR-0047, proposed).
 
 The contract is ``docs/api/fleet-openapi.yaml``.  Each model carries the name
 of the schema it implements there, and every field the contract's name
@@ -7,8 +7,8 @@ of the schema it implements there, and every field the contract's name
 A station's report is an envelope around documents the Station API serves,
 so the station shapes come from :mod:`silvasonic.core.schemas.api` and are
 not defined a second time.  The ``fleet-agent`` on the station builds a
-:class:`StationReport`; the fleet server validates one and answers with the
-remaining models.
+:class:`StationReport`; the fleet server (``services/fleet``) validates one
+and answers with the remaining models.
 
 ``StationReport.status`` is the contract's ``StationStatus``.  Its model is
 not in ``silvasonic.core.schemas.api`` on this branch yet (it arrives with
@@ -72,8 +72,13 @@ class AlertCounts(BaseModel):
     warning_count: int
 
 
-class FleetStation(BaseModel):
-    """One station with its last report (``FleetStation``)."""
+class FleetStationHead(BaseModel):
+    """What the server itself says about a station: ``FleetStation`` without ``report``.
+
+    No schema of the contract.  The server keeps a report as it received it
+    and serves it as stored, fields it does not know included, so these are
+    the fields it builds when it answers.
+    """
 
     id: uuid.UUID
     name: str
@@ -84,6 +89,11 @@ class FleetStation(BaseModel):
     silent_since: AwareDatetime | None
     clock_offset_s: float | None
     alerts: AlertCounts
+
+
+class FleetStation(FleetStationHead):
+    """One station with its last report (``FleetStation``)."""
+
     report: StationReport
 
 

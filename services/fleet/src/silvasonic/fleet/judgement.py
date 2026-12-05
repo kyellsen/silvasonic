@@ -37,16 +37,26 @@ _NOT_RECORDING = frozenset({"stopped", "failed"})
 _DISK_PRESSURE = frozenset({"critical", "emergency"})
 
 
-def is_silent(
-    last_report_at: datetime, *, now: datetime, started_at: datetime, silent_after: timedelta
-) -> bool:
-    """Whether a station has been silent for the whole silence period.
+def silent_cutoff(
+    *, now: datetime, started_at: datetime, silent_after: timedelta
+) -> datetime | None:
+    """The latest time of a last report that makes its station silent now.
 
     The server cannot have received a report while it was down, so its own
     outage is not a station's silence: the period counts from the later of
-    the last report and the server's start.
+    the last report and the server's start.  Until the server itself has run
+    for one period nobody is silent, and there is no such time: ``None``.
     """
-    return now - max(last_report_at, started_at) >= silent_after
+    cutoff = now - silent_after
+    return cutoff if started_at <= cutoff else None
+
+
+def is_silent(
+    last_report_at: datetime, *, now: datetime, started_at: datetime, silent_after: timedelta
+) -> bool:
+    """Whether a station has been silent for the whole silence period."""
+    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=silent_after)
+    return cutoff is not None and last_report_at <= cutoff
 
 
 def expected_to_record(microphone: v1.Microphone) -> bool:

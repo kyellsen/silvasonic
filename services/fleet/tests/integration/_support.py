@@ -2,6 +2,9 @@
 
 import copy
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,6 +13,11 @@ from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from silvasonic.core.ids import uuid7
+from silvasonic.fleet.app import create_app
+from silvasonic.fleet.database import create_fleet_engine
+from silvasonic.fleet.settings import FleetServerSettings
+from silvasonic.fleet.tokens import create_token
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 PREFIX = "/api/v1"
 FLEET_URI = "fleet-openapi.yaml"
@@ -75,6 +83,71 @@ def bearer(secret: str) -> dict[str, str]:
 def new_station_id() -> str:
     """An id for a second station."""
     return str(uuid.UUID(int=uuid7().int))
+
+
+@dataclass
+class ReportingStation:
+    """A station of a test: its id, its token and the report it sent last."""
+
+    id: str
+    name: str
+    secret: str
+    last_report: dict[str, Any] = field(default_factory=dict)
+
+
+class Fleet:
+    """Stations that report to the server under test, each with a token of its own."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        sessions: async_sessionmaker[AsyncSession],
+        clock: FakeClock,
+        example: dict[str, Any],
+    ) -> None:
+        self.client = client
+        self.sessions = sessions
+        self.clock = clock
+        self.example = example
+
+    async def add(self, name: str, **report: Any) -> ReportingStation:
+        """A new station that has sent its first report now."""
+        async with self.sessions() as session:
+            _, secret = await create_token(session, name, now=self.clock())
+            await session.commit()
+        station = ReportingStation(id=new_station_id(), name=name, secret=secret)
+        await self.report(station, **report)
+        return station
+
+    async def report(self, station: ReportingStation, **report: Any) -> None:
+        """Send a report of ``station`` now; ``report`` goes to :func:`build_report`.
+
+        A station may report every ten seconds: move the clock between two
+        reports of the same one.
+        """
+        document = build_report(
+            self.example, self.clock(), station_id=station.id, name=station.name, **report
+        )
+        response = await self.client.post(
+            PREFIX + "/reports", json=document, headers=bearer(station.secret)
+        )
+        assert response.status_code == 204, response.text
+        station.last_report = document
+
+
+@asynccontextmanager
+async def restarted(
+    settings: FleetServerSettings, engine: AsyncEngine, clock: FakeClock
+) -> AsyncGenerator[httpx.AsyncClient]:
+    """A server started now on the same database, and a client on it."""
+    reader = create_fleet_engine(settings.DB_PATH, read_only=True)
+    app = create_app(settings, engine=engine, reader=reader, clock=clock)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://fleet") as http:
+            yield http
+    finally:
+        await reader.dispose()
 
 
 # --- Contract check -------------------------------------------------------------

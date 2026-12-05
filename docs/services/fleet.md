@@ -1,6 +1,6 @@
 # Fleet Server
 
-> **Status:** planned - Not implemented · **Tier:** none: it runs on a server, not on a station · **Instances:** Single
+> **Status:** partial — reports are accepted and can be read ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)); judgement, messages, image and Console are not built · **Tier:** none: it runs on a server, not on a station · **Instances:** Single
 
 > [!WARNING]
 > **Docs-as-Code Trap:**
