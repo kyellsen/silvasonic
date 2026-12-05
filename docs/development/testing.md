@@ -99,7 +99,9 @@ its own systemd user scope (`scripts/memory_cap.py`): `MemoryMax`
 the stage returns, so no worker outlives it; a stage over the cap ends with a
 message instead of the whole session being ended by systemd-oomd. The cap is
 off on CI, whose runner limits the job, and wherever `systemd-run --user
---scope` does not work. Run pytest by hand the same way:
+--scope` does not work; there the stage leads a process group of its own,
+which is ended the same way, on Ctrl-C and on SIGTERM too. Run pytest by
+hand the same way:
 
 ```bash
 systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 -- timeout -k 30 <seconds> uv run pytest …
