@@ -152,6 +152,23 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ---
 
+## Phase 6b: The Station's Critical Alerts (after Phase 5)
+
+**Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Proposed by the roadmap session in ADR-0047 §2.6, for Kyell to accept.
+
+### Tasks
+
+- [ ] `alerts` as an optional part of the report, with the Station API's `Alert` documents, in contract and schema (needs `GET /alerts` on `dev`)
+- [ ] The Fleet-Agent reads `GET /alerts` and sends the list
+- [ ] The judgement keeps a row per occurrence of a station alert with `severity: critical`, recognised across reports by `alert_id`; one message at its start and one at its end
+
+### Test
+
+- [ ] Unit: a critical alert in a report raises once and resolves when a report no longer carries it; a warning raises nothing; a code the server has never heard of is handled by its severity alone
+- [ ] Integration: two reports with the same critical alert send one message; the report without it sends the second; a report whose `alerts` is `null` decides nothing
+
+---
+
 ## Phase 7: Deployment Example and Desk Check (day 10)
 
 **Goal:** The stage can be run by someone who has not built it, and has been seen working with two real stations.
