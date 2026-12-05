@@ -94,6 +94,7 @@ The dot is a state colour and is always paired with words in the station menu an
 | Station › Microphones | microphone | state, level, profile, placement, restarts, and its settings. The cards on the page show state only |
 | Station › Storage and Sync | upload | file, size, attempts, error; retry |
 | Station › Diagnostics | service, log line | state, load, restarts, latest lines, restart; the full structured entry |
+| Station › Modules | nothing | the cards show each module's switch, state and work; the switch appears only while the station takes changes |
 | Notifications | notification, detection | cause, time, link to the cause, mark as read |
 | Settings, Info | nothing | the inspector says so |
 
@@ -140,7 +141,7 @@ Switching between the shells keeps page, range, group and selection.
 |---|---|---|
 | Observe | Overview, Discover (All · Birds · Bats; tabs per group), Timeline, Live | magenta |
 | Observe | Environment | teal |
-| Operate | Station (Microphones, Storage and Sync, Diagnostics), Settings, Info | slate |
+| Operate | Station (Microphones, Storage and Sync, Diagnostics, Modules), Settings, Info | slate |
 
 - An entry that belongs to a module appears only while the module is enabled.
 - The area colour marks where the user is (logo tile, active entry, active tab); it never fills a control. Colours come from the shared token package named in ADR-0036; the interface defines none of its own.
