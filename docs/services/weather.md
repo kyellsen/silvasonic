@@ -77,7 +77,7 @@
 
 ## 8. Out of Scope
 
-*   **Does NOT** analyze audio (BirdNET / BatDetect's job).
+*   **Does NOT** analyze audio (the job of BirdNET and Bats).
 *   **Does NOT** record audio (Recorder's job).
 *   **Does NOT** provide a UI (Web-Interface's job).
 *   **Does NOT** perform weather forecasting — only stores observations.

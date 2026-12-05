@@ -144,13 +144,16 @@ just ci              # Full CI pipeline (> 4m):
 
 ## 5. "Vertrauensanker" End-to-End Tests
 
-To guarantee that the entire cross-container data pipeline remains unbroken from ingestion to deep-learning inference, the CI suite includes two explicit "Vertrauensanker" (trust anchor) System Tests. These tests bypass unit-level mocking to confirm that real audio translates to real SQL insertions:
+To guarantee that the entire cross-container data pipeline remains unbroken from ingestion to deep-learning inference, the CI suite includes explicit "Vertrauensanker" (trust anchor) System Tests. These tests bypass unit-level mocking to confirm that real audio translates to real SQL insertions:
 
 1. **`test_birdnet_full_pipeline.py` (Marker: `.system`)**:
    Runs automatically in the CI pipeline. It boots the `database` and `redis` containers, then starts the `recorder`, `processor`, and `birdnet` containers sequentially. It feeds a fixed fixture WAV into the recorder using a mock FFmpeg loop (`SILVASONIC_RECORDER_MOCK_SOURCE`), enforcing deterministic ingestion without hardware. It verifies the complete data flow: chunk creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.
 
 2. **`test_hw_birdnet_full_pipeline.py` (Marker: `.system_hw_manual`)**:
    An optional physical analog. Instead of mocking the file stream, it uses `ffplay` to output sound out of the workstation's physical speakers, capturing the waveform back through a connected USB microphone. This validates the host ALSA stack, hardware constraints, and the real-world acoustic transfer paths.
+
+3. **`test_bats_full_pipeline.py` and `test_bats_real_inference.py` (Marker: `.system`)**:
+   Run automatically in the CI pipeline. The first writes three Raw recordings into recorder workspaces (a common pipistrelle and white noise at 384 kHz, a bird microphone's recording at 48 kHz), lets the `processor` container index them and the `bats` container analyse them: one detection with its clip, the trigger's result for the noise, `skipped` for 48 kHz. The second runs the model inside the built `bats` image on the worker's golden fixtures and compares its logits with those of the authors' PyTorch checkpoint, so the 83 MB model file, which is not in the repository, is checked wherever the images are built.
 
 ---
 

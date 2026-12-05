@@ -615,16 +615,19 @@ class ModuleSeeder:
     """Seed ``modules`` with the switch of every optional feature (ADR-0029).
 
     One row per Tier-2 singleton worker the Controller orchestrates
-    (switched on by default) and one for ``cloud_sync`` (switched off
-    until a remote target is configured). Tier-1 services (processor,
-    controller) are managed externally via Compose and are not modules.
+    (switched on or off as its registry entry says) and one for
+    ``cloud_sync`` (switched off until a remote target is configured).
+    Tier-1 services (processor, controller) are managed externally via
+    Compose and are not modules.
     """
 
     name = "modules"
 
     async def seed(self, session: AsyncSession) -> None:
         """Insert default module rows (ON CONFLICT DO NOTHING)."""
-        defaults: list[tuple[str, bool]] = [(worker.name, True) for worker in SYSTEM_WORKERS]
+        defaults: list[tuple[str, bool]] = [
+            (worker.name, worker.enabled_by_default) for worker in SYSTEM_WORKERS
+        ]
         defaults.append((CLOUD_SYNC_MODULE, False))
 
         for module_id, enabled in defaults:

@@ -26,7 +26,7 @@ from compose import compose, fleet_agent_runs
 SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api"]
 
 # Managed-profile services (require --profile managed to be visible)
-MANAGED_SERVICES = ["recorder", "birdnet"]
+MANAGED_SERVICES = ["recorder", "birdnet", "bats"]
 
 
 def _check_dangling_images() -> None:

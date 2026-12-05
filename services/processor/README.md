@@ -90,7 +90,7 @@
 ## 7. Out of Scope
 
 *   **Does NOT** record audio (Recorder's job).
-*   **Does NOT** analyze audio content for inferences (BirdNET / BatDetect's job).
+*   **Does NOT** analyze audio content for inferences (the job of BirdNET and Bats).
 *   **Does NOT** push or assign work to analysis workers (Workers pull tasks via central DB).
 
 ## 8. Implementation Details (Domain Specific)

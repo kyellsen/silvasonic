@@ -4,9 +4,9 @@
 >
 > **Status:** ⏳ Planned
 >
-> **References:** [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0011](../../adr/0011-audio-recording-strategy.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [BatDetect service spec](../../services/batdetect.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
+> **References:** [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0011](../../adr/0011-audio-recording-strategy.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [Bats service spec](../../services/bats.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
-> **User Stories:** [BatDetect Stories](../../user_stories/batdetect.md)
+> **User Stories:** [Bats Stories](../../user_stories/bats.md)
 
 ---
 

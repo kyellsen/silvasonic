@@ -102,7 +102,7 @@
 
 *   **Does NOT** compress files to FLAC (Processor Cloud-Sync-Worker's job).
 *   **Does NOT** support I2S microphones for v1.0.0 (USB/ALSA only).
-*   **Does NOT** analyze audio (BirdNET / BatDetect / Processor's job).
+*   **Does NOT** analyze audio (the job of BirdNET, Bats and the Processor).
 *   **Does NOT** upload files to the cloud (Processor Cloud-Sync-Worker's job).
 *   **Does NOT** provide a UI (Web-Interface's job).
 *   **Does NOT** store metadata in the database (no DB access — ADR-0013).
@@ -167,7 +167,7 @@ The Recorder implements multiple layers of protection to ensure Data Capture Int
 ### OOM Protection
 
 *   **Highest QoS Priority / Protected Status**. The Recorder is configured to be the last service terminated under memory pressure (ADR-0020).
-*   All analysis services (BirdNET, BatDetect, Weather) are expendable (`+500`) and will be killed first under memory pressure.
+*   All analysis services (BirdNET, Bats, Weather) are expendable (`+500`) and will be killed first under memory pressure.
 
 > [!CAUTION]
 > The Recorder's protected status makes it the **most protected** process on the system. This is the final line of defense for Data Capture Integrity.

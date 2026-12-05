@@ -1,0 +1,357 @@
+{
+  "threshold": 0.5,
+  "trigger": {
+    "threshold_db": 16.0,
+    "min_frequency_hz": 9000.0,
+    "min_bins": 2,
+    "min_frames": 2,
+    "windows": 204,
+    "windows_triggered": 177,
+    "positive_windows": 146,
+    "positive_windows_dropped": 24,
+    "sweep": [
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 10.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 12.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 14.0,
+        "windows_triggered": 200,
+        "positive_windows_dropped": 4
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 16.0,
+        "windows_triggered": 177,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 18.0,
+        "windows_triggered": 174,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 20.0,
+        "windows_triggered": 172,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 22.0,
+        "windows_triggered": 168,
+        "positive_windows_dropped": 26
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 25.0,
+        "windows_triggered": 162,
+        "positive_windows_dropped": 32
+      },
+      {
+        "min_frequency_hz": 9000.0,
+        "threshold_db": 30.0,
+        "windows_triggered": 139,
+        "positive_windows_dropped": 46
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 10.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 12.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 14.0,
+        "windows_triggered": 197,
+        "positive_windows_dropped": 4
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 16.0,
+        "windows_triggered": 176,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 18.0,
+        "windows_triggered": 174,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 20.0,
+        "windows_triggered": 170,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 22.0,
+        "windows_triggered": 167,
+        "positive_windows_dropped": 26
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 25.0,
+        "windows_triggered": 158,
+        "positive_windows_dropped": 34
+      },
+      {
+        "min_frequency_hz": 12000.0,
+        "threshold_db": 30.0,
+        "windows_triggered": 135,
+        "positive_windows_dropped": 48
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 10.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 12.0,
+        "windows_triggered": 204,
+        "positive_windows_dropped": 0
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 14.0,
+        "windows_triggered": 187,
+        "positive_windows_dropped": 13
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 16.0,
+        "windows_triggered": 175,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 18.0,
+        "windows_triggered": 173,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 20.0,
+        "windows_triggered": 170,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 22.0,
+        "windows_triggered": 167,
+        "positive_windows_dropped": 26
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 25.0,
+        "windows_triggered": 158,
+        "positive_windows_dropped": 34
+      },
+      {
+        "min_frequency_hz": 15000.0,
+        "threshold_db": 30.0,
+        "windows_triggered": 134,
+        "positive_windows_dropped": 49
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 10.0,
+        "windows_triggered": 200,
+        "positive_windows_dropped": 4
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 12.0,
+        "windows_triggered": 190,
+        "positive_windows_dropped": 9
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 14.0,
+        "windows_triggered": 181,
+        "positive_windows_dropped": 18
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 16.0,
+        "windows_triggered": 174,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 18.0,
+        "windows_triggered": 173,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 20.0,
+        "windows_triggered": 170,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 22.0,
+        "windows_triggered": 165,
+        "positive_windows_dropped": 28
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 25.0,
+        "windows_triggered": 154,
+        "positive_windows_dropped": 38
+      },
+      {
+        "min_frequency_hz": 17000.0,
+        "threshold_db": 30.0,
+        "windows_triggered": 130,
+        "positive_windows_dropped": 53
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 10.0,
+        "windows_triggered": 175,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 12.0,
+        "windows_triggered": 175,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 14.0,
+        "windows_triggered": 175,
+        "positive_windows_dropped": 24
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 16.0,
+        "windows_triggered": 173,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 18.0,
+        "windows_triggered": 172,
+        "positive_windows_dropped": 25
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 20.0,
+        "windows_triggered": 167,
+        "positive_windows_dropped": 28
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 22.0,
+        "windows_triggered": 161,
+        "positive_windows_dropped": 31
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 25.0,
+        "windows_triggered": 152,
+        "positive_windows_dropped": 40
+      },
+      {
+        "min_frequency_hz": 20000.0,
+        "threshold_db": 30.0,
+        "windows_triggered": 130,
+        "positive_windows_dropped": 53
+      }
+    ]
+  },
+  "summary": {
+    "r1": {
+      "known_recordings": 11,
+      "expected_detected": 8,
+      "top_is_expected": 8,
+      "known_with_other_species": 7,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "r2": {
+      "known_recordings": 11,
+      "expected_detected": 9,
+      "top_is_expected": 8,
+      "known_with_other_species": 9,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "r3": {
+      "known_recordings": 11,
+      "expected_detected": 9,
+      "top_is_expected": 8,
+      "known_with_other_species": 7,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "r4": {
+      "known_recordings": 11,
+      "expected_detected": 8,
+      "top_is_expected": 8,
+      "known_with_other_species": 6,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "r5": {
+      "known_recordings": 11,
+      "expected_detected": 8,
+      "top_is_expected": 7,
+      "known_with_other_species": 6,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "r6": {
+      "known_recordings": 11,
+      "expected_detected": 8,
+      "top_is_expected": 8,
+      "known_with_other_species": 5,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 1,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    },
+    "ensemble": {
+      "known_recordings": 11,
+      "expected_detected": 8,
+      "top_is_expected": 8,
+      "known_with_other_species": 4,
+      "unknown_recordings": 1,
+      "unknown_reported_as_a_species": 0,
+      "empty_recordings": 1,
+      "empty_with_a_detection": 0
+    }
+  }
+}
