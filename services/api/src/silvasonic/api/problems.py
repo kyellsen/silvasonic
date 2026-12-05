@@ -5,7 +5,8 @@ Every error the API answers has the shape of ``Problem`` in the contract:
 ``request_id`` and, for an invalid request, one ``errors`` entry per field.
 Route code raises :class:`ApiError`; :func:`register_problem_handlers`
 turns it, FastAPI's validation errors, unknown routes, an unreachable
-database and any other exception into such a document.
+database, a database at another schema version and any other exception
+into such a document.
 """
 
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.schemas.api import Problem, ProblemFieldError
 from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -202,6 +204,19 @@ async def _database_unavailable(request: Request, exc: OperationalError) -> JSON
     return problem_response(request, problem)
 
 
+async def _schema_refused(request: Request, exc: SchemaVersionError) -> JSONResponse:
+    # The session has logged the refusal and reported it as a health
+    # condition; the API stays up and says why it cannot answer.  No
+    # Retry-After: only a migration or a matching image ends it.
+    problem = ApiError(
+        503,
+        "database_schema_mismatch",
+        f"The station database is at schema version {exc.found}; "
+        f"this API reads version {exc.expected}.",
+    )
+    return problem_response(request, problem)
+
+
 async def _internal_error(request: Request, exc: Exception) -> JSONResponse:
     logger.error("api.internal_error", path=request.url.path, error=str(exc), exc_info=exc)
     return problem_response(request, ApiError(500, "internal_error"))
@@ -213,6 +228,7 @@ def register_problem_handlers(app: FastAPI) -> None:
     app.exception_handler(RequestValidationError)(_validation_failed)
     app.exception_handler(StarletteHTTPException)(_http_error)
     app.exception_handler(OperationalError)(_database_unavailable)
+    app.exception_handler(SchemaVersionError)(_schema_refused)
     # Starlette answers this one in its outermost middleware, then re-raises
     # the exception so that the server logs it.
     app.exception_handler(Exception)(_internal_error)
