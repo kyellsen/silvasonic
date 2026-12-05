@@ -26,10 +26,9 @@ type Condition = ColumnElement[bool]
 #: Claims of one recording before it counts as failed: a worker that dies on
 #: the same recording again and again (killed for memory, a crash in native
 #: code) would otherwise take it up every ``CLAIM_LEASE`` for ever. The claim
-#: after the third takeover writes ``failed`` instead of analysing.
+#: after the third takeover writes ``failed`` with ``REASON_ATTEMPTS_EXHAUSTED``
+#: (``silvasonic.core.schemas.analysis``) instead of analysing.
 MAX_ATTEMPTS = 3
-#: Reason of that ``failed`` state.
-REASON_ATTEMPTS_EXHAUSTED = "attempts_exhausted"
 
 
 def _entry(analyzer: str) -> Any:

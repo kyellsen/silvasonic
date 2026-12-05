@@ -14,7 +14,6 @@ from silvasonic.bats.detections import build_detection, pass_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
 from silvasonic.bats.pull import (
     MAX_ATTEMPTS,
-    REASON_ATTEMPTS_EXHAUSTED,
     claim_attempt,
     claim_next,
     count_pending,
@@ -31,6 +30,7 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
+    REASON_ATTEMPTS_EXHAUSTED,
     REASON_FILE_MISSING,
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
