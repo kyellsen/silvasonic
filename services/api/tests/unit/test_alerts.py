@@ -295,6 +295,35 @@ class TestOutcomeCache:
 
         assert (await cache.get({"birdnet"}, NOW, working)).pending_count == 0
 
+    async def test_cancelled_reading_passes_on_no_old_failure(self) -> None:
+        """A reading cancelled after an earlier failure leaves its waiter to read anew."""
+        cache = alerts.OutcomeCache(refresh_s=60)
+
+        async def failing() -> alerts.AnalysisReading:
+            raise TimeoutError("database is locked")
+
+        with pytest.raises(TimeoutError):
+            await cache.get({"birdnet"}, NOW, failing)
+
+        started = asyncio.Event()
+
+        async def hanging() -> alerts.AnalysisReading:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def working() -> alerts.AnalysisReading:
+            return alerts.AnalysisReading([], pending_count=7)
+
+        reader = asyncio.create_task(cache.get({"birdnet"}, NOW, hanging))
+        await started.wait()
+        waiter = asyncio.create_task(cache.get({"birdnet"}, NOW, working))
+        await asyncio.sleep(0)
+        reader.cancel()
+        assert (await waiter).pending_count == 7
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+
     async def test_zero_never_reuses(self) -> None:
         """``refresh_s=0`` reads on every request."""
         reads: list[None] = []
