@@ -108,7 +108,8 @@ sync:
 # --- BirdNET Inference (section: "birdnet", v0.7.0) ---
 # Lifecycle toggle (enabled) is in the modules table (ADR-0029), NOT here.
 birdnet:
-  # Acoustic model: birdnet-2.4, birdnet-plus-3.0-12k or birdnet-plus-3.0-10k-bnl
+  # Acoustic model: birdnet-2.4 or birdnet-plus-3.0-10k-bnl (the 12K build waits
+  # for a memory measurement on the Pi, silvasonic.birdnet.models)
   model: "birdnet-2.4"
   # Minimum confidence score (0.0-1.0) to accept a species detection.
   # Lower = more detections (but more false positives).

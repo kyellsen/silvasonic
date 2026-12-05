@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [birdnet.md](../../docs/user_stories/birdnet.md)
 
-**AS-IS:** On-device inference service for avian species classification: BirdNET V2.4 on LiteRT or BirdNET+ V3.0 on ONNX Runtime, as the `model` setting chooses (ADR-0046). Automatically analyzes indexed recordings, writes detections to the database, and extracts audio clips of detected bird calls.
+**AS-IS:** On-device inference service for avian species classification: BirdNET V2.4 on LiteRT (ADR-0046). The worker can run BirdNET+ V3.0 on ONNX Runtime when the `model` setting names it, but the image does not ship the V3.0 files yet: a station that chooses V3.0 today falls back to V2.4 (TO-BE, [Technology Stack](#6-technology-stack)). Automatically analyzes indexed recordings, writes detections to the database, and extracts audio clips of detected bird calls.
 **Target:** Enriched species metadata (i18n, IUCN status), spectrogram overlays, custom model fine-tuning (v1.0.0+).
 
 ---
@@ -35,7 +35,10 @@
 
 ### Processing
 
-*   **Model Choice:** The `model` setting names one of the models pinned in `silvasonic.birdnet.models`: `birdnet-2.4` (default until the image ships V3.0), `birdnet-plus-3.0-12k` (FP32, 11 725 classes) or `birdnet-plus-3.0-10k-bnl` (FP16, 10 064 classes, its own label table with `record_type` and range model positions). Each is a row in `analysis_models` and a set of files checked against their SHA-256 before loading. A changed setting is loaded on the next refresh; if that fails (`birdnet.model_change_failed`), the model in use keeps running. Which model becomes the Pi's default is decided by a measurement there (milestone v0.9.0).
+*   **Model Choice:** The `model` setting names `birdnet-2.4` (default until the image ships V3.0) or `birdnet-plus-3.0-10k-bnl` (FP16, 10 064 classes, its own label table with `record_type` and range model positions). The 12K build (FP32, 11 725 classes) is pinned in `silvasonic.birdnet.models` but not selectable: about 0.7 GB at its peak is above the worker's 512 MB limit until a measurement on the Pi says otherwise. Each model is a row in `analysis_models` and a set of files checked against their SHA-256 before loading.
+    *   **At the start**, a model that cannot be loaded (files missing, a row in `analysis_models` that differs) makes the worker fall back to V2.4 and log `birdnet.model_fallback` once; it ends only when V2.4 itself does not load.
+    *   **A changed setting** is loaded at the next refresh. The model in use is released first, so only one is in memory. If the new one fails (`birdnet.model_change_failed`), the previous one is loaded again, and the failed value is not tried again until the setting changes.
+    *   Which model becomes the Pi's default is decided by a measurement there (milestone v0.9.0).
 *   **Native Inference:** Loads the model once (resident in memory) through its runtime: V2.4 on `ai-edge-litert`, whose output is logits; V3.0 on `onnxruntime`, whose graph ends in the sigmoid. `engine.py` hides the difference behind one interface, and the `sensitivity` setting acts on both as the same slope on the logit. Splits processed recordings into 3-second audio windows and runs inference per chunk on a background thread; for V3.0 the recording is resampled to 32 kHz once (`soxr`, high quality), not per window. When the windows do not divide the recording evenly, one extra window is aligned to its end, so every sample is analysed (a 10 s segment without overlap gets windows at 0, 3, 6 and 7 s). No CLI subprocess, no CSV intermediaries, no `birdnetlib` wrapper (ADR-0027).
 *   **Segment Boundaries:** The Recorder splits audio into segments, which can cut a call in two. When the previous segment of the same microphone ends where the current one starts (within 1 s) and is still on disk, its last 1.5 s are prepended and one extra *seam window* spans the boundary. Its detections belong to the current recording and start up to 1.5 s before it. A gap (FFmpeg restart, device unplugged) or a deleted predecessor skips the seam window. Cost: one more inference per segment.
 *   **Location Filtering:** Runs the range model of the model in use with station coordinates + week-of-year to generate a species mask, at BirdNET's threshold of 0.03. A class the range model does not know (a V3.0 sound class) is never filtered. Species outside the geographic/seasonal range are excluded from results. The week (BirdNET's 48-week year, four per month) comes from each recording's own timestamp, so a backlog is filtered by the season it was recorded in; masks are cached per week and dropped when the location changes.
@@ -65,7 +68,7 @@
 | **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread; Wikipedia lookups in a separate asyncio task |
 | **State**        | Stateless (clips are output artifacts, not internal state)                             |
 | **Privileges**   | Rootless                                                                               |
-| **Resources**    | High — CPU-intensive inference; V3.0 12K FP32 needs about 0.7 GB resident, measured on x86_64 |
+| **Resources**    | High — CPU-intensive inference; memory limit 512 MB (`worker_registry.py`). Peak resident on x86_64, one thread: V2.4 about 350 MB, V3.0 BNL about 480 MB, V3.0 12K about 0.7 GB (hence not selectable) |
 | **QoS Priority** | `oom_score_adj=+500` — **Expendable**. OOM Killer targets this before Recorder.        |
 
 > [!IMPORTANT]

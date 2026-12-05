@@ -310,8 +310,15 @@ BIRDNET_PLUS_V3_0_10K_BNL = BirdnetModel(
     window_s=3.0,
 )
 
-#: The models this worker can run, by the value of the ``model`` setting
-#: (``silvasonic.core.schemas.settings.BirdnetModelKey``).
-MODELS: dict[str, BirdnetModel] = {
+#: Every model whose files are pinned here, by key.
+PINNED: dict[str, BirdnetModel] = {
     model.key: model for model in (BIRDNET_V2_4, BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL)
+}
+
+#: The models a station may choose, by the value of the ``model`` setting
+#: (``silvasonic.core.schemas.settings.BirdnetModelKey``).  Not the 12K build:
+#: its peak of about 700 MB (x86_64) is above the worker's 512 MB limit until
+#: a measurement on the Pi says otherwise.
+MODELS: dict[str, BirdnetModel] = {
+    key: PINNED[key] for key in (BIRDNET_V2_4.key, BIRDNET_PLUS_V3_0_10K_BNL.key)
 }
