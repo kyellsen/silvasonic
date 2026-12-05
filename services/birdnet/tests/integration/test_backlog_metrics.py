@@ -120,7 +120,6 @@ class TestBacklogMetrics:
             cast(MagicMock, svc._shutdown_event.is_set).side_effect = [False, True]
 
             with (
-                patch("silvasonic.birdnet.service.Interpreter"),
                 patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
                 patch.object(svc, "load_config"),
                 patch.object(svc, "_refresh_config"),
@@ -130,6 +129,7 @@ class TestBacklogMetrics:
             ):
                 # Ensure the loop exits immediately and doesn't do processing
                 assert svc.birdnet_config is not None
+                svc.birdnet_config.model = "birdnet-2.4"
                 svc.birdnet_config.processing_order = "oldest_first"
                 svc.birdnet_config.thread_count = 1
                 await svc.run()
@@ -208,7 +208,6 @@ class TestBacklogMetrics:
             cast(MagicMock, svc._shutdown_event.is_set).side_effect = [False, True]
 
             with (
-                patch("silvasonic.birdnet.service.Interpreter"),
                 patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
                 patch.object(svc, "load_config"),
                 patch.object(svc, "_refresh_config"),
@@ -217,6 +216,7 @@ class TestBacklogMetrics:
                 patch.object(svc, "station_config"),
             ):
                 assert svc.birdnet_config is not None
+                svc.birdnet_config.model = "birdnet-2.4"
                 svc.birdnet_config.processing_order = "oldest_first"
                 svc.birdnet_config.thread_count = 1
                 await svc.run()

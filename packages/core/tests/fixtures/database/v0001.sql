@@ -38,7 +38,7 @@ INSERT INTO settings (section, value, revision, updated_at) VALUES
      '{"poll_interval_s": 45, "bandwidth_limit_bytes_per_s": 524288, "window": {"start": "22:00", "end": "06:00"}, "remote_type": "webdav", "remote_name": "fixture-remote", "remote_config": {"url": "https://example.invalid/dav", "user": "enc:fixture-user", "pass": "enc:fixture-pass"}, "archive": {"release_silent": ["fixture-hw-1"], "analysis_wait_h": 12.0, "budget_bytes": 1000000000000, "budget_start": "2027-01-01", "budget_end": "2027-03-31"}}',
      5, 1764547200000004),
     ('birdnet',
-     '{"min_confidence": 0.5, "clip_padding_s": 1.5, "overlap_s": 1.0, "sensitivity": 1.25, "thread_count": 2, "processing_order": "newest_first"}',
+     '{"model": "birdnet-plus-3.0-12k", "min_confidence": 0.5, "clip_padding_s": 1.5, "overlap_s": 1.0, "sensitivity": 1.25, "thread_count": 2, "processing_order": "newest_first"}',
      6, 1764547200000005),
     ('bats',
      '{"min_confidence": 0.6, "clip_padding_s": 0.5, "thread_count": 2, "processing_order": "newest_first", "trigger_threshold_db": 18.0, "trigger_min_frequency_hz": 12000.0}',

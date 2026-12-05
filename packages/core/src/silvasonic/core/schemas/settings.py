@@ -193,12 +193,20 @@ class SyncSettings(BaseModel):
     # batch_burst_limit: int = 50
 
 
+#: The acoustic models the BirdNET worker can run, by the value of its
+#: ``model`` setting; each one's files are pinned in ``silvasonic.birdnet.models``
+#: (ADR-0046).
+BirdnetModelKey = Literal["birdnet-2.4", "birdnet-plus-3.0-12k", "birdnet-plus-3.0-10k-bnl"]
+
+
 class BirdnetSettings(BaseModel):
     """BirdNET inference settings (section: ``birdnet``, v0.7.0).
 
     Lifecycle toggle (``enabled``) is in ``modules`` (ADR-0029).
     """
 
+    #: Which model analyses; a change takes effect at the worker's next cycle.
+    model: BirdnetModelKey = "birdnet-2.4"
     #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
     min_confidence: float = Field(0.65, ge=0.01, le=1.0)
     clip_padding_s: float = 3.0

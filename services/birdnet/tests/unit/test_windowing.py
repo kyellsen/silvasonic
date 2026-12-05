@@ -8,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from silvasonic.birdnet.engine import LiteRtEngine
 from silvasonic.birdnet.service import (
-    MODEL_SR,
+    INPUT_SR,
     WINDOW_SAMPLES,
     BirdNETService,
     birdnet_week,
@@ -20,7 +21,7 @@ STEP_NO_OVERLAP = WINDOW_SAMPLES
 
 
 def _seconds(*values: float) -> list[int]:
-    return [int(v * MODEL_SR) for v in values]
+    return [int(v * INPUT_SR) for v in values]
 
 
 @pytest.fixture
@@ -46,14 +47,14 @@ class TestWindowStarts:
 
     def test_ten_second_segment_gets_end_aligned_tail_window(self) -> None:
         """10 s with 3 s windows and no overlap: the last second is analysed too."""
-        assert window_starts(10 * MODEL_SR, STEP_NO_OVERLAP) == _seconds(0, 3, 6, 7)
+        assert window_starts(10 * INPUT_SR, STEP_NO_OVERLAP) == _seconds(0, 3, 6, 7)
 
     @pytest.mark.parametrize("duration_s", [3.0, 4.5, 9.0, 10.0, 15.0, 29.9])
     @pytest.mark.parametrize("overlap_s", [0.0, 0.5, 1.5])
     def test_windows_cover_every_sample(self, duration_s: float, overlap_s: float) -> None:
         """The union of all windows is the whole recording."""
-        n = int(duration_s * MODEL_SR)
-        step = int((3.0 - overlap_s) * MODEL_SR)
+        n = int(duration_s * INPUT_SR)
+        step = int((3.0 - overlap_s) * INPUT_SR)
         covered = np.zeros(n, dtype=bool)
         for start in window_starts(n, step):
             covered[start : start + WINDOW_SAMPLES] = True
@@ -61,15 +62,15 @@ class TestWindowStarts:
 
     def test_exact_multiple_adds_no_extra_window(self) -> None:
         """9 s divides into three windows; no tail window is needed."""
-        assert window_starts(9 * MODEL_SR, STEP_NO_OVERLAP) == _seconds(0, 3, 6)
+        assert window_starts(9 * INPUT_SR, STEP_NO_OVERLAP) == _seconds(0, 3, 6)
 
     def test_short_recording_gets_one_padded_window(self) -> None:
         """A 2 s recording is analysed as one zero-padded window."""
-        assert window_starts(2 * MODEL_SR, STEP_NO_OVERLAP) == [0]
+        assert window_starts(2 * INPUT_SR, STEP_NO_OVERLAP) == [0]
 
     def test_tiny_recording_is_skipped(self) -> None:
         """Less than 1.5 s of audio is not analysed."""
-        assert window_starts(MODEL_SR, STEP_NO_OVERLAP) == []
+        assert window_starts(INPUT_SR, STEP_NO_OVERLAP) == []
 
 
 @pytest.mark.unit
@@ -99,8 +100,8 @@ class TestTailDetection:
 
     async def test_detection_in_final_second(self, service: BirdNETService) -> None:
         """The model sees the end-aligned window and its hit is stored with the week."""
-        audio = np.zeros(10 * MODEL_SR, dtype=np.float32)
-        audio[int(9.5 * MODEL_SR)] = 1.0  # the "call" sits in the final second
+        audio = np.zeros(10 * INPUT_SR, dtype=np.float32)
+        audio[int(9.5 * INPUT_SR)] = 1.0  # the "call" sits in the final second
 
         interpreter = MagicMock()
         interpreter.get_input_details.return_value = [{"index": 0}]
@@ -131,7 +132,7 @@ class TestTailDetection:
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 
         with (
-            patch("silvasonic.birdnet.service.sf.read", return_value=(audio, MODEL_SR)),
+            patch("silvasonic.birdnet.service.sf.read", return_value=(audio, INPUT_SR)),
             patch(
                 "silvasonic.birdnet.service.sf.write",
                 side_effect=lambda p, *_a, **_k: Path(p).touch(),
@@ -141,7 +142,7 @@ class TestTailDetection:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                interpreter,
+                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 True,
@@ -203,8 +204,6 @@ class TestSeasonalMask:
             return []
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
             patch.object(service, "_refresh_config"),
             patch.object(service, "_previous_segment_path", return_value=None),

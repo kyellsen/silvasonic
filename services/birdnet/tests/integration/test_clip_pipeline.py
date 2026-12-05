@@ -9,8 +9,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import sqlalchemy as sa
+from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.labels import LabelTable
 from silvasonic.birdnet.models import BIRDNET_V2_4
-from silvasonic.birdnet.service import MODEL_SR, BirdNETService
+from silvasonic.birdnet.service import INPUT_SR, WINDOW_SAMPLES, BirdNETService
+from silvasonic.birdnet.species import v24_label
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.analysis import AnalysisModel
 from silvasonic.core.database.models.detections import Detection
@@ -93,7 +96,7 @@ class TestClipPipeline:
 
         mock_loop.run_in_executor.side_effect = run_in_executor_mock
 
-        # Setup mocked Interpreter bounds and return score
+        # Setup mocked interpreter bounds and return score
         mock_interpreter = MagicMock()
         mock_interpreter.get_input_details.return_value = [{"index": 0}]
         mock_interpreter.get_output_details.return_value = [{"index": 0}]
@@ -109,19 +112,28 @@ class TestClipPipeline:
         svc._shutdown_event.is_set.side_effect = [False] * 10 + [True]
 
         with (
-            patch("silvasonic.birdnet.service.Interpreter", return_value=mock_interpreter),
+            patch(
+                "silvasonic.birdnet.service.load_engine",
+                return_value=LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
+            ),
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
             patch.object(
                 svc, "_get_allowed_species_mask", return_value=(np.array([True, True]), False)
             ),
-            patch("builtins.open"),
+            patch(
+                "silvasonic.birdnet.service.read_label_table",
+                return_value=LabelTable(
+                    labels=(v24_label("Dummy_label"), v24_label("Erithacus_rubecula")),
+                    geo_index=np.arange(2),
+                ),
+            ),
             patch.object(svc, "load_config"),
             patch.object(svc, "_refresh_config"),
             patch.object(svc, "birdnet_config"),
             patch.object(svc, "station_config"),
             patch(
                 "silvasonic.birdnet.service.sf.read",
-                return_value=(np.ones(5 * MODEL_SR, dtype=np.float32), MODEL_SR),
+                return_value=(np.ones(5 * INPUT_SR, dtype=np.float32), INPUT_SR),
             ),
             patch(
                 "silvasonic.birdnet.service.sf.write",
@@ -129,6 +141,7 @@ class TestClipPipeline:
             ) as mock_sf_write,
         ):
             assert svc.birdnet_config is not None
+            svc.birdnet_config.model = "birdnet-2.4"
             assert svc.station_config is not None
             svc.birdnet_config.processing_order = "oldest_first"
             svc.birdnet_config.thread_count = 1
@@ -140,11 +153,7 @@ class TestClipPipeline:
             svc.station_config.latitude = 0.0
             svc.station_config.longitude = 0.0
 
-            from unittest.mock import mock_open
-
-            mock_file = mock_open(read_data="Dummy_label\nErithacus_rubecula")
-            with patch("builtins.open", mock_file):
-                await svc.run()
+            await svc.run()
 
         # Assert SF write was called at least once
         mock_sf_write.assert_called()
