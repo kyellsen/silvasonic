@@ -25,6 +25,23 @@ def _details(**overrides: object) -> dict[str, object]:
     return values
 
 
+def _analysed(
+    *,
+    detection_count: int = 0,
+    activity_db: float = 1.0,
+    windows: int = 19,
+    windows_active: int = 0,
+    trigger_min_frequency_hz: float = 9000.0,
+) -> BatsAnalysisState:
+    return BatsAnalysisState.analysed(
+        detection_count=detection_count,
+        activity_db=activity_db,
+        windows=windows,
+        windows_active=windows_active,
+        trigger_min_frequency_hz=trigger_min_frequency_hz,
+    )
+
+
 @pytest.mark.unit
 class TestAnalyzerModules:
     """The bat worker is an analyzer like BirdNET."""
@@ -92,25 +109,22 @@ class TestBatsAnalysisState:
     """The ``bats`` entry of ``analysis_state`` keeps what the trigger found (ADR-0040)."""
 
     def test_analysed_with_activity(self) -> None:
-        state = BatsAnalysisState.analysed(
-            detection_count=0, activity_db=23.44, windows=19, windows_active=3
-        )
+        state = _analysed(activity_db=23.44, windows_active=3)
         assert (state.state, state.reason, state.detection_count) == ("done", None, 0)
         assert state.ultrasonic_activity is True
         assert state.activity_db == 23.4
         assert (state.windows, state.windows_active) == (19, 3)
+        assert state.trigger_min_frequency_hz == 9000.0
 
     def test_analysed_without_activity(self) -> None:
-        state = BatsAnalysisState.analysed(
-            detection_count=0, activity_db=7.96, windows=19, windows_active=0
-        )
+        state = _analysed(activity_db=7.96, windows_active=0)
         assert state.ultrasonic_activity is False
         assert state.activity_db == 8.0
 
     def test_stored_entry(self) -> None:
         """The keys other services read by name."""
-        entry = BatsAnalysisState.analysed(
-            detection_count=2, activity_db=31.0, windows=19, windows_active=5
+        entry = _analysed(
+            detection_count=2, activity_db=31.0, windows_active=5, trigger_min_frequency_hz=17000.0
         ).to_json()
         assert set(entry) == {
             "state",
@@ -121,16 +135,16 @@ class TestBatsAnalysisState:
             "activity_db",
             "windows",
             "windows_active",
+            "trigger_min_frequency_hz",
         }
         assert entry["ultrasonic_activity"] is True
+        assert entry["trigger_min_frequency_hz"] == 17000.0
         assert entry["finished_at"].endswith("Z")
         assert BatsAnalysisState.model_validate(entry).windows_active == 5
 
     def test_general_readers_still_read_the_entry(self) -> None:
         """The Station API reads every entry as an ``AnalysisState``."""
-        entry = BatsAnalysisState.analysed(
-            detection_count=2, activity_db=31.0, windows=19, windows_active=5
-        ).to_json()
+        entry = _analysed(detection_count=2, activity_db=31.0, windows_active=5).to_json()
         general = AnalysisState.model_validate(entry)
         assert (general.state, general.detection_count) == ("done", 2)
 
@@ -143,12 +157,19 @@ class TestBatsAnalysisState:
             BatsAnalysisState.model_validate(entry)
 
     def test_window_counts_are_not_negative(self) -> None:
-        entry = BatsAnalysisState.analysed(
-            detection_count=0, activity_db=1.0, windows=1, windows_active=0
-        ).to_json()
+        entry = _analysed(windows=1).to_json()
         for field in ("windows", "windows_active"):
             with pytest.raises(ValidationError):
                 BatsAnalysisState.model_validate({**entry, field: -1})
+
+    def test_band_edge_is_required(self) -> None:
+        """A level without its band cannot be compared with another."""
+        entry = _analysed().to_json()
+        del entry["trigger_min_frequency_hz"]
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate(entry)
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate({**entry, "trigger_min_frequency_hz": 0.0})
 
 
 @pytest.mark.unit

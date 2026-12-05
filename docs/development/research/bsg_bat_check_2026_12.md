@@ -110,7 +110,7 @@ The first stage of the worker, never of the Recorder ([`trigger.py`](https://git
 
 The trigger started as a cost saver. Since 2026-12-05 it also decides what a station keeps (ADR-0040, proposed): the archive on the NAS holds 2 to 3 TB for three months and two stations, continuous ultrasound is 64 GB a day and microphone, so a 384 kHz recording is kept when the trigger fired, whether or not the model names a species in it. A later model can then analyse what today's misses. What the trigger drops is gone, so it errs towards letting through, and its result is recorded apart from the model's.
 
-- **Per recording**, in the worker's `analysis_state` entry (`silvasonic.core.schemas.bats.BatsAnalysisState`): `ultrasonic_activity` (the trigger fired), `activity_db` (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), `windows` and `windows_active`. The storage rule reads `ultrasonic_activity`. No column is needed; the keys sit in the JSON the entry already is.
+- **Per recording**, in the worker's `analysis_state` entry (`silvasonic.core.schemas.bats.BatsAnalysisState`): `ultrasonic_activity` (the trigger fired), `activity_db` (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), `windows`, `windows_active` and `trigger_min_frequency_hz` (the band edge the recording was analysed with). The storage rule reads `ultrasonic_activity`. No column is needed; the keys sit in the JSON the entry already is.
 - **Two settings**, section `bats`: `trigger_threshold_db` (default 16) and `trigger_min_frequency_hz` (default 9000, the lower edge of the model's band).
 - **Countable per night.** A recording keeps its row after its audio is deleted. The trigger rate of a night is a `GROUP BY` over those rows, and `activity_db` tells how many recordings another threshold would have kept, without the audio. That is the number a cap on bush-cricket nights has to be argued from; the service README has the query.
 
@@ -134,7 +134,7 @@ Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on a
 
 - **Band edge.** Bush-crickets sing from July to October between 10 and 40 kHz, for minutes at a time; they will trigger in masses. An edge at 17 kHz, as WURB-2026 has it, shuts out most of the great green bush-cricket's song and with it *Tadarida teniotis* (10 to 14 kHz, not in northern Germany) and the social calls of several species. The model's band starts at 9 kHz, so the default drops nothing the model could see.
 - **A cap.** If bush-cricket nights exceed the archive's budget, the recorded levels and window counts of those nights say what a higher threshold or a share of active windows would have kept. That decision needs a season of numbers and is not taken here.
-- **Level and band.** `activity_db` answers for another threshold only. A recording analysed with another band edge has a level for that band, and the entry does not say which band it was.
+- **Level and band.** `activity_db` answers for another threshold only. A recording analysed with another band edge has a level for that band; the entry names the edge it was analysed with, so levels are compared within one band only.
 
 ## Which microphones the worker analyses
 

@@ -166,6 +166,7 @@ class TestWorker:
         assert activity.windows == 19
         assert 0 < activity.windows_active < 19
         assert activity.activity_db > 16.0
+        assert entry["trigger_min_frequency_hz"] == 9000.0
         (detection,) = await _detections()
         assert detection.recording_id == calls
         assert detection.analyzer == "bats"

@@ -63,10 +63,21 @@ class BatsAnalysisState(AnalysisState):
     windows: int = Field(..., ge=0)
     #: Windows the trigger found active; these reached the model.
     windows_active: int = Field(..., ge=0)
+    #: Lower edge of the band the trigger listened in for this recording: the
+    #: ``trigger_min_frequency_hz`` in force when it was analysed. The level
+    #: is a level in that band, so levels compare only between recordings
+    #: with the same edge.
+    trigger_min_frequency_hz: float = Field(..., gt=0.0)
 
     @classmethod
     def analysed(
-        cls, *, detection_count: int, activity_db: float, windows: int, windows_active: int
+        cls,
+        *,
+        detection_count: int,
+        activity_db: float,
+        windows: int,
+        windows_active: int,
+        trigger_min_frequency_hz: float,
     ) -> BatsAnalysisState:
         """Analysis finished; the trigger was active in *windows_active* windows."""
         return cls(
@@ -77,6 +88,7 @@ class BatsAnalysisState(AnalysisState):
             activity_db=round(activity_db, 1),
             windows=windows,
             windows_active=windows_active,
+            trigger_min_frequency_hz=trigger_min_frequency_hz,
         )
 
 

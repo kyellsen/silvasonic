@@ -94,6 +94,10 @@ class TestActivityTriggerComesFirst:
         result = analyse_samples(samples, model, high)
         assert result.windows_active == 0 and model.windows == 0
         assert result.passes == []
+        # The result names the band its level was measured in
+        assert result.trigger_min_frequency_hz == 90_000.0
+        default = analyse_samples(samples, fake_classifier(), DEFAULTS)
+        assert default.trigger_min_frequency_hz == DEFAULTS.trigger_min_frequency_hz
 
 
 @pytest.mark.unit
