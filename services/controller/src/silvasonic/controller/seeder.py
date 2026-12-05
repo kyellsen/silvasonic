@@ -17,21 +17,14 @@ from typing import Any, Protocol
 import bcrypt
 import structlog
 import yaml
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Module, SettingsSection, User
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.cloud_sync import validate_rclone_config
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
-from silvasonic.core.schemas.settings import (
-    AuthDefaults,
-    BirdnetSettings,
-    RecordingSettings,
-    StationSettings,
-    StorageSettings,
-    SyncSettings,
-)
+from silvasonic.core.schemas.settings import SETTINGS_SECTIONS, AuthDefaults, SyncSettings
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -180,22 +173,12 @@ class ConfigSeeder:
         if defaults is None:
             return
 
-        # Only seed sections that have a Pydantic schema mapping.
-        # Order matches defaults.yml: cross-cutting first, then by milestone.
-        schema_map: dict[str, type[BaseModel]] = {
-            "station": StationSettings,
-            "recording": RecordingSettings,
-            "storage": StorageSettings,
-            "sync": SyncSettings,
-            "birdnet": BirdnetSettings,
-        }
-
         for section, value in defaults.items():
             if section == "auth":
                 continue  # Handled by AuthSeeder
 
-            # Validate against Pydantic schema if one exists
-            schema = schema_map.get(section)
+            # Validate against the section's Pydantic schema if one exists
+            schema = SETTINGS_SECTIONS.get(section)
             if schema:
                 try:
                     validated = schema(**value)
