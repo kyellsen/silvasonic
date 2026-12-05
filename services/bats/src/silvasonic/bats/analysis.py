@@ -23,8 +23,11 @@ from silvasonic.bats.spectrogram import (
 from silvasonic.bats.trigger import active_windows, frame_levels, window_levels
 from silvasonic.core.schemas.bats import BatsSettings
 
-#: Windows whose segments are built and sent to the model at once.
-CHUNK_WINDOWS = 32
+#: Windows whose segments are built and sent to the model at once. Memory
+#: grows with the batch, speed hardly: one checkpoint peaked at 293 MB with
+#: one window, 332 MB with four and 572 MB with nineteen, at 24, 22 and
+#: 23 ms per window (model check, workstation, one thread).
+CHUNK_WINDOWS = 4
 
 
 class UnsupportedSampleRateError(ValueError):
