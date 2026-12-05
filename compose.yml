@@ -262,9 +262,10 @@ services:
       start_period: 15s
 
   # --- API (Station API, /api/v1 — v0.10.0, ADR-0032) ---
-  # Tier 1. Read-only slice of the contract; no authentication of its own yet
-  # (ADR-0034): the port binds to the internal address only, and the network
-  # reaches it through the Gateway's basic auth (/api/).
+  # Tier 1. Reads the contract's core; writes only with
+  # SILVASONIC_API_WRITES_ENABLED. No authentication of its own yet (ADR-0034):
+  # the port binds to the internal address only, and the network reaches it
+  # through the Gateway's basic auth (/api/).
   api:
     container_name: silvasonic-api
     build:

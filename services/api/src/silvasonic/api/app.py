@@ -5,10 +5,12 @@ does not subclass ``SilvaService``: it gets the same infrastructure
 (logging, heartbeat, resource metrics) from ``ServiceContext`` in its
 ``lifespan`` (ADR-0019, as the Web-Mock does).
 
-The database is opened read-only (``create_station_engine(read_only=True)``):
-this step of the API only reads, and its reads never take the station's
-single write lock.  The services' live status comes from their heartbeats,
-through a :class:`~silvasonic.api.heartbeats.StatusSource`.
+The database is opened read-only (``create_station_engine(read_only=True)``),
+so reads never take the station's single write lock.  A second, writable
+engine exists only while ``SILVASONIC_API_WRITES_ENABLED`` is on, and only
+write routes use it (``silvasonic.api.writes``).  The services' live status
+comes from their heartbeats, through a
+:class:`~silvasonic.api.heartbeats.StatusSource`.
 """
 
 from collections.abc import AsyncGenerator
@@ -48,6 +50,7 @@ def create_app(
     engine: AsyncEngine | None = None,
     status_source: StatusSource | None = None,
     host: HostProbe | None = None,
+    writer: AsyncEngine | None = None,
 ) -> FastAPI:
     """Build the application.
 
@@ -58,10 +61,15 @@ def create_app(
         status_source: Where the services' heartbeats are read; Redis at
             ``SILVASONIC_REDIS_URL`` if omitted.
         host: The probe of the station's computer.
+        writer: The writable engine, used only while writes are enabled; a
+            writable engine on ``SILVASONIC_DB_PATH`` if omitted.
     """
     settings = settings or ApiSettings()
     owns_engine = engine is None
     engine = engine or create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH, read_only=True)
+    owns_writer = settings.API_WRITES_ENABLED and writer is None
+    if settings.API_WRITES_ENABLED and writer is None:
+        writer = create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH)
     status_source = status_source or RedisStatusSource(
         settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S
     )
@@ -77,13 +85,20 @@ def create_app(
         ) as ctx:
             app.state.ctx = ctx
             ctx.health.update_status("main", True, "serving")
-            logger.info("api.ready", port=settings.API_PORT, api_version=API_VERSION)
+            logger.info(
+                "api.ready",
+                port=settings.API_PORT,
+                api_version=API_VERSION,
+                writes_enabled=settings.API_WRITES_ENABLED,
+            )
             try:
                 yield
             finally:
                 await status_source.close()
                 if owns_engine:
                     await engine.dispose()
+                if owns_writer and writer is not None:
+                    await writer.dispose()
 
     app = FastAPI(
         title="Silvasonic Station API",
@@ -104,6 +119,11 @@ def create_app(
     app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
     app.state.sessions = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    app.state.writers = (
+        async_sessionmaker(writer, class_=AsyncSession, expire_on_commit=False)
+        if settings.API_WRITES_ENABLED and writer is not None
+        else None
     )
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
