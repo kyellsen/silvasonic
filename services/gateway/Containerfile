@@ -1,7 +1,10 @@
 # The Gateway: Caddy with the Station app's static build inside (ADR-0036).
 
-# Stage 1: build the Station app (web/) to static files.
-FROM docker.io/library/node:26-alpine AS web
+# Stage 1: build the Station app (web/) to static files. The files are the
+# same for every platform, so this stage runs on the build machine's own
+# platform: an image built for arm64 on another machine (deploy/prototype)
+# needs no emulation for Node.
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26-alpine AS web
 
 WORKDIR /web
 
