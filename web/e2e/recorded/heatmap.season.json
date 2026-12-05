@@ -1,0 +1,35 @@
+{
+  "timezone": "Europe/Berlin",
+  "items": [
+    {
+      "date": "2026-05-06",
+      "hour": 10,
+      "detection_count": 68
+    },
+    {
+      "date": "2026-05-06",
+      "hour": 11,
+      "detection_count": 54
+    },
+    {
+      "date": "2026-05-06",
+      "hour": 12,
+      "detection_count": 35
+    },
+    {
+      "date": "2026-05-06",
+      "hour": 13,
+      "detection_count": 35
+    },
+    {
+      "date": "2026-05-06",
+      "hour": 14,
+      "detection_count": 2
+    },
+    {
+      "date": "2026-12-05",
+      "hour": 18,
+      "detection_count": 1
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+// The words for the enum values of the contract. Enums are open (contract,
+// Conventions): a value the app does not know is shown as it came.
+import type { Schemas } from "#lib/api/client.ts";
+import { m } from "#lib/paraglide/messages.js";
+
+type Words = Record<string, () => string>;
+
+function word(words: Words, value: string): string {
+  return words[value]?.() ?? value;
+}
+
+const RECORDING: Words = {
+  recording: () => m.recording_state_recording(),
+  starting: () => m.recording_state_starting(),
+  stopped: () => m.recording_state_stopped(),
+  failed: () => m.recording_state_failed(),
+  unknown: () => m.recording_state_unknown(),
+};
+
+/** A microphone's recording state. */
+export function recordingStateLabel(state: string): string {
+  return word(RECORDING, state);
+}
+
+const CONNECTION: Words = {
+  connected: () => m.connection_connected(),
+  disconnected: () => m.connection_disconnected(),
+};
+
+export function connectionLabel(state: string): string {
+  return word(CONNECTION, state);
+}
+
+const ENROLLMENT: Words = {
+  pending: () => m.enrollment_pending(),
+  enrolled: () => m.enrollment_enrolled(),
+  ignored: () => m.enrollment_ignored(),
+};
+
+export function enrollmentLabel(state: string): string {
+  return word(ENROLLMENT, state);
+}
+
+const REVIEW: Words = {
+  unreviewed: () => m.review_unreviewed(),
+  confirmed: () => m.review_confirmed(),
+  rejected: () => m.review_rejected(),
+};
+
+export function reviewLabel(state: string): string {
+  return word(REVIEW, state);
+}
+
+const RETENTION: Words = {
+  normal: () => m.retention_normal(),
+  warning: () => m.retention_warning(),
+  critical: () => m.retention_critical(),
+  emergency: () => m.retention_emergency(),
+};
+
+export function retentionLabel(level: string): string {
+  return word(RETENTION, level);
+}
+
+const SYNC: Words = {
+  disabled: () => m.sync_state_disabled(),
+  unconfigured: () => m.sync_state_unconfigured(),
+  idle: () => m.sync_state_idle(),
+  uploading: () => m.sync_state_uploading(),
+  waiting_for_window: () => m.sync_state_waiting(),
+  failing: () => m.sync_state_failing(),
+};
+
+export function syncStateLabel(state: string): string {
+  return word(SYNC, state);
+}
+
+const COMPONENT: Words = {
+  running: () => m.component_running(),
+  idle: () => m.component_idle(),
+  starting: () => m.component_starting(),
+  stopped: () => m.component_stopped(),
+  failed: () => m.component_failed(),
+  unknown: () => m.component_unknown(),
+};
+
+export function componentStateLabel(state: string): string {
+  return word(COMPONENT, state);
+}
+
+/** The analyzers under the names their makers give them; they are not translated. */
+const ANALYZERS: Record<string, string> = { birdnet: "BirdNET", batdetect: "BatDetect" };
+
+export function analyzerLabel(analyzer: string): string {
+  return ANALYZERS[analyzer] ?? analyzer;
+}
+
+/** How a state is coloured: the state colours of the tokens, only where there is a state. */
+export type Tone = "success" | "warning" | "danger" | "neutral";
+
+/** The tone of a microphone's recording state. `stopped` is a choice, not a fault. */
+export function recordingTone(activity: Schemas["RecordingActivity"]): Tone {
+  switch (activity.state) {
+    case "recording":
+      return "success";
+    case "starting":
+      return "warning";
+    case "failed":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}

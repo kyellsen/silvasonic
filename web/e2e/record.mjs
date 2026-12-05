@@ -1,0 +1,61 @@
+// Records the answers of a running Station API into e2e/recorded/, the
+// answers the browser tests play back (e2e/api.ts). The requests are the ones
+// the app sends at the tests' fixed clock (e2e/clock.json) for two ranges:
+// today and the season.
+//
+//   SILVASONIC_API_ORIGIN=http://127.0.0.1:8000 node e2e/record.mjs
+//
+// A recording is a snapshot of one station's data; the tests read their
+// expectations from the recorded files, so recording again needs no new
+// numbers in a test. The descriptions of the species are dropped: no view
+// tested here shows them, and they are third-party text with a licence of its
+// own.
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+
+const ORIGIN = process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000";
+const DIR = new URL("./recorded/", import.meta.url);
+const clock = JSON.parse(await readFile(new URL("./clock.json", import.meta.url), "utf8"));
+
+async function get(path, query = {}) {
+  const url = new URL(`/api/v1${path}`, ORIGIN);
+  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
+  const response = await fetch(url, { headers: { "Accept-Language": "en" } });
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  return response.json();
+}
+
+async function save(name, body) {
+  await writeFile(new URL(`${name}.json`, DIR), `${JSON.stringify(body, null, 2)}\n`);
+  console.log(`record: ${name}.json`);
+}
+
+function withoutDescriptions(page) {
+  return {
+    ...page,
+    items: page.items.map((species) => ({ ...species, description: null, descriptions: {} })),
+  };
+}
+
+await mkdir(DIR, { recursive: true });
+await save("info", await get("/info"));
+await save("station", await get("/station"));
+await save("microphones", await get("/microphones"));
+await save("storage", await get("/storage"));
+
+for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
+  const timezone = clock.timezone;
+  await save(`summary.${name}`, await get("/stats/summary", { from, to }));
+  await save(
+    `detections.${name}`,
+    await get("/detections", { from, to, limit: 8, sort: "-started_at" }),
+  );
+  await save(
+    `species.${name}`,
+    withoutDescriptions(await get("/species", { from, to, limit: 6, sort: "-detection_count" })),
+  );
+  await save(
+    `timeline.${name}`,
+    await get("/stats/detections/timeline", { bucket, from, to, timezone }),
+  );
+  await save(`heatmap.${name}`, await get("/stats/detections/heatmap", { from, to, timezone }));
+}

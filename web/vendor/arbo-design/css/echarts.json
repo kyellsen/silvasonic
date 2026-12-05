@@ -1,0 +1,512 @@
+{
+	"light": {
+		"color": [
+			"#2494e2",
+			"#840074",
+			"#10989f",
+			"#773a00",
+			"#5e3eb6",
+			"#027d51",
+			"#856302",
+			"#659815"
+		],
+		"backgroundColor": "transparent",
+		"textStyle": {
+			"fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+			"color": "#17202e"
+		},
+		"title": {
+			"textStyle": {
+				"color": "#17202e"
+			},
+			"subtextStyle": {
+				"color": "#48525f"
+			}
+		},
+		"legend": {
+			"textStyle": {
+				"color": "#17202e"
+			},
+			"inactiveColor": "#8a929e",
+			"pageTextStyle": {
+				"color": "#48525f"
+			},
+			"pageIconColor": "#17202e",
+			"pageIconInactiveColor": "#8a929e"
+		},
+		"categoryAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisLabel": {
+				"color": "#48525f"
+			},
+			"nameTextStyle": {
+				"color": "#48525f"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#d4dae1"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"valueAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisLabel": {
+				"color": "#48525f"
+			},
+			"nameTextStyle": {
+				"color": "#48525f"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#d4dae1"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"timeAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisLabel": {
+				"color": "#48525f"
+			},
+			"nameTextStyle": {
+				"color": "#48525f"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#d4dae1"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"logAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#8a929e"
+				}
+			},
+			"axisLabel": {
+				"color": "#48525f"
+			},
+			"nameTextStyle": {
+				"color": "#48525f"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#d4dae1"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"axisPointer": {
+			"lineStyle": {
+				"color": "#48525f"
+			},
+			"crossStyle": {
+				"color": "#48525f"
+			},
+			"label": {
+				"backgroundColor": "#17202e",
+				"color": "#f8fafd"
+			}
+		},
+		"tooltip": {
+			"backgroundColor": "#fefefe",
+			"borderColor": "#8a929e",
+			"borderWidth": 1,
+			"textStyle": {
+				"color": "#17202e"
+			},
+			"axisPointer": {
+				"lineStyle": {
+					"color": "#48525f"
+				},
+				"crossStyle": {
+					"color": "#48525f"
+				},
+				"label": {
+					"backgroundColor": "#17202e",
+					"color": "#f8fafd"
+				}
+			}
+		},
+		"visualMap": {
+			"inRange": {
+				"color": [
+					"#cfe8ff",
+					"#92caff",
+					"#53aafd",
+					"#2d88e2",
+					"#1e69bb",
+					"#204c88",
+					"#23334c"
+				]
+			},
+			"textStyle": {
+				"color": "#48525f"
+			}
+		},
+		"dataZoom": {
+			"borderColor": "#d4dae1",
+			"backgroundColor": "transparent",
+			"fillerColor": "rgba(0, 76, 176, 0.16)",
+			"handleStyle": {
+				"color": "#fefefe",
+				"borderColor": "#8a929e"
+			},
+			"moveHandleStyle": {
+				"color": "#8a929e"
+			},
+			"dataBackground": {
+				"lineStyle": {
+					"color": "#8a929e"
+				},
+				"areaStyle": {
+					"color": "#d4dae1"
+				}
+			},
+			"selectedDataBackground": {
+				"lineStyle": {
+					"color": "#004cb0"
+				},
+				"areaStyle": {
+					"color": "#004cb0"
+				}
+			},
+			"textStyle": {
+				"color": "#48525f"
+			}
+		},
+		"line": {
+			"lineStyle": {
+				"width": 2
+			},
+			"symbol": "circle",
+			"symbolSize": 6
+		},
+		"gauge": {
+			"axisLine": {
+				"lineStyle": {
+					"color": [
+						[
+							1,
+							"#e3e8f0"
+						]
+					]
+				}
+			},
+			"axisLabel": {
+				"color": "#48525f"
+			},
+			"title": {
+				"color": "#48525f"
+			},
+			"detail": {
+				"color": "#17202e"
+			}
+		}
+	},
+	"dark": {
+		"color": [
+			"#86c5fa",
+			"#bb5faa",
+			"#90e1e6",
+			"#b07750",
+			"#9889e3",
+			"#5dc291",
+			"#caa555",
+			"#bbdf99"
+		],
+		"backgroundColor": "transparent",
+		"textStyle": {
+			"fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+			"color": "#e3e9ee"
+		},
+		"title": {
+			"textStyle": {
+				"color": "#e3e9ee"
+			},
+			"subtextStyle": {
+				"color": "#a1adb7"
+			}
+		},
+		"legend": {
+			"textStyle": {
+				"color": "#e3e9ee"
+			},
+			"inactiveColor": "#596676",
+			"pageTextStyle": {
+				"color": "#a1adb7"
+			},
+			"pageIconColor": "#e3e9ee",
+			"pageIconInactiveColor": "#596676"
+		},
+		"categoryAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisLabel": {
+				"color": "#a1adb7"
+			},
+			"nameTextStyle": {
+				"color": "#a1adb7"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#293240"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"valueAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisLabel": {
+				"color": "#a1adb7"
+			},
+			"nameTextStyle": {
+				"color": "#a1adb7"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#293240"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"timeAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisLabel": {
+				"color": "#a1adb7"
+			},
+			"nameTextStyle": {
+				"color": "#a1adb7"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#293240"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"logAxis": {
+			"axisLine": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisTick": {
+				"lineStyle": {
+					"color": "#596676"
+				}
+			},
+			"axisLabel": {
+				"color": "#a1adb7"
+			},
+			"nameTextStyle": {
+				"color": "#a1adb7"
+			},
+			"splitLine": {
+				"lineStyle": {
+					"color": [
+						"#293240"
+					]
+				}
+			},
+			"splitArea": {
+				"show": false
+			}
+		},
+		"axisPointer": {
+			"lineStyle": {
+				"color": "#a1adb7"
+			},
+			"crossStyle": {
+				"color": "#a1adb7"
+			},
+			"label": {
+				"backgroundColor": "#e3e9ee",
+				"color": "#070c15"
+			}
+		},
+		"tooltip": {
+			"backgroundColor": "#0f151f",
+			"borderColor": "#596676",
+			"borderWidth": 1,
+			"textStyle": {
+				"color": "#e3e9ee"
+			},
+			"axisPointer": {
+				"lineStyle": {
+					"color": "#a1adb7"
+				},
+				"crossStyle": {
+					"color": "#a1adb7"
+				},
+				"label": {
+					"backgroundColor": "#e3e9ee",
+					"color": "#070c15"
+				}
+			}
+		},
+		"visualMap": {
+			"inRange": {
+				"color": [
+					"#163045",
+					"#004a7d",
+					"#0166af",
+					"#2582dc",
+					"#58a1f8",
+					"#93c0fe",
+					"#cbdfff"
+				]
+			},
+			"textStyle": {
+				"color": "#a1adb7"
+			}
+		},
+		"dataZoom": {
+			"borderColor": "#293240",
+			"backgroundColor": "transparent",
+			"fillerColor": "rgba(105, 177, 242, 0.16)",
+			"handleStyle": {
+				"color": "#0f151f",
+				"borderColor": "#596676"
+			},
+			"moveHandleStyle": {
+				"color": "#596676"
+			},
+			"dataBackground": {
+				"lineStyle": {
+					"color": "#596676"
+				},
+				"areaStyle": {
+					"color": "#293240"
+				}
+			},
+			"selectedDataBackground": {
+				"lineStyle": {
+					"color": "#69b1f2"
+				},
+				"areaStyle": {
+					"color": "#69b1f2"
+				}
+			},
+			"textStyle": {
+				"color": "#a1adb7"
+			}
+		},
+		"line": {
+			"lineStyle": {
+				"width": 2
+			},
+			"symbol": "circle",
+			"symbolSize": 6
+		},
+		"gauge": {
+			"axisLine": {
+				"lineStyle": {
+					"color": [
+						[
+							1,
+							"#242d3b"
+						]
+					]
+				}
+			},
+			"axisLabel": {
+				"color": "#a1adb7"
+			},
+			"title": {
+				"color": "#a1adb7"
+			},
+			"detail": {
+				"color": "#e3e9ee"
+			}
+		}
+	}
+}

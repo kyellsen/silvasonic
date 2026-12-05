@@ -1,0 +1,167 @@
+{
+  "items": [
+    {
+      "id": "luscinia-megarhynchos",
+      "scientific_name": "Luscinia megarhynchos",
+      "common_name": "Common Nightingale",
+      "common_names": {
+        "en": "Common Nightingale"
+      },
+      "category": "bird",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": "CC BY-SA 4.0, https://en.wikipedia.org/wiki/Common_nightingale",
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": "https://en.wikipedia.org/wiki/Common_nightingale",
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 94,
+        "first_detected_at": "2026-05-06T08:45:18Z",
+        "last_detected_at": "2026-05-06T09:20:49.002000Z",
+        "max_confidence": 0.9996798038482666,
+        "first_ever_detected_at": "2026-05-06T08:45:18Z"
+      }
+    },
+    {
+      "id": "sylvia-atricapilla",
+      "scientific_name": "Sylvia atricapilla",
+      "common_name": "Eurasian Blackcap",
+      "common_names": {
+        "en": "Eurasian Blackcap"
+      },
+      "category": "bird",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": "CC BY-SA 4.0, https://en.wikipedia.org/wiki/Eurasian_blackcap",
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": "https://en.wikipedia.org/wiki/Eurasian_blackcap",
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 33,
+        "first_detected_at": "2026-05-06T09:58:45Z",
+        "last_detected_at": "2026-05-06T11:14:03Z",
+        "max_confidence": 0.9424259662628174,
+        "first_ever_detected_at": "2026-05-06T09:58:45Z"
+      }
+    },
+    {
+      "id": "turdus-merula",
+      "scientific_name": "Turdus merula",
+      "common_name": "Eurasian Blackbird",
+      "common_names": {
+        "en": "Eurasian Blackbird"
+      },
+      "category": "bird",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": "CC BY-SA 4.0, https://en.wikipedia.org/wiki/Common_blackbird",
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": "https://en.wikipedia.org/wiki/Common_blackbird",
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 22,
+        "first_detected_at": "2026-05-06T08:42:41.500000Z",
+        "last_detected_at": "2026-05-06T11:35:29.002000Z",
+        "max_confidence": 0.9987215399742126,
+        "first_ever_detected_at": "2026-05-06T08:42:41.500000Z"
+      }
+    },
+    {
+      "id": "engine",
+      "scientific_name": "Engine",
+      "common_name": "Engine",
+      "common_names": {
+        "en": "Engine"
+      },
+      "category": "other",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": null,
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": null,
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 8,
+        "first_detected_at": "2026-05-06T08:49:38Z",
+        "last_detected_at": "2026-05-06T11:49:30.500000Z",
+        "max_confidence": 0.8039615750312805,
+        "first_ever_detected_at": "2026-05-06T08:49:38Z"
+      }
+    },
+    {
+      "id": "human-non-vocal",
+      "scientific_name": "Human non-vocal",
+      "common_name": "Human non-vocal",
+      "common_names": {
+        "en": "Human non-vocal"
+      },
+      "category": "other",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": null,
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": null,
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 7,
+        "first_detected_at": "2026-05-06T08:50:16Z",
+        "last_detected_at": "2026-05-06T12:25:00.500000Z",
+        "max_confidence": 0.9592874646186829,
+        "first_ever_detected_at": "2026-05-06T08:50:16Z"
+      }
+    },
+    {
+      "id": "bubo-bubo",
+      "scientific_name": "Bubo bubo",
+      "common_name": "Eurasian Eagle-Owl",
+      "common_names": {
+        "en": "Eurasian Eagle-Owl"
+      },
+      "category": "bird",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": "CC BY-SA 4.0, https://en.wikipedia.org/wiki/Eurasian_eagle-owl",
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": "https://en.wikipedia.org/wiki/Eurasian_eagle-owl",
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 5,
+        "first_detected_at": "2026-05-06T10:25:15Z",
+        "last_detected_at": "2026-05-06T11:58:50.500000Z",
+        "max_confidence": 0.824822723865509,
+        "first_ever_detected_at": "2026-05-06T10:25:15Z"
+      }
+    }
+  ],
+  "next_cursor": "WyItZGV0ZWN0aW9uX2NvdW50IixbNSwiYnViby1idWJvIl1d"
+}
