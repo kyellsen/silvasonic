@@ -77,7 +77,9 @@ First runs of the stack on 2026-12-05, two microphones (UltraMic 384K EVO at 384
 | Temperature | 67 °C peak, fan at full speed, `get_throttled` `0x0` | 57 °C peak, fan at 3800 rpm, `0x0` |
 | Storage | 115 GB written per day, 91 GB of it audio | 120 GB per day, 88 GB of it audio |
 
-The load after the start lasted about 25 minutes and ended by itself while the Controller kept reconciling once a second. Its cause is not found.
+The load after the start lasted about 25 minutes and ended by itself while the Controller kept reconciling once a second. It came back after each later start and once 70 minutes into a run. Its cause is not found.
+
+Limited to 2 GB of RAM (`mem=2G` on the kernel command line), the same stack ran for five minutes beside a process holding 240 MiB, the size third parties report for one checkpoint of the bat model: 720 MiB stayed available, 76 MiB went to compressed swap, the kernel killed nothing, and all 29 segments of each stream were written. A run of hours, the real bat model and BirdNET+ V3.0 are not measured.
 
 The device takes its installation over USB from a laptop's USB-C port with HAT, SSD and fan attached. One of two attempts stopped while the Pi loaded its boot files and went through after reconnecting.
 
