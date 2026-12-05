@@ -6,6 +6,7 @@ the dev stack, no host-filesystem writes, automatic cleanup.
 """
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -17,6 +18,14 @@ from redis import Redis
 from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.test_utils.helpers import wait_for_log
 from testcontainers.core.container import DockerContainer
+
+# A build asset of the Station app, as index.html links it.
+_APP_ASSET = re.compile(r'"(/_app/immutable/[\w./-]+\.js)"')
+
+
+def _gateway_url(container: DockerContainer) -> str:
+    """The gateway's base URL on the test host."""
+    return f"http://{container.get_container_host_ip()}:{int(container.get_exposed_port(80))}"
 
 
 @pytest.mark.smoke
@@ -170,6 +179,49 @@ class TestServiceHealth:
         )
         assert resp.is_redirect
         assert resp.headers["location"].endswith("/web-mock/")
+
+    def test_gateway_serves_the_station_app(
+        self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
+    ) -> None:
+        """``/`` is the Station app built into the image, and its assets load.
+
+        The app's Node stage is only checked by an image that serves it: a
+        build that fails, or a Caddyfile that misses /srv/station, ends here.
+        """
+        base = _gateway_url(gateway_container)
+        page = httpx.get(f"{base}/", timeout=5.0, auth=gateway_credentials)
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        assert "<title>Silvasonic</title>" in page.text
+        assets = _APP_ASSET.findall(page.text)
+        assert assets, "index.html links no build asset under /_app/immutable/"
+
+        asset = httpx.get(f"{base}{assets[0]}", timeout=5.0, auth=gateway_credentials)
+        assert asset.status_code == 200
+        assert "javascript" in asset.headers["content-type"]
+        assert "immutable" in asset.headers.get("cache-control", "")
+
+    def test_gateway_answers_a_page_address_with_the_app(
+        self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
+    ) -> None:
+        """The app's router resolves page addresses; a missing asset stays a 404."""
+        base = _gateway_url(gateway_container)
+        page = httpx.get(f"{base}/recordings/today", timeout=5.0, auth=gateway_credentials)
+        assert page.status_code == 200
+        assert "<title>Silvasonic</title>" in page.text
+        assert page.headers.get("cache-control") == "no-cache"
+
+        missing = httpx.get(
+            f"{base}/_app/immutable/missing.js", timeout=5.0, auth=gateway_credentials
+        )
+        assert missing.status_code == 404
+        assert "immutable" not in missing.headers.get("cache-control", "")
+
+    def test_gateway_wants_the_login_for_the_app(self, gateway_container: DockerContainer) -> None:
+        """The app and its assets are behind the login like every other path."""
+        base = _gateway_url(gateway_container)
+        for path in ("/", "/_app/immutable/missing.js"):
+            assert httpx.get(f"{base}{path}", timeout=5.0).status_code == 401, path
 
 
 def _poll_redis_key(redis_client: Redis, key: str, timeout: float = 30.0) -> dict[str, Any]:
