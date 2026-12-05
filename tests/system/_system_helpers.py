@@ -21,6 +21,7 @@ from silvasonic.core.ids import uuid7
 PROCESSOR_IMAGE = "localhost/silvasonic_processor:latest"
 REDIS_IMAGE = "docker.io/library/redis:8-alpine"
 BIRDNET_IMAGE = "localhost/silvasonic_birdnet:latest"
+BATS_IMAGE = "localhost/silvasonic_bats:latest"
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +107,12 @@ def require_birdnet_image() -> None:
     """Skip if the BirdNET image is not built."""
     if not image_exists(BIRDNET_IMAGE):
         pytest.skip("BirdNET image not built (run 'just build' first)")
+
+
+def require_bats_image() -> None:
+    """Skip if the bat worker's image is not built."""
+    if not image_exists(BATS_IMAGE):
+        pytest.skip("Bats image not built (run 'just build' first)")
 
 
 # ---------------------------------------------------------------------------
