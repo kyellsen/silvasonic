@@ -381,7 +381,7 @@ def api_container(
     _ = controller_container
 
     container = (
-        DockerContainer("silvasonic_api")
+        _container("silvasonic_api")
         .with_exposed_ports(8000)
         .with_volume_mapping(str(database_dir), "/data/database", "z")
         .with_volume_mapping(str(api_workspace / "recorder"), "/data/recorder", "ro,z")
