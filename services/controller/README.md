@@ -118,7 +118,7 @@ On every startup, the Controller runs idempotent seeders in sequence (Config →
 
 ### 1. Config Seeder
 
-Populates the `settings` table with one row per section from `config/defaults.yml` (`station`, `recording`, `storage`, `sync`, `birdnet`; e.g. `recording.auto_enrollment: true`). Each section is only inserted if it does **not** already exist — user-modified values are never overwritten. When the `station` section is first created, it receives a UUIDv7 `id` from the database (`SELECT uuidv7()`); an existing id is never overwritten. Every write increments the section's `revision` (database trigger).
+Populates the `settings` table with one row per section from `config/defaults.yml` (`station`, `recording`, `storage`, `sync`, `birdnet`, `bats`; e.g. `recording.auto_enrollment: true`). Each section is only inserted if it does **not** already exist — user-modified values are never overwritten. When the `station` section is first created, it receives a UUIDv7 `id` from the database (`SELECT uuidv7()`); an existing id is never overwritten. Every write increments the section's `revision` (database trigger).
 
 ### 2. Profile Bootstrapper
 
@@ -132,7 +132,7 @@ All profiles (seed and user-created) are validated against the [`MicrophoneProfi
 
 ### 3. Module Seeder
 
-Inserts one row per optional feature into the `modules` table: each Tier 2 singleton worker of `SYSTEM_WORKERS` (switched on) and `cloud_sync` (switched off until a remote target is configured). Existing rows are never overwritten. The Cloud Sync Seeder switches `cloud_sync` on when all `SILVASONIC_CLOUD_REMOTE_*` variables are set and writes the target into the `sync` section.
+Inserts one row per optional feature into the `modules` table: each Tier 2 singleton worker of `SYSTEM_WORKERS` (switched on or off as its entry's `enabled_by_default` says: `birdnet` on, `bats` off) and `cloud_sync` (switched off until a remote target is configured). Existing rows are never overwritten. The Cloud Sync Seeder switches `cloud_sync` on when all `SILVASONIC_CLOUD_REMOTE_*` variables are set and writes the target into the `sync` section.
 
 ### 4. Archive Budget Seeder
 

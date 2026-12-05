@@ -17,6 +17,7 @@ from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from silvasonic.core.schemas.bats import BatsSettings
 
 #: Wall-clock time ``HH:MM`` (24 h).
 LOCAL_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
@@ -217,4 +218,5 @@ SETTINGS_SECTIONS: dict[str, type[BaseModel]] = {
     "storage": StorageSettings,
     "sync": SyncSettings,
     "birdnet": BirdnetSettings,
+    "bats": BatsSettings,
 }

@@ -10,9 +10,9 @@
 # Changes in the Web-UI are persisted in the database and take effect
 # immediately (or after service restart, depending on the service).
 #
-# The section names (station, recording, auth, storage, sync, birdnet) map to
+# The section names (station, recording, auth, storage, sync, birdnet, bats) map to
 # rows of the settings table and are validated against Pydantic schemas
-# in packages/core/src/silvasonic/core/schemas/settings.py.
+# in packages/core/src/silvasonic/core/schemas/ (settings.py, bats.py).
 # Key names follow ADR-0033: a quantity carries its unit (_s, _percent, ...).
 #
 # Schema defaults MUST match the values below.
@@ -122,3 +122,23 @@ birdnet:
   thread_count: 1
   # Processing order for backlog (oldest_first or newest_first)
   processing_order: "oldest_first"
+
+# --- Bat Analysis (section: "bats", v0.15.0) ---
+# Lifecycle toggle (enabled) is in the modules table (ADR-0029), NOT here.
+bats:
+  # Probability (0.01-0.99) a species must reach in an analysis window.
+  # 0.5 is the model's own threshold.
+  min_confidence: 0.5
+  # Padding (seconds) before and after a bat pass in its clip
+  clip_padding_s: 0.25
+  # Number of inference threads
+  thread_count: 1
+  # Processing order for backlog (oldest_first or newest_first)
+  processing_order: "oldest_first"
+  # Activity trigger: decibels above the recording's own noise floor from
+  # which a window counts as ultrasonic activity (3-60). Lower keeps and
+  # analyses more. Recordings with activity are the ones a station keeps.
+  trigger_threshold_db: 16.0
+  # Activity trigger: lower edge (Hz, 9000-100000) of the band it listens in.
+  # 9000 is the lower edge of the model's band.
+  trigger_min_frequency_hz: 9000.0

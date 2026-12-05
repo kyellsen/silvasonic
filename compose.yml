@@ -135,6 +135,7 @@ services:
       - ${SILVASONIC_WORKSPACE_PATH}/processor:/data/processor:z
       # Analysis Worker workspaces: RW — Janitor delete authority for clips (Issue 008)
       - ${SILVASONIC_WORKSPACE_PATH}/birdnet:/data/birdnet:z
+      - ${SILVASONIC_WORKSPACE_PATH}/bats:/data/bats:z
     depends_on:
       database-migrate:
         condition: service_completed_successfully
@@ -207,6 +208,27 @@ services:
     # Resource Limits & QoS (Template)
     mem_limit: 1024m
     cpus: 1.5
+
+  # --- Bats (Inference Worker) ---
+  # Tier 2 background worker. Controlled via runtime profiles. The limits a
+  # station runs it with are in the Controller's worker registry (ADR-0020).
+  bats:
+    build:
+      context: .
+      dockerfile: services/bats/Containerfile
+    restart: unless-stopped
+    profiles: [ "managed" ]
+    networks:
+      - silvasonic-net
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9500/healthy" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    # Resource Limits & QoS (Template)
+    mem_limit: 512m
+    cpus: 1.0
 
   # --- Redis (Pub/Sub broker for heartbeats and SSE log streaming) ---
   # Ephemeral — no persistence required (status bus, see ADR-0017, ADR-0019, ADR-0022).
@@ -296,6 +318,7 @@ services:
       # Analysis Worker workspaces: read-only; detection clips and species
       # pictures served from them.
       - ${SILVASONIC_WORKSPACE_PATH}/birdnet:/data/birdnet:ro,z
+      - ${SILVASONIC_WORKSPACE_PATH}/bats:/data/bats:ro,z
     depends_on:
       database-migrate:
         condition: service_completed_successfully

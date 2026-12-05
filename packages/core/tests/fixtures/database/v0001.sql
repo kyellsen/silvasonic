@@ -39,7 +39,10 @@ INSERT INTO settings (section, value, revision, updated_at) VALUES
      5, 1764547200000004),
     ('birdnet',
      '{"min_confidence": 0.5, "clip_padding_s": 1.5, "overlap_s": 1.0, "sensitivity": 1.25, "thread_count": 2, "processing_order": "newest_first"}',
-     6, 1764547200000005);
+     6, 1764547200000005),
+    ('bats',
+     '{"min_confidence": 0.6, "clip_padding_s": 0.5, "thread_count": 2, "processing_order": "newest_first", "trigger_threshold_db": 18.0, "trigger_min_frequency_hz": 12000.0}',
+     7, 1764547200000011);
 
 INSERT INTO modules (id, enabled, updated_at) VALUES
     ('birdnet', 0, 1764547200000006),

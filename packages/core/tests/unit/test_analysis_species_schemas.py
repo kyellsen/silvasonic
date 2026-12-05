@@ -13,6 +13,7 @@ from silvasonic.core.schemas.analysis import (
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
 )
+from silvasonic.core.schemas.bats import BatsSettings
 from silvasonic.core.schemas.settings import (
     AuthDefaults,
     BirdnetSettings,
@@ -122,6 +123,7 @@ class TestSettingsDefaultsMatchYaml:
         "storage": StorageSettings,
         "sync": SyncSettings,
         "birdnet": BirdnetSettings,
+        "bats": BatsSettings,
     }
 
     def test_sections(self, defaults: dict[str, Any]) -> None:
