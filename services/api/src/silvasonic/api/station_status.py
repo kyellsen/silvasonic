@@ -1,0 +1,246 @@
+"""The parts of ``GET /station/status`` that are judgement, not lookup.
+
+*   **Components** come from the heartbeats.  A Recorder is
+    ``capture:<microphone_id>``; the Processor's Indexer, Janitor and Upload
+    Worker are ``indexing``, ``retention`` and ``sync``; the Controller is
+    ``controller``; an analyzer is named after its module.  A component that
+    is expected but has no heartbeat is ``failed`` (``no_heartbeat``); one
+    that is switched off is ``stopped``; while the heartbeats cannot be read
+    every one of them is ``unknown``.  The database and the API itself are
+    ``running``: the answer was read through them.
+*   **The overall state** follows the contract's ``ok`` — every expected
+    microphone records and no critical alert is active — and is stricter
+    where the contract is silent: a station with no microphone to record
+    with, an unreadable status, a failed component, a storage level of
+    ``critical`` or worse, or an unsynchronised clock is ``degraded``.  It is
+    ``error`` when microphones are expected and none records.
+
+The station raises no alerts yet; their counts are zero.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from silvasonic.api.activity import RECORDER_SERVICE, activity_of, expected_to_record, recorder_beat
+from silvasonic.api.heartbeats import (
+    Heartbeats,
+    components_of,
+    first_problem,
+    healthy,
+    reported_at,
+)
+from silvasonic.core.database.models import Microphone
+from silvasonic.core.heartbeat import HeartbeatPayload
+from silvasonic.core.schemas import api as v1
+
+#: ``message`` of an expected component without a heartbeat.
+NO_HEARTBEAT = "no_heartbeat"
+
+#: Health details that mean a sub-system waits for work.
+_IDLE_DETAILS = frozenset({"idle", "polling", "state: outside_window"})
+
+#: Health details that mean a sub-system is switched off.
+_STOPPED_DETAILS = frozenset({"state: disabled"})
+
+#: The Processor's sub-systems: health component -> (component id, kind).
+PROCESSOR_PARTS: Mapping[str, tuple[str, str]] = {
+    "indexer": ("indexing", "indexing"),
+    "janitor": ("retention", "retention"),
+}
+
+#: An activity state as a component state.
+_ACTIVITY_TO_COMPONENT: Mapping[str, v1.ComponentState] = {
+    "recording": "running",
+    "starting": "starting",
+    "stopped": "stopped",
+    "failed": "failed",
+    "unknown": "unknown",
+}
+
+
+@dataclass(frozen=True)
+class MicrophoneRow:
+    """A microphone with the start of its newest segment."""
+
+    microphone: Microphone
+    last_segment_at: datetime | None
+
+
+def part_state(component: Mapping[str, Any]) -> v1.ComponentState:
+    """The state of one health component of a heartbeat."""
+    if component.get("healthy") is False:
+        return "failed"
+    details = str(component.get("details") or "")
+    if details in _IDLE_DETAILS:
+        return "idle"
+    if details in _STOPPED_DETAILS:
+        return "stopped"
+    return "running"
+
+
+def _message(component: Mapping[str, Any]) -> str | None:
+    details = component.get("details")
+    return str(details) if details else None
+
+
+def missing(
+    component_id: str,
+    kind: str,
+    heartbeats: Heartbeats,
+    now: datetime,
+    *,
+    expected: bool = True,
+) -> v1.ComponentStatus:
+    """A component that sends no heartbeat."""
+    if not heartbeats.available:
+        state: v1.ComponentState = "unknown"
+        message = None
+    elif expected:
+        state, message = "failed", NO_HEARTBEAT
+    else:
+        state, message = "stopped", None
+    return v1.ComponentStatus(
+        id=component_id, kind=kind, state=state, message=message, updated_at=now
+    )
+
+
+def service_component(
+    component_id: str, kind: str, beat: HeartbeatPayload, main: str | None = None
+) -> v1.ComponentStatus:
+    """A whole service as one component; ``main`` names its health component, if any."""
+    part = components_of(beat).get(main) if main else None
+    if not healthy(beat):
+        state: v1.ComponentState = "failed"
+        message = first_problem(beat)
+    elif part is not None:
+        state, message = part_state(part), _message(part)
+    else:
+        state, message = "running", None
+    return v1.ComponentStatus(
+        id=component_id, kind=kind, state=state, message=message, updated_at=reported_at(beat)
+    )
+
+
+def capture_components(
+    rows: Sequence[MicrophoneRow], heartbeats: Heartbeats, now: datetime
+) -> list[v1.ComponentStatus]:
+    """One ``capture`` component per microphone that should record or has a Recorder."""
+    result: list[v1.ComponentStatus] = []
+    known: set[str] = set()
+    for row in rows:
+        microphone = row.microphone
+        known.add(microphone.hardware_id)
+        beat = recorder_beat(heartbeats, microphone)
+        if not expected_to_record(microphone) and beat is None:
+            continue
+        activity = activity_of(microphone, row.last_segment_at, heartbeats)
+        result.append(
+            v1.ComponentStatus(
+                id=f"capture:{microphone.id}",
+                kind="capture",
+                state=_ACTIVITY_TO_COMPONENT[activity.state],
+                message=activity.failure_reason,
+                microphone_id=microphone.id,
+                updated_at=reported_at(beat) if beat is not None else now,
+            )
+        )
+    # A Recorder for a device the database does not know (yet).
+    for beat in heartbeats.of_service(RECORDER_SERVICE):
+        if beat.instance_id not in known:
+            result.append(service_component(f"capture:{beat.instance_id}", "capture", beat))
+    return result
+
+
+def processor_components(
+    heartbeats: Heartbeats, sync_state: v1.SyncState, now: datetime
+) -> list[v1.ComponentStatus]:
+    """``indexing``, ``retention`` and ``sync`` from the Processor's heartbeat."""
+    beats = heartbeats.of_service("processor")
+    beat = beats[0] if beats else None
+    result: list[v1.ComponentStatus] = []
+    parts = components_of(beat) if beat is not None else {}
+    for name, (component_id, kind) in PROCESSOR_PARTS.items():
+        part = parts.get(name)
+        if beat is None or part is None:
+            result.append(missing(component_id, kind, heartbeats, now))
+            continue
+        result.append(
+            v1.ComponentStatus(
+                id=component_id,
+                kind=kind,
+                state=part_state(part),
+                message=_message(part),
+                updated_at=reported_at(beat),
+            )
+        )
+
+    worker = parts.get("upload_worker")
+    if sync_state == "disabled":
+        result.append(v1.ComponentStatus(id="sync", kind="sync", state="stopped", updated_at=now))
+    elif beat is not None and worker is not None:
+        result.append(
+            v1.ComponentStatus(
+                id="sync",
+                kind="sync",
+                state=part_state(worker),
+                message=_message(worker),
+                updated_at=reported_at(beat),
+            )
+        )
+    elif beat is not None:
+        result.append(v1.ComponentStatus(id="sync", kind="sync", state="starting", updated_at=now))
+    else:
+        result.append(missing("sync", "sync", heartbeats, now))
+    return result
+
+
+def analyzer_components(
+    analyzers: Iterable[str], enabled: Iterable[str], heartbeats: Heartbeats, now: datetime
+) -> list[v1.ComponentStatus]:
+    """One ``analysis`` component per analyzer module the station has."""
+    switched_on = set(enabled)
+    result: list[v1.ComponentStatus] = []
+    for analyzer in sorted(analyzers):
+        beats = heartbeats.of_service(analyzer)
+        if beats:
+            result.append(service_component(analyzer, "analysis", beats[0], main=analyzer))
+        else:
+            expected = analyzer in switched_on
+            result.append(missing(analyzer, "analysis", heartbeats, now, expected=expected))
+    return result
+
+
+def controller_component(heartbeats: Heartbeats, now: datetime) -> v1.ComponentStatus:
+    """The Controller, which starts and supervises the Recorders."""
+    beats = heartbeats.of_service("controller")
+    if not beats:
+        return missing("controller", "orchestration", heartbeats, now)
+    return service_component("controller", "orchestration", beats[0], main="controller")
+
+
+def overall_state(
+    *,
+    heartbeats_available: bool,
+    recording_count: int,
+    expected_count: int,
+    components: Sequence[v1.ComponentStatus],
+    retention_level: v1.RetentionLevel,
+    clock_synced: bool | None,
+) -> v1.StationState:
+    """``ok``, ``degraded`` or ``error`` (see the module docstring)."""
+    if heartbeats_available and expected_count > 0 and recording_count == 0:
+        return "error"
+    if (
+        not heartbeats_available
+        or expected_count == 0
+        or recording_count < expected_count
+        or any(component.state == "failed" for component in components)
+        or retention_level in ("critical", "emergency")
+        or clock_synced is False
+    ):
+        return "degraded"
+    return "ok"

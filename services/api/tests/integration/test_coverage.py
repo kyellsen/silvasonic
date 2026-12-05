@@ -1,0 +1,136 @@
+"""Integration tests: GET /stats/recordings/coverage."""
+
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.core.database.models import Microphone, Recording
+
+from ._factories import T0, Station, microphone, recording
+
+URL = "/api/v1/stats/recordings/coverage"
+
+
+def segments(mic: Microphone, start: datetime, end: datetime, **values: Any) -> list[Recording]:
+    """Contiguous 10-second segments from ``start`` to ``end``."""
+    count = int((end - start).total_seconds() // 10)
+    return [recording(mic, start + timedelta(seconds=10 * i), **values) for i in range(count)]
+
+
+@pytest.mark.integration
+class TestRecordingCoverage:
+    """Recorded and expected seconds and gaps per microphone and bucket."""
+
+    async def test_hours_with_a_gap(self, client: httpx.AsyncClient, station: Station) -> None:
+        """A ten-minute dropout is one gap; an hour without recordings is all gap."""
+        mic = microphone()
+        await station.add(mic)
+        before = segments(mic, T0, T0 + timedelta(minutes=30))
+        # A segment named one second late (start times are whole seconds): no gap.
+        before[5].started_at += timedelta(seconds=1)
+        after = segments(
+            mic,
+            T0 + timedelta(minutes=40),
+            T0 + timedelta(hours=1),
+            deleted_at=T0 + timedelta(days=1),
+            deletion_reason="retention",
+        )
+        await station.add(*before, *after)
+
+        params = {"bucket": "hour", "from": "2026-11-09T06:00:00Z", "to": "2026-11-09T08:00:00Z"}
+        response = await client.get(URL, params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["bucket"], body["timezone"]) == ("hour", "UTC")
+        assert body["items"] == [
+            {
+                "start": "2026-11-09T06:00:00Z",
+                "microphone_id": str(mic.id),
+                "recorded_s": 3000.0,
+                "expected_s": 3600.0,
+                "gap_count": 1,
+            },
+            {
+                "start": "2026-11-09T07:00:00Z",
+                "microphone_id": str(mic.id),
+                "recorded_s": 0.0,
+                "expected_s": 3600.0,
+                "gap_count": 1,
+            },
+        ]
+
+    async def test_days_in_a_local_time_zone(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A local day starts at local midnight; a part day counts from ``from``."""
+        mic = microphone(first_seen_at=T0)
+        await station.add(mic)
+        await station.add(*segments(mic, T0, T0 + timedelta(hours=1)))
+        params = {
+            "bucket": "day",
+            "timezone": "Europe/Berlin",
+            "from": "2026-11-08T23:00:00Z",
+            "to": "2026-11-09T23:00:00Z",
+        }
+        body = (await client.get(URL, params=params)).json()
+        assert body["timezone"] == "Europe/Berlin"
+        [item] = body["items"]
+        assert item["start"] == "2026-11-08T23:00:00Z"
+        assert item["recorded_s"] == 3600.0
+        # Expected from first_seen_at (06:00 UTC) to the end of the local day.
+        assert item["expected_s"] == 17 * 3600.0
+        assert item["gap_count"] == 1
+
+    async def test_who_is_expected(self, client: httpx.AsyncClient, station: Station) -> None:
+        """A switched-off or pending microphone is not expected; its recordings still count."""
+        off = microphone(enabled=False)
+        pending = microphone(enrollment_state="pending")
+        await station.add(off, pending)
+        await station.add(*segments(off, T0, T0 + timedelta(minutes=1)))
+        params = {"bucket": "hour", "from": "2026-11-09T06:00:00Z", "to": "2026-11-09T07:00:00Z"}
+        body = (await client.get(URL, params=params)).json()
+        assert body["items"] == [
+            {
+                "start": "2026-11-09T06:00:00Z",
+                "microphone_id": str(off.id),
+                "recorded_s": 60.0,
+                "expected_s": 0.0,
+                "gap_count": 0,
+            }
+        ]
+
+    async def test_microphone_filter_and_default_window(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``microphone_id`` selects; without ``from`` the window starts at first sight."""
+        first, second = microphone(), microphone()
+        await station.add(first, second)
+        await station.add(*segments(second, T0, T0 + timedelta(minutes=10)))
+
+        params = {"bucket": "day", "microphone_id": str(second.id)}
+        body = (await client.get(URL, params=params)).json()
+        assert {item["microphone_id"] for item in body["items"]} == {str(second.id)}
+        assert body["items"][0]["start"] == "2026-11-08T00:00:00Z"  # first_seen_at T0 - 1 day
+        assert sum(item["recorded_s"] for item in body["items"]) == 600.0
+
+    async def test_empty_and_future(self, client: httpx.AsyncClient, station: Station) -> None:
+        """No microphone gives no items; a window in the future is not judged."""
+        assert (await client.get(URL, params={"bucket": "hour"})).json()["items"] == []
+        await station.add(microphone())
+        params = {"bucket": "hour", "from": "2099-01-01T00:00:00Z"}
+        assert (await client.get(URL, params=params)).json()["items"] == []
+
+    async def test_refusals(self, client: httpx.AsyncClient) -> None:
+        """Too many buckets, an unknown bucket, a bad time zone or id are 422."""
+        cases = [
+            ({"bucket": "hour", "from": "2020-01-01T00:00:00Z"}, "from", "range_too_large"),
+            ({"bucket": "week"}, "bucket", "not_allowed"),
+            ({"bucket": "day", "timezone": "Mars/Olympus"}, "timezone", "unknown_timezone"),
+            ({"bucket": "day", "microphone_id": "teich"}, "microphone_id", "invalid_format"),
+        ]
+        for params, pointer, code in cases:
+            response = await client.get(URL, params=params)
+            assert response.status_code == 422, params
+            assert response.json()["errors"][0]["pointer"] == pointer
+            assert response.json()["errors"][0]["code"] == code

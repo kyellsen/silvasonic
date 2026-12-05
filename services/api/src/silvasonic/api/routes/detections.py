@@ -1,12 +1,14 @@
-"""Detections: ``GET /detections`` and ``GET /detections/{detection_id}``."""
+"""Detections: ``GET /detections``, ``GET /detections/{detection_id}`` and its clip."""
 
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query
-from silvasonic.api.deps import Session, detection_clip_url
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import Response
+from silvasonic.api.deps import Session, Settings, detection_clip_url
 from silvasonic.api.localization import parse_accept_language, pick
+from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import (
     DEFAULT_LIMIT,
@@ -22,7 +24,8 @@ from silvasonic.api.params import (
     parse_uuids,
     split_list,
 )
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, not_found
+from silvasonic.api.routes.recordings import AUDIO_WAV
 from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -171,3 +174,31 @@ async def get_detection(
     if row is None:
         raise not_found("detection", detection_id)
     return detection_of(row, parse_accept_language(accept_language))
+
+
+@router.api_route(
+    "/detections/{detection_id}/clip", methods=["GET", "HEAD"], response_class=Response
+)
+async def get_detection_clip(
+    request: Request, session: Session, settings: Settings, detection_id: uuid.UUID
+) -> Response:
+    """The clip of a detection: its window with padding before and after (WAV).
+
+    The analyzer writes it into its own workspace, which the API reads under
+    ``API_ANALYZER_WORKSPACES_PATH/<analyzer>``.
+    """
+    row = (await session.execute(statement().where(Detection.id == detection_id))).first()
+    if row is None:
+        raise not_found("detection", detection_id)
+    detection: Detection = row.Detection
+    if not detection.clip_path:
+        raise ApiError(404, "not_found", f"Detection {detection_id} has no clip.")
+    workspace = analyzer_workspace(settings.API_ANALYZER_WORKSPACES_PATH, detection.analyzer)
+    path = resolve(workspace, detection.clip_path) if workspace is not None else None
+    if path is None:
+        raise media_unavailable("clip of this detection")
+    response = await file_response(
+        request, path, AUDIO_WAV, missing=media_unavailable("clip of this detection")
+    )
+    response.headers["Content-Disposition"] = f'inline; filename="{detection_id}.wav"'
+    return response

@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [api.md](../../docs/user_stories/api.md)
 
-**AS-IS:** Serves a read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity, microphones, recordings, detections, species, statistics and storage, as JSON read from the station database. No media, no writes, no event streams, no sign-in.
+**AS-IS:** Serves a read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures — from the workspaces, read-only. No writes, no event streams, no sign-in.
 **Target:** The whole contract of [ADR-0032](../../docs/adr/0032-api-first-station-contract.md): writes to desired state, media, Server-Sent Events, and authentication with roles ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). Milestone: [v0.10.0](../../docs/development/milestones/milestone_0_10_0.md).
 
 > [!WARNING]
@@ -28,17 +28,21 @@
 
 *   HTTP requests under `/api/v1`, routed by the Gateway (`/api/`).
 *   The station database, read-only (SQLite, ADR-0037).
-*   The filesystem of the Recorder workspace, read-only, for its disk usage.
+*   The services' heartbeats (ADR-0019), read from Redis behind the narrow `StatusSource` interface (`heartbeats.py`), which ADR-0041 would swap for files.
+*   The Recorder workspace, read-only: its disk usage, and the recordings' audio.
+*   The Analysis Worker workspaces (`birdnet`), read-only: detection clips and species pictures.
+*   The station computer's CPU, memory, temperature and uptime (`/proc`, `/sys/class/thermal`, via `psutil`).
 
 ### Processing
 
 *   Translates rows into the resources of the contract; storage paths become URLs.
-*   Computes the defined aggregations: species statistics, summary, detection timeline and heatmap (from the hourly rollups), storage forecast.
+*   Computes the defined aggregations: species statistics, summary, detection timeline and heatmap (from the hourly rollups), recording coverage, storage forecast.
+*   Judges the live status: each microphone's recording state, each component's state and the station's overall `ok` / `degraded` / `error`.
 *   Answers every error as an RFC 9457 problem document with a stable `code`; every response carries `X-Request-Id`.
 
 ### Outputs
 
-*   JSON responses. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
+*   JSON responses, and media files (`audio/wav`, `image/*`) streamed as they are stored. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
 
 ## 4. Operational Constraints & Rules
 
@@ -61,9 +65,13 @@
 | `SILVASONIC_API_PORT`                            | Host port; `compose.yml` pins the container port to `8000`     | `8000`                         |
 | `SILVASONIC_DB_PATH`                             | Station database file (SQLite)                                 | `/data/database/silvasonic.db` |
 | `SILVASONIC_API_STORAGE_PATH`                    | A path on the recordings' filesystem, measured for storage use | `/data/recorder`               |
-| `SILVASONIC_REDIS_URL`                           | Redis for the heartbeat                                        | `redis://redis:6379/0`         |
+| `SILVASONIC_API_RECORDINGS_PATH`                 | Recorder workspace; recordings' paths are relative to it       | `/data/recorder`               |
+| `SILVASONIC_API_ANALYZER_WORKSPACES_PATH`        | Parent of one workspace per analyzer, named after it           | `/data`                        |
+| `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat and for reading everyone's         | `redis://redis:6379/0`         |
+| `SILVASONIC_API_STATUS_TIMEOUT_S`                | Longest a read of the heartbeats may take                      | `1.0`                          |
 | `${SILVASONIC_WORKSPACE_PATH}/database`          | Database directory (read-write mount: SQLite keeps its WAL there) | `/data/database`            |
 | `${SILVASONIC_WORKSPACE_PATH}/recorder:ro`       | Recorder workspace, read-only (Consumer Principle)             | `/data/recorder`               |
+| `${SILVASONIC_WORKSPACE_PATH}/birdnet:ro`        | BirdNET workspace, read-only: clips, species pictures          | `/data/birdnet`                |
 
 ### Application Settings (Dynamic)
 
@@ -81,7 +89,7 @@
 
 *   **Does NOT** authenticate or authorise (yet; ADR-0034).
 *   **Does NOT** write: no desired state, no review of detections, no settings.
-*   **Does NOT** serve media yet; the URLs in its responses name where media will be served.
+*   **Does NOT** transcode media: audio is served as the station stores it (WAV); no spectrograms yet.
 *   **Does NOT** start, stop or inspect containers (Controller's job), render HTML or terminate TLS (Gateway's job).
 *   **Does NOT** touch audio capture; recording continues when the API is down.
 
@@ -90,7 +98,13 @@
 *   **Which operations exist** is pinned by `tests/unit/test_contract_coverage.py`: adding or removing one fails that test until its list is updated, so the gap to the contract stays visible.
 *   **Statistics from rollups.** The detection timeline, the heatmap and the summary's detection counts read `detection_rollups` (ADR-0037), which survive detection retention. An hourly counter cannot answer a `min_confidence` filter, a `from`/`to` inside an hour, or a time zone whose offset is not whole hours; those requests are refused with `422` (`not_supported`, `not_on_hour`) instead of approximated. The rollups count detections later rejected in review.
 *   **Species statistics from detections.** They need exact times, confidence and the review, so they come from `detections` and cover only the detections retention has kept.
-*   **Answered from the database alone.** A microphone's recording state is `stopped` when the database says so (switched off, not enrolled, disconnected) and `unknown` otherwise; live status from the heartbeats is a later step. The station's time zone is UTC and its language English until they become settings.
+*   **Recording state** (`activity.py`). The database says what is wanted: a microphone switched off, not enrolled or disconnected is `stopped`, whatever a heartbeat that has not expired yet says. For every other one the Recorder's heartbeat (instance id = `hardware_id`) says what happens: `recording`, `starting`, or `failed` with a `failure_reason` — the watchdog's last failure, the first unhealthy component, `no_heartbeat`, or `no_profile` (the Controller starts no Recorder without one). While the heartbeats cannot be read it is `unknown`, never a guess.
+*   **Live status** (`GET /station/status`, `station_status.py`). Components come from the heartbeats; an expected one without a heartbeat is `failed` (`no_heartbeat`). The overall state is `error` when microphones are expected and none records, `degraded` when fewer record than expected, the heartbeats are unreadable, no microphone is expected, a component failed, storage is `critical` or worse, or a Recorder reports an unsynchronised clock; `ok` otherwise. The station raises no alerts yet: their counts are zero.
+*   **Recording coverage** (`GET /stats/recordings/coverage`, `coverage.py`). SQLite joins contiguous segments into islands with window functions, so a year returns a few rows per microphone, not one per segment; Python spreads them over local hours or days. `recorded_s` counts what was recorded, deleted audio included. `expected_s` assumes the microphone's *current* enrollment and switch held since `first_seen_at`, because the station keeps no history of either. A pause longer than 2 s is a gap; the newest 2 minutes are not judged. At most a leap year of hourly buckets per request (`422 range_too_large`).
+*   **Upload state** (`GET /sync`, `GET /sync/uploads`, `routes/sync.py`). From the `cloud_sync` module, the `sync` settings, the `uploads` rows and the Upload Worker's health; the target is shown without user name or password when they are stored encrypted, and with an allow-list of plain options only.
+*   **Media** (`media.py`). Files are opened for reading and never locked; the Recorder promotes a segment by renaming it before the Indexer records it, so a served file is complete. A file opened before the response starts is sent whole even if the Janitor deletes it meanwhile. One byte range per request (RFC 9110), which is what audio players ask; a malformed or multiple range gets the whole file, a range past the end a `416` problem. `ETag` and `Cache-Control` (recordings and clips `immutable`, pictures revalidated daily) spare a phone the second download. A stored path that leaves its workspace is refused (`410`). A gone file is `410 media_unavailable`; an entry without media `404`.
+*   **Bandwidth.** A 10-second segment is about 0.96 MB processed (48 kHz) and 7.7 MB raw (384 kHz); a clip about 0.9 MB. The contract offers WAV only; a compressed format is a contract change, not built silently.
+*   The station's time zone is UTC and its language English until they become settings.
 *   **Paging** is by cursor (keyset): stable while new rows arrive, cost independent of the page.
 
 ## 9. References

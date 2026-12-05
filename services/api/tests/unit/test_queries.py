@@ -12,7 +12,7 @@ from silvasonic.api.pagination import SortOrder, decode_cursor, encode_cursor
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes import detections, microphones, recordings, species, station, stats
 from silvasonic.api.routes import storage as storage_route
-from silvasonic.core.database.models import Detection, Microphone, Recording
+from silvasonic.core.database.models import Detection, Recording
 from silvasonic.core.database.rollups import HOUR_US
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
@@ -290,24 +290,6 @@ class TestStationAndMicrophones:
         assert hardware.model == "Raspberry Pi 5 Model B Rev 1.0"
         assert hardware.serial_number == "10000000abcdef"
         assert station.read_hardware.__wrapped__(tmp_path / "absent").model is None
-
-    @pytest.mark.parametrize(
-        ("enabled", "enrollment", "connection", "state"),
-        [
-            (True, "enrolled", "connected", "unknown"),
-            (False, "enrolled", "connected", "stopped"),
-            (True, "pending", "connected", "stopped"),
-            (True, "enrolled", "disconnected", "stopped"),
-        ],
-    )
-    def test_activity_from_the_database(
-        self, enabled: bool, enrollment: str, connection: str, state: str
-    ) -> None:
-        """Only "stopped" is known without the Recorder's heartbeat."""
-        microphone = Microphone(
-            enabled=enabled, enrollment_state=enrollment, connection_state=connection
-        )
-        assert microphones.activity_of(microphone, None).state == state
 
     def test_capture_from_the_profile(self) -> None:
         """The profile's audio and stream settings; an unreadable profile gives none."""

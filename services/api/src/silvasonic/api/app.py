@@ -7,7 +7,8 @@ does not subclass ``SilvaService``: it gets the same infrastructure
 
 The database is opened read-only (``create_station_engine(read_only=True)``):
 this step of the API only reads, and its reads never take the station's
-single write lock.
+single write lock.  The services' live status comes from their heartbeats,
+through a :class:`~silvasonic.api.heartbeats.StatusSource`.
 """
 
 from collections.abc import AsyncGenerator
@@ -15,6 +16,8 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI
+from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
+from silvasonic.api.host import HostProbe
 from silvasonic.api.problems import register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.api.routes import router
@@ -36,7 +39,11 @@ async def healthy() -> dict[str, str]:
 
 
 def create_app(
-    settings: ApiSettings | None = None, *, engine: AsyncEngine | None = None
+    settings: ApiSettings | None = None,
+    *,
+    engine: AsyncEngine | None = None,
+    status_source: StatusSource | None = None,
+    host: HostProbe | None = None,
 ) -> FastAPI:
     """Build the application.
 
@@ -44,10 +51,16 @@ def create_app(
         settings: Infrastructure settings; read from the environment if omitted.
         engine: The database engine; a read-only engine on ``SILVASONIC_DB_PATH``
             if omitted.  Tests pass one on a temporary file.
+        status_source: Where the services' heartbeats are read; Redis at
+            ``SILVASONIC_REDIS_URL`` if omitted.
+        host: The probe of the station's computer.
     """
     settings = settings or ApiSettings()
     owns_engine = engine is None
     engine = engine or create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH, read_only=True)
+    status_source = status_source or RedisStatusSource(
+        settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -64,6 +77,7 @@ def create_app(
             try:
                 yield
             finally:
+                await status_source.close()
                 if owns_engine:
                     await engine.dispose()
 
@@ -78,6 +92,8 @@ def create_app(
         redoc_url=None,
     )
     app.state.settings = settings
+    app.state.status_source = status_source
+    app.state.host = host or HostProbe()
     app.state.sessions = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
     )

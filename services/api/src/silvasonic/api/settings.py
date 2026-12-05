@@ -26,3 +26,14 @@ class ApiSettings(BaseSettings):
     #: A path on the filesystem that holds the recordings; ``GET /storage``
     #: reports its usage, as the Janitor measures it.
     API_STORAGE_PATH: Path = Path("/data/recorder")
+
+    #: The Recorder workspace, mounted read-only: ``recordings.raw_path`` and
+    #: ``processed_path`` are relative to it.
+    API_RECORDINGS_PATH: Path = Path("/data/recorder")
+
+    #: Holds one read-only workspace per analyzer, named after it
+    #: (``/data/birdnet``): clips and species pictures are relative to that.
+    API_ANALYZER_WORKSPACES_PATH: Path = Path("/data")
+
+    #: Seconds a read of the services' heartbeats may take.
+    API_STATUS_TIMEOUT_S: float = 1.0

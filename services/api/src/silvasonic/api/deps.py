@@ -1,9 +1,11 @@
-"""Dependencies the routes share: the read session and the settings."""
+"""Dependencies the routes share: the read session, the settings, the live status."""
 
 from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request
+from silvasonic.api.heartbeats import Heartbeats, StatusSource
+from silvasonic.api.host import HostProbe
 from silvasonic.api.settings import ApiSettings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -28,8 +30,22 @@ def get_settings(request: Request) -> ApiSettings:
     return settings
 
 
+async def get_heartbeats(request: Request) -> Heartbeats:
+    """The services' current heartbeats, read once per request."""
+    source: StatusSource = request.app.state.status_source
+    return await source.read()
+
+
+def get_host(request: Request) -> HostProbe:
+    """The probe of the station's computer."""
+    host: HostProbe = request.app.state.host
+    return host
+
+
 Session = Annotated[AsyncSession, Depends(get_session)]
 Settings = Annotated[ApiSettings, Depends(get_settings)]
+LiveStatus = Annotated[Heartbeats, Depends(get_heartbeats)]
+Host = Annotated[HostProbe, Depends(get_host)]
 
 
 def recording_audio_url(recording_id: object, stream: str) -> str:

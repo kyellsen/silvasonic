@@ -1,16 +1,18 @@
-"""Recordings: ``GET /recordings`` and ``GET /recordings/{recording_id}``."""
+"""Recordings: ``GET /recordings``, ``GET /recordings/{recording_id}`` and its audio."""
 
 import uuid
 from collections.abc import Collection, Mapping
 from typing import Annotated, Any, Literal
 
 import structlog
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import Response
 from pydantic import ValidationError
-from silvasonic.api.deps import Session, recording_audio_url
+from silvasonic.api.deps import Session, Settings, recording_audio_url
+from silvasonic.api.media import file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, not_found
 from silvasonic.core.database.models import Detection, Module, Recording
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -28,6 +30,10 @@ logger = structlog.get_logger()
 router = APIRouter(tags=["Recordings"])
 
 RecordingSort = Literal["started_at", "-started_at", "-deleted_at"]
+StreamKind = Literal["processed", "raw"]
+
+#: Media type of every recording and clip (the contract's ``Audio`` response).
+AUDIO_WAV = "audio/wav"
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())
 # A recording still on disk sorts after every deleted one under -deleted_at.
@@ -208,3 +214,38 @@ async def get_recording(session: Session, recording_id: uuid.UUID) -> v1.Recordi
     if row is None:
         raise not_found("recording", recording_id)
     return recording_of(row.Recording, row.detection_count, await enabled_analyzers(session))
+
+
+@router.api_route(
+    "/recordings/{recording_id}/audio", methods=["GET", "HEAD"], response_class=Response
+)
+async def get_recording_audio(
+    request: Request,
+    session: Session,
+    settings: Settings,
+    recording_id: uuid.UUID,
+    stream: Annotated[StreamKind, Query()] = "processed",
+) -> Response:
+    """The WAV file of one stream of a recording; ``Range`` requests are served.
+
+    ``processed`` is 48 kHz for listening, ``raw`` the microphone's native
+    rate.  A recording whose audio retention deleted is ``410``.
+    """
+    recording = await session.get(Recording, recording_id)
+    if recording is None:
+        raise not_found("recording", recording_id)
+    if recording.deleted_at is not None:
+        raise media_unavailable("audio of this recording")
+    relative = recording.processed_path if stream == "processed" else recording.raw_path
+    if relative is None:
+        raise ApiError(
+            404, "not_found", f"Recording {recording_id} has no {stream} stream; ask for raw."
+        )
+    path = resolve(settings.API_RECORDINGS_PATH, relative)
+    if path is None:
+        raise media_unavailable("audio of this recording")
+    response = await file_response(
+        request, path, AUDIO_WAV, missing=media_unavailable("audio of this recording")
+    )
+    response.headers["Content-Disposition"] = f'inline; filename="{recording_id}_{stream}.wav"'
+    return response
