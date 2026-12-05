@@ -34,7 +34,7 @@
 
 ### Processing
 
-*   **Audio Pipeline:** Subprocess-based engine managing an `ffmpeg` instance. A single ALSA capture is split into multiple output streams in one command (ADR-0024).
+*   **Audio Pipeline:** Subprocess-based engine managing an `ffmpeg` instance. A single ALSA capture is split into multiple output streams in one command (ADR-0024). The option that sets the channel count of the ALSA input is named by the FFmpeg version (`-channels` in 5.1 and 7.1, `-ch_layout` in 9), so the Recorder reads which one its FFmpeg offers before the first capture; a newer FFmpeg ignores `-channels` without an error and opens two channels.
 *   **Dual Stream Architecture** ✅ Implemented (v0.4.0):
     1.  **Raw:** Preserves original sample rate and bit depth (direct write via FFmpeg).
     2.  **Processed:** Resampled to 48 kHz / S16LE by FFmpeg for consistent ML input.

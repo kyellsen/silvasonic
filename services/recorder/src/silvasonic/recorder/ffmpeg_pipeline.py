@@ -79,6 +79,52 @@ _ALSA_FORMAT_MAP: dict[str, str] = {
     "S32LE": "s32",
 }
 
+# ---------------------------------------------------------------------------
+# ALSA channel option: its name depends on the FFmpeg version
+# ---------------------------------------------------------------------------
+AlsaChannelOption = Literal["-channels", "-ch_layout"]
+"""Input option that sets the channel count of FFmpeg's ALSA demuxer.
+
+The ALSA demuxer of FFmpeg 5.1 and 7.1 lists only ``-channels``, that of
+FFmpeg 9 only ``-ch_layout``.  Neither rejects the other's option: FFmpeg 9
+ignores ``-channels`` and opens its default of two channels, FFmpeg 7.1
+takes ``-ch_layout`` as a claim about the stream and fails to open a
+device it did not set up that way.  Only the demuxer's own list tells.
+"""
+
+_ALSA_PROBE_TIMEOUT_S = 5.0
+
+
+def probe_alsa_channel_option(ffmpeg_binary: str = "ffmpeg") -> AlsaChannelOption:
+    """Return the channel option this FFmpeg's ALSA demuxer accepts.
+
+    Reads the demuxer's own option list.  Any failure to read it yields
+    ``-channels``, the option of the FFmpeg the Recorder image ships, so
+    a broken probe cannot change how a working station records.
+    """
+    try:
+        result = subprocess.run(
+            [ffmpeg_binary, "-hide_banner", "-h", "demuxer=alsa"],
+            capture_output=True,
+            text=True,
+            timeout=_ALSA_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("pipeline.alsa_probe_failed", error=str(exc), fallback="-channels")
+        return "-channels"
+
+    offered = {line.split()[0] for line in result.stdout.splitlines() if line.split()}
+    if "-ch_layout" in offered:
+        return "-ch_layout"
+    if "-channels" not in offered:
+        log.warning(
+            "pipeline.alsa_probe_inconclusive",
+            returncode=result.returncode,
+            fallback="-channels",
+        )
+    return "-channels"
+
 
 # ---------------------------------------------------------------------------
 # FFmpegConfig
@@ -130,6 +176,17 @@ class FFmpegConfig(BaseModel):
             return None
         return f"volume={self.gain_db}dB"
 
+    def alsa_channel_args(self, option: AlsaChannelOption = "-channels") -> list[str]:
+        """Return the ALSA input arguments that set the channel count.
+
+        ``-ch_layout`` takes ``<n>C``: *n* channels in no assumed order,
+        the form of the demuxer's own default and the meaning ``-channels``
+        had.
+        """
+        if option == "-ch_layout":
+            return ["-ch_layout", f"{self.channels}C"]
+        return ["-channels", str(self.channels)]
+
     def build_ffmpeg_args(
         self,
         device: str,
@@ -140,6 +197,7 @@ class FFmpegConfig(BaseModel):
         mock_file: Path | None = None,
         ffmpeg_binary: str = "ffmpeg",
         loglevel: str = "warning",
+        alsa_channel_option: AlsaChannelOption = "-channels",
     ) -> list[str]:
         """Build the complete FFmpeg command line.
 
@@ -152,6 +210,8 @@ class FFmpegConfig(BaseModel):
                 (e.g. tests/fixtures/audio/...)
             ffmpeg_binary: Path to the FFmpeg binary.
             loglevel: FFmpeg log level.
+            alsa_channel_option: Channel option of this FFmpeg's ALSA
+                demuxer, from :func:`probe_alsa_channel_option`.
 
         Returns:
             Complete argument list for ``subprocess.Popen``.
@@ -192,8 +252,7 @@ class FFmpegConfig(BaseModel):
                     "alsa",
                     "-sample_rate",
                     str(self.sample_rate_hz),
-                    "-channels",
-                    str(self.channels),
+                    *self.alsa_channel_args(alsa_channel_option),
                     "-sample_fmt",
                     self.alsa_format,
                     "-i",
@@ -628,6 +687,9 @@ class FFmpegPipeline:
         self._stderr_lock = threading.Lock()
         self._final_promoted = 0  # cached count surviving past stop()
         self._last_returncode: int | None = None
+        # Probed on the first ALSA start and kept: a watchdog restart must not
+        # wait for a second FFmpeg call before it records again.
+        self._alsa_channel_option: AlsaChannelOption | None = None
 
     @property
     def is_active(self) -> bool:
@@ -679,6 +741,9 @@ class FFmpegPipeline:
         # Refresh the shared registry for promoters to map sequence numbers to wall-clock time
         self._timestamp_registry = TimestampRegistry()
 
+        if not self._mock_source and self._alsa_channel_option is None:
+            self._alsa_channel_option = probe_alsa_channel_option(self._ffmpeg_binary)
+
         cmd = self._config.build_ffmpeg_args(
             device=self._device,
             workspace=self._workspace,
@@ -687,6 +752,7 @@ class FFmpegPipeline:
             mock_file=self._mock_file,
             ffmpeg_binary=self._ffmpeg_binary,
             loglevel=self._ffmpeg_loglevel,
+            alsa_channel_option=self._alsa_channel_option or "-channels",
         )
 
         log.info(
