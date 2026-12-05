@@ -114,7 +114,7 @@ async def mark_target_failing(session: AsyncSession, upload_ids: Sequence[uuid.U
 
 
 async def settle_recording(
-    session: AsyncSession, recording_id: uuid.UUID, *, had_processed: bool
+    session: AsyncSession, recording_id: uuid.UUID, *, had_raw: bool, had_processed: bool
 ) -> bool:
     """Mark a recording settled: the archive owes nothing more for it.
 
@@ -122,14 +122,18 @@ async def settle_recording(
     Janitor may then delete it in Housekeeping and Defensive (ADR-0040 §2.1).
     The session is flushed, not committed.
 
-    The selection saw the row as it was when the batch began.  A processed
-    file the Indexer added since (``had_processed`` false, ``processed_path``
-    now set) has not gone up: the row stays open, and the next batch sends it.
+    The selection saw the row as it was when the batch began.  A file the
+    Indexer added since may not have gone up: a processed file
+    (``had_processed`` false, ``processed_path`` now set) or a raw file
+    (``had_raw`` false, ``raw_size_bytes`` now above 0).  Then the row stays
+    open, and the next batch sends what is missing.
 
     Returns:
         Whether the row was settled.
     """
     stmt = update(Recording).where(Recording.id == recording_id)
+    if not had_raw:
+        stmt = stmt.where(Recording.raw_size_bytes == 0)
     if not had_processed:
         stmt = stmt.where(Recording.processed_path.is_(None))
     result = await session.execute(stmt.values(uploaded_at=datetime.now(UTC)))
