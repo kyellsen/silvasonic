@@ -1,0 +1,178 @@
+# Milestone: Fleet Stage 1 — Overview and Alarm
+
+> **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
+>
+> **Status:** ⏳ Planned — waits for the decision on ADR-0047
+>
+> **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
+>
+> **User Stories:** n/a
+
+---
+
+## Overview
+
+Ten working days, one phase after the other. Every phase ends with tests that pass without hardware; the desk check with real stations is the last step.
+
+**The alarm is complete after Phase 5.** The Console (Phase 6) can slip without losing it: messages are sent, and `GET /api/v1/stations` answers as JSON.
+
+### Prerequisites
+
+| Needed | From |
+| --- | --- |
+| ADR-0047 accepted, its open questions answered | Kyell |
+| `GET /station/status` and `recording.state` from the Recorder's heartbeat in the `api` service | Station API work (branch `claude/eager-panini-53f966`), merged |
+| The Station app in `web/` with its generated client | Station app work (v0.11.0), merged, before Phase 6 |
+
+Without `GET /station/status` the stage still works: `status` is `null` in every report, the stations show as `degraded`, and the clock is judged by the measured offset alone.
+
+---
+
+## Phase 1: Contract (day 1)
+
+**Goal:** The shapes of the proposal become the shapes the services import.
+
+### Tasks
+
+- [ ] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
+- [ ] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
+- [ ] `docs/api/index.md` and the service documents lose "proposal"
+
+### Test
+
+- [ ] Unit: `packages/core/tests/unit/test_fleet_schemas.py` passes: the contract's example is a valid report on both sides, model and contract name the same fields, and the station's schemas are referenced, not copied
+- [ ] Unit: the recorded fixture passes `StationReport`
+
+---
+
+## Phase 2: Fleet Server — Accepting Reports (days 2–3)
+
+**Goal:** A station with a token can deliver a report, and nobody else can.
+
+### Tasks
+
+- [ ] Scaffold `services/fleet` following the [Service Blueprint](../service_blueprint.md); no Redis, no heartbeat
+- [ ] Database: stations, station tokens, the last report, history rows, counts per day, alerts; first migration (ADR-0039)
+- [ ] Station tokens: create, list and revoke by command line (`python -m silvasonic.fleet token …`); only the hash is stored
+- [ ] `POST /reports`: token check, binding at the first report, repeated `id`, size limit, rate limit
+- [ ] `GET /info`, `GET /health`
+
+### Test
+
+- [ ] Unit: token creation and hashing; the binding rule; the state rule of `FleetStationState` for each of its causes
+- [ ] Integration (a real database file): a report is accepted; the same `id` twice leaves one row; a token bound to another station gets `409`; an unknown and a revoked token get the same `401`; too large gets `413`; too fast gets `429`
+- [ ] Contract: every answer validates against `docs/api/fleet-openapi.yaml`, as the `api` service's answers do against its contract
+
+---
+
+## Phase 3: Fleet Server — Reading (day 4)
+
+**Goal:** Everything the Console shows can be read.
+
+### Tasks
+
+- [ ] `GET /stations`, `GET /stations/{station_id}`, `DELETE /stations/{station_id}`
+- [ ] `GET /stations/{station_id}/stats/detections/timeline` from the counts per day
+- [ ] `GET /alerts`
+- [ ] `GET` / `POST /station-tokens`, `DELETE /station-tokens/{token_id}`
+- [ ] The coverage test of the `api` service, for this contract: which operations exist is pinned
+
+### Test
+
+- [ ] Integration and contract for each operation, with no station, one and several
+- [ ] Integration: counts per day reported twice are stored once, and a later report corrects an earlier day
+- [ ] Integration: deleting a station leaves no row of it and revokes its tokens
+
+---
+
+## Phase 4: Judgement and Messages (day 5)
+
+**Goal:** A silent station and a silent microphone produce exactly one message each, and one when they are back.
+
+### Tasks
+
+- [ ] The judgement as a function of the stored reports and a clock that tests can set
+- [ ] Alerts `station.silent` and `recording.stalled`: raised once, resolved once
+- [ ] The waiting period after the server's own start
+- [ ] Messages through the configured channels, with a text catalogue in English and German; an empty configuration logs them
+- [ ] Daily deletion of history rows older than 90 days
+
+### Test
+
+- [ ] Unit, with a set clock: not silent one second before the period, silent at it; a disabled or unenrolled microphone never stalls; a stalled microphone on a reporting station does; two microphones stall separately; nothing is judged silent before the waiting period has passed
+- [ ] Unit: the resolving message carries the duration and tells a station that kept running from one that restarted
+- [ ] Integration: silence → one alert → one message; a report → resolved → one message; a second pass of the judgement sends nothing
+- [ ] Unit: the deletion removes rows past 90 days and keeps the counts per day and the alerts
+
+---
+
+## Phase 5: Fleet-Agent (days 6–7)
+
+**Goal:** A station reports by itself, and nothing the agent does can reach recording.
+
+### Tasks
+
+- [ ] Scaffold `services/fleet-agent` following the Service Blueprint
+- [ ] Build a report from the Station API; round the location; `null` for a part that cannot be read; the remembered `station`
+- [ ] The loop: interval with jitter, one attempt, drop and count, `Retry-After`, slow retry after `401`, refusal of `http://` outside the desk test
+- [ ] `compose.yml`: service under the profile `fleet` with `mem_limit`, `cpus` and `oom_score_adj`; `.env.example`; port in `docs/arch/port_allocation.md`
+
+### Test
+
+- [ ] Unit (`httpx.MockTransport`): each part becomes `null` when its request fails; the location leaves with two decimals and no elevation; `dropped_count` rises with failures and returns to zero; a `401` slows the loop; no failure ends it; one report is held, never a list
+- [ ] Integration: the agent, in front of a stand-in Station API, delivers to the fleet server's application in one process; the station appears with the right state
+- [ ] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged
+- [ ] System: the agent's container has written no file after an hour of failed deliveries (`podman diff`)
+
+---
+
+## Phase 6: Console (days 8–9)
+
+**Goal:** One page shows all stations, a second one station, in the Station app's code.
+
+### Tasks
+
+- [ ] A second generated client from `docs/api/fleet-openapi.yaml`, checked by the gate like the first
+- [ ] The app asks `GET /info` at start and shows the Console's navigation when `capabilities` contains `fleet`
+- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, clock, software version, detections today
+- [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens
+- [ ] Interface text in the message catalogues (English, German)
+- [ ] The static build is copied into the fleet server's image and served by it
+
+### Test
+
+- [ ] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows
+- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport
+- [ ] End-to-end: the same build in front of a station still shows the Station app
+
+---
+
+## Phase 7: Deployment Example and Desk Check (day 10)
+
+**Goal:** The stage can be run by someone who has not built it, and has been seen working with two real stations.
+
+### Tasks
+
+- [ ] `deploy/fleet/`: compose file, Caddyfile, `.env.example`
+- [ ] `services/fleet/README.md` and `services/fleet-agent/README.md`; the planning documents become link-stubs
+- [ ] The documents ADR-0047 names under "On acceptance"
+- [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs
+
+### Test
+
+- [ ] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves
+- [ ] The desk check, step by step
+
+---
+
+## Out of Scope (Deferred)
+
+| Item | Target |
+| --- | --- |
+| The server itself: machine, DNS name, certificate, backup, watcher | The operator's infrastructure ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
+| Results, clips or audio on the fleet server | Fleet stage 2 |
+| Sessions, accounts and roles on the fleet server | With ADR-0034 |
+| Reminders, acknowledging an alert, the history of reports as an API | Reserved in the contract (`planned`) |
+| Changing a station from the Console, other users | After v1.0 |
+
+> **Note:** Should the build slip past 2027-01-01, a push monitor covers the silence alarm in the meantime: the station requests a check address every minute and the monitor tells when the requests stop (ADR-0047 §3). It shows no state and is removed when Phase 5 is done.

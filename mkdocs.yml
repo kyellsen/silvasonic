@@ -41,8 +41,11 @@ nav:
       - Weather Service: services/weather.md
       - BatDetect Service: services/batdetect.md
       - Tailscale Service: services/tailscale.md
+      - Fleet-Agent Service: services/fleet_agent.md
+      - Fleet Server: services/fleet.md
   - Deployment:
       - Overview: deployment/README.md
+      - Fleet Server: deployment/fleet_server.md
   - ADRs:
       - "ADR-0001: Use uv": adr/0001-use-uv.md
       - "ADR-0002: Use pyproject.toml": adr/0002-use-pyproject-toml.md
@@ -81,6 +84,7 @@ nav:
       - "ADR-0043: Python 3.14": adr/0043-python-3-14.md
       - "ADR-0045: Rust Signal Kernels": adr/0045-rust-signal-kernels.md
       - "ADR-0046: Permissive Analysis Models": adr/0046-permissive-analysis-models.md
+      - "ADR-0047: Fleet Stage 1 Status Reports": adr/0047-fleet-stage-1-status-reports.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md
@@ -100,6 +104,7 @@ nav:
       - "Milestone v0.14.0": development/milestones/milestone_0_14_0.md
       - "Milestone v0.15.0": development/milestones/milestone_0_15_0.md
       - "Milestone v1.0.0": development/milestones/milestone_1_0_0.md
+      - "Milestone Fleet Stage 1": development/milestones/milestone_fleet_stage_1.md
       - Milestone Template: development/milestones/_template.md
       - Service Blueprint: development/service_blueprint.md
       - Testing Guide: development/testing.md
