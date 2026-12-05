@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,7 +12,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import soundfile as sf
-from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
+from silvasonic.bats.clips import (
+    CLIPS_DIR,
+    clip_filename,
+    partial_path,
+    remove_partial_clips,
+    write_clip,
+)
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 
 
@@ -42,6 +50,45 @@ class TestClipFilename:
 
     def test_clips_directory(self) -> None:
         assert CLIPS_DIR == "clips"
+
+
+def _file(directory: Path, name: str, age_s: float) -> Path:
+    path = directory / name
+    path.write_bytes(b"RIFF")
+    moment = time.time() - age_s
+    os.utime(path, (moment, moment))
+    return path
+
+
+@pytest.mark.unit
+class TestRemovePartialClips:
+    """Only what a killed clip write left behind is removed."""
+
+    def test_an_old_partial_clip_is_removed(self, tmp_path: Path) -> None:
+        part = _file(tmp_path, partial_path(tmp_path / "a_0_1024_Nyctalusnoctula.wav").name, 3600)
+        assert part.name == ".a_0_1024_Nyctalusnoctula.part.wav"
+        assert remove_partial_clips(tmp_path, time.time() - 600) == 1
+        assert not part.exists()
+
+    def test_a_recent_partial_clip_stays(self, tmp_path: Path) -> None:
+        """Another worker may be writing it now."""
+        part = _file(tmp_path, ".a_0_1024_Nyctalusnoctula.part.wav", 60)
+        assert remove_partial_clips(tmp_path, time.time() - 600) == 0
+        assert part.exists()
+
+    def test_a_finished_clip_stays_however_old(self, tmp_path: Path) -> None:
+        """Whether a detection names it is the Janitor's question, not the worker's."""
+        clip = _file(tmp_path, "a_0_1024_Nyctalusnoctula.wav", 30 * 86400)
+        assert remove_partial_clips(tmp_path, time.time() - 600) == 0
+        assert clip.exists()
+
+    def test_other_files_and_directories_stay(self, tmp_path: Path) -> None:
+        note = _file(tmp_path, "notes.part.wav", 3600)
+        hidden = _file(tmp_path, ".hidden.wav", 3600)
+        (tmp_path / ".sub.part.wav").mkdir()
+        assert remove_partial_clips(tmp_path, time.time() - 600) == 0
+        assert note.exists() and hidden.exists()
+        assert (tmp_path / ".sub.part.wav").is_dir()
 
 
 @pytest.mark.unit

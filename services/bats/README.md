@@ -163,7 +163,7 @@ Marking the recordings of other sample rates and counting the backlog both read 
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
 | The model cannot be opened (file missing, another SHA-256), or misses the golden values in the self-test | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |
 | The database cannot be reached | None | The loop retries; health state `database_unavailable` |
-| The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names |
+| The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names; a clip of another pass (the settings changed meanwhile) stays without a row ([Clips without a row](#clips-without-a-row)) |
 
 A recording whose audio the Janitor has deleted is never claimed, so a deletion does not produce `failed` entries. The last three cases, and a worker dying on one recording until its third takeover, write neither `failed` nor `done` meanwhile: a check that counts `failed` entries does not see them. The station's alarm on an analyzer that writes no end state for 30 minutes while recordings wait does.
 
@@ -247,6 +247,12 @@ Bat species get what bird species get, from the same code (`silvasonic.core.enri
 ```
 
 A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB for a pass of one window with the default padding, at most the size of the recording.
+
+#### Clips without a row
+
+A clip is written under a temporary name (`.<name>.part.wav`) and renamed when complete; a worker killed in between leaves that file. At every start, before the first claim, the worker removes these temporary files in `clips/` when they are older than the claim lease (ten minutes), since a younger one may be another worker's write in progress. A failed cleanup is logged (`bats.partial_clip_cleanup_failed`) and leaves the files to the next start.
+
+A finished clip that no detection names stays: the database refused the result and the next attempt found other passes, or the recording was given up (`attempts_exhausted`). Deleting clips is the Janitor's, by their detection rows, and the worker removes none: started beside a workspace whose database was set aside, it would otherwise remove every clip of that database. Removing such clips once they are old is with the storage work.
 
 ### Two-Phase Logging & Soft-Fail
 

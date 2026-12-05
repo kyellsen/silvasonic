@@ -9,7 +9,7 @@ from typing import Any
 
 import structlog
 from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
-from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
+from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
 from silvasonic.bats.detections import build_detection, pass_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
 from silvasonic.bats.pull import (
@@ -32,6 +32,7 @@ from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
+    CLAIM_LEASE,
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_ERROR,
     REASON_FILE_MISSING,
@@ -200,6 +201,24 @@ class BatsService(SilvaService):
             self._model = model
         return self._model
 
+    async def _remove_partial_clips(self) -> int:
+        """Remove what killed clip writes left behind, before the first claim.
+
+        Files younger than ``CLAIM_LEASE`` stay; see
+        :func:`~silvasonic.bats.clips.remove_partial_clips`.
+
+        Returns:
+            The number of files removed.
+        """
+        modified_before = time.time() - CLAIM_LEASE.total_seconds()
+        loop = asyncio.get_running_loop()
+        removed = await loop.run_in_executor(
+            None, remove_partial_clips, self.clips_dir, modified_before
+        )
+        if removed:
+            log.info("bats.partial_clips_removed", count=removed)
+        return removed
+
     async def _housekeeping(self) -> None:
         """Skip what the model cannot analyse and count what is waiting.
 
@@ -350,6 +369,11 @@ class BatsService(SilvaService):
 
         self._provenance = model.provenance
         log.info("bats.model_ready", **model_meta(model.provenance))
+        try:
+            await self._remove_partial_clips()
+        except Exception as e:
+            # Housekeeping: the files wait for the next start
+            log.warning("bats.partial_clip_cleanup_failed", error=str(e))
         self.health.update_status("bats", True, "idle")
 
         self.enrichment.start()
