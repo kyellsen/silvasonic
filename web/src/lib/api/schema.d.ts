@@ -1027,6 +1027,9 @@ export interface paths {
         /**
          * Switch a module on or off
          * @description Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.
+         *     `updated_at` moves only when `enabled` changes. While the station accepts no changes
+         *     (`Info.writes_enabled: false`) this answers `403 writes_disabled`; a database that stays
+         *     locked answers `503 database_busy` with `Retry-After`.
          */
         patch: operations["updateModule"];
         trace?: never;
@@ -1406,6 +1409,8 @@ export interface components {
              * @example precondition_required
              * @example validation_failed
              * @example rate_limited
+             * @example writes_disabled
+             * @example database_busy
              * @example internal_error
              */
             code: string;
@@ -1446,6 +1451,8 @@ export interface components {
             capabilities: string[];
             /** @description Origins under which the station presents a publicly trusted certificate */
             trusted_origins?: string[];
+            /** @description Whether the station accepts changes. Until sign-in with roles exists, an operator switches writes on per station; while they are off every write answers `403 writes_disabled`, so a client shows no control that would not work */
+            writes_enabled: boolean;
         };
         Health: {
             /** @constant */
@@ -2505,6 +2512,24 @@ export interface components {
         };
         /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`) */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance */
+        WritesDisabled: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The station database stayed locked (`database_busy`); retry after `Retry-After` seconds */
+        DatabaseBusy: {
             headers: {
                 [name: string]: unknown;
             };
@@ -4400,8 +4425,10 @@ export interface operations {
                     "application/json": components["schemas"]["Module"];
                 };
             };
+            403: components["responses"]["WritesDisabled"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            503: components["responses"]["DatabaseBusy"];
             default: components["responses"]["Problem"];
         };
     };

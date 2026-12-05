@@ -9,6 +9,10 @@ describe("problemText", () => {
     expect(problemText({ code: "internal_error", title: "Internal Server Error" })).toBe(
       "The station ran into an internal error.",
     );
+    // A locked database is a moment's wait, not a fault.
+    expect(problemText({ code: "database_busy", title: "Service Unavailable" })).toBe(
+      "The station's database is busy; try again in a moment.",
+    );
   });
 
   it("falls back to the problem's own title for a code the app does not know", () => {
