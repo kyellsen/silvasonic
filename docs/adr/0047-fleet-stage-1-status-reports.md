@@ -183,7 +183,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
     *   A station depends on the server for nothing. With the server gone it loses a watcher and no data.
 *   **Negative:**
     *   One more container on a reporting station, about 50 MB of memory (estimate).
-    *   The fleet server validates reports with the station's schemas, so a field added to `Station`, `StationStatus`, `Microphone`, `Storage` or `DetectionTimeline` must be optional on input. A test replays one recorded report of every released version.
+    *   The fleet server validates reports with the station's schemas, and a server and its stations run different versions. A field added to `Station`, `StationStatus`, `Microphone`, `Storage`, `DetectionTimeline` or the report itself is therefore optional or has a default, and the server takes the report of the station version before its own (the contract's "Server and stations at different versions"). A test replays a frozen report of every station version, from dev 1a16ccb on, and fails on a required field.
     *   A server has to be run, patched, backed up and watched; on a VM it is a public endpoint.
     *   A server on a home machine shares the house's connection. When the house is offline, the alarms about its own stations are raised and cannot leave until the connection is back; the watcher learns it from `messages_undelivered`. A VM does not have this gap.
     *   Until ADR-0034 is implemented the Console has one shared login and no roles.
