@@ -1,7 +1,8 @@
 ---
 # Turns a fresh Raspberry Pi OS Lite (64-bit, Debian 13) into a prototype
 # station that runs one git ref of this repository the way the README's quick
-# start does: setup, build on the device, start.
+# start does: setup, then start. The images are built here on the control
+# machine for arm64 and streamed to the station, not built on the device.
 #
 #   ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=884a607
 #
@@ -23,6 +24,18 @@
     # Recordings and service state. Keep it on the medium under test.
     silvasonic_workspace: "{{ silvasonic_home }}/silvasonic-data"
     silvasonic_control_checkout: "{{ playbook_dir }}/../.."
+    # Same address and user as Ansible's own connection; key and port come
+    # from the control machine's SSH configuration, as for the git push.
+    silvasonic_ssh_target: "{{ ansible_user | default(silvasonic_user) }}@{{ ansible_host | default(inventory_hostname) }}"
+    # On the control machine: the ref's source tree, the build log and a
+    # Podman storage of its own. The control machine's localhost/silvasonic_*
+    # images are shared by every checkout there and stay untouched.
+    silvasonic_build_dir: /var/tmp/silvasonic-pi4
+    silvasonic_build_podman: >-
+      podman --root {{ silvasonic_build_dir }}/storage
+      --runroot {{ silvasonic_build_dir }}/run
+    silvasonic_commit: "{{ silvasonic_resolved.stdout }}"
+    silvasonic_src: "{{ silvasonic_build_dir }}/src/{{ silvasonic_commit }}"
     silvasonic_path: "{{ silvasonic_home }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     silvasonic_env:
       SILVASONIC_REPO_PATH: "{{ silvasonic_dir }}"
@@ -128,9 +141,22 @@
         cmd: git init --bare {{ silvasonic_bare }}
         creates: "{{ silvasonic_bare }}/HEAD"
 
+    # One commit for the code and the images, even if a branch moves meanwhile.
+    - name: Resolve the requested ref to a commit
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - rev-parse
+          - --verify
+          - "{{ silvasonic_ref }}^{commit}"
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_resolved
+      changed_when: false
+
     # --no-verify: the checkout's pre-push hook is the gate for publishing to
     # GitHub. This push only carries an existing commit to the station.
-    - name: Push the requested ref from the control checkout
+    - name: Push the commit from the control checkout
       delegate_to: localhost
       ansible.builtin.command:
         argv:
@@ -138,8 +164,8 @@
           - push
           - --force
           - --no-verify
-          - "ssh://{{ ansible_user | default(silvasonic_user) }}@{{ ansible_host | default(inventory_hostname) }}{{ silvasonic_bare }}"
-          - "{{ silvasonic_ref }}:refs/heads/deploy"
+          - "ssh://{{ silvasonic_ssh_target }}{{ silvasonic_bare }}"
+          - "{{ silvasonic_commit }}:refs/heads/deploy"
         chdir: "{{ silvasonic_control_checkout }}"
       register: silvasonic_push
       changed_when: "'up-to-date' not in silvasonic_push.stderr"
@@ -195,14 +221,106 @@
       when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
       changed_when: true
 
-    - name: Build the images on the device
-      ansible.builtin.shell:
-        cmd: just build >> {{ silvasonic_home }}/silvasonic-build.log 2>&1
-        chdir: "{{ silvasonic_dir }}"
-      when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
+    # --- Images -------------------------------------------------------------
+
+    # Built here under emulation instead of on the device: a few minutes on
+    # the control machine, no swapping on a 4 GB station, and no build writes
+    # on the card under test. Each image is tagged with its commit, so a second run of the same
+    # ref finds it on the station and transfers nothing.
+    - name: Read which services the ref builds
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv: [git, show, "{{ silvasonic_commit }}:compose.yml"]
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_compose
+      changed_when: false
+
+    # Every service with a build section except the developer database
+    # viewer, which SILVASONIC_DB_VIEWER_RUN switches off. podman-compose
+    # names a service's image localhost/<project>_<service>, and the project
+    # is the checkout's directory name.
+    - name: List the images the ref needs
+      ansible.builtin.set_fact:
+        silvasonic_images: >-
+          {{ (silvasonic_compose.stdout | from_yaml).services | dict2items
+             | selectattr('value.build', 'defined')
+             | rejectattr('key', 'equalto', 'db-viewer')
+             | items2dict }}
+        silvasonic_project: "{{ silvasonic_dir | basename }}"
+
+    - name: Check which images of the commit the station already has
+      ansible.builtin.command:
+        argv:
+          - podman
+          - image
+          - exists
+          - "localhost/{{ silvasonic_project }}_{{ item }}:{{ silvasonic_commit }}"
+      loop: "{{ silvasonic_images.keys() | list }}"
+      register: silvasonic_present
+      changed_when: false
+      failed_when: silvasonic_present.rc not in [0, 1]
+
+    - name: Build and transfer the images
+      when: silvasonic_present.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+      delegate_to: localhost
+      environment:
+        PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
+        XDG_RUNTIME_DIR: "{{ lookup('ansible.builtin.env', 'XDG_RUNTIME_DIR') }}"
+      block:
+        - name: Create the source directory on the control machine
+          ansible.builtin.file:
+            path: "{{ silvasonic_src }}"
+            state: directory
+            mode: "0755"
+
+        # The git module clones and checks out; it cannot export a tree.
+        - name: Export the commit's tree
+          ansible.builtin.shell: # noqa: command-instead-of-module
+            cmd: >-
+              set -o pipefail &&
+              git -C {{ silvasonic_control_checkout }} archive {{ silvasonic_commit }}
+              | tar -x -C {{ silvasonic_src }}
+            creates: "{{ silvasonic_src }}/compose.yml"
+            executable: /bin/bash
+
+        - name: Build each image for arm64 under emulation
+          ansible.builtin.shell:
+            cmd: >-
+              {{ silvasonic_build_podman }} build --platform linux/arm64
+              -f {{ item.value.build.dockerfile }}
+              -t localhost/{{ silvasonic_project }}_{{ item.key }}:{{ silvasonic_commit }}
+              {{ item.value.build.context }}
+              >> {{ silvasonic_build_dir }}/build-{{ silvasonic_commit[:12] }}.log 2>&1
+            chdir: "{{ silvasonic_src }}"
+          loop: "{{ silvasonic_images | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+          changed_when: true
+
+        # Streamed, so no archive lands on the card; podman load unpacks gzip.
+        - name: Stream the images to the station
+          ansible.builtin.shell:
+            cmd: >-
+              set -o pipefail &&
+              {{ silvasonic_build_podman }} save -m --format docker-archive
+              {% for name in silvasonic_images %}
+              localhost/{{ silvasonic_project }}_{{ name }}:{{ silvasonic_commit }}
+              {% endfor %}
+              | gzip -1
+              | ssh -o BatchMode=yes {{ silvasonic_ssh_target }} podman load
+            executable: /bin/bash
+          changed_when: true
+
+    # The compose file and the Controller ask for :latest.
+    - name: Point latest at the commit's images
+      ansible.builtin.command:
+        argv:
+          - podman
+          - tag
+          - "localhost/{{ silvasonic_project }}_{{ item }}:{{ silvasonic_commit }}"
+          - "localhost/{{ silvasonic_project }}_{{ item }}:latest"
+      loop: "{{ silvasonic_images.keys() | list }}"
       changed_when: true
-      async: 10800
-      poll: 30
 
     - name: Start the stack
       ansible.builtin.command:
