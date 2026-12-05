@@ -20,16 +20,26 @@ How a container's log is followed:
   asyncio queue; when the queue is full, lines are dropped (fire-and-forget).
 - The first attach to a container asks for the last ``INITIAL_TAIL_LINES``
   lines only.  A re-attach asks for ``since`` the second of the last
-  forwarded line and drops every line whose timestamp is not newer than it,
-  so a line is neither lost nor repeated across re-attaches.
-- A stream that ends or fails is logged once at warning.  The container is
-  re-attached after a backoff (``RECONNECT_DELAY_S``, doubling up to
-  ``REATTACH_MAX_DELAY_S``), not on the next poll.
-- Resume points outlive a container's absence from the listing for
-  ``RESUME_GRACE_S``: ``list_managed_containers()`` returns an empty list when
-  the listing fails, and that must not make every log start over.
+  forwarded line.  Only in the overlap this replays, lines are filtered:
+  older than the last forwarded line are dropped, at its timestamp as many
+  as were forwarded with it are skipped, and the filter stops at the first
+  newer line.  A line is neither lost nor repeated across re-attaches, and
+  inside a running stream nothing is filtered, so bursts with one timestamp
+  and a clock that steps back pass unchanged.  A resume point in the future
+  (the clock stepped back) is replaced by the current second, unfiltered.
+- A stream of a stopped container that ends is logged at info, a stream
+  that fails at warning, once each.  The container is re-attached after a
+  backoff (``RECONNECT_DELAY_S``, doubling up to ``REATTACH_MAX_DELAY_S``),
+  not on the next poll.
+- ``list_managed_containers()`` returns an empty list when the listing
+  fails.  An empty listing therefore cancels no follow task (a stream ends
+  by itself when its container stops), and resume points outlive a
+  container's absence from the listing for ``RESUME_GRACE_S``.
 - Cancelling a follow task shuts the request's socket down, which wakes the
   blocked reader; the reader thread then closes the response and ends.
+- The request waits for its response headers at most ``_REQUEST_TIMEOUT_S``;
+  libpod sends them at once, even for a silent container.  Once they are in,
+  the socket timeout is lifted, so a silent stream is not cut.
 
 podman-py internals this relies on (checked with podman-py 5.8.0):
 
@@ -39,10 +49,15 @@ podman-py internals this relies on (checked with podman-py 5.8.0):
   used because it hides the response inside a generator that cannot be closed
   while another thread reads it.
 - ``podman.api.stream_frames(response)`` parses the multiplexed frames.
-- ``response.raw.connection.sock`` is the connected ``UDSSocket``.  Calling
-  ``response.close()`` from another thread while the reader is blocked does
-  not wake it: it blocks as well, on the buffered reader's lock.  Only
-  ``socket.shutdown()`` wakes the read; the reader closes the response itself.
+- ``response.raw`` is a urllib3 (>= 2.3) ``HTTPResponse``.  Its public
+  ``shutdown()`` shuts down the socket the response was read from (bound when
+  the response was made, so never a pooled socket another request took
+  since) and wakes a blocked read; checked against a real Podman service.
+  Calling ``response.close()`` from another thread instead does not wake the
+  read: it blocks as well, on the buffered reader's lock.  The reader thread
+  closes the response itself.
+- ``response.raw.connection.sock`` is the connected socket while the reader
+  owns the response; its timeout is lifted there after the headers.
 
 Usage::
 
@@ -85,6 +100,9 @@ RESUME_GRACE_S: float = 600.0
 
 # Lines buffered between a reader thread and its follow task.
 _QUEUE_MAX_LINES: int = 1000
+
+# (connect, response headers) bound of a logs request, in seconds.
+_REQUEST_TIMEOUT_S: tuple[float, float] = (5.0, 10.0)
 
 # ``2026-12-05T22:26:17.026658000+01:00 <line>`` (libpod ``timestamps=true``)
 _TIMESTAMP_RE = re.compile(
@@ -160,6 +178,34 @@ def _split_timestamp(line: str) -> tuple[int | None, str]:
     return seconds * 1_000_000_000 + nanos, text
 
 
+class _ReattachFilter:
+    """Drop what a ``since`` re-attach replays of lines already forwarded.
+
+    ``since`` counts in whole seconds, so a re-attach replays the second of
+    the last forwarded line.  Lines older than that line are dropped; at its
+    timestamp, as many lines as were forwarded with it are skipped.  The
+    first newer line ends the filter for good, so a running stream is never
+    filtered.
+    """
+
+    def __init__(self, last: tuple[int, int] | None) -> None:
+        self._last = last
+        self._skipped = 0
+
+    def drop(self, line_ns: int | None) -> bool:
+        """Whether a line with this timestamp was forwarded before."""
+        if self._last is None or line_ns is None:
+            return False
+        last_ns, count = self._last
+        if line_ns < last_ns:
+            return True
+        if line_ns == last_ns and self._skipped < count:
+            self._skipped += 1
+            return True
+        self._last = None
+        return False
+
+
 class _StreamEnd:
     """Queue marker: the reader thread is done (``error`` is ``None`` on EOF)."""
 
@@ -190,7 +236,9 @@ class _LogStream:
         self._loop = loop
         self._lock = threading.Lock()
         self._closed = False
+        self._woken = False
         self._response: Any = None
+        self.name = name
         self.thread = threading.Thread(target=self._read, name=f"logfwd-{name}", daemon=True)
 
     def start(self) -> None:
@@ -198,12 +246,24 @@ class _LogStream:
         self.thread.start()
 
     def close(self) -> None:
-        """Stop reading: wake a blocked read so the thread ends (non-blocking)."""
+        """Stop reading: wake a blocked read so the thread ends (non-blocking).
+
+        A reader that cannot be woken is reported once at warning; it ends
+        with its container's next line or stop.
+        """
         with self._lock:
+            already = self._woken
             self._closed = True
+            self._woken = True
             response = self._response
-        if response is not None:
-            _shutdown_socket(response)
+        if response is None or already:
+            return
+        try:
+            response.raw.shutdown()
+        except RuntimeError, OSError:
+            pass  # released to the pool or closed: the reader is past reading
+        except Exception as exc:
+            log.warning("log_forwarder.reader_not_woken", name=self.name, error=repr(exc))
 
     def _read(self) -> None:
         """Thread body: request, read frames, hand over lines, close."""
@@ -214,19 +274,20 @@ class _LogStream:
                 f"/containers/{self._container.id}/logs",
                 stream=True,
                 params=self._params,
+                timeout=_REQUEST_TIMEOUT_S,
             )
             with self._lock:
                 self._response = response
                 closed = self._closed
             if not closed:
                 response.raise_for_status()
+                self._lift_read_timeout(response)
                 for frame in podman_api.stream_frames(response):
                     if self._closed:
                         break
                     if not isinstance(frame, bytes):  # only with demux=True
                         continue
-                    text = frame.decode("utf-8", errors="replace")
-                    for line in text.splitlines():
+                    for line in _frame_lines(frame):
                         self._hand_over(line)
         except Exception as exc:
             if not self._closed:
@@ -236,6 +297,18 @@ class _LogStream:
                 with contextlib.suppress(Exception):
                     response.close()
             self._hand_over(_StreamEnd(error))
+
+    def _lift_read_timeout(self, response: Any) -> None:
+        """Let a silent stream wait for its next line without a time limit."""
+        sock = getattr(getattr(getattr(response, "raw", None), "connection", None), "sock", None)
+        if isinstance(sock, socket.socket):
+            sock.settimeout(None)
+        else:
+            log.warning(
+                "log_forwarder.read_timeout_kept",
+                name=self.name,
+                read_timeout_s=_REQUEST_TIMEOUT_S[1],
+            )
 
     def _hand_over(self, item: str | _StreamEnd) -> None:
         """Pass an item to the event loop (from the reader thread)."""
@@ -254,13 +327,17 @@ class _LogStream:
         self.queue.put_nowait(item)
 
 
-def _shutdown_socket(response: Any) -> None:
-    """Shut down the socket behind a streamed response to wake its reader."""
-    connection = getattr(getattr(response, "raw", None), "connection", None)
-    sock = getattr(connection, "sock", None)
-    if isinstance(sock, socket.socket):
-        with contextlib.suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
+def _frame_lines(frame: bytes) -> list[str]:
+    r"""Split a frame into lines at ``\n`` only, not at every line boundary.
+
+    ``str.splitlines()`` would also split at ``\r`` (progress output),
+    ``\x0b``, ``\x85`` and more.  A trailing ``\r`` is removed; the empty
+    rest after a final ``\n`` is not a line.
+    """
+    parts = frame.decode("utf-8", errors="replace").split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [part.removesuffix("\r") for part in parts]
 
 
 class LogForwarder:
@@ -301,8 +378,9 @@ class LogForwarder:
         # container ID → Unix second to resume at (``since``).
         # A recreated container has a new ID and starts with a bounded tail.
         self._resume_at: dict[str, int] = {}
-        # container ID → timestamp (ns) of the last forwarded line
-        self._last_line_ns: dict[str, int] = {}
+        # container ID → (timestamp in ns of the last forwarded line,
+        #                  how many lines in a row were forwarded with it)
+        self._last_line: dict[str, tuple[int, int]] = {}
         # container ID → monotonic time its resume point is forgotten
         self._forget_at: dict[str, float] = {}
         # container_name → monotonic start of its current follow task
@@ -369,8 +447,15 @@ class LogForwarder:
             del self._follow_tasks[name]
             self._schedule_retry(name, now)
 
-        # Cancel tasks for containers that no longer exist
-        orphaned = set(self._follow_tasks.keys()) - current_names
+        # Cancel tasks for containers that no longer exist.  A failed listing
+        # is an empty list too: then cancel nothing, or every stream would be
+        # requested again on every flap.  A stream ends by itself when its
+        # container stops.
+        if containers or not self._follow_tasks:
+            orphaned = set(self._follow_tasks.keys()) - current_names
+        else:
+            log.debug("log_forwarder.empty_listing", following=len(self._follow_tasks))
+            orphaned = set()
         for name in orphaned:
             log.debug("log_forwarder.stopping_follow", name=name)
             self._follow_tasks[name].cancel()
@@ -431,7 +516,7 @@ class LogForwarder:
             deadline = self._forget_at.setdefault(container_id, now + RESUME_GRACE_S)
             if deadline <= now:
                 del self._resume_at[container_id]
-                self._last_line_ns.pop(container_id, None)
+                self._last_line.pop(container_id, None)
                 del self._forget_at[container_id]
 
     def _stream_params(self, container_id: str) -> dict[str, Any]:
@@ -439,7 +524,8 @@ class LogForwarder:
 
         The same parameters ``Container.logs()`` builds in podman-py 5.8.0,
         with ``timestamps`` on and a start position: ``since`` the resume
-        point, or a bounded ``tail`` on the first attach.
+        point, or a bounded ``tail`` on the first attach.  A resume point in
+        the future (the clock stepped back) becomes the current second.
         """
         params: dict[str, Any] = {
             "follow": True,
@@ -451,7 +537,7 @@ class LogForwarder:
         if since is None:
             params["tail"] = INITIAL_TAIL_LINES
         else:
-            params["since"] = since
+            params["since"] = min(since, int(time.time()))
         return params
 
     async def _follow_container(
@@ -464,8 +550,8 @@ class LogForwarder:
     ) -> None:
         """Follow a single container's logs through one stream and publish them.
 
-        Runs in its own asyncio task.  Ends when the stream ends or fails
-        (logged once at warning) or when the task is cancelled; in every case
+        Runs in its own asyncio task.  Ends when the stream ends (info) or
+        fails (warning) or when the task is cancelled; in every case
         the reader thread is told to stop and a resume point is recorded.
 
         Args:
@@ -480,34 +566,44 @@ class LogForwarder:
                 name,
             )
             container_id = str(container.id)
+            params = self._stream_params(container_id)
             stream = _LogStream(
                 container,
-                self._stream_params(container_id),
+                params,
                 name=name,
                 loop=asyncio.get_running_loop(),
             )
+            # Filter the overlap only when resuming exactly where we stopped
+            # (not after a clock step moved ``since`` to now).
+            resuming = "since" in params and params["since"] == self._resume_at.get(container_id)
+            overlap = _ReattachFilter(self._last_line.get(container_id) if resuming else None)
             attached_at = time.time()
             last_received: float | None = None
-            last_ns = self._last_line_ns.get(container_id)
+            saw_timestamp = False
             stream.start()
             try:
                 while True:
                     item = await stream.queue.get()
                     if isinstance(item, _StreamEnd):
-                        log.warning(
-                            "log_forwarder.stream_ended",
-                            name=name,
-                            error=repr(item.error) if item.error is not None else None,
-                            dropped=stream.dropped,
-                        )
+                        if item.error is None:
+                            log.info(
+                                "log_forwarder.stream_ended", name=name, dropped=stream.dropped
+                            )
+                        else:
+                            log.warning(
+                                "log_forwarder.stream_failed",
+                                name=name,
+                                error=repr(item.error),
+                                dropped=stream.dropped,
+                            )
                         return
 
                     line_ns, raw_line = _split_timestamp(item)
+                    if overlap.drop(line_ns):
+                        continue  # forwarded before the re-attach
                     if line_ns is not None:
-                        if last_ns is not None and line_ns <= last_ns:
-                            continue  # already forwarded before a re-attach
-                        last_ns = line_ns
-                        self._last_line_ns[container_id] = line_ns
+                        saw_timestamp = True
+                        self._remember_line(container_id, line_ns)
                     else:
                         last_received = time.time()
                     if not raw_line:
@@ -531,12 +627,13 @@ class LogForwarder:
                         )
             finally:
                 stream.close()
-                # Resume at the second of the last forwarded line; lines of
-                # that second that were forwarded already are dropped by
-                # their timestamp.  Without timestamps, resume at the second
-                # the last line arrived, or at the attach.
-                if last_ns is not None:
-                    self._resume_at[container_id] = last_ns // 1_000_000_000
+                # Resume at the second of the last forwarded line; the
+                # overlap filter skips what was forwarded of that second.
+                # Without timestamps, resume at the second the last line
+                # arrived, or at the attach.
+                last_line = self._last_line.get(container_id)
+                if last_line is not None and (saw_timestamp or last_received is None):
+                    self._resume_at[container_id] = last_line[0] // 1_000_000_000
                 elif last_received is not None:
                     self._resume_at[container_id] = int(last_received)
                 else:
@@ -547,6 +644,14 @@ class LogForwarder:
             raise
         except Exception as exc:
             log.warning("log_forwarder.follow_failed", name=name, error=repr(exc))
+
+    def _remember_line(self, container_id: str, line_ns: int) -> None:
+        """Record a forwarded line's timestamp for the next re-attach."""
+        last = self._last_line.get(container_id)
+        if last is not None and last[0] == line_ns:
+            self._last_line[container_id] = (line_ns, last[1] + 1)
+        else:
+            self._last_line[container_id] = (line_ns, 1)
 
     async def _cancel_all_tasks(self) -> None:
         """Cancel all active follow tasks."""

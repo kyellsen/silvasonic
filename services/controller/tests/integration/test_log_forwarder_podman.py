@@ -169,8 +169,10 @@ class TestLogForwarderRealPodman:
             reader.join(timeout=3)
             assert not reader.is_alive(), "reader thread still blocked after cancel"
 
+            # The first attach asks for a bounded tail: where the run starts
+            # depends on how fast the attach was, but it has no gap or repeat.
             phase1 = [int(m) for m in messages]
-            assert phase1 == list(range(1, len(phase1) + 1))
+            assert phase1 == list(range(phase1[0], phase1[0] + len(phase1)))
             assert len(counting.logs_params) == 1
             assert counting.logs_params[0]["tail"] == INITIAL_TAIL_LINES
             assert counting.logs_params[0]["follow"] is True
@@ -181,7 +183,8 @@ class TestLogForwarderRealPodman:
             await _cancel(second)
 
             numbers = [int(m) for m in messages]
-            assert numbers == list(range(1, len(numbers) + 1)), "a line was lost or repeated"
+            expected = list(range(phase1[0], phase1[0] + len(numbers)))
+            assert numbers == expected, "a line was lost or repeated across the re-attach"
             assert len(counting.logs_params) == 2
             assert "since" in counting.logs_params[1]
             assert "tail" not in counting.logs_params[1]
@@ -210,3 +213,23 @@ class TestLogForwarderRealPodman:
 
             assert not reader.is_alive(), "reader thread still blocked after cancel"
             assert time.monotonic() - started < 3
+
+    async def test_lines_of_one_write_all_arrive(
+        self, podman: PodmanClient, shell_image: str
+    ) -> None:
+        """A multi-line write (a traceback) arrives whole, including a re-attach."""
+        script = "sleep 1; printf 'tb 1\\ntb 2\\ntb 3\\n'; sleep 3600"
+        with _throwaway_container(podman, shell_image, script) as container:
+            forwarder, counting = _forwarder_for(container)
+            redis, messages = _capturing_redis()
+            follow = {"name": container.name, "service": "t", "instance_id": "t", "redis": redis}
+
+            first = asyncio.create_task(forwarder._follow_container(**follow))
+            await _wait_until(lambda: len(messages) >= 3, timeout=20)
+            await _cancel(first)
+            second = asyncio.create_task(forwarder._follow_container(**follow))
+            await asyncio.sleep(1.0)  # the replay of the resume second
+            await _cancel(second)
+
+            assert messages == ["tb 1", "tb 2", "tb 3"]
+            assert len(counting.logs_params) == 2
