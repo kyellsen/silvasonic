@@ -118,7 +118,7 @@ class TestResampledWindows:
             engine.windows.append(window)
             return np.array([0.9 if len(engine.windows) - 1 in hit_at else 0.0])
 
-        engine.scores = scores  # type: ignore[method-assign]
+        engine.scores = scores
         recording = MagicMock()
         recording.id = "rec"
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
@@ -466,7 +466,7 @@ class TestNonFiniteScores:
         path = tmp_path / "quiet.wav"
         sf.write(str(path), np.zeros(4 * INPUT_SR, dtype=np.float32), INPUT_SR)
         engine = RecordingEngine(INPUT_SR, n_classes=2)
-        engine.scores = lambda window, sensitivity: np.array([0.1, np.nan])  # type: ignore[method-assign]
+        engine.scores = lambda window, sensitivity: np.array([0.1, np.nan])
         recording = MagicMock()
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 
