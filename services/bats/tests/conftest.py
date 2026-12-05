@@ -14,8 +14,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-from silvasonic.bats.model import LABELS, ModelProvenance
+from silvasonic.bats.model import LABELS
+from silvasonic.bats.species import ANALYZER, LABEL_SET
 from silvasonic.bats.spectrogram import SAMPLE_RATE, FloatArray
+from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 
 
 class FakeClassifier:
@@ -27,9 +29,14 @@ class FakeClassifier:
     """
 
     def __init__(self, species: Mapping[str, float] | None = None) -> None:
-        """Set the answers and a provenance no real model has."""
-        self.provenance = ModelProvenance(
-            name="FAKE-BAT", version="0.0", sha256="ab" * 32, licence="CC0-1.0"
+        """Set the answers and a model row no real model has: ``fake-bat-0-0-abababab``."""
+        self.provenance = AnalysisModelInfo(
+            analyzer=ANALYZER,
+            name="FAKE-BAT",
+            version="0.0",
+            weights_sha256="ab" * 32,
+            license="CC0-1.0",
+            label_set=LABEL_SET,
         )
         self.species = dict(species or {})
         #: Windows the classifier was asked about.

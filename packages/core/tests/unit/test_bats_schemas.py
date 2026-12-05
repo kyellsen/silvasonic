@@ -8,15 +8,9 @@ from silvasonic.core import schemas
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES, AnalysisState
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
 
-SHA256 = "42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6"
-
 
 def _details(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {
-        "model_name": "BSG-BAT",
-        "model_version": "0.21",
-        "model_sha256": SHA256,
-        "model_licence": "CC-BY-4.0",
         "min_confidence": 0.5,
         "window_count": 3,
         "mean_confidence": 0.8,
@@ -174,33 +168,14 @@ class TestBatsAnalysisState:
 
 @pytest.mark.unit
 class TestBatsDetectionDetails:
-    """The ``details`` of a bat detection carry the model's provenance (ADR-0046)."""
+    """What a bat pass was found with; ``detections.model_id`` names the model (ADR-0046)."""
 
     def test_roundtrip(self) -> None:
         details = BatsDetectionDetails.model_validate(_details())
         assert details.model_dump() == _details()
 
-    @pytest.mark.parametrize(
-        "field", ["model_name", "model_version", "model_sha256", "model_licence"]
-    )
-    def test_provenance_is_required(self, field: str) -> None:
-        values = _details()
-        del values[field]
-        with pytest.raises(ValidationError):
-            BatsDetectionDetails.model_validate(values)
-
-    @pytest.mark.parametrize("field", ["model_name", "model_version", "model_licence"])
-    def test_provenance_is_not_empty(self, field: str) -> None:
-        with pytest.raises(ValidationError):
-            BatsDetectionDetails.model_validate(_details(**{field: ""}))
-
-    @pytest.mark.parametrize(
-        "sha256",
-        ["", "42f209d0", SHA256.upper(), SHA256 + "0", SHA256[:-1] + "g", f"sha256:{SHA256}"],
-    )
-    def test_sha256_is_64_lowercase_hex_digits(self, sha256: str) -> None:
-        with pytest.raises(ValidationError):
-            BatsDetectionDetails.model_validate(_details(model_sha256=sha256))
+    def test_the_model_is_not_repeated(self) -> None:
+        assert not [name for name in BatsDetectionDetails.model_fields if name.startswith("model")]
 
     def test_a_pass_has_at_least_one_window(self) -> None:
         with pytest.raises(ValidationError):

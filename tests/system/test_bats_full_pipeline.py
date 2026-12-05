@@ -154,12 +154,14 @@ class TestBatsFullPipeline:
 
             row = db_query(
                 db_dir,
-                "SELECT label, clip_path, json_extract(details, '$.model_sha256') "
-                "FROM detections WHERE analyzer = 'bats'",
+                "SELECT d.label, d.clip_path, d.model_id, m.weights_sha256 "
+                "FROM detections d JOIN analysis_models m ON m.id = d.model_id "
+                "WHERE d.analyzer = 'bats'",
             )
-            label, clip_path, model_sha256 = row.split("|")
+            label, clip_path, model_id, weights_sha256 = row.split("|")
             assert label == "Pipistrellus pipistrellus"
-            assert model_sha256 == (
+            assert model_id == "bsg-bat-0-21-42f209d0"
+            assert weights_sha256 == (
                 "42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6"
             )
             assert clip_path.startswith("clips/")

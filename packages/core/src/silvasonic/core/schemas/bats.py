@@ -13,9 +13,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from silvasonic.core.schemas.analysis import AnalysisState
 
-#: SHA-256 as lowercase hex.
-SHA256_PATTERN = r"^[0-9a-f]{64}$"
-
 
 class BatsSettings(BaseModel):
     """Bat analysis settings (section: ``bats``, v0.15.0).
@@ -95,15 +92,10 @@ class BatsAnalysisState(AnalysisState):
 class BatsDetectionDetails(BaseModel):
     """Data contract for the ``details`` field of a bat detection.
 
-    The four ``model_*`` keys are the provenance ADR-0046 asks for with every
-    result. They live here until ``detections`` has columns for them.
+    What the pass was found with.  The model itself is not repeated here:
+    ``detections.model_id`` names it (ADR-0046).
     """
 
-    model_name: str = Field(..., min_length=1)
-    model_version: str = Field(..., min_length=1)
-    model_sha256: str = Field(..., pattern=SHA256_PATTERN)
-    #: SPDX identifier of the licence the weights are under.
-    model_licence: str = Field(..., min_length=1)
     min_confidence: float
     #: Analysis windows merged into this detection.
     window_count: int = Field(..., ge=1)

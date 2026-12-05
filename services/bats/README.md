@@ -4,8 +4,8 @@
 >
 > 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)
 
-**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it. The Controller starts it once its module `bats` is switched on; a new station has it switched off, because its limits are an estimate until it is measured on the reference station ([What is missing](#what-is-missing)).
-**Target:** Started by the Controller like BirdNET, measured on the reference station, with the model provenance in columns of `detections` (v0.9.0 schema).
+**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip, under the model's row in `analysis_models`. Unit and integration tests cover it. The Controller starts it once its module `bats` is switched on; a new station has it switched off, because its limits are an estimate until it is measured on the reference station ([What is missing](#what-is-missing)).
+**Target:** Started by the Controller like BirdNET, measured on the reference station.
 
 ---
 
@@ -44,7 +44,7 @@
 
 *   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
 *   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
-*   **Redis heartbeats:** With the backlog, the counters of the analysis and the model's provenance in the metadata (ADR-0019).
+*   **Redis heartbeats:** With the backlog, the counters of the analysis and the model (its `analysis_models` id, name, version, SHA-256 of the weights, licence) in the metadata (ADR-0019).
 
 ---
 
@@ -132,7 +132,7 @@
 | **Input** | Log-mel spectrogram, 512 frames × 128 mel bins (1.024 s at 384 kHz) |
 | **Output** | 21 European bat species and `Background`, each with its own probability |
 
-The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). The provenance stored with a detection is therefore the hash of the file that produced it. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) found the ONNX file equal to the authors' PyTorch checkpoint (largest logit difference 5 · 10⁻⁶, no decision changed) and the worker's own path equal to the logits the authors published for their examples; it also says why the worker runs one of the six checkpoints and not their ensemble. Golden fixtures keep it so ([`tests/fixtures/`](tests/fixtures/README.md)).
+The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). At start the worker registers the file as its row in `analysis_models` (`bsg-bat-0-21-42f209d0`: name, version, SHA-256 and size of the weights, licence, source); a station whose row describes the model otherwise stops the worker before it claims a recording (`AnalysisModelConflictError`). The row a detection names is therefore the file that produced it. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) found the ONNX file equal to the authors' PyTorch checkpoint (largest logit difference 5 · 10⁻⁶, no decision changed) and the worker's own path equal to the logits the authors published for their examples; it also says why the worker runs one of the six checkpoints and not their ensemble. Golden fixtures keep it so ([`tests/fixtures/`](tests/fixtures/README.md)).
 
 **Species the model knows:** *Barbastella barbastellus*, *Eptesicus nilssonii*, *E. serotinus*, *Hypsugo savii*, *Miniopterus schreibersii*, *Myotis alcathoe*, *M. crypticus*, *M. daubentonii*, *Nyctalus leisleri*, *N. noctula*, *Pipistrellus kuhlii*, *P. nathusii*, *P. pipistrellus*, *P. pygmaeus*, *Plecotus auritus*, *P. austriacus*, *Rhinolophus euryale*, *R. ferrumequinum*, *R. hipposideros*, *Tadarida teniotis*, *Vespertilio murinus*.
 
@@ -210,15 +210,13 @@ GROUP BY night;
 
 ### Detections & Provenance
 
-A detection stores `analyzer = "bats"`, the label as the model reports it (the scientific name), `species_id` (its slug, ADR-0033), `confidence` (the highest window probability of the pass) and `details` under the contract `silvasonic.core.schemas.bats.BatsDetectionDetails`:
+A detection stores `analyzer = "bats"`, `model_id` (the model's row in `analysis_models`, `bsg-bat-0-21-42f209d0`), the label as the model reports it (the scientific name), `species_id` (its slug, ADR-0033), `confidence` (the highest window probability of the pass) and `details` under the contract `silvasonic.core.schemas.bats.BatsDetectionDetails`:
 
 ```json
-{"model_name": "BSG-BAT", "model_version": "0.21",
- "model_sha256": "42f209d0…", "model_licence": "CC-BY-4.0",
- "min_confidence": 0.5, "window_count": 6, "mean_confidence": 0.83}
+{"min_confidence": 0.5, "window_count": 6, "mean_confidence": 0.83}
 ```
 
-The four `model_*` keys are what ADR-0046 asks for. They are written in one place ([`detections.py`](src/silvasonic/bats/detections.py)); when `detections` gets columns for them, only that function changes.
+What ADR-0046 asks for with every result (model, version, SHA-256 of the weights, licence) is in the model's row, not repeated in `details`. A species the worker meets for the first time gets a `species` row of the label set `bsg-bat-0-21`, category `bat`; an existing row is never touched.
 
 ### Workspace & Path Structure
 
@@ -248,7 +246,6 @@ The module `bats` is seeded switched off. Before a station switches it on for co
 
 Not a condition, each in another one's hands:
 
-*   **Schema (v0.9.0):** columns for the model provenance instead of `details`.
 *   **Station API:** its container mounts this worker's workspace read-only at `/data/bats`; serving the clips and showing the trigger's result are its part.
 
 ---

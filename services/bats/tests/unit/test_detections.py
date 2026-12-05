@@ -1,4 +1,4 @@
-"""Unit tests for the detection row of a bat pass and its provenance."""
+"""Unit tests for the detection row of a bat pass and the model it names."""
 
 from __future__ import annotations
 
@@ -7,21 +7,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from silvasonic.bats.detections import build_detection, pass_bounds_s
-from silvasonic.bats.model import (
-    LABELS,
-    MODEL_LICENCE,
-    MODEL_NAME,
-    MODEL_SHA256,
-    MODEL_VERSION,
-    ModelProvenance,
-)
+from silvasonic.bats.model import LABELS, MODEL_INFO
 from silvasonic.bats.passes import BatPass
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.schemas.bats import BatsDetectionDetails
 
-PROVENANCE = ModelProvenance(
-    name=MODEL_NAME, version=MODEL_VERSION, sha256=MODEL_SHA256, licence=MODEL_LICENCE
-)
 STARTED_AT = datetime(2027, 4, 12, 20, 30, 0, tzinfo=UTC)
 
 
@@ -42,7 +32,7 @@ def _detection(bat_pass: BatPass | None = None, clip_path: str | None = "clips/a
         recording_started_at=STARTED_AT,
         duration_s=10.0,
         bat_pass=bat_pass or _pass(),
-        provenance=PROVENANCE,
+        model_id=MODEL_INFO.id,
         min_confidence=0.5,
         clip_path=clip_path,
     )
@@ -82,13 +72,11 @@ class TestBuildDetection:
         assert _detection().clip_path == "clips/a.wav"
         assert _detection(clip_path=None).clip_path is None
 
-    def test_provenance_is_stored_with_the_detection(self) -> None:
-        """Model, version, SHA-256 of the weights and licence (ADR-0046)."""
-        details = _detection().details
-        assert details["model_name"] == "BSG-BAT"
-        assert details["model_version"] == "0.21"
-        assert details["model_sha256"] == MODEL_SHA256
-        assert details["model_licence"] == "CC-BY-4.0"
+    def test_the_detection_names_its_model(self) -> None:
+        """By the ``analysis_models`` row, not by a copy in ``details`` (ADR-0046)."""
+        detection = _detection()
+        assert detection.model_id == "bsg-bat-0-21-42f209d0"
+        assert not [key for key in detection.details if key.startswith("model")]
 
     def test_details_follow_the_contract(self) -> None:
         details = BatsDetectionDetails.model_validate(_detection().details)
@@ -96,17 +84,15 @@ class TestBuildDetection:
         assert details.window_count == 3
         assert details.mean_confidence == pytest.approx(0.81)
 
-    def test_provenance_comes_from_the_model_in_use(self) -> None:
+    def test_the_model_is_the_one_in_use(self) -> None:
         """Another model's detections name that model, not the default."""
-        other = ModelProvenance(name="OTHER", version="9", sha256="cd" * 32, licence="CC0-1.0")
         detection = build_detection(
             recording_id=uuid.UUID(int=7),
             recording_started_at=STARTED_AT,
             duration_s=10.0,
             bat_pass=_pass(),
-            provenance=other,
+            model_id="other-9-cdcdcdcd",
             min_confidence=0.5,
             clip_path=None,
         )
-        assert detection.details["model_name"] == "OTHER"
-        assert detection.details["model_sha256"] == "cd" * 32
+        assert detection.model_id == "other-9-cdcdcdcd"
