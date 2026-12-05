@@ -787,7 +787,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Headline numbers for a time window */
+        /**
+         * Headline numbers for a time window
+         * @description `category` narrows the detection and species figures to species of those categories, e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the recording figures do not depend on a species and stay as they are.
+         */
         get: operations["getStatsSummary"];
         put?: never;
         post?: never;
@@ -4056,6 +4059,8 @@ export interface operations {
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
                 min_confidence?: components["parameters"]["MinConfidence"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
             };
             header?: never;
             path?: never;
