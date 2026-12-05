@@ -2,7 +2,7 @@
 
 > **Status:** Implemented (since v0.1.0) · **Tier:** 1 (Infrastructure) · **Instances:** Single · **Port:** 8080 / 8443 (dev), 80 / 443 (prod)
 
-**AS-IS:** Unified Entry Point for all web services of the Silvasonic system, powered by Caddy. Routes web traffic and provides basic authentication.
+**AS-IS:** Unified Entry Point for all web services of the Silvasonic system, powered by Caddy. Serves the [Station app](../../web/README.md) at `/`, routes the other web traffic and provides basic authentication.
 **Target:** Add TLS features and stream proxying to Icecast (v1.1.0).
 
 ---
@@ -24,6 +24,7 @@
 *   HTTP/HTTPS Internet traffic from users.
 
 ### Processing
+*   Serves the Station app's static build, which the image holds (`/srv/station`): every path no proxy rule takes is the app's, and a page address gets its `index.html`.
 *   Reverse proxying rules (`Caddyfile`) based on path prefixes (`/web-mock`, `/db-viewer`, `/docs`, `/api`).
 *   Path stripping and traffic direction to the internal Podman bridge network (`silvasonic-net`).
 
@@ -59,15 +60,17 @@
 ## 6. Technology Stack
 
 *   **Server:** Caddy 2 (Alpine)
+*   **Image:** `services/gateway/Containerfile`: a Node stage builds `web/` with pnpm, the Caddy stage takes the build.
 
 ## 7. Out of Scope
 
-*   Serving dynamic data (proxies requests to Tier 1 services).
+*   Serving dynamic data (proxies requests to Tier 1 services); the Station app it serves is static files.
 *   System state orchestration (Controller handles this).
 
 ## 8. Implementation Details (Domain Specific)
 
 *   Gateway enforces Basic Authentication for every route. The credentials come from `.env`, not the `Caddyfile`, and there is no shared default: `just setup` (also `just start`, for an older `.env`) generates a random password, hashes it with the Gateway's own `caddy hash-password`, prints it once and stores only the hash. Without a hash the Gateway refuses to start. To set a new password, delete `SILVASONIC_GATEWAY_PASSWORD_HASH` from `.env` and run `just setup`.
+*   The Station app is at `/`; `web-mock` stays reachable under `/web-mock/` until the app covers its views. Build assets under `/_app/immutable/` are cached for good (their names carry a content hash), everything else is revalidated; the build's precompressed files are served as they are.
 *   Uses `handle_path` internally to strip prefixes like `/web-mock` before forwarding the requests; `/api/` keeps its prefix (`handle`), because the API serves `/api/v1` itself.
 
 ## 9. References
