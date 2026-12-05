@@ -15,7 +15,9 @@ has one owner, so the server migrates it itself when it starts.
 
 The files are read and applied by the runner of ADR-0039 in
 ``silvasonic.core.database.schema``, the same as the station's; this module
-hands it the files of this package and the fleet's own refusal.
+hands it the files of this package, the fleet's own refusal and its own
+``PRAGMA application_id``, so that neither a station nor the fleet server
+opens the other's file.
 """
 
 from functools import cache
@@ -29,6 +31,10 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 BUSY_TIMEOUT_MS = 5_000
+
+#: ``PRAGMA application_id`` of a fleet database: "SVFL" in ASCII.  Building
+#: version 1 sets it; a file with another value is neither migrated nor opened.
+FLEET_APPLICATION_ID = 0x5356464C
 
 
 def refusal(found: int, expected: int) -> str:
@@ -53,6 +59,7 @@ def ensure_schema(
 
     A file that is current takes no lock: every new connection passes here,
     the read-only ones included, and none of them may wait for a writer.
+    Its identity is checked all the same.
 
     Args:
         dbapi_connection: A DBAPI connection in autocommit mode with foreign
@@ -61,6 +68,8 @@ def ensure_schema(
             server ships if omitted.
 
     Raises:
+        ForeignDatabaseError: If the file holds a schema without the
+            fleet's ``application_id``: a station's file, or another program's.
         SchemaVersionError: If the file is at a version above the newest
             migration: a newer server wrote it.
         MigrationError: If a file fails; nothing was changed.
@@ -68,11 +77,18 @@ def ensure_schema(
     shipped = migrations() if available is None else available
     cursor = dbapi_connection.cursor()
     try:
-        if schema.user_version(cursor) == len(shipped):
+        version = schema.user_version(cursor)
+        if version == len(shipped):
+            schema.check_identity(
+                version,
+                schema.application_id(cursor),
+                head=len(shipped),
+                expected_id=FLEET_APPLICATION_ID,
+            )
             return
     finally:
         cursor.close()
-    schema.migrate(dbapi_connection, shipped, refusal=refusal)
+    schema.migrate(dbapi_connection, shipped, refusal=refusal, identity=FLEET_APPLICATION_ID)
 
 
 def _configure_connection(dbapi_connection: Any, _connection_record: Any) -> None:
