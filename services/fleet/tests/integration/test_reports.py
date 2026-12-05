@@ -1,6 +1,8 @@
 """``POST /reports``: a station with a token can deliver a report, nobody else can."""
 
 import json
+import sqlite3
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -8,6 +10,7 @@ import httpx
 import pytest
 from silvasonic.fleet import models
 from silvasonic.fleet.reports import MAX_REPORT_BYTES
+from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -261,6 +264,32 @@ class TestRefusingReports:
         assert response.headers["www-authenticate"] == "Bearer"
         contract.assert_conforms(response)
         assert await _count(sessions, models.Station) == 0
+
+    @pytest.mark.parametrize("secret_sent", ["sft_unknown", "sft_" + "x" * 43])
+    async def test_a_stranger_never_takes_the_write_lock(
+        self,
+        client: httpx.AsyncClient,
+        settings: FleetServerSettings,
+        secret: str,
+        clock: FakeClock,
+        example: dict[str, Any],
+        secret_sent: str,
+    ) -> None:
+        """Requests without a known token must not starve reports and the watch."""
+        holder = sqlite3.connect(settings.DB_PATH, isolation_level=None)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            response = await client.post(
+                REPORTS, json=build_report(example, clock()), headers=bearer(secret_sent)
+            )
+            took_s = time.monotonic() - started
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+
+        assert response.status_code == 401
+        assert took_s < 2.0
 
     async def test_an_unknown_and_a_revoked_token_get_the_same_answer(
         self,
