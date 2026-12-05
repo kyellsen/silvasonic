@@ -62,6 +62,7 @@ saw the condition; that resets when the API restarts.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -301,12 +302,16 @@ class OutcomeCache:
 
     It reads a JSON document per recording on disk; the status is polled
     every few seconds, while the alerts' windows are half an hour and a day.
+    One reading at a time: requests that find the reading stale together
+    (status, alerts and modules polled in the same second) wait for the
+    first one's instead of each scanning the recordings.
     """
 
     def __init__(self, refresh_s: float) -> None:
         """Reuse a reading for ``refresh_s`` seconds."""
         self._refresh = timedelta(seconds=refresh_s)
         self._read: tuple[datetime, frozenset[str], AnalysisReading] | None = None
+        self._lock = asyncio.Lock()
 
     async def get(
         self,
@@ -316,13 +321,21 @@ class OutcomeCache:
     ) -> AnalysisReading:
         """The reading of ``enabled``: the last one if fresh, else ``read()``."""
         key = frozenset(enabled)
-        if self._read is not None:
-            at, analyzers, reading = self._read
-            if analyzers == key and now - at < self._refresh:
+        if (reading := self._fresh(key, now)) is not None:
+            return reading
+        async with self._lock:
+            # Another request may have read while this one waited.
+            if (reading := self._fresh(key, now)) is not None:
                 return reading
-        reading = await read()
-        self._read = (now, key, reading)
-        return reading
+            reading = await read()
+            self._read = (now, key, reading)
+            return reading
+
+    def _fresh(self, key: frozenset[str], now: datetime) -> AnalysisReading | None:
+        if self._read is None:
+            return None
+        at, analyzers, reading = self._read
+        return reading if analyzers == key and now - at < self._refresh else None
 
 
 class FirstSeen:
