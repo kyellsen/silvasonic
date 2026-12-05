@@ -55,7 +55,7 @@ import json
 import os
 import shutil
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,6 +68,7 @@ from silvasonic.core.database.schema import (
     enable_wal,
     migrate,
     migrations,
+    refusal_message,
 )
 
 SERVICE_NAME = "database-migrate"
@@ -213,13 +214,25 @@ def run(
     *,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     available: Sequence[Migration] | None = None,
+    refusal: Callable[[int, int], str] = refusal_message,
+    on_backup: Callable[[Path, int, Sequence[Migration]], None] | None = None,
 ) -> MigrationResult:
     """Bring ``database`` to the newest version.
 
+    Assumes nothing about the station: another database passes its own files
+    (:func:`~silvasonic.core.database.schema.load_migrations`) and its own
+    words for a refusal.  Writes nothing itself; the step's lines come from
+    :func:`main`.
+
     Args:
-        database: The station database file; created if it does not exist.
+        database: The database file; created if it does not exist.
         lock_timeout_s: How long to wait for the write lock.
-        available: The migration files; those this code ships by default.
+        available: The migration files; the station's by default.
+        refusal: Words for a database newer than the files; the station's
+            by default.
+        on_backup: Called with the backup, the version it holds and the
+            pending files, after the backup is written and before the
+            first statement.
 
     Raises:
         DatabaseLockedError: If the write lock did not come in time.
@@ -234,20 +247,15 @@ def run(
         check_free_space(database)
         backup = write_backup(database, timeout_s=lock_timeout_s)
         backups.append(backup)
-        report(
-            "migrate.backup_written",
-            backup=str(backup),
-            size_bytes=backup.stat().st_size,
-            version=version,
-            pending=[migration.filename for migration in pending],
-        )
+        if on_backup is not None:
+            on_backup(backup, version, pending)
 
     connection = sqlite3.connect(database, isolation_level=None, timeout=lock_timeout_s)
     try:
         cursor = connection.cursor()
         try:
             enable_wal(cursor, timeout_s=lock_timeout_s)
-            before, after = migrate(connection, steps, before_apply=back_up)
+            before, after = migrate(connection, steps, before_apply=back_up, refusal=refusal)
             if after != before:
                 # A rebuild leaves its rows in the log; move them into the file.
                 with contextlib.suppress(sqlite3.Error):
@@ -265,6 +273,17 @@ def run(
     finally:
         connection.close()
     return MigrationResult(before=before, after=after, backup=backups[0] if backups else None)
+
+
+def _report_backup(backup: Path, version: int, pending: Sequence[Migration]) -> None:
+    """The step's line for a backup: written before the first statement runs."""
+    report(
+        "migrate.backup_written",
+        backup=str(backup),
+        size_bytes=backup.stat().st_size,
+        version=version,
+        pending=[migration.filename for migration in pending],
+    )
 
 
 def _lock_timeout(value: str) -> float:
@@ -325,7 +344,9 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
         return code
 
     try:
-        result = run(database, lock_timeout_s=lock_timeout_s, available=available)
+        result = run(
+            database, lock_timeout_s=lock_timeout_s, available=available, on_backup=_report_backup
+        )
     except DatabaseLockedError as exc:
         return failed("migrate.locked", EXIT_LOCKED, exc)
     except SchemaVersionError as exc:
