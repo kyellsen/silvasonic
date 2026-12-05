@@ -204,8 +204,17 @@ test("diagnostics list the active alerts, each leading to its cause", async ({ p
           severity: "warning",
           state: "active",
           subject: { type: "module", id: "bats" },
-          params: { oldest_waiting_at: "2026-12-05T17:50:00Z" },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", overdue_count: 12 },
           raised_at: "2026-12-05T18:20:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfc",
+          code: "module.failed",
+          severity: "critical",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { restarts: 3 },
+          raised_at: "2026-12-05T18:00:00Z",
         },
         {
           id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
@@ -222,13 +231,14 @@ test("diagnostics list the active alerts, each leading to its cause", async ({ p
   });
   await page.goto("/station/diagnostics");
   const alerts = page.locator("main").getByTestId("alerts");
-  await expect(alerts.getByRole("listitem")).toHaveCount(2);
-  await expect(alerts.getByRole("listitem").first()).toContainText(
-    "An analysis has stopped finishing recordings",
-  );
-  await expect(alerts.getByRole("listitem").first()).toContainText(
-    "BatDetect · oldest waiting since 1 hr. ago",
-  );
+  const items = alerts.getByRole("listitem");
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toContainText("Recordings have waited too long for an analysis");
+  await expect(items.first()).toContainText("BatDetect · 12 overdue · oldest recorded 1 hr. ago");
+  // A code the app has no words for yet: the code and what the API sent with it.
+  await expect(items.nth(1)).toContainText("module.failed");
+  await expect(items.nth(1)).toContainText("module bats · restarts: 3");
+  await expect(items.nth(1).getByRole("link")).toHaveCount(0);
   await alerts.getByRole("link", { name: /Storage is filling up/ }).click();
   await expect(page).toHaveURL(/\/station\/storage$/);
 });
@@ -237,4 +247,20 @@ test("diagnostics say when the station lists no alert", async ({ page }) => {
   await playBack(page, { "/alerts": { items: [], next_cursor: null } });
   await page.goto("/station/diagnostics");
   await expect(page.getByTestId("alerts-none")).toBeVisible();
+});
+
+test("a busy station is told in the app's words, not the server's", async ({ page }) => {
+  await playBack(page);
+  await page.route("**/api/v1/alerts?**", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "5" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "busy" }),
+    }),
+  );
+  await page.goto("/station/diagnostics");
+  const card = page.locator("main").getByRole("alert").first();
+  await expect(card).toContainText("The station is busy right now.");
+  await expect(card).not.toContainText("Service Unavailable");
 });

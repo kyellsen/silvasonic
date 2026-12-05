@@ -191,11 +191,21 @@ const ALERT: Words = {
   "sync.failing": () => m.alert_sync_failing(),
   "analysis.failing": () => m.alert_analysis_failing(),
   "analysis.stalled": () => m.alert_analysis_stalled(),
+  "analysis.lagging": () => m.alert_analysis_lagging(),
+  "sync.budget_exhausted": () => m.alert_sync_budget_exhausted(),
 };
 
-/** What an alert says is wrong; the contract sends a code, the wording is the app's. */
+/**
+ * What an alert says is wrong; the contract sends a code, the wording is the
+ * app's. A code the app does not know yet is shown as it is.
+ */
 export function alertTitle(code: string): string {
   return word(ALERT, code);
+}
+
+/** Whether the app has its own words for an alert code. */
+export function isKnownAlert(code: string): boolean {
+  return code in ALERT;
 }
 
 /** The analyzers under the names their makers give them; they are not translated. */

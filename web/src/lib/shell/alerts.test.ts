@@ -44,23 +44,33 @@ describe("alertDetail", () => {
     expect(alertDetail(failing, names, "en")).toBe("BirdNET · 24 recordings failed");
   });
 
-  it("names the analyzer that stopped and how long its oldest recording has waited", () => {
+  it("names the analyzer that is overdue, how many wait and since when", () => {
     const stalled = alert({
       code: "analysis.stalled",
       subject: { type: "module", id: "bats" },
-      params: { oldest_waiting_at: "2026-12-05T17:00:00Z" },
+      params: { oldest_waiting_at: "2026-12-04T17:00:00Z", overdue_count: 1385 },
     });
     expect(alertDetail(stalled, names, "en", new Date("2026-12-05T19:00:00Z"))).toBe(
-      "BatDetect · oldest waiting since 2 hr. ago",
+      "BatDetect · 1,385 overdue · oldest recorded yesterday",
     );
   });
 
-  it("has nothing to add where the alert carries nothing, or is unknown", () => {
+  it("has nothing to add where a known alert carries nothing", () => {
     expect(alertDetail(alert({}), names, "en")).toBeNull();
     expect(alertDetail(alert({ code: "storage.critical" }), names, "en")).toBeNull();
-    expect(
-      alertDetail(alert({ code: "update.available", params: { x: 1 } }), names, "en"),
-    ).toBeNull();
+    expect(alertDetail(alert({ code: "analysis.lagging", params: {} }), names, "en")).toBeNull();
+  });
+
+  it("shows an unknown code's subject and parameters as the API sent them", () => {
+    const unknown = alert({
+      code: "module.failed",
+      subject: { type: "module", id: "bats" },
+      params: { restarts: 1200, reason: "oom", since: null },
+    });
+    expect(alertDetail(unknown, names, "en")).toBe(
+      "module bats · restarts: 1,200 · reason: oom · since: null",
+    );
+    expect(alertDetail(alert({ code: "update.available" }), names, "en")).toBeNull();
   });
 });
 
@@ -70,6 +80,8 @@ describe("alertPath", () => {
     expect(alertPath("storage.critical")).toBe("/station/storage");
     expect(alertPath("clock.unsynced")).toBe("/station/diagnostics");
     expect(alertPath("analysis.stalled")).toBe("/station/diagnostics");
+    expect(alertPath("analysis.lagging")).toBe("/station/diagnostics");
+    expect(alertPath("sync.budget_exhausted")).toBe("/station/storage");
   });
 
   it("leads nowhere for a cause no page shows yet", () => {

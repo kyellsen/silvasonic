@@ -181,7 +181,7 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
     >
       {#each ticks(0, top, 4).reverse() as hz (hz)}<span>{khz(hz)}</span>{/each}
     </div>
-    <!-- The click moves the playback and has the player bar as its keyboard way. -->
+    <!-- The click moves the playback; the player bar's position slider is its keyboard way. -->
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div
       bind:this={host}

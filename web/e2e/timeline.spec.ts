@@ -107,6 +107,11 @@ test("a recording opens with its spectrogram and is heard", async ({ page }, tes
   await expect(page.getByTestId("player-bar")).toContainText(
     microphoneName(recording.microphone_id),
   );
+  if (!phone) {
+    // The keyboard's way to seek: the position is a slider. The recorded
+    // answer carries no playable audio, so it stays disabled here.
+    await expect(page.getByRole("slider", { name: "Playback position" })).toBeVisible();
+  }
 });
 
 test("the spectrogram waits for a busy station and says when the audio is gone", async ({
