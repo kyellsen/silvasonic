@@ -13,6 +13,7 @@ Keys follow the naming rules of ADR-0033: a quantity carries its unit
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -107,6 +108,40 @@ class StorageSettings(BaseModel):
     wal_checkpoint_interval_s: int = 300
 
 
+class ArchiveSettings(BaseModel):
+    """What a station archives and its budget (ADR-0040).
+
+    Part of the ``sync`` section.  Every stream of every microphone goes up;
+    the budget only warns.
+    """
+
+    #: Hardware IDs of microphones whose raw ultrasonic files the bat worker
+    #: judged silent (no trigger, no detection) stay out of the archive.
+    release_silent: list[str] = Field(default_factory=list)
+    #: Hours a raw ultrasonic file of such a microphone waits for the bat
+    #: analysis; without a result by then it goes up.
+    analysis_wait_h: float = Field(24.0, ge=0.0, le=24.0 * 14)
+    #: Bytes the station expects to write to the target from ``budget_start``
+    #: to ``budget_end``; ``None`` is no budget and no warning.
+    budget_bytes: int | None = Field(None, ge=1)
+    #: First day of the budget period (UTC).
+    budget_start: date | None = None
+    #: Last day of the budget period (UTC), inclusive.
+    budget_end: date | None = None
+
+    @model_validator(mode="after")
+    def _check_budget(self) -> ArchiveSettings:
+        if self.budget_bytes is None:
+            return self
+        if self.budget_start is None or self.budget_end is None:
+            msg = "a budget needs budget_start and budget_end"
+            raise ValueError(msg)
+        if self.budget_end < self.budget_start:
+            msg = "budget_end must not lie before budget_start"
+            raise ValueError(msg)
+        return self
+
+
 class SyncSettings(BaseModel):
     """Cloud Sync settings (section: ``sync``, v0.6.0).
 
@@ -135,6 +170,8 @@ class SyncSettings(BaseModel):
     bandwidth_limit_bytes_per_s: int | None = 1_048_576
     #: Upload only within this daily window (UTC); ``None`` is always.
     window: TimeWindow | None = None
+    #: What goes to the target, and within which budget (ADR-0040).
+    archive: ArchiveSettings = ArchiveSettings()
 
     # --- Remote target (single-target KISS, v0.6.0) ---
     remote_type: str | None = None

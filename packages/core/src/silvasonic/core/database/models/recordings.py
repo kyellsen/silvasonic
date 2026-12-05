@@ -83,3 +83,5 @@ class Upload(Base):
 
     success: Mapped[bool] = mapped_column(Boolean, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: ``raw`` or ``processed``: which file of the recording (ADR-0040).
+    stream: Mapped[str | None] = mapped_column(Text, nullable=True)
