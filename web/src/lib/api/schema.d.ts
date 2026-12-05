@@ -383,7 +383,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Conditions that need attention */
+        /**
+         * Conditions that need attention
+         * @description Most urgent first, then newest. Until the station keeps an alert history, every alert is a condition derived at the moment of the request: only `active` alerts exist, a condition that clears disappears, and asking for `acknowledged` or `resolved` ones gives an empty page.
+         */
         get: operations["listAlerts"];
         put?: never;
         post?: never;
@@ -404,7 +407,7 @@ export interface paths {
         put?: never;
         /**
          * Mark an alert as seen
-         * @description The alert stays until its condition clears; acknowledging stops notifications for it.
+         * @description The alert stays until its condition clears; acknowledging stops notifications for it. Needs the station's alert history, which comes with sign-in and roles.
          */
         post: operations["acknowledgeAlert"];
         delete?: never;
@@ -607,7 +610,32 @@ export interface paths {
         };
         /**
          * A rendered spectrogram image
-         * @description For audio the browser cannot decode itself, such as ultrasound. The dashboard draws ordinary spectrograms from the audio.
+         * @description For audio the browser cannot decode itself, such as ultrasound. The
+         *     dashboard draws ordinary spectrograms from the audio.
+         *
+         *     The image is an intensity map, not a picture: an 8-bit greyscale PNG
+         *     of exactly `width` × `height` pixels, without palette, axes or text.
+         *     The client colours it and draws the axes from its own design tokens.
+         *
+         *     - **Time (x):** the image spans the audio file from its first to its
+         *       last sample (the recording's `duration_s`). Column `i` covers
+         *       `[i, i + 1) × duration_s / width` seconds after `started_at`.
+         *     - **Frequency (y):** linear from `max_frequency_hz` at the top edge
+         *       to `min_frequency_hz` at the bottom edge. Row `j` (0 at the top)
+         *       covers `max − (j + 1) × (max − min) / height` to
+         *       `max − j × (max − min) / height` Hz. Above the stream's Nyquist
+         *       frequency (half its `sample_rate_hz`) the rows are 0.
+         *     - **Level (grey value):** `g = round(255 × (L + 120) / 120)`, clipped
+         *       to 0…255, where `L` is the level in dBFS of a Hann-windowed
+         *       short-time spectrum, scaled so a full-scale sine reads 0 dBFS. So
+         *       0 is −120 dBFS or quieter and 255 is 0 dBFS. Each pixel holds the
+         *       loudest level within its time and frequency cell, so a call shorter
+         *       than a column still shows.
+         *
+         *     A recording never changes: the response carries a strong `ETag` and
+         *     may be kept for a year. The station renders one spectrogram at a
+         *     time; a request that cannot start within a few seconds is answered
+         *     `503` (`busy`) with `Retry-After`.
          */
         get: operations["getRecordingSpectrogram"];
         put?: never;
@@ -1295,12 +1323,12 @@ export interface components {
          * @description Open enum; the analysis module that produced a result
          * @enum {string}
          */
-        Analyzer: "birdnet" | "batdetect";
+        Analyzer: "birdnet" | "bats";
         /**
          * @description Open enum
          * @enum {string}
          */
-        ModuleId: "birdnet" | "batdetect" | "weather" | "cloud_sync" | "live_audio" | "remote_access";
+        ModuleId: "birdnet" | "bats" | "weather" | "cloud_sync" | "live_audio" | "remote_access";
         /**
          * @default processed
          * @enum {string}
@@ -1310,7 +1338,7 @@ export interface components {
          * @description Open enum
          * @enum {string}
          */
-        SettingsSectionName: "recording" | "storage" | "sync" | "birdnet" | "batdetect" | "weather" | "notifications";
+        SettingsSectionName: "recording" | "storage" | "sync" | "birdnet" | "bats" | "weather" | "notifications";
         /** @enum {string} */
         EnrollmentState: "pending" | "enrolled" | "ignored";
         /** @enum {string} */
@@ -1530,10 +1558,10 @@ export interface components {
             name: string;
             location?: components["schemas"]["Location"] | null;
             /**
-             * @description IANA time zone
+             * @description IANA time zone in which the station counts local days and hours (the default of every `timezone` parameter); `null` until it is set, and UTC is used meanwhile. Every time on the wire stays UTC.
              * @example Europe/Berlin
              */
-            timezone: string;
+            timezone: string | null;
             language: components["schemas"]["LanguageTag"];
             software: {
                 version: string;
@@ -1575,6 +1603,7 @@ export interface components {
             kind: "capture" | "indexing" | "retention" | "sync" | "analysis" | "orchestration" | "database" | "api" | "weather" | "live_audio";
             /** @enum {string} */
             state: "running" | "idle" | "starting" | "stopped" | "failed" | "unknown";
+            /** @description A stable code where the station has one, otherwise the component's own health detail; the client owns the wording. `no_heartbeat`: the component is expected but sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station has no latitude or longitude, so BirdNET considers every species it knows instead of those of the place and season; `state` and the overall state are unchanged. New codes may appear. */
             message?: string | null;
             microphone_id?: components["schemas"]["Uuid"] | null;
             updated_at: components["schemas"]["Timestamp"];
@@ -1615,7 +1644,8 @@ export interface components {
             };
             sync?: {
                 state?: string;
-                pending_count?: number;
+                /** @description As in `SyncStatus`; `null` unless an archive target is set */
+                pending_count?: number | null;
             };
             alerts: {
                 critical_count: number;
@@ -1679,16 +1709,20 @@ export interface components {
             next_cursor: components["schemas"]["Cursor"];
         };
         Alert: {
+            /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`). Raised by the fleet server: `station.silent`.
              * @example recording.stalled
-             * @example microphone.disconnected
+             * @example station.silent
              * @example clock.unsynced
              * @example storage.warning
              * @example storage.critical
-             * @example analysis.backlog
+             * @example station.location_missing
              * @example sync.failing
+             * @example analysis.failing
+             * @example microphone.disconnected
+             * @example analysis.backlog
              * @example module.failed
              * @example update.available
              */
@@ -1705,6 +1739,7 @@ export interface components {
             params: {
                 [key: string]: unknown;
             };
+            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
             raised_at: components["schemas"]["Timestamp"];
             acknowledged_at?: components["schemas"]["NullableTimestamp"];
             acknowledged_by?: components["schemas"]["Uuid"] | null;
@@ -2100,12 +2135,24 @@ export interface components {
         SyncStatus: {
             enabled: boolean;
             configured: boolean;
+            /**
+             * @description Whether an archive exists: `off` (the `cloud_sync` module is off), `no_target` (on, but no target type set), `set`. Only an archive owes recordings anything.
+             * @enum {string}
+             */
+            target_state: "off" | "no_target" | "set";
             /** @enum {string} */
             state: "disabled" | "unconfigured" | "idle" | "uploading" | "waiting_for_window" | "failing";
-            pending_count: number;
-            /** Format: int64 */
+            /** @description Recordings the archive still owes; `null` unless `target_state` is `set`, so "no archive" never reads as "everything waiting". Switching an archive on later makes the recordings still on disk pending. */
+            pending_count: number | null;
+            /**
+             * Format: int64
+             * @description Their raw size; `null` like `pending_count`
+             */
             pending_bytes?: number | null;
+            /** @description The newest successful upload */
             last_success_at?: components["schemas"]["NullableTimestamp"];
+            /** @description The newest attempt that never reached the target (network, name resolution, timeout). Newer than `last_success_at` while `pending_count` grows: the target is unreachable. */
+            last_connection_error_at?: components["schemas"]["NullableTimestamp"];
             last_error?: {
                 time?: components["schemas"]["Timestamp"];
                 message?: string;
@@ -2236,11 +2283,25 @@ export interface components {
              */
             window: components["schemas"]["TimeWindow"] | null;
         };
-        BatdetectSettings: {
-            min_confidence?: number;
-            window?: components["schemas"]["TimeWindow"] | null;
-        } & {
-            [key: string]: unknown;
+        /** @description The `bats` section. Mirrors `BatsSettings` in `silvasonic.core.schemas.bats` field for field; that model is the source, and a change there changes this schema. */
+        BatsSettings: {
+            /**
+             * @description Probability a species must reach in an analysis window to be reported
+             * @default 0.5
+             */
+            min_confidence: number;
+            /**
+             * @description Audio kept before and after a detection in its clip
+             * @default 0.25
+             */
+            clip_padding_s: number;
+            /** @default 1 */
+            thread_count: number;
+            /**
+             * @default oldest_first
+             * @enum {string}
+             */
+            processing_order: "oldest_first" | "newest_first";
         };
         WeatherSettings: {
             /** @example open_meteo */
@@ -2270,12 +2331,12 @@ export interface components {
             storage?: components["schemas"]["StorageSettings"];
             sync?: components["schemas"]["SyncSettings"];
             birdnet?: components["schemas"]["BirdnetSettings"];
-            batdetect?: components["schemas"]["BatdetectSettings"];
+            bats?: components["schemas"]["BatsSettings"];
             weather?: components["schemas"]["WeatherSettings"];
             notifications?: components["schemas"]["NotificationSettings"];
         };
         /** @description The schema named by the `section` path parameter */
-        SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatdetectSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
+        SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatsSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
         LogLine: {
             time: components["schemas"]["Timestamp"];
             component_id: string;
@@ -2487,14 +2548,14 @@ export interface components {
         From: string;
         /** @description End of the time range, exclusive */
         To: string;
-        /** @description IANA time zone for bucketing; the station's when absent */
+        /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
         Timezone: string;
         MinConfidence: number;
         SpeciesFilter: string[];
         AnalyzerFilter: components["schemas"]["Analyzer"][];
         MicrophoneFilter: components["schemas"]["Uuid"][];
         ReviewStateFilter: components["schemas"]["ReviewState"][];
-        /** @description Language for `common_name` and `description`; the station's when absent */
+        /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
         AcceptLanguage: string;
         /** @description The `ETag` of the version this change is based on */
         IfMatch: string;
@@ -3601,9 +3662,14 @@ export interface operations {
     getRecordingSpectrogram: {
         parameters: {
             query?: {
-                stream?: components["schemas"]["StreamKind"];
+                /** @description `raw` (the default here) carries the ultrasound; `processed` is 48 kHz */
+                stream?: "processed" | "raw";
                 width?: number;
                 height?: number;
+                /** @description Bottom edge of the image */
+                min_frequency_hz?: number;
+                /** @description Top edge of the image; the stream's Nyquist frequency if absent. Bats: 9000 to 150000 */
+                max_frequency_hz?: number;
             };
             header?: never;
             path: {
@@ -3613,17 +3679,36 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Image */
+            /** @description Greyscale image */
             200: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
                     "image/png": string;
                 };
             };
+            /** @description The client's copy (`If-None-Match`) is current */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             410: components["responses"]["Gone"];
+            422: components["responses"]["ValidationFailed"];
+            /** @description Busy rendering other spectrograms (`busy`); retry after the given seconds */
+            503: {
+                headers: {
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
@@ -3646,7 +3731,7 @@ export interface operations {
                 cursor?: components["parameters"]["Cursor"];
             };
             header?: {
-                /** @description Language for `common_name` and `description`; the station's when absent */
+                /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
                 "Accept-Language"?: components["parameters"]["AcceptLanguage"];
             };
             path?: never;
@@ -3681,7 +3766,7 @@ export interface operations {
                 review_state?: components["parameters"]["ReviewStateFilter"];
             };
             header?: {
-                /** @description Language for `common_name` and `description`; the station's when absent */
+                /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
                 "Accept-Language"?: components["parameters"]["AcceptLanguage"];
             };
             path?: never;
@@ -3708,7 +3793,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Language for `common_name` and `description`; the station's when absent */
+                /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
                 "Accept-Language"?: components["parameters"]["AcceptLanguage"];
             };
             path: {
@@ -3800,7 +3885,7 @@ export interface operations {
                 cursor?: components["parameters"]["Cursor"];
             };
             header?: {
-                /** @description Language for `common_name` and `description`; the station's when absent */
+                /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
                 "Accept-Language"?: components["parameters"]["AcceptLanguage"];
             };
             path?: never;
@@ -3824,7 +3909,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Language for `common_name` and `description`; the station's when absent */
+                /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
                 "Accept-Language"?: components["parameters"]["AcceptLanguage"];
             };
             path: {
@@ -3934,7 +4019,7 @@ export interface operations {
                 from?: components["parameters"]["From"];
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
-                /** @description IANA time zone for bucketing; the station's when absent */
+                /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
                 timezone?: components["parameters"]["Timezone"];
                 species_id?: components["parameters"]["SpeciesFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
@@ -3966,7 +4051,7 @@ export interface operations {
                 from?: components["parameters"]["From"];
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
-                /** @description IANA time zone for bucketing; the station's when absent */
+                /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
                 timezone?: components["parameters"]["Timezone"];
                 species_id?: components["parameters"]["SpeciesFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
@@ -3999,7 +4084,7 @@ export interface operations {
                 from?: components["parameters"]["From"];
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
-                /** @description IANA time zone for bucketing; the station's when absent */
+                /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
                 timezone?: components["parameters"]["Timezone"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
             };

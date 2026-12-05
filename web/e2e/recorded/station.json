@@ -2,7 +2,7 @@
   "id": "01a24743-a147-74dc-b41e-8587d4d20330",
   "name": "Silvasonic MVP",
   "location": null,
-  "timezone": "UTC",
+  "timezone": null,
   "language": "en",
   "software": {
     "version": "0.8.0",

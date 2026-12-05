@@ -149,11 +149,11 @@ let switchedOn = $derived(
         unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
       >
         {#snippet children(data)}
-          {#if data.enabled && data.configured}
+          {#if data.pending_count !== null}
             <p class={NUMBER}>{formatNumber(data.pending_count, i18n.locale)}</p>
             <p class={SUB}>{m.sync_pending()} · {syncStateLabel(data.state)}</p>
           {:else}
-            <!-- No upload is set up: a queue would count what nothing will send. -->
+            <!-- No archive is set up, so nothing waits for one (`target_state`). -->
             <p class={NUMBER}>{syncStateLabel(data.state)}</p>
           {/if}
           {#if data.last_success_at}

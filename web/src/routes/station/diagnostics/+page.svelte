@@ -51,7 +51,7 @@ const COMPONENT_TONE: Record<string, Tone | "unknown"> = {
                   ? `${formatNumber(data.location.latitude, i18n.locale, 4)}, ${formatNumber(data.location.longitude, i18n.locale, 4)}`
                   : m.identity_location_unset(),
               },
-              { term: m.identity_timezone(), value: data.timezone },
+              { term: m.identity_timezone(), value: data.timezone ?? m.identity_timezone_unset() },
               {
                 term: m.identity_language(),
                 value: isLocale(data.language) ? LANGUAGE_NAMES[data.language]() : data.language,

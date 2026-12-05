@@ -2,7 +2,7 @@
 // shell around the same pages, the time range in the address, theme,
 // language and the command palette.
 import { expect, test } from "@playwright/test";
-import { onPhone, playBack } from "./api.ts";
+import { onPhone, playBack, recorded } from "./api.ts";
 
 test.beforeEach(async ({ page }) => {
   await playBack(page);
@@ -163,6 +163,42 @@ test("there is no bell while the station reports no alerts, and one once it does
   await page.reload();
   await page.getByRole("button", { name: "Notifications" }).click();
   await expect(page.getByText("No open alerts.")).toBeVisible();
+});
+
+test("an alert is worded by the app and leads to the page of its cause", async ({ page }) => {
+  const microphone = recorded.microphones.items[0];
+  const alert = {
+    severity: "warning",
+    state: "active",
+    subject: null,
+    params: {},
+    raised_at: "2026-12-05T17:32:24Z",
+  };
+  await playBack(page, {
+    "/alerts": {
+      items: [
+        {
+          ...alert,
+          id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+          code: "recording.stalled",
+          severity: "critical",
+          subject: { type: "microphone", id: microphone?.id },
+        },
+        { ...alert, id: "270c9a53-e930-52cb-b2eb-994272c73bf9", code: "update.available" },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Notifications: 2 open" }).click();
+  const alerts = page.getByTestId("alerts");
+  await expect(alerts.getByRole("listitem").first()).toContainText("A microphone is not recording");
+  await expect(alerts.getByRole("listitem").first()).toContainText(microphone?.name ?? "");
+  // A code the app has no words for is shown as it came.
+  await expect(alerts.getByRole("listitem").nth(1)).toContainText("update.available");
+  await alerts.getByRole("link").click();
+  await expect(page).toHaveURL(/\/station$/);
+  await expect(alerts).toHaveCount(0);
 });
 
 test("the app starts and changes page without an error in the page", async ({ page }, testInfo) => {

@@ -64,6 +64,6 @@ test("diagnostics hold the identity of the station", async ({ page }) => {
   await page.goto("/station/diagnostics");
   const identity = page.getByTestId("station-identity");
   await expect(identity).toContainText(recorded.station.id);
-  await expect(identity).toContainText(recorded.station.timezone);
+  await expect(identity).toContainText(recorded.station.timezone ?? "Not set");
   await expect(identity).toContainText(recorded.station.hardware?.architecture ?? "");
 });

@@ -163,7 +163,12 @@ function bytes(value: number | undefined): string | null {
         <Facts
           rows={[
             { term: m.sync_state(), value: syncStateLabel(data.state) },
-            { term: m.sync_pending(), value: formatNumber(data.pending_count, i18n.locale) },
+            {
+              term: m.sync_pending(),
+              // Without an archive nothing waits for one: the row is left out.
+              value:
+                data.pending_count === null ? null : formatNumber(data.pending_count, i18n.locale),
+            },
             {
               term: m.sync_pending_size(),
               value:

@@ -181,20 +181,44 @@ test("an unreachable station is told, with the page still there", async ({ page 
   await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
 });
 
-test("the page says that it shows time in the device's zone, not the station's", async ({
+test("a station without a time zone is shown in the device's, and the page says so", async ({
   page,
 }) => {
+  // The recorded station has no time zone set; the browser is in Berlin.
+  expect(recorded.station.timezone).toBeNull();
   await playBack(page);
   await page.goto("/");
-  // The recorded station reports the placeholder zone; the browser is in Berlin.
-  await expect(page.getByTestId("zone-note")).toContainText("Europe/Berlin");
-  await expect(page.getByTestId("zone-note")).toContainText(recorded.station.timezone);
+  await expect(page.getByTestId("zone-note")).toHaveText(
+    "The station has no time zone set; times are in this device's (Europe/Berlin).",
+  );
+});
+
+test("a station with a time zone is shown and bucketed in it, wherever it is read", async ({
+  page,
+}) => {
+  await playBack(page, { "/station": { ...recorded.station, timezone: "America/New_York" } });
+  const bucketed = page.waitForRequest(
+    (request) =>
+      request.url().includes("/api/v1/stats/detections/heatmap") &&
+      new URL(request.url()).searchParams.get("timezone") === "America/New_York",
+  );
+  await page.goto("/");
+  await bucketed;
+  await expect(page.getByTestId("zone-note")).toHaveText(
+    "Times are in the station's time zone (America/New_York).",
+  );
 });
 
 test("an upload that is switched off shows its state, not a queue", async ({ page }) => {
   await playBack(page, {
     ...reported,
-    "/sync": { enabled: false, configured: false, state: "disabled", pending_count: 1385 },
+    "/sync": {
+      enabled: false,
+      configured: false,
+      target_state: "off",
+      state: "disabled",
+      pending_count: null,
+    },
   });
   await page.goto("/");
   await expect(page.getByTestId("tile-upload")).toContainText("Switched off");

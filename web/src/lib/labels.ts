@@ -88,8 +88,23 @@ export function componentStateLabel(state: string): string {
   return word(COMPONENT, state);
 }
 
+const ALERT: Words = {
+  "recording.stalled": () => m.alert_recording_stalled(),
+  "storage.warning": () => m.alert_storage_warning(),
+  "storage.critical": () => m.alert_storage_critical(),
+  "clock.unsynced": () => m.alert_clock_unsynced(),
+  "station.location_missing": () => m.alert_location_missing(),
+  "sync.failing": () => m.alert_sync_failing(),
+  "analysis.failing": () => m.alert_analysis_failing(),
+};
+
+/** What an alert says is wrong; the contract sends a code, the wording is the app's. */
+export function alertTitle(code: string): string {
+  return word(ALERT, code);
+}
+
 /** The analyzers under the names their makers give them; they are not translated. */
-const ANALYZERS: Record<string, string> = { birdnet: "BirdNET", batdetect: "BatDetect" };
+const ANALYZERS: Record<string, string> = { birdnet: "BirdNET", bats: "BatDetect" };
 
 export function analyzerLabel(analyzer: string): string {
   return ANALYZERS[analyzer] ?? analyzer;

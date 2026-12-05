@@ -15,7 +15,8 @@
       "capture": null,
       "recording": {
         "state": "unknown",
-        "last_segment_at": "2026-12-05T17:44:38Z"
+        "last_segment_at": "2026-12-05T17:44:38Z",
+        "failure_reason": null
       },
       "hardware": {
         "alsa_card_index": 2,
@@ -42,7 +43,8 @@
       "capture": null,
       "recording": {
         "state": "unknown",
-        "last_segment_at": "2026-12-05T17:44:45Z"
+        "last_segment_at": "2026-12-05T17:44:45Z",
+        "failure_reason": null
       },
       "hardware": {
         "alsa_card_index": 1,
