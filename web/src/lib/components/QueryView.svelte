@@ -4,9 +4,10 @@
 // everything else. `unavailable` names what the station does not report yet.
 import CloudOff from "@lucide/svelte/icons/cloud-off";
 import Hourglass from "@lucide/svelte/icons/hourglass";
+import Info from "@lucide/svelte/icons/info";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import type { Snippet } from "svelte";
-import { isTransient } from "#lib/api/client.ts";
+import { isCalm, isTransient } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -52,6 +53,16 @@ let {
   <div class="flex items-start gap-3 text-sm" role="status" data-testid="query-busy">
     <Hourglass class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
     <p>{m.state_busy()}</p>
+  </div>
+{:else if isCalm(query.problem)}
+  <!-- A state of the station to tell, not a fault of this page: the database
+       is of another schema version. Asking again does not help. -->
+  <div class="flex items-start gap-3 text-sm" role="status" data-testid="query-calm">
+    <Info class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    <div class="min-w-0">
+      <p>{problemText(query.problem)}</p>
+      {#if query.problem.detail}<p class="text-muted-foreground">{query.problem.detail}</p>{/if}
+    </div>
   </div>
 {:else}
   <div class="flex items-start gap-3 text-sm" role="alert">
