@@ -355,7 +355,7 @@ class _SocketResponse:
         self.sock, self._writer = socket.socketpair()
         self.raw = SimpleNamespace(
             read=self._read,
-            shutdown=lambda: self.sock.shutdown(socket.SHUT_RD),
+            shutdown=self._shutdown,
             connection=SimpleNamespace(sock=self.sock),
         )
         self.closed = False
@@ -371,6 +371,12 @@ class _SocketResponse:
                 break
             data += chunk
         return data
+
+    def _shutdown(self) -> None:
+        # Like urllib3 2.8: once the response is closed, shutdown() refuses.
+        if self.closed:
+            raise ValueError("Cannot shutdown socket as self._sock_shutdown is not set")
+        self.sock.shutdown(socket.SHUT_RD)
 
     def write(self, *lines: bytes) -> None:
         """Send log lines as frames."""
@@ -1343,3 +1349,40 @@ class TestRequestAndWakeUp:
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "log_forwarder.reader_not_woken"
         assert mock_log.warning.call_args.kwargs["name"] == "birdnet"
+
+
+@pytest.mark.unit
+class TestNoFalseWakeUpWarning:
+    """A reader that has finished is not reported as one that cannot be woken.
+
+    Regression (review of the fix round): every normal stream end logged
+    ``reader_not_woken`` with urllib3's ``ValueError``, because the reader had
+    closed the response before the follow task asked it to stop.
+    """
+
+    async def test_normal_end_of_stream_logs_no_warning(self) -> None:
+        """A stopped container's stream ends without any warning."""
+        forwarder, mock_podman = _make_forwarder()
+        container = _container_with_log([b"one\n", b"two\n"])
+        mock_podman.containers.get.return_value = container
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            await _follow(forwarder, AsyncMock())
+
+        mock_log.warning.assert_not_called()
+        assert container.responses[0].closed
+
+    async def test_close_after_the_reader_finished_does_not_shut_down(self) -> None:
+        """``close()`` on a finished reader does not touch the response."""
+        loop = asyncio.get_running_loop()
+        stream = _LogStream(_container_with_log([b"one\n"]), {}, name="birdnet", loop=loop)
+        stream.start()
+        stream.thread.join(timeout=3)
+        response = MagicMock()
+        stream._response = response
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            stream.close()
+
+        response.raw.shutdown.assert_not_called()
+        mock_log.warning.assert_not_called()

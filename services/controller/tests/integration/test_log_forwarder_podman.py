@@ -23,7 +23,7 @@ import time
 from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from podman import PodmanClient
@@ -32,7 +32,6 @@ from silvasonic.controller.log_forwarder import INITIAL_TAIL_LINES, LogForwarder
 # Small images with ``sh`` that may already be in the local store.
 _CANDIDATE_IMAGES = (
     "docker.io/library/redis:8-alpine",
-    "docker.io/library/redis:7-alpine",
     "docker.io/library/python:3.14-slim-trixie",
     "docker.io/library/python:3.14-slim-bookworm",
 )
@@ -70,10 +69,18 @@ def shell_image(podman: PodmanClient) -> str:
 
 
 @contextlib.contextmanager
-def _throwaway_container(podman: PodmanClient, image: str, script: str) -> Generator[Any]:
+def _throwaway_container(
+    podman: PodmanClient, image: str, script: str, log_driver: str = "k8s-file"
+) -> Generator[Any]:
+    # k8s-file by default: the driver of the station, the one whose bursts
+    # share a timestamp, and unlike journald it does not drop lines under load.
     name = f"silvasonic-logfwd-test-{secrets.token_hex(4)}"
     container = podman.containers.create(
-        image, command=[script], entrypoint=["sh", "-c"], name=name
+        image,
+        command=[script],
+        entrypoint=["sh", "-c"],
+        name=name,
+        log_config={"Type": log_driver},
     )
     try:
         container.start()
@@ -144,8 +151,9 @@ async def _cancel(task: asyncio.Task[None]) -> None:
 class TestLogForwarderRealPodman:
     """The forwarder against the real libpod logs endpoint."""
 
+    @pytest.mark.parametrize("log_driver", ["k8s-file", "journald"])
     async def test_one_request_every_line_once_and_reattach_without_replay(
-        self, podman: PodmanClient, shell_image: str
+        self, podman: PodmanClient, shell_image: str, log_driver: str
     ) -> None:
         """Numbered lines every 50 ms arrive once, in order, through one request.
 
@@ -157,7 +165,7 @@ class TestLogForwarderRealPodman:
             "sleep 1; i=1; while [ $i -le 600 ]; do echo $i; i=$((i+1)); sleep 0.05; done; "
             "sleep 3600"
         )
-        with _throwaway_container(podman, shell_image, script) as container:
+        with _throwaway_container(podman, shell_image, script, log_driver) as container:
             forwarder, counting = _forwarder_for(container)
             redis, messages = _capturing_redis()
             follow = {"name": container.name, "service": "t", "instance_id": "t", "redis": redis}
@@ -233,3 +241,23 @@ class TestLogForwarderRealPodman:
 
             assert messages == ["tb 1", "tb 2", "tb 3"]
             assert len(counting.logs_params) == 2
+
+    async def test_normal_container_stop_logs_no_warning(
+        self, podman: PodmanClient, shell_image: str
+    ) -> None:
+        """A container that prints and exits ends its stream at info, no warning."""
+        with _throwaway_container(podman, shell_image, "sleep 1; echo one; echo two") as container:
+            forwarder, _ = _forwarder_for(container)
+            redis, messages = _capturing_redis()
+
+            with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+                await asyncio.wait_for(
+                    forwarder._follow_container(
+                        name=container.name, service="t", instance_id="t", redis=redis
+                    ),
+                    timeout=20,
+                )
+
+            assert messages == ["one", "two"]
+            mock_log.warning.assert_not_called()
+            assert mock_log.info.call_args.args[0] == "log_forwarder.stream_ended"
