@@ -785,6 +785,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
@@ -810,6 +811,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
@@ -877,7 +879,7 @@ paths:
       parameters:
         - {name: detected, in: query, schema: {type: boolean, default: true}}
         - {name: q, in: query, description: Search in scientific and common names, schema: {type: string}}
-        - {name: category, in: query, schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {name: watched, in: query, schema: {type: boolean}}
         - {$ref: '#/components/parameters/From'}
@@ -1394,6 +1396,7 @@ components:
     Timezone: {name: timezone, in: query, description: IANA time zone for bucketing; the station's when absent (UTC while the station has none), schema: {type: string, examples: [Europe/Berlin]}}
     MinConfidence: {name: min_confidence, in: query, schema: {type: number, minimum: 0, maximum: 1}}
     SpeciesFilter: {name: species_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
+    CategoryFilter: {name: category, in: query, description: 'The species'' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
     AnalyzerFilter: {name: analyzer, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
     MicrophoneFilter: {name: microphone_id, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Uuid'}}, style: form, explode: false}
     ReviewStateFilter: {name: review_state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/ReviewState'}}, style: form, explode: false}

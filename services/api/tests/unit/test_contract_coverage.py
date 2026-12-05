@@ -6,6 +6,7 @@ service, or the contract changes under it, until the lists below say so:
 the gap to the contract stays visible and changes only on purpose.
 """
 
+import warnings
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -114,6 +115,32 @@ def _contract_operations(maturity: str | None = None) -> set[Operation]:
     }
 
 
+def _contract_query_parameters(operation: Operation) -> set[str]:
+    """The query parameters the contract declares for ``operation``, references resolved."""
+    method, path = operation
+    item = _contract()["paths"][path]
+    parameters = [*item.get("parameters", []), *item[method.lower()].get("parameters", [])]
+    components = _contract()["components"]["parameters"]
+    resolved = [components[p["$ref"].rsplit("/", 1)[-1]] if "$ref" in p else p for p in parameters]
+    return {p["name"] for p in resolved if p["in"] == "query"}
+
+
+def _service_query_parameters(tmp_path: Path) -> dict[Operation, set[str]]:
+    """The query parameters each implemented operation reads, from the service's own schema."""
+    app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a GET+HEAD route repeats its operation id
+        schema = app.openapi()
+    return {
+        (method.upper(), path.removeprefix(API_PREFIX)): {
+            p["name"] for p in operation.get("parameters", []) if p["in"] == "query"
+        }
+        for path, item in schema["paths"].items()
+        for method, operation in item.items()
+        if (method.upper(), path.removeprefix(API_PREFIX)) in IMPLEMENTED
+    }
+
+
 def _service_operations(tmp_path: Path) -> set[Operation]:
     app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
     # The generated schema lists every served operation; app.routes holds an
@@ -151,6 +178,17 @@ class TestContractCoverage:
         """A planned operation added to or removed from the contract is noticed."""
         assert len(_contract_operations("planned")) == PLANNED_COUNT
         assert _contract_operations("planned") & IMPLEMENTED == set()
+
+    def test_query_parameters_match_the_contract(self, tmp_path: Path) -> None:
+        """Every implemented operation reads exactly the query parameters the contract names."""
+        service = _service_query_parameters(tmp_path)
+        assert set(service) == IMPLEMENTED
+        mismatches = {
+            operation: (sorted(names), sorted(_contract_query_parameters(operation)))
+            for operation, names in service.items()
+            if names != _contract_query_parameters(operation)
+        }
+        assert mismatches == {}
 
     def test_contract_version_matches_the_schemas(self) -> None:
         """The shapes in silvasonic.core.schemas.api name the contract version they follow."""
