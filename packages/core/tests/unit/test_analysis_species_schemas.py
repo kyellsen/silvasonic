@@ -103,6 +103,14 @@ class TestSpeciesId:
         assert species_id(name) == expected
 
 
+@pytest.fixture(scope="module")
+def defaults() -> dict[str, Any]:
+    """The factory defaults file."""
+    data = yaml.safe_load(_DEFAULTS_YML.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
 @pytest.mark.unit
 class TestSettingsDefaultsMatchYaml:
     """Schema defaults MUST mirror config/defaults.yml (settings.py docstring)."""
@@ -115,13 +123,6 @@ class TestSettingsDefaultsMatchYaml:
         "sync": SyncSettings,
         "birdnet": BirdnetSettings,
     }
-
-    @pytest.fixture(scope="class")
-    def defaults(self) -> dict[str, Any]:
-        """The factory defaults file."""
-        data = yaml.safe_load(_DEFAULTS_YML.read_text(encoding="utf-8"))
-        assert isinstance(data, dict)
-        return data
 
     def test_sections(self, defaults: dict[str, Any]) -> None:
         """Every YAML section has a schema and vice versa."""
