@@ -6,7 +6,7 @@ import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { formatBytes } from "#lib/format/bytes.ts";
-import { formatDays, formatDuration } from "#lib/format/duration.ts";
+import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -14,15 +14,36 @@ import { retentionLabel, syncStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { cleanupForecast } from "#lib/station/forecast.ts";
 import Tile from "./Tile.svelte";
 
 let {
   summary,
+  species,
   storage,
 }: {
   summary: QueryState<Schemas["StatsSummary"]>;
+  /** The animal species of the range, sound classes left out. */
+  species: QueryState<Schemas["SpeciesPage"]>;
   storage: QueryState<Schemas["Storage"]>;
 } = $props();
+
+/** The species counted: all on the page, and `+` where the station has more. */
+function speciesCount(page: Schemas["SpeciesPage"]): string {
+  const count = formatNumber(page.items.length, i18n.locale);
+  return page.next_cursor ? `${count}+` : count;
+}
+
+/** Species heard for the first time ever within the range. */
+function newSpecies(page: Schemas["SpeciesPage"]): number {
+  const { from, to } = range.window;
+  return page.items.filter((entry) => {
+    const first = entry.stats?.first_ever_detected_at;
+    if (!first) return false;
+    const time = new Date(first);
+    return time >= from && time < to;
+  }).length;
+}
 
 const NUMBER = "num text-[1.75rem] leading-none font-semibold";
 const SUB = "text-sm text-muted-foreground";
@@ -42,19 +63,21 @@ let switchedOn = $derived(
       <QueryView state={summary} lines={2}>
         {#snippet children(data)}
           <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
-          <p class={SUB}>
-            {m.overview_species()}: <span class="num">{formatNumber(data.species_count, i18n.locale)}</span>
-          </p>
+          {#if species.kind === "ok"}
+            <p class={SUB}>
+              {m.overview_species()}: <span class="num">{speciesCount(species.data)}</span>
+            </p>
+          {/if}
         {/snippet}
       </QueryView>
     </Tile>
 
     <Tile label={m.overview_species()} follows="range" testid="tile-species">
-      <QueryView state={summary} lines={2}>
+      <QueryView state={species} lines={2}>
         {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+          <p class={NUMBER}>{speciesCount(data)}</p>
           <p class={SUB}>
-            {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+            {m.overview_new_species()}: <span class="num">{formatNumber(newSpecies(data), i18n.locale)}</span>
           </p>
         {/snippet}
       </QueryView>
@@ -125,10 +148,7 @@ let switchedOn = $derived(
             {#if data.retention_level !== "normal"}
               {m.storage_cleanup_running({ level: retentionLabel(data.retention_level) })}
             {:else if data.days_until_cleanup !== null && data.days_until_cleanup !== undefined}
-              {m.storage_cleanup_in({
-                percent: formatPercent(data.thresholds.warning_percent, i18n.locale),
-                days: formatDays(data.days_until_cleanup, i18n.locale),
-              })}
+              {cleanupForecast(data.days_until_cleanup, data.thresholds.warning_percent, i18n.locale)}
             {:else}
               {m.storage_forecast_unknown_short()}
             {/if}

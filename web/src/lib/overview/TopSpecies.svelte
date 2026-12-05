@@ -1,5 +1,6 @@
 <script lang="ts">
-// The species heard most in the range, as a bar list. The names come from the
+// The animal species heard most in the range, as a bar list; sound classes
+// are left out where the page is read (routes/+page.svelte). The names come from the
 // API in the interface language (AGENTS.md §2). A species is a place: a row
 // links to its page.
 import type { Schemas } from "#lib/api/client.ts";
@@ -14,6 +15,9 @@ import { speciesPath } from "#lib/shell/nav.ts";
 
 let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
 
+/** How many species the list shows; the page holds all of the range's. */
+const SHOWN = 6;
+
 function count(entry: Schemas["Species"]): number {
   return entry.stats?.detection_count ?? 0;
 }
@@ -22,12 +26,13 @@ function count(entry: Schemas["Species"]): number {
 <Panel title={m.overview_top_species()} follows="range">
   <QueryView state={species} lines={5}>
     {#snippet children(page)}
-      {@const most = Math.max(1, ...page.items.map(count))}
-      {#if page.items.length === 0}
+      {@const top = page.items.slice(0, SHOWN)}
+      {@const most = Math.max(1, ...top.map(count))}
+      {#if top.length === 0}
         <p class="text-sm text-muted-foreground">{m.overview_top_species_none()}</p>
       {:else}
         <ol class="space-y-3" data-testid="top-species">
-          {#each page.items as entry (entry.id)}
+          {#each top as entry (entry.id)}
             <li>
               <div class="flex items-baseline justify-between gap-3">
                 <a

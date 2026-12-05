@@ -88,6 +88,39 @@ export function componentStateLabel(state: string): string {
   return word(COMPONENT, state);
 }
 
+const MODULE_STATE: Words = {
+  disabled: () => m.module_state_disabled(),
+  unavailable: () => m.module_state_unavailable(),
+};
+
+/** What a module is doing; a state the app does not know shows as it is. */
+export function moduleStateLabel(state: string): string {
+  return MODULE_STATE[state]?.() ?? componentStateLabel(state);
+}
+
+const MODULE_CATEGORY: Words = {
+  analysis: () => m.module_category_analysis(),
+  sync: () => m.module_category_sync(),
+  environment: () => m.module_category_environment(),
+  audio: () => m.module_category_audio(),
+  network: () => m.module_category_network(),
+};
+
+export function moduleCategoryLabel(category: string): string {
+  return word(MODULE_CATEGORY, category);
+}
+
+const MODULE_NAME: Words = {
+  cloud_sync: () => m.component_kind_sync(),
+  weather: () => m.component_kind_weather(),
+  livesound: () => m.component_kind_live_audio(),
+};
+
+/** A module by name: an analyzer under its maker's name, the others in the app's words. */
+export function moduleLabel(id: string): string {
+  return MODULE_NAME[id]?.() ?? analyzerLabel(id);
+}
+
 const COMPONENT_KIND: Words = {
   capture: () => m.component_kind_capture(),
   indexing: () => m.component_kind_indexing(),
@@ -157,6 +190,13 @@ const SPECIES_CATEGORY: Words = {
 export function speciesCategoryLabel(category: string): string {
   return word(SPECIES_CATEGORY, category);
 }
+
+/**
+ * The categories that are animal species. An analyzer also reports sound
+ * classes (`human`, `environment`, and what it files as `other`, such as an
+ * engine); a count or a list of species leaves those out.
+ */
+export const ANIMAL_CATEGORIES = ["bird", "bat", "mammal", "amphibian", "insect"] as const;
 
 const COVERAGE: Words = {
   complete: () => m.coverage_state_complete(),

@@ -70,8 +70,12 @@ test("storage shows usage, thresholds and the forecast", async ({ page }) => {
   await expect(page.getByTestId("storage-usage")).toContainText(
     percent.format(storage.thresholds.warning_percent / 100),
   );
-  const days = new Intl.NumberFormat("en").format(Math.round(storage.days_until_cleanup ?? 0));
-  await expect(page.getByTestId("storage-forecast")).toContainText(`${days} days`);
+  // Past a year the forecast gives no count of days.
+  const left = storage.days_until_cleanup ?? 0;
+  const days = new Intl.NumberFormat("en").format(Math.round(left));
+  await expect(page.getByTestId("storage-forecast")).toContainText(
+    left > 365 ? "in more than a year" : `${days} days`,
+  );
   // The upload state is not served yet.
   await expect(page.locator('main [data-state="unavailable"]')).toContainText(
     "Upload state is not reported yet",
@@ -204,7 +208,7 @@ test("diagnostics list the active alerts, each leading to its cause", async ({ p
           severity: "warning",
           state: "active",
           subject: { type: "module", id: "bats" },
-          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", overdue_count: 12 },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", last_finished_at: null },
           raised_at: "2026-12-05T18:20:00Z",
         },
         {
@@ -233,8 +237,9 @@ test("diagnostics list the active alerts, each leading to its cause", async ({ p
   const alerts = page.locator("main").getByTestId("alerts");
   const items = alerts.getByRole("listitem");
   await expect(items).toHaveCount(3);
-  await expect(items.first()).toContainText("Recordings have waited too long for an analysis");
-  await expect(items.first()).toContainText("BatDetect · 12 overdue · oldest recorded 1 hr. ago");
+  await expect(items.first()).toContainText("An analysis has stopped finishing recordings");
+  await expect(items.first()).toContainText("BatDetect · oldest recorded 1 hr. ago");
+  await expect(items.first()).toContainText("restarting it helps");
   // A code the app has no words for yet: the code and what the API sent with it.
   await expect(items.nth(1)).toContainText("module.failed");
   await expect(items.nth(1)).toContainText("module bats · restarts: 3");
@@ -263,4 +268,80 @@ test("a busy station is told in the app's words, not the server's", async ({ pag
   const card = page.locator("main").getByRole("alert").first();
   await expect(card).toContainText("The station is busy right now.");
   await expect(card).not.toContainText("Service Unavailable");
+});
+
+const MODULE = {
+  category: "analysis",
+  available: true,
+  message: null,
+  updated_at: "2026-12-05T08:00:00Z",
+};
+
+test("modules show whether they are wanted, their state and what they do", async ({ page }) => {
+  await playBack(page, {
+    "/modules": {
+      items: [
+        {
+          ...MODULE,
+          id: "birdnet",
+          enabled: true,
+          state: "running",
+          activity: {
+            pending_count: 1385,
+            processed_count: 240,
+            error_count: 0,
+            average_duration_ms: 850,
+            last_activity_at: "2026-12-05T18:20:00Z",
+            model_version: "2.4",
+          },
+        },
+        { ...MODULE, id: "bats", enabled: false, state: "disabled", activity: {} },
+        {
+          ...MODULE,
+          id: "cloud_sync",
+          category: "sync",
+          enabled: true,
+          state: "rebooting",
+          message: "no_heartbeat",
+          activity: {},
+        },
+        {
+          ...MODULE,
+          id: "weather",
+          category: "environment",
+          available: false,
+          enabled: false,
+          state: "unavailable",
+          activity: {},
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/station/modules");
+  const modules = page.getByTestId("module");
+  await expect(modules).toHaveCount(4);
+  const birdnet = page.locator('[data-module="birdnet"]');
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Running");
+  await expect(birdnet).toContainText("1,385");
+  await expect(birdnet).toContainText("850 ms");
+  await expect(birdnet).toContainText("2.4");
+  await expect(page.locator('[data-module="bats"]').getByTestId("module-state")).toHaveText(
+    "Switched off",
+  );
+  // A state the app does not know yet shows as the station sends it.
+  const upload = page.locator('[data-module="cloud_sync"]');
+  await expect(upload.getByTestId("module-state")).toHaveText("rebooting");
+  await expect(upload).toContainText("sends no heartbeat");
+  await expect(page.locator('[data-module="weather"]')).toContainText(
+    "This station cannot run this module.",
+  );
+  // Read only until the station takes changes: no switch.
+  await expect(page.locator("main").getByRole("switch")).toHaveCount(0);
+});
+
+test("the modules page says when the station does not list its modules", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/modules");
+  await expect(page.locator("main")).toContainText("The station does not list its modules yet");
 });

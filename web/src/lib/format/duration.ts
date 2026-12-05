@@ -30,6 +30,21 @@ export function formatDuration(seconds: number, locale: string): string {
   return out.join(" ");
 }
 
+/**
+ * A short time such as the average work on one recording: `850 ms` below a
+ * second, `2.4 s` below a minute, else as `formatDuration`.
+ */
+export function formatShortDuration(milliseconds: number, locale: string): string {
+  if (milliseconds >= 60_000) return formatDuration(milliseconds / 1000, locale);
+  const below = milliseconds < 1000;
+  return new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: below ? "millisecond" : "second",
+    unitDisplay: "short",
+    maximumFractionDigits: below ? 0 : 1,
+  }).format(below ? milliseconds : milliseconds / 1000);
+}
+
 /** A number of days such as `13 days`, with one decimal below ten. */
 export function formatDays(days: number, locale: string): string {
   return new Intl.NumberFormat(locale, {

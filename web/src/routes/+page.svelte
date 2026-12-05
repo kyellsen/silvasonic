@@ -7,6 +7,7 @@ import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
+import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
@@ -16,6 +17,9 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
+
+/** The most species one page of `GET /species` holds. */
+const SPECIES_PAGE = 500;
 
 const summary = new Query<Schemas["StatsSummary"]>();
 const latest = new Query<Schemas["DetectionPage"]>();
@@ -37,10 +41,21 @@ function load(): void {
       }),
     ),
   );
+  // Animal species only, all of the range's in one page: the species tile
+  // counts them, the list shows the first. Sound classes such as engines or
+  // speech are no species (ANIMAL_CATEGORIES).
   void species.load(() =>
     call(
       api.GET("/species", {
-        params: { query: { from, to, limit: 6, sort: "-detection_count" } },
+        params: {
+          query: {
+            from,
+            to,
+            category: [...ANIMAL_CATEGORIES],
+            limit: SPECIES_PAGE,
+            sort: "-detection_count",
+          },
+        },
       }),
     ),
   );
@@ -87,7 +102,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
 </PageHead>
 
 <div class="space-y-7">
-  <Glance summary={summary.state} storage={storage.state} />
+  <Glance summary={summary.state} species={species.state} storage={storage.state} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <LatestDetections detections={latest.state} />
     <TopSpecies species={species.state} />

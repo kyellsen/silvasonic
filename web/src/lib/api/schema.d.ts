@@ -841,6 +841,23 @@ export interface paths {
         /**
          * How much of each period was actually recorded
          * @description Shows gaps in the record, per microphone. A dataset is only as good as its coverage.
+         *
+         *     Per microphone and bucket, `expected_s` is the time the microphone was enrolled
+         *     and switched on for recording, whether or not it was connected and whether or not
+         *     the station was running: a station that was off is a gap, and shows as one.
+         *     `recorded_s` is the time covered by recordings, including those whose audio
+         *     retention has deleted since. Per-hour analyses (detections per recording hour)
+         *     rest on `recorded_s` alone.
+         *
+         *     Expected time begins no earlier than the microphone's enrollment and ends when it
+         *     is unenrolled or switched off, as far as the station database records these. Today
+         *     it records neither moment, only the microphone's current state and when it was
+         *     first seen; so an enrolled, switched-on microphone is expected from `first_seen_at`
+         *     (or its first recording, if earlier) on, and any other microphone in no bucket. With
+         *     auto-enrollment, first sighting and enrollment coincide; a microphone enrolled by
+         *     hand is expected from its first sighting. A gap is a pause in the expected time
+         *     longer than 2 s; the newest 2 minutes are not judged. A bucket in which a
+         *     microphone was neither expected nor recorded is left out.
          */
         get: operations["getRecordingCoverage"];
         put?: never;
@@ -974,7 +991,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Optional features, whether they are wanted and what they are doing */
+        /**
+         * Optional features, whether they are wanted and what they are doing
+         * @description Every module this station can run, by id, in one page. `state` is read from the
+         *     same components as `GET /station/status`: an analyzer from its worker's heartbeat,
+         *     `cloud_sync` from the Upload Worker's. A switched-on module without a heartbeat is
+         *     `starting` for three minutes after it was switched, then `failed`
+         *     (`message: no_heartbeat`); a switched-off one is `disabled` once it has stopped.
+         */
         get: operations["listModules"];
         put?: never;
         post?: never;
@@ -1712,7 +1736,7 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (the oldest recording on disk that waits for a switched-on analyzer is older than the archive's wait for an analysis, 24 hours: the worker is dead or slower than real time; subject: the module; `params.oldest_waiting_at`, `params.overdue_count`). Raised by the fleet server: `station.silent`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than 12 hours, half the archive's wait for an analysis, after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
              * @example recording.stalled
              * @example station.silent
              * @example clock.unsynced
@@ -1722,6 +1746,7 @@ export interface components {
              * @example sync.failing
              * @example analysis.failing
              * @example analysis.stalled
+             * @example analysis.lagging
              * @example microphone.disconnected
              * @example analysis.backlog
              * @example module.failed
@@ -1740,7 +1765,7 @@ export interface components {
             params: {
                 [key: string]: unknown;
             };
-            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled` the moment the oldest waiting recording passed the archive's wait. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
+            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled` the latest of the analyzer's last finished analysis, its switching on and the station's boot, for `analysis.lagging` the moment the oldest waiting recording passed 12 hours. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
             raised_at: components["schemas"]["Timestamp"];
             acknowledged_at?: components["schemas"]["NullableTimestamp"];
             acknowledged_by?: components["schemas"]["Uuid"] | null;
@@ -2083,9 +2108,11 @@ export interface components {
             items: {
                 start: components["schemas"]["Timestamp"];
                 microphone_id: components["schemas"]["Uuid"];
+                /** @description Seconds of the bucket covered by recordings */
                 recorded_s: number;
-                /** @description Seconds the microphone was enabled and enrolled in the bucket */
+                /** @description Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`) */
                 expected_s: number;
+                /** @description Pauses longer than 2 s in the expected time; a pause spanning buckets counts in each */
                 gap_count: number;
             }[];
         };
@@ -2193,10 +2220,10 @@ export interface components {
             /** @description Desired state */
             enabled: boolean;
             /**
-             * @description Actual state
+             * @description Actual state; `unknown` while the services' heartbeats cannot be read. Open enum
              * @enum {string}
              */
-            state: "disabled" | "starting" | "running" | "idle" | "failed" | "unavailable";
+            state: "disabled" | "starting" | "running" | "idle" | "failed" | "unavailable" | "unknown";
             message?: string | null;
             /** @description What the module is doing; fields depend on the module */
             activity?: {
