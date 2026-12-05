@@ -42,7 +42,7 @@ The API is also the new reader of service status and logs. Before it is built on
 
 - [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md)
 - [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(contract tests exist for the implemented slice; the document is not yet generated from the service)*
-- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(22 read-only operations so far, media and live status included; `services/api/tests/unit/test_contract_coverage.py` lists the rest)*
+- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(23 read-only operations so far, media, spectrograms and live status included; `services/api/tests/unit/test_contract_coverage.py` lists the rest)*
 - [x] Gateway routes `/api/` to the service
 
 ---

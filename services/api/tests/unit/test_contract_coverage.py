@@ -33,6 +33,7 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/recordings"),
         ("GET", "/recordings/{recording_id}"),
         ("GET", "/recordings/{recording_id}/audio"),
+        ("GET", "/recordings/{recording_id}/spectrogram"),
         ("GET", "/detections"),
         ("GET", "/detections/{detection_id}"),
         ("GET", "/detections/{detection_id}/clip"),
@@ -97,7 +98,7 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
 )
 
 #: ``x-maturity: planned`` operations: none is implemented.
-PLANNED_COUNT = 22
+PLANNED_COUNT = 21
 
 
 @cache

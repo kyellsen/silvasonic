@@ -244,6 +244,9 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield f"/recordings/{recording_id}/audio", {}, {"Range": "bytes=99999999-"}
     yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}/audio", {}, none
     yield f"/recordings/{recording_id}/audio", {"stream": "flac"}, none
+    yield f"/recordings/{recording_id}/spectrogram", {"width": 200, "height": 50}, none
+    yield f"/recordings/{recording_id}/spectrogram", {"min_frequency_hz": 200_000}, none
+    yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}/spectrogram", {}, none
     yield "/detections", {}, de
     yield "/detections", {"sort": "-confidence", "limit": 1}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}", {}, de

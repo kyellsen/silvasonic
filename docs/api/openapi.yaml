@@ -709,18 +709,58 @@ paths:
       tags: [Recordings]
       operationId: getRecordingSpectrogram
       summary: A rendered spectrogram image
-      description: For audio the browser cannot decode itself, such as ultrasound. The dashboard draws ordinary spectrograms from the audio.
-      x-maturity: planned
+      description: |
+        For audio the browser cannot decode itself, such as ultrasound. The
+        dashboard draws ordinary spectrograms from the audio.
+
+        The image is an intensity map, not a picture: an 8-bit greyscale PNG
+        of exactly `width` × `height` pixels, without palette, axes or text.
+        The client colours it and draws the axes from its own design tokens.
+
+        - **Time (x):** the image spans the audio file from its first to its
+          last sample (the recording's `duration_s`). Column `i` covers
+          `[i, i + 1) × duration_s / width` seconds after `started_at`.
+        - **Frequency (y):** linear from `max_frequency_hz` at the top edge
+          to `min_frequency_hz` at the bottom edge. Row `j` (0 at the top)
+          covers `max − (j + 1) × (max − min) / height` to
+          `max − j × (max − min) / height` Hz. Above the stream's Nyquist
+          frequency (half its `sample_rate_hz`) the rows are 0.
+        - **Level (grey value):** `g = round(255 × (L + 120) / 120)`, clipped
+          to 0…255, where `L` is the level in dBFS of a Hann-windowed
+          short-time spectrum, scaled so a full-scale sine reads 0 dBFS. So
+          0 is −120 dBFS or quieter and 255 is 0 dBFS. Each pixel holds the
+          loudest level within its time and frequency cell, so a call shorter
+          than a column still shows.
+
+        A recording never changes: the response carries a strong `ETag` and
+        may be kept for a year. The station renders one spectrogram at a
+        time; a request that cannot start within a few seconds is answered
+        `503` (`busy`) with `Retry-After`.
+      x-maturity: core
       x-required-role: viewer
       parameters:
         - {$ref: '#/components/parameters/RecordingId'}
-        - {name: stream, in: query, schema: {$ref: '#/components/schemas/StreamKind'}}
+        - name: stream
+          in: query
+          description: '`raw` (the default here) carries the ultrasound; `processed` is 48 kHz'
+          schema: {type: string, enum: [processed, raw], default: raw}
         - {name: width, in: query, schema: {type: integer, minimum: 100, maximum: 4000, default: 1200}}
         - {name: height, in: query, schema: {type: integer, minimum: 50, maximum: 2000, default: 400}}
+        - {name: min_frequency_hz, in: query, description: Bottom edge of the image, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: max_frequency_hz, in: query, description: 'Top edge of the image; the stream''s Nyquist frequency if absent. Bats: 9000 to 150000', schema: {type: integer, minimum: 1}}
       responses:
-        '200': {description: Image, content: {image/png: {schema: {type: string, format: binary}}}}
+        '200':
+          description: Greyscale image
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {image/png: {schema: {type: string, format: binary}}}
+        '304': {description: The client's copy (`If-None-Match`) is current}
         '404': {$ref: '#/components/responses/NotFound'}
         '410': {$ref: '#/components/responses/Gone'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503':
+          description: Busy rendering other spectrograms (`busy`); retry after the given seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Detections ───────────────────────────────

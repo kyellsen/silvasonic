@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [api.md](../../docs/user_stories/api.md)
 
-**AS-IS:** Serves a read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures — from the workspaces, read-only. No writes, no event streams, no sign-in.
+**AS-IS:** Serves a read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures from the workspaces, read-only, and spectrograms rendered from the audio. No writes, no event streams, no sign-in.
 **Target:** The whole contract of [ADR-0032](../../docs/adr/0032-api-first-station-contract.md): writes to desired state, media, Server-Sent Events, and authentication with roles ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). Milestone: [v0.10.0](../../docs/development/milestones/milestone_0_10_0.md).
 
 > [!WARNING]
@@ -42,7 +42,7 @@
 
 ### Outputs
 
-*   JSON responses, and media files (`audio/wav`, `image/*`) streamed as they are stored. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
+*   JSON responses, media files (`audio/wav`, `image/*`) streamed as they are stored, and greyscale spectrograms (`image/png`) rendered in memory. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
 
 ## 4. Operational Constraints & Rules
 
@@ -82,6 +82,7 @@
 
 *   **Framework:** `fastapi` on Uvicorn, with the `ServiceContext` lifespan (ADR-0019) for logging, heartbeat and resource metrics.
 *   **Database:** `sqlalchemy` async with `aiosqlite`, through `silvasonic.core.database` (read-only engine).
+*   **Spectrograms:** `numpy` (short-time FFT); WAV read with the standard library's `wave`, PNG written with `zlib`.
 *   **Shapes:** the response models in `silvasonic.core.schemas.api` (AGENTS.md §8).
 *   **Contract tests:** `jsonschema` checks every implemented response against `docs/api/openapi.yaml`.
 
@@ -89,7 +90,8 @@
 
 *   **Does NOT** authenticate or authorise (yet; ADR-0034).
 *   **Does NOT** write: no desired state, no review of detections, no settings.
-*   **Does NOT** transcode media: audio is served as the station stores it (WAV); no spectrograms yet.
+*   **Does NOT** transcode media: audio is served as the station stores it (WAV).
+*   **Does NOT** keep a metrics history (`GET /station/metrics` stays `planned`): `/station/status` carries the current readings.
 *   **Does NOT** start, stop or inspect containers (Controller's job), render HTML or terminate TLS (Gateway's job).
 *   **Does NOT** touch audio capture; recording continues when the API is down.
 
@@ -103,6 +105,7 @@
 *   **Recording coverage** (`GET /stats/recordings/coverage`, `coverage.py`). SQLite joins contiguous segments into islands with window functions, so a year returns a few rows per microphone, not one per segment; Python spreads them over local hours or days. `recorded_s` counts what was recorded, deleted audio included. `expected_s` assumes the microphone's *current* enrollment and switch held since `first_seen_at`, because the station keeps no history of either. A pause longer than 2 s is a gap; the newest 2 minutes are not judged. At most a leap year of hourly buckets per request (`422 range_too_large`).
 *   **Upload state** (`GET /sync`, `GET /sync/uploads`, `routes/sync.py`). From the `cloud_sync` module, the `sync` settings, the `uploads` rows and the Upload Worker's health; the target is shown without user name or password when they are stored encrypted, and with an allow-list of plain options only.
 *   **Media** (`media.py`). Files are opened for reading and never locked; the Recorder promotes a segment by renaming it before the Indexer records it, so a served file is complete. A file opened before the response starts is sent whole even if the Janitor deletes it meanwhile. One byte range per request (RFC 9110), which is what audio players ask; a malformed or multiple range gets the whole file, a range past the end a `416` problem. `ETag` and `Cache-Control` (recordings and clips `immutable`, pictures revalidated daily) spare a phone the second download. A stored path that leaves its workspace is refused (`410`). A gone file is `410 media_unavailable`; an entry without media `404`.
+*   **Spectrograms** (`GET /recordings/{id}/spectrogram`, `spectrogram.py`). For ultrasound, which the browser cannot draw; `raw` by default. An 8-bit greyscale PNG without palette, axes or text — the client colours it — with time, frequency and level mapped as the contract describes. Each pixel is the loudest value of its cell, so a 2-ms bat call survives a 10-s image. **Bounded:** one rendering at a time in a worker thread, at most two requests waiting up to 5 s, then `503 busy` with `Retry-After`; the file is read in blocks, so memory does not grow with its length; nothing is written to disk; a strong `ETag` and `immutable` let the client keep the image. Measured on the workstation (Core Ultra 9 285H, one thread) for 10 s at 384 kHz: 70 ms and 15 MiB peak at 1200 × 400, 280 ms and 35 MiB at the contract's largest 4000 × 2000; `numpy` adds 8 MiB to the process.
 *   **Bandwidth.** A 10-second segment is about 0.96 MB processed (48 kHz) and 7.7 MB raw (384 kHz); a clip about 0.9 MB. The contract offers WAV only; a compressed format is a contract change, not built silently.
 *   The station's time zone is UTC and its language English until they become settings.
 *   **Paging** is by cursor (keyset): stable while new rows arrive, cost independent of the page.

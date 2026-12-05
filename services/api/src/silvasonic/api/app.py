@@ -22,6 +22,7 @@ from silvasonic.api.problems import register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.api.routes import router
 from silvasonic.api.settings import ApiSettings
+from silvasonic.api.spectrogram import SpectrogramRenderer
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.api import API_VERSION
 from silvasonic.core.service_context import ServiceContext
@@ -94,6 +95,7 @@ def create_app(
     app.state.settings = settings
     app.state.status_source = status_source
     app.state.host = host or HostProbe()
+    app.state.renderer = SpectrogramRenderer()
     app.state.sessions = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
     )

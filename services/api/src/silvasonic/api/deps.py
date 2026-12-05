@@ -7,6 +7,7 @@ from fastapi import Depends, Request
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.settings import ApiSettings
+from silvasonic.api.spectrogram import SpectrogramRenderer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Prefix of every route of the contract (``servers[0].url``).
@@ -42,10 +43,17 @@ def get_host(request: Request) -> HostProbe:
     return host
 
 
+def get_renderer(request: Request) -> SpectrogramRenderer:
+    """The spectrogram renderer: one rendering at a time for the whole API."""
+    renderer: SpectrogramRenderer = request.app.state.renderer
+    return renderer
+
+
 Session = Annotated[AsyncSession, Depends(get_session)]
 Settings = Annotated[ApiSettings, Depends(get_settings)]
 LiveStatus = Annotated[Heartbeats, Depends(get_heartbeats)]
 Host = Annotated[HostProbe, Depends(get_host)]
+Renderer = Annotated[SpectrogramRenderer, Depends(get_renderer)]
 
 
 def recording_audio_url(recording_id: object, stream: str) -> str:
