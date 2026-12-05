@@ -45,6 +45,11 @@ class ApiSettings(BaseSettings):
     #: ``analysis.pending_count``) is reused before the database is read again.
     API_ANALYSIS_REFRESH_S: float = 60.0
 
+    #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
+    #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
+    #: Gateway's single per-installation login (``silvasonic.api.writes``).
+    API_WRITES_ENABLED: bool = False
+
     #: The Station API contract: its ``planned`` operations answer
     #: ``module_unavailable``.
     API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT

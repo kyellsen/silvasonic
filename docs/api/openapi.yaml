@@ -1151,14 +1151,20 @@ paths:
       tags: [Modules]
       operationId: updateModule
       summary: Switch a module on or off
-      description: 'Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.'
+      description: |-
+        Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.
+        `updated_at` moves only when `enabled` changes. While the station accepts no changes
+        (`Info.writes_enabled: false`) this answers `403 writes_disabled`; a database that stays
+        locked answers `503 database_busy` with `Retry-After`.
       x-maturity: core
       x-required-role: operator
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/ModuleUpdate'}}}}
       responses:
         '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Module'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/DatabaseBusy'}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Settings ───────────────────────────────
@@ -1454,6 +1460,12 @@ components:
     Conflict:
       description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    WritesDisabled:
+      description: The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    DatabaseBusy:
+      description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Gone:
       description: The entry exists but its media was deleted (`media_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
@@ -1522,7 +1534,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
@@ -1540,7 +1552,7 @@ components:
     # ───── meta ─────
     Info:
       type: object
-      required: [api_version, software_version, setup_required, auth_methods, capabilities]
+      required: [api_version, software_version, setup_required, auth_methods, capabilities, writes_enabled]
       properties:
         api_version: {type: string, description: Version of this contract the station implements, examples: ['1.0.0']}
         software_version: {type: string}
@@ -1548,6 +1560,7 @@ components:
         auth_methods: {type: array, items: {type: string, enum: [password, totp, passkey, oidc]}, description: Open enum; ways to sign in on this station}
         capabilities: {type: array, items: {type: string}, description: 'Planned features this station implements, e.g. `live_audio`, `weather`, `exports`', examples: [[birdnet, cloud_sync]]}
         trusted_origins: {type: array, items: {type: string, format: uri}, description: Origins under which the station presents a publicly trusted certificate}
+        writes_enabled: {type: boolean, description: 'Whether the station accepts changes. Until sign-in with roles exists, an operator switches writes on per station; while they are off every write answers `403 writes_disabled`, so a client shows no control that would not work'}
     Health:
       type: object
       required: [status]

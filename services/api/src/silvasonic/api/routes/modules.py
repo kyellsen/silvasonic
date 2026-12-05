@@ -1,4 +1,10 @@
-"""Modules: ``GET /modules`` and ``GET /modules/{module_id}`` (``silvasonic.api.modules``)."""
+"""Modules: ``GET /modules``, ``GET /modules/{module_id}`` and ``PATCH /modules/{module_id}``.
+
+What a module is and where its state comes from: ``silvasonic.api.modules``.
+Switching one is a write (``silvasonic.api.writes``): ``enabled`` and, only
+when it changes, ``updated_at``; the Controller starts or stops the worker,
+and ``state`` follows.
+"""
 
 from datetime import UTC, datetime
 
@@ -13,6 +19,7 @@ from silvasonic.api.station_status import (
     analyzer_components,
     processor_components,
 )
+from silvasonic.api.writes import Writers, audit, write
 from silvasonic.core.database.models import Module
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import select
@@ -98,6 +105,40 @@ async def get_module(
     """One module."""
     module = await session.get(Module, module_id)
     if module is None or category_of(module_id) is None:
+        raise not_found("module", module_id)
+    reading = await read_station(session, settings, heartbeats, outcomes, host)
+    (view,) = views([module], reading, heartbeats, datetime.now(UTC))
+    return view
+
+
+@router.patch("/modules/{module_id}", response_model=v1.Module)
+async def update_module(
+    module_id: str,
+    update: v1.ModuleUpdate,
+    writers: Writers,
+    session: Session,
+    settings: Settings,
+    heartbeats: LiveStatus,
+    outcomes: Outcomes,
+    host: Host,
+) -> v1.Module:
+    """Switch a module on or off; ``updated_at`` moves only when ``enabled`` changes."""
+    if category_of(module_id) is None:
+        raise not_found("module", module_id)
+    now = datetime.now(UTC)
+    async with write(writers) as writer:
+        stored = await writer.get(Module, module_id)
+        if stored is None:
+            raise not_found("module", module_id)
+        old = stored.enabled
+        if old != update.enabled:
+            stored.enabled = update.enabled
+            stored.updated_at = now
+    if old != update.enabled:
+        audit("module", module_id, "enabled", old, update.enabled, now)
+    # The read session has not read yet: its snapshot holds the change.
+    module = await session.get(Module, module_id)
+    if module is None:
         raise not_found("module", module_id)
     reading = await read_station(session, settings, heartbeats, outcomes, host)
     (view,) = views([module], reading, heartbeats, datetime.now(UTC))

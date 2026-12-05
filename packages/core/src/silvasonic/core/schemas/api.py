@@ -99,6 +99,7 @@ class Info(BaseModel):
     setup_required: bool
     auth_methods: list[str]
     capabilities: list[str]
+    writes_enabled: bool
 
 
 class Health(BaseModel):
@@ -552,6 +553,14 @@ class ModuleActivity(BaseModel):
     average_duration_ms: float | None = None
     last_activity_at: AwareDatetime | None = None
     model_version: str | None = None
+
+
+class ModuleUpdate(BaseModel):
+    """The switch of a module (``ModuleUpdate``, a merge patch)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
 
 
 class Module(BaseModel):
