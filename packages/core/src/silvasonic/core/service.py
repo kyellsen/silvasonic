@@ -40,6 +40,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import signal
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,10 @@ from silvasonic.core.heartbeat import DEFAULT_HEARTBEAT_INTERVAL_S
 from silvasonic.core.service_context import ServiceContext
 
 logger = structlog.get_logger()
+
+#: How often a held service touches the liveness watchdog, in seconds; well
+#: inside its 60 s timeout.
+HOLD_TOUCH_INTERVAL_S = 10.0
 
 
 class SilvaService:
@@ -136,6 +141,30 @@ class SilvaService:
                     await asyncio.sleep(1)
         """
         raise NotImplementedError("Subclasses must implement run()")
+
+    async def hold_unhealthy(self, component: str, details: str) -> None:
+        """Report *component* unhealthy and wait for the shutdown signal.
+
+        For a worker that cannot do its work at all, such as one whose model
+        file is not the pinned one. Returning from :meth:`run` instead would
+        end the process, and the Controller, which sees only running
+        containers, would create the container again within seconds, without
+        end. The service stays up like one that refuses the database's schema
+        version (ADR-0039): its health endpoint answers ``503`` with
+        *details*, its heartbeats go on, and the next start of the container,
+        after an update for example, tries again.
+
+        Args:
+            component: Health component to report.
+            details: Why the service cannot work; shown by the health endpoint.
+        """
+        logger.error("service_held_unhealthy", component=component, details=details)
+        self.health.update_status(component, False, details)
+        while not self._shutdown_event.is_set():
+            self.health.touch()
+            # Waits on the event itself, so a patched ``asyncio.sleep`` cannot make it spin
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._shutdown_event.wait(), HOLD_TOUCH_INTERVAL_S)
 
     def get_extra_meta(self) -> dict[str, Any]:
         """Override to add service-specific fields to heartbeat meta.
