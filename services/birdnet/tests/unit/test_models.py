@@ -1,0 +1,134 @@
+"""The worker's models are pinned by content (ADR-0046)."""
+
+import hashlib
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from silvasonic.birdnet.models import (
+    BIRDNET_V2_4,
+    MODELS,
+    BirdnetModel,
+    ModelFileError,
+    PinnedFile,
+    PinnedModel,
+    verify_files,
+)
+
+WEIGHTS = b"weights of the acoustic model"
+GEO_WEIGHTS = b"weights of the range model"
+LABELS = b"Turdus merula_Eurasian Blackbird\n"
+
+
+def _pin(role: str, name: str, content: bytes) -> PinnedFile:
+    return PinnedFile(
+        role=role,  # ty: ignore[invalid-argument-type]
+        name=name,
+        sha256=hashlib.sha256(content).hexdigest(),
+        size_bytes=len(content),
+    )
+
+
+@pytest.fixture
+def model() -> BirdnetModel:
+    """A model whose three files are the byte strings above."""
+    labels = _pin("labels", "labels.txt", LABELS)
+    acoustic = PinnedModel(
+        name="Test",
+        version="1.0",
+        license="CC0-1.0",
+        label_set="test-1",
+        source_url="https://example.org/model",
+        weights=_pin("weights", "model.bin", WEIGHTS),
+        labels=labels,
+    )
+    geo = replace(acoustic, name="Test Range", weights=_pin("weights", "geo.bin", GEO_WEIGHTS))
+    return BirdnetModel(
+        key="test",
+        acoustic=acoustic,
+        geo=geo,
+        runtime="litert",
+        labels_format="lines",
+        sample_rate_hz=48_000,
+        window_s=3.0,
+    )
+
+
+@pytest.fixture
+def model_dir(tmp_path: Path) -> Path:
+    """A directory holding exactly the pinned files."""
+    (tmp_path / "model.bin").write_bytes(WEIGHTS)
+    (tmp_path / "geo.bin").write_bytes(GEO_WEIGHTS)
+    (tmp_path / "labels.txt").write_bytes(LABELS)
+    return tmp_path
+
+
+@pytest.mark.unit
+class TestVerifyFiles:
+    """Only the pinned files are run."""
+
+    def test_pinned_files_pass(self, model: BirdnetModel, model_dir: Path) -> None:
+        verify_files(model, model_dir)
+
+    @pytest.mark.parametrize("name", ["model.bin", "geo.bin", "labels.txt"])
+    def test_missing_file(self, model: BirdnetModel, model_dir: Path, name: str) -> None:
+        (model_dir / name).unlink()
+
+        with pytest.raises(ModelFileError, match=f"missing.*{name}"):
+            verify_files(model, model_dir)
+
+    def test_other_size(self, model: BirdnetModel, model_dir: Path) -> None:
+        (model_dir / "model.bin").write_bytes(WEIGHTS + b"!")
+
+        with pytest.raises(ModelFileError, match="bytes"):
+            verify_files(model, model_dir)
+
+    @pytest.mark.parametrize("name", ["model.bin", "geo.bin", "labels.txt"])
+    def test_same_size_other_content(self, model: BirdnetModel, model_dir: Path, name: str) -> None:
+        """One flipped byte is another file, whatever its name and size say."""
+        path = model_dir / name
+        content = bytearray(path.read_bytes())
+        content[0] ^= 0x01
+        path.write_bytes(bytes(content))
+
+        with pytest.raises(ModelFileError, match="SHA-256"):
+            verify_files(model, model_dir)
+
+    def test_a_directory_is_not_the_file(self, model: BirdnetModel, model_dir: Path) -> None:
+        (model_dir / "geo.bin").unlink()
+        (model_dir / "geo.bin").mkdir()
+
+        with pytest.raises(ModelFileError, match="missing"):
+            verify_files(model, model_dir)
+
+
+@pytest.mark.unit
+class TestCatalogue:
+    """What the pinned models say about themselves."""
+
+    def test_ids_name_model_and_weights(self) -> None:
+        assert BIRDNET_V2_4.acoustic.id == "birdnet-2-4-55f3e405"
+        assert BIRDNET_V2_4.geo.id == "birdnet-meta-model-2-4-2-1226f23f"
+
+    def test_v24_is_recorded_under_its_licence(self) -> None:
+        """The licence is the reason V2.4 is not the default (ADR-0046)."""
+        for pinned in BIRDNET_V2_4.models:
+            assert pinned.info.license == "CC-BY-NC-SA-4.0"
+            assert pinned.info.analyzer == "birdnet"
+
+    def test_info_lists_every_file_weights_first(self) -> None:
+        info = BIRDNET_V2_4.acoustic.info
+
+        assert [file.role for file in info.files] == ["weights", "labels"]
+        assert info.files[0].sha256 == info.weights_sha256
+        assert info.files[1].name == "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
+
+    def test_every_model_is_selectable_by_its_key(self) -> None:
+        assert MODELS, "the catalogue is empty"
+        for key, entry in MODELS.items():
+            assert entry.key == key
+            assert entry.acoustic.id != entry.geo.id
+
+    def test_no_two_models_share_an_id(self) -> None:
+        ids = [pinned.id for entry in MODELS.values() for pinned in entry.models]
+        assert len(ids) == len(set(ids))

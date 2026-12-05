@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.rollups import (
+    RollupKey,
     count_detections,
     hour_bucket,
     rollup_upsert,
@@ -24,6 +25,8 @@ RECORDING = uuid.UUID(int=10)
 OTHER_RECORDING = uuid.UUID(int=20)
 MICROPHONE_IDS = {RECORDING: MICROPHONE, OTHER_RECORDING: OTHER_MICROPHONE}
 NOON = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+MODEL = "birdnet-2-4-55f3e405"
+OTHER_MODEL = "birdnet-3-0-1-1486452f"
 
 
 def _literal_sql(statement: Any) -> str:
@@ -35,10 +38,12 @@ def _detection(
     started_at: datetime,
     species_id: str | None = "turdus-merula",
     recording_id: uuid.UUID = RECORDING,
+    model_id: str = MODEL,
 ) -> Detection:
     return Detection(
         recording_id=recording_id,
         analyzer="birdnet",
+        model_id=model_id,
         started_at=started_at,
         ended_at=started_at + timedelta(seconds=3),
         label="Turdus merula_Eurasian Blackbird",
@@ -93,14 +98,14 @@ class TestHourBucket:
 
 @pytest.mark.unit
 class TestCountDetections:
-    """One counter per hour, microphone and species."""
+    """One counter per hour, microphone, species and model."""
 
     def test_one_hour_gives_one_key(self) -> None:
         """N detections of one species in one hour are one key with count N."""
         detections = [_detection(NOON + timedelta(minutes=10 * i)) for i in range(6)]
 
         assert count_detections(detections, MICROPHONE_IDS) == {
-            (NOON, MICROPHONE, "turdus-merula"): 6
+            (NOON, MICROPHONE, "turdus-merula", MODEL): 6
         }
 
     def test_two_hours_give_two_keys(self) -> None:
@@ -113,8 +118,8 @@ class TestCountDetections:
         ]
 
         assert count_detections(detections, MICROPHONE_IDS) == {
-            (NOON, MICROPHONE, "turdus-merula"): 1,
-            (next_hour, MICROPHONE, "turdus-merula"): 2,
+            (NOON, MICROPHONE, "turdus-merula", MODEL): 1,
+            (next_hour, MICROPHONE, "turdus-merula", MODEL): 2,
         }
 
     def test_species_and_microphones_apart(self) -> None:
@@ -126,9 +131,22 @@ class TestCountDetections:
         ]
 
         assert count_detections(detections, MICROPHONE_IDS) == {
-            (NOON, MICROPHONE, "turdus-merula"): 1,
-            (NOON, MICROPHONE, "parus-major"): 1,
-            (NOON, OTHER_MICROPHONE, "turdus-merula"): 1,
+            (NOON, MICROPHONE, "turdus-merula", MODEL): 1,
+            (NOON, MICROPHONE, "parus-major", MODEL): 1,
+            (NOON, OTHER_MICROPHONE, "turdus-merula", MODEL): 1,
+        }
+
+    def test_models_apart(self) -> None:
+        """The same species in the same hour, reported by two models, is two keys."""
+        detections = [
+            _detection(NOON),
+            _detection(NOON + timedelta(seconds=3)),
+            _detection(NOON, model_id=OTHER_MODEL),
+        ]
+
+        assert count_detections(detections, MICROPHONE_IDS) == {
+            (NOON, MICROPHONE, "turdus-merula", MODEL): 2,
+            (NOON, MICROPHONE, "turdus-merula", OTHER_MODEL): 1,
         }
 
     def test_detection_without_species_is_not_counted(self) -> None:
@@ -136,7 +154,7 @@ class TestCountDetections:
         detections = [_detection(NOON, species_id=None), _detection(NOON)]
 
         assert count_detections(detections, MICROPHONE_IDS) == {
-            (NOON, MICROPHONE, "turdus-merula"): 1
+            (NOON, MICROPHONE, "turdus-merula", MODEL): 1
         }
 
     def test_nothing_to_count(self) -> None:
@@ -155,10 +173,10 @@ class TestRollupUpsert:
 
     def test_on_conflict_adds_to_the_counter(self) -> None:
         """A conflict on the key adds the new count to the stored one."""
-        sql = _literal_sql(rollup_upsert({(NOON, MICROPHONE, "turdus-merula"): 3}))
+        sql = _literal_sql(rollup_upsert({RollupKey(NOON, MICROPHONE, "turdus-merula", MODEL): 3}))
 
         assert sql.startswith("INSERT INTO detection_rollups")
-        assert "ON CONFLICT (hour_started_at, microphone_id, species_id) DO UPDATE" in sql
+        assert "ON CONFLICT (hour_started_at, microphone_id, species_id, model_id) DO UPDATE" in sql
         assert (
             "SET detection_count = (detection_rollups.detection_count + excluded.detection_count)"
             in sql
@@ -170,9 +188,9 @@ class TestRollupUpsert:
         sql = _literal_sql(
             rollup_upsert(
                 {
-                    (next_hour, MICROPHONE, "turdus-merula"): 2,
-                    (NOON, MICROPHONE, "turdus-merula"): 5,
-                    (NOON, MICROPHONE, "parus-major"): 1,
+                    RollupKey(next_hour, MICROPHONE, "turdus-merula", MODEL): 2,
+                    RollupKey(NOON, MICROPHONE, "turdus-merula", MODEL): 5,
+                    RollupKey(NOON, MICROPHONE, "parus-major", MODEL): 1,
                 }
             )
         )
@@ -180,23 +198,34 @@ class TestRollupUpsert:
         # 2026-05-01T12:00:00Z is 1 777 636 800 s after the epoch
         assert (
             "VALUES "
-            f"(1777636800000000, '{MICROPHONE.hex}', 'parus-major', 1), "
-            f"(1777636800000000, '{MICROPHONE.hex}', 'turdus-merula', 5), "
-            f"(1777640400000000, '{MICROPHONE.hex}', 'turdus-merula', 2) "
+            f"(1777636800000000, '{MICROPHONE.hex}', 'parus-major', '{MODEL}', 1), "
+            f"(1777636800000000, '{MICROPHONE.hex}', 'turdus-merula', '{MODEL}', 5), "
+            f"(1777640400000000, '{MICROPHONE.hex}', 'turdus-merula', '{MODEL}', 2) "
             "ON CONFLICT"
         ) in sql
 
     def test_model_key(self) -> None:
-        """The table is keyed by hour, microphone and species, without a rowid."""
+        """The table is keyed by hour, microphone, species and model, without a rowid."""
         table = DetectionRollup.__table__
         assert isinstance(table, Table)
         assert [column.name for column in table.primary_key.columns] == [
             "hour_started_at",
             "microphone_id",
             "species_id",
+            "model_id",
         ]
         assert table.columns["detection_count"].nullable is False
         assert table.dialect_options["sqlite"]["with_rowid"] is False
+
+    def test_rollup_key_names_the_key_columns(self) -> None:
+        """``RollupKey`` and the table's primary key are the same columns, in order.
+
+        The upsert takes its conflict target from ``RollupKey``; a key column
+        the tuple does not know would make every write fail.
+        """
+        table = DetectionRollup.__table__
+        assert isinstance(table, Table)
+        assert list(RollupKey._fields) == [column.name for column in table.primary_key.columns]
 
 
 class _FakeSession:
@@ -241,7 +270,10 @@ class TestStoreDetections:
         assert session.added == detections
         upsert = _literal_sql(session.statements[1])
         assert upsert.startswith("INSERT INTO detection_rollups")
-        assert f"VALUES (1777636800000000, '{MICROPHONE.hex}', 'turdus-merula', 2) ON" in upsert
+        assert (
+            f"VALUES (1777636800000000, '{MICROPHONE.hex}', 'turdus-merula', '{MODEL}', 2) ON"
+            in upsert
+        )
 
     async def test_no_detections_touch_nothing(self) -> None:
         """An empty result opens no statement at all."""

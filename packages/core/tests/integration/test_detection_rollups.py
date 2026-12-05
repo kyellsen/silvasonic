@@ -17,6 +17,12 @@ from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.test_utils.analysis_models import (
+    TEST_LABEL_SET,
+    TEST_MODEL_ID,
+    add_test_model,
+    other_test_model,
+)
 from sqlalchemy import Table, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,8 +43,12 @@ async def session_factory(tmp_path: Path) -> AsyncIterator[SessionFactory]:
 
 
 async def _seed_recording(session_factory: SessionFactory, name: str = "a") -> Recording:
-    """Insert a microphone with one recording, and the two species; return the recording."""
+    """Insert a microphone with one recording, the model and the two species.
+
+    Returns the recording.
+    """
     async with session_factory() as session:
+        await add_test_model(session)
         for species_id, label in (
             (BLACKBIRD, "Turdus merula_Eurasian Blackbird"),
             (GREAT_TIT, "Parus major_Great Tit"),
@@ -48,6 +58,7 @@ async def _seed_recording(session_factory: SessionFactory, name: str = "a") -> R
                     Species(
                         id=species_id,
                         analyzer="birdnet",
+                        label_set=TEST_LABEL_SET,
                         label=label,
                         scientific_name=label.split("_")[0],
                         common_names={},
@@ -78,11 +89,15 @@ async def _seed_recording(session_factory: SessionFactory, name: str = "a") -> R
 
 
 def _detection(
-    recording_id: uuid.UUID, started_at: datetime, species_id: str | None = BLACKBIRD
+    recording_id: uuid.UUID,
+    started_at: datetime,
+    species_id: str | None = BLACKBIRD,
+    model_id: str = TEST_MODEL_ID,
 ) -> Detection:
     return Detection(
         recording_id=recording_id,
         analyzer="birdnet",
+        model_id=model_id,
         started_at=started_at,
         ended_at=started_at + timedelta(seconds=3),
         label="as reported",
@@ -193,6 +208,65 @@ class TestDetectionRollups:
             (NOON, second.microphone_id, BLACKBIRD, 1),
         ]
 
+    async def test_models_are_counted_apart(self, session_factory: SessionFactory) -> None:
+        """Two models reporting one species in one hour keep a row each (ADR-0046)."""
+        recording = await _seed_recording(session_factory)
+        second = other_test_model()
+        async with session_factory() as session:
+            await add_test_model(session, second)
+            await session.commit()
+
+        await _store(
+            session_factory,
+            [
+                _detection(recording.id, NOON),
+                _detection(recording.id, NOON + timedelta(seconds=3)),
+                _detection(recording.id, NOON, model_id=second.id),
+            ],
+        )
+
+        async with session_factory() as session:
+            rows = await session.execute(
+                select(DetectionRollup.model_id, DetectionRollup.detection_count)
+            )
+            counts = {model_id: count for model_id, count in rows}
+        assert counts == {TEST_MODEL_ID: 2, second.id: 1}
+
+    async def test_unregistered_model_is_refused(self, session_factory: SessionFactory) -> None:
+        """A detection must name a model the station has a row for.
+
+        The detection has no species, so no rollup row is written: it is the
+        ``detections`` table itself that refuses.
+        """
+        recording = await _seed_recording(session_factory)
+
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            await _store(
+                session_factory,
+                [_detection(recording.id, NOON, None, model_id="never-registered")],
+            )
+
+        assert await _detection_count(session_factory) == 0
+
+    async def test_rollup_of_an_unregistered_model_is_refused(
+        self, session_factory: SessionFactory
+    ) -> None:
+        """A counter must name a model the station has a row for, too."""
+        recording = await _seed_recording(session_factory)
+
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            async with session_factory() as session:
+                connection = await session.connection()
+                await connection.exec_driver_sql(
+                    "INSERT INTO detection_rollups "
+                    "(hour_started_at, microphone_id, species_id, model_id, detection_count) "
+                    "VALUES (?, ?, ?, 'never-registered', 1)",
+                    (1_777_636_800_000_000, recording.microphone_id.hex, BLACKBIRD),
+                )
+                await session.commit()
+
+        assert await _rollups(session_factory) == []
+
     async def test_detection_without_species_is_stored_but_not_counted(
         self, session_factory: SessionFactory
     ) -> None:
@@ -258,7 +332,9 @@ class TestDetectionRollups:
         monkeypatch.setattr(
             rollups,
             "count_detections",
-            lambda detections, microphone_ids: {(NOON, recording.microphone_id, BLACKBIRD): 0},
+            lambda detections, microphone_ids: {
+                (NOON, recording.microphone_id, BLACKBIRD, TEST_MODEL_ID): 0
+            },
         )
 
         with pytest.raises(IntegrityError, match="CHECK constraint failed"):
@@ -321,12 +397,12 @@ class TestDetectionRollupsTable:
         """A row is a full UTC hour with at least one detection."""
         recording = await _seed_recording(session_factory)
 
-        with pytest.raises(IntegrityError):
+        with pytest.raises(IntegrityError, match="CHECK constraint failed"):
             async with session_factory() as session:
                 connection = await session.connection()
                 await connection.exec_driver_sql(
                     "INSERT INTO detection_rollups "
-                    "(hour_started_at, microphone_id, species_id, detection_count) "
-                    "VALUES (?, ?, ?, ?)",
-                    (hour_us, recording.microphone_id.hex, BLACKBIRD, count),
+                    "(hour_started_at, microphone_id, species_id, model_id, detection_count) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (hour_us, recording.microphone_id.hex, BLACKBIRD, TEST_MODEL_ID, count),
                 )

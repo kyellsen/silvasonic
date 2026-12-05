@@ -19,8 +19,9 @@ from typing import Any
 
 # Raised with every change to schema.sql.  1: the first schema (ADR-0033,
 # ADR-0037).  2: adds detection_rollups (v0.9.0).  3: one recording per
-# segment, raw_path and processed_path unique (v0.9.0).
-SCHEMA_VERSION = 3
+# segment, raw_path and processed_path unique (v0.9.0).  4: analysis_models;
+# detections and rollups name their model, species their label set (ADR-0046).
+SCHEMA_VERSION = 4
 
 
 class SchemaVersionError(RuntimeError):

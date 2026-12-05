@@ -30,6 +30,7 @@ from silvasonic.processor.janitor import (
     RetentionMode,
     run_cleanup,
 )
+from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -145,16 +146,18 @@ async def _seed_detection(
 ) -> None:
     """Insert a detection row referencing a recording."""
     async with factory() as session:
+        await add_test_model(session)
         await session.execute(
             text("""
                 INSERT INTO detections (
-                    started_at, ended_at, recording_id, analyzer, label, confidence,
+                    started_at, ended_at, recording_id, analyzer, model_id, label, confidence,
                     clip_path, details
                 ) VALUES (
                     :now_us,
                     :now_us + 3000000,
                     :recording_id,
                     :analyzer,
+                    :model_id,
                     'TestLabel',
                     0.9,
                     :clip_path,
@@ -165,6 +168,7 @@ async def _seed_detection(
                 "now_us": to_epoch_us(datetime.now(UTC)),
                 "recording_id": recording_id,
                 "analyzer": analyzer,
+                "model_id": TEST_MODEL_ID,
                 "clip_path": clip_path,
             },
         )

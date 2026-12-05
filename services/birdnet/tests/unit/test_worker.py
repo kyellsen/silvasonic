@@ -4,7 +4,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from silvasonic.birdnet.models import ModelFileError
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 
 
 @pytest.mark.unit
@@ -38,6 +40,84 @@ class TestBirdNETServiceUnit:
 
         # Test won't hang if shutdown logic is respected
         assert True
+
+    @pytest.mark.asyncio
+    async def test_unpinned_model_file_stops_the_worker(
+        self,
+        mock_service: BirdNETService,
+        model_files: MagicMock,
+        model_registration: AsyncMock,
+    ) -> None:
+        """A model file that is not the pinned one is never loaded (ADR-0046).
+
+        The worker reports itself unhealthy and returns before it loads the
+        model, registers it or claims a recording.
+        """
+        mock_service.birdnet_config = MagicMock()
+        mock_service.station_config = MagicMock()
+        model_files.side_effect = ModelFileError("model.tflite has SHA-256 00, pinned is 55")
+
+        with (
+            patch("builtins.open"),
+            patch("silvasonic.birdnet.service.Interpreter") as interpreter,
+            patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
+            patch("asyncio.sleep"),
+        ):
+            await mock_service.run()
+
+        model_files.assert_called_once()
+        interpreter.assert_not_called()
+        model_registration.assert_not_awaited()
+        claim.assert_not_awaited()
+        assert mock_service.health._components["birdnet"]["healthy"] is False
+        assert "SHA-256" in mock_service.health._components["birdnet"]["details"]
+
+    @pytest.mark.asyncio
+    async def test_model_conflict_stops_the_worker(
+        self, mock_service: BirdNETService, model_registration: AsyncMock
+    ) -> None:
+        """A database that describes the model differently gets no results from it."""
+        mock_service.birdnet_config = MagicMock()
+        mock_service.station_config = MagicMock()
+        model_registration.side_effect = AnalysisModelConflictError("different license")
+
+        with (
+            patch("builtins.open"),
+            patch("silvasonic.birdnet.service.Interpreter"),
+            patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
+            patch("asyncio.sleep"),
+        ):
+            await mock_service.run()
+
+        model_registration.assert_awaited_once_with(mock_service.model)
+        claim.assert_not_awaited()
+        assert mock_service.health._components["birdnet"]["healthy"] is False
+
+    @pytest.mark.asyncio
+    async def test_models_are_registered_before_the_first_claim(
+        self, mock_service: BirdNETService, model_registration: AsyncMock
+    ) -> None:
+        """No detection can be stored before its model has a row."""
+        mock_service.birdnet_config = MagicMock()
+        mock_service.station_config = MagicMock()
+        order: list[str] = []
+        model_registration.side_effect = lambda model: order.append("register")
+
+        async def claim() -> None:
+            order.append("claim")
+            mock_service._shutdown_event.set()
+
+        with (
+            patch("builtins.open"),
+            patch("silvasonic.birdnet.service.Interpreter"),
+            patch("silvasonic.birdnet.service.get_session", side_effect=RuntimeError("no db")),
+            patch.object(mock_service, "_refresh_config", new=AsyncMock()),
+            patch.object(mock_service, "_claim_next_recording", side_effect=claim),
+            patch("asyncio.sleep"),
+        ):
+            await mock_service.run()
+
+        assert order == ["register", "claim"]
 
 
 @pytest.mark.unit

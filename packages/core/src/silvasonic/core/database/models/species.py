@@ -8,16 +8,20 @@ from sqlalchemy.orm import Mapped, mapped_column
 class Species(Base):
     """Metadata registry for all detection classes (Bio- & Anthropophony).
 
-    ``id`` is a slug of the scientific name (ADR-0033); ``(analyzer, label)``
-    is how an analyzer reports the class.
+    ``id`` is a slug of the scientific name (ADR-0033); ``(label_set, label)``
+    is how a model's list of classes names it.  The row is created from the
+    first label set that reports the class, and its names and ``category``
+    follow that set's taxonomy (ADR-0046).
     """
 
     __tablename__ = "species"
-    __table_args__ = (UniqueConstraint("analyzer", "label"),)
+    __table_args__ = (UniqueConstraint("label_set", "label"),)
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
 
     analyzer: Mapped[str] = mapped_column(Text, nullable=False)
+    # The label set whose class created the row (analysis_models.label_set)
+    label_set: Mapped[str] = mapped_column(Text, nullable=False)
     label: Mapped[str] = mapped_column(Text, nullable=False)
 
     scientific_name: Mapped[str] = mapped_column(Text, nullable=False)
@@ -31,7 +35,7 @@ class Species(Base):
         JSON, default=dict, server_default=text("'{}'"), nullable=False
     )
 
-    # bird, bat, mammal, amphibian, insect, human, environment, other
+    # Taxon group of the class (silvasonic.core.schemas.species.SpeciesCategory)
     category: Mapped[str] = mapped_column(
         Text, default="other", server_default=text("'other'"), nullable=False
     )
