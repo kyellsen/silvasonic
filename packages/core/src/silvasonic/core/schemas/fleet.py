@@ -102,6 +102,9 @@ class ReportSample(BaseModel):
     uptime_s: int | None = None
     used_percent: float | None = None
     days_until_cleanup: float | None = None
+    #: Open enum (the station contract's ``SyncStatus.state``).
+    upload_state: str | None = None
+    upload_pending_count: int | None = None
     software_version: str | None = None
 
 
