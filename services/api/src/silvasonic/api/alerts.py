@@ -18,6 +18,12 @@ history).  The codes and their severities are
     has no latitude or longitude.
 *   ``sync.failing`` — an archive target is set and the upload state is
     ``failing``.
+*   ``analysis.failing`` — a switched-on analyzer finished at least
+    :data:`ANALYSIS_FAILURES` recordings as ``failed`` in the last
+    :data:`ANALYSIS_WINDOW` and none as ``done`` (subject: the module;
+    ``params.failed_count``, ``params.last_reason``).  ``skipped`` counts
+    neither way, or the recordings an analyzer passes over would hide a
+    failure; the first ``done`` clears it.
 
 **Identity.**  ``id`` is a UUIDv5 of the station, the code and the subject
 (``alert_id`` in core): the same while the condition holds, across restarts
@@ -26,7 +32,8 @@ of the API, and the same again if it returns.
 **Since when.**  ``raised_at`` is the earliest time the station knows the
 condition held: the start of a stalled microphone's newest segment (or when
 it was first seen), the later of the last change to the location and to
-BirdNET's switch, the first upload that failed after the last success.
+BirdNET's switch, the first upload that failed after the last success, the
+oldest failure of a failing analyzer in the window.
 Where the station knows no such time, it is when this API process first
 saw the condition; that resets when the API restarts.
 """
@@ -36,7 +43,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from silvasonic.api.activity import activity_of, expected_to_record
@@ -46,6 +53,12 @@ from silvasonic.api.station_status import MicrophoneRow
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+
+#: How far back ``analysis.failing`` looks at finished analyses.
+ANALYSIS_WINDOW = timedelta(minutes=30)
+
+#: Failures in the window, with no success, that make ``analysis.failing``.
+ANALYSIS_FAILURES = 20
 
 #: Severities, most urgent first.
 SEVERITY_RANK: Mapping[str, int] = {"critical": 0, "warning": 1, "info": 2}
@@ -72,6 +85,25 @@ class Condition:
 
 
 @dataclass(frozen=True)
+class AnalyzerOutcomes:
+    """How one analyzer's analyses finished in the window.
+
+    Attributes:
+        analyzer: The analyzer's module id.
+        failed_count: Analyses that ended ``failed``.
+        done_count: Analyses that ended ``done``.
+        first_failed_at: The oldest of the failures.
+        last_reason: The ``reason`` of the newest failure.
+    """
+
+    analyzer: str
+    failed_count: int
+    done_count: int
+    first_failed_at: datetime | None
+    last_reason: str | None
+
+
+@dataclass(frozen=True)
 class StationFacts:
     """What the conditions are judged from (gathered by ``routes.station``)."""
 
@@ -84,6 +116,8 @@ class StationFacts:
     #: BirdNET is switched on and the station has no latitude or longitude.
     location_missing: bool
     location_missing_since: datetime | None
+    #: Per switched-on analyzer, how its analyses ended in :data:`ANALYSIS_WINDOW`.
+    analysis: Sequence[AnalyzerOutcomes] = ()
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
@@ -129,6 +163,16 @@ def conditions(facts: StationFacts) -> list[Condition]:
                 since=facts.sync_failing_since,
             )
         )
+    for outcome in facts.analysis:
+        if outcome.failed_count >= ANALYSIS_FAILURES and outcome.done_count == 0:
+            found.append(
+                Condition(
+                    AlertCode.ANALYSIS_FAILING,
+                    v1.ResourceRef(type="module", id=outcome.analyzer),
+                    {"failed_count": outcome.failed_count, "last_reason": outcome.last_reason},
+                    outcome.first_failed_at,
+                )
+            )
     return found
 
 

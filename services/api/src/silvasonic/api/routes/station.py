@@ -3,7 +3,7 @@
 import platform
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -11,7 +11,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 from fastapi import APIRouter, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
-from silvasonic.api.alerts import StationFacts, alerts_of, conditions, counts
+from silvasonic.api.alerts import (
+    ANALYSIS_WINDOW,
+    AnalyzerOutcomes,
+    StationFacts,
+    alerts_of,
+    conditions,
+    counts,
+)
 from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.localization import STATION_LANGUAGE
@@ -31,7 +38,7 @@ from silvasonic.api.station_status import (
 )
 from silvasonic.core import __version__
 from silvasonic.core.database.models import Microphone, Module, Recording, SettingsSection
-from silvasonic.core.database.types import from_epoch_us
+from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.settings import StationSettings
@@ -151,6 +158,51 @@ def _waiting_for(analyzer: str) -> ColumnElement[bool]:
     return or_(entry.is_(None), state == "running")
 
 
+#: Recordings made this long before now are not searched for finished analyses.
+#: A wider bound costs a JSON read per row on every status request; an
+#: analyzer that fails on everything fails fast and reaches recent recordings.
+ANALYSIS_LOOKBACK = timedelta(hours=6)
+
+
+async def analysis_outcomes(
+    session: AsyncSession, enabled: set[str], now: datetime
+) -> list[AnalyzerOutcomes]:
+    """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``."""
+    since = (now - ANALYSIS_WINDOW).astimezone(UTC).isoformat()
+    made_after = to_epoch_us(now - ANALYSIS_LOOKBACK)
+    outcomes: list[AnalyzerOutcomes] = []
+    for analyzer in sorted(enabled):
+        entry = f"$.{analyzer}"
+        state = func.json_extract(Recording.analysis_state, f"{entry}.state", type_=String)
+        finished = func.json_extract(Recording.analysis_state, f"{entry}.finished_at", type_=String)
+        reason = func.json_extract(Recording.analysis_state, f"{entry}.reason", type_=String)
+        rows = await session.execute(
+            select(state, finished, reason).where(
+                made_after < _STARTED_US,
+                state.in_(("failed", "done")),
+                func.julianday(finished) >= func.julianday(since),
+            )
+        )
+        failed: list[tuple[datetime, str | None]] = []
+        done_count = 0
+        for row_state, row_finished, row_reason in rows:
+            if row_state == "done":
+                done_count += 1
+            else:
+                failed.append((datetime.fromisoformat(row_finished), row_reason))
+        failed.sort(key=lambda item: item[0])
+        outcomes.append(
+            AnalyzerOutcomes(
+                analyzer=analyzer,
+                failed_count=len(failed),
+                done_count=done_count,
+                first_failed_at=failed[0][0] if failed else None,
+                last_reason=failed[-1][1] if failed else None,
+            )
+        )
+    return outcomes
+
+
 async def analysis_pending(session: AsyncSession, enabled: set[str]) -> int:
     """Recordings on disk that wait for at least one enabled analyzer."""
     if not enabled:
@@ -220,6 +272,7 @@ async def read_station(
         ),
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
+        analysis=await analysis_outcomes(session, enabled, datetime.now(UTC)),
     )
     return StationReading(station=station, enabled=enabled, facts=facts)
 
