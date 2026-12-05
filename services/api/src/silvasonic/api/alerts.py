@@ -21,7 +21,8 @@ history).  The codes and their severities are
     the reason the Upload Worker ended its last batch with —
     ``connection_error``, ``target_full``, ``target_failing`` — or
     ``worker_failed`` for any other problem it reports; without a word from
-    it, the kind of the newest failed upload).
+    it, the kind of the newest failed upload, ``upload_failed`` if it has
+    none).
 *   ``sync.budget_ahead`` — an archive target is set and it uses its budget
     faster than the pace of the period allows (phase ``ahead_of_pace``;
     ``params.used_bytes``, ``params.allowance_bytes``,
