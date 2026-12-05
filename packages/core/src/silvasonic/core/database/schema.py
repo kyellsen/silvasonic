@@ -144,8 +144,8 @@ def refusal_message(found: int, expected: int) -> str:
     if found < expected:
         return (
             f"database schema version {found} is older than this code, which expects "
-            f"{expected}: the migration step has not run or has failed. Stop every "
-            f"service that opens the database and run `{MIGRATE_COMMAND}` "
+            f"{expected}: the migration step has not run or has failed. Run "
+            f"`{MIGRATE_COMMAND}` (`just migrate`) "
             "(services/database/README.md, Schema Management)"
         )
     return (

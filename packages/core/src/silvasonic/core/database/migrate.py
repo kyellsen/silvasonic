@@ -6,9 +6,12 @@
 
 This step is the only thing that changes a database which holds a schema.
 No service does: a service refuses a version it does not ship
-(:mod:`silvasonic.core.database.session`).  The step runs once before the
-database clients start, from an image the station already has; whoever
-starts an update stops the clients first.
+(:mod:`silvasonic.core.database.session`).  The step runs before the
+database clients start, from an image the station already has.  An update
+runs it on its own first, while the old stack keeps running, and restarts
+the stack only on exit 0 (``just update``, ``services/database/README.md``):
+the old services refuse the database from the commit on, and nothing stops
+a Recorder.
 
 What it does, in order:
 
