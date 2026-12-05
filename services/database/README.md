@@ -22,7 +22,7 @@
 
 ### Inputs
 
-*   **SQL from the services with DB access:** Controller, Processor, BirdNET, the development UIs and, as planned, the API service, BatDetect and Weather. **Not** the Recorder (ADR-0013).
+*   **SQL from the services with DB access:** Controller, Processor, BirdNET, Bats, the development UIs and, as planned, the API service and Weather. **Not** the Recorder (ADR-0013).
 
 ### Processing
 

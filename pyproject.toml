@@ -28,7 +28,6 @@ exclude = [
 
     "services/web-interface",
     "services/icecast",
-    "services/batdetect",
     "services/weather",
     "services/tailscale",
 ]

@@ -93,7 +93,7 @@
 *   **Does NOT** process audio data (Recorder + Processor's job).
 *   **Does NOT** serve the User Interface (Web-Interface's job).
 *   **Does NOT** store business data persistently (Database's job).
-*   **Does NOT** perform heavy inference (BirdNET / BatDetect's job).
+*   **Does NOT** perform heavy inference (the job of BirdNET and Bats).
 *   **Does NOT** expose an HTTP API beyond `/healthy` — CRUD operations are handled by the Web-Interface (FastAPI + Swagger, see [ADR-0003](../../docs/adr/0003-frontend-architecture.md)). Control actions are routed declaratively via DB + Redis nudge (see §Reconcile-Nudge Subscriber above).
 
 ---
@@ -422,7 +422,7 @@ Specific technical rules the Controller must obey:
 | ---------------- | --------------- | --------------------------- |
 | **Protected**    | `-999`          | Recorder                    |
 | **Default**      | `0`             | Tier 1 infrastructure       |
-| **Expendable**   | `500`           | BirdNET, BatDetect, Weather |
+| **Expendable**   | `500`           | BirdNET, Bats, Weather |
 
 The Recorder's `oom_score_adj=-999` ensures it is the **last** process the Linux OOM Killer targets. This is the final line of defense for Data Capture Integrity.
 

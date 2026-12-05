@@ -486,7 +486,7 @@ This chapter covers three fields: bat analysis (the basis for the planned BatDet
 
 **Validation practice.** The [LfU Bayern](https://www.lfu.bayern.de/natur/fledermausschutz/lautaufzeichnungen/index.htm) has its own identification criteria, with *Myotis* in a separate part. Only records confirmed at species level, or at least at genus level, enter the Artenschutzkartierung (Bavaria's species conservation database). BatDetect2 recommends calibrating thresholds on locally verified data and documenting the chosen threshold together with its rationale ([validation docs](https://github.com/macaodha/batdetect2/blob/main/docs/source/explanation/model-output-and-validation.md)).
 
-**What this means for the BatDetect plan** ([`docs/services/batdetect.md`](https://github.com/kyellsen/silvasonic/blob/main/docs/services/batdetect.md)):
+**What this means for the BatDetect plan** ([`docs/services/bats.md`](https://github.com/kyellsen/silvasonic/blob/main/docs/services/bats.md)):
 
 1. According to the plan, BatDetect2 is "trained on European full-spectrum ultrasonic recordings". In fact, the bundled model is the **UK model**.
 2. "No TFLite variant / no lightweight alternative" and "Python 3.13" are outdated. BSG-BATS is available as ONNX, an ONNX export for BatDetect2 is in progress, and Python 3.14 is supported.

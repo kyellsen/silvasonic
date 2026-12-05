@@ -127,11 +127,11 @@ The frame around every page — header, menu, inspector, player bar, time range,
 ### Tab: Modules
 | Feature | Description |
 | --------- | ------------- |
-| Module Toggles | Enable/disable Livesound, BirdNET, BatDetect, Weather individually |
+| Module Toggles | Enable/disable Livesound, BirdNET, Bats, Weather individually |
 | BirdNET Min. Confidence | Range slider (0.1–1.0): detection threshold for bird species (Default: empty = standard) |
 | BirdNET Analysis Window | Start/End time picker: limit analysis time window (Default: empty = 24/7) |
-| BatDetect Min. Confidence | Range slider (0.1–1.0): detection threshold for bat species (Default: empty = standard) |
-| BatDetect Analysis Window | Start/End time picker: limit analysis to active hours (Default: empty = 24/7) |
+| Bats Min. Confidence | Range slider (0.1–1.0): detection threshold for bat species (Default: empty = standard) |
+| Bats Analysis Window | Start/End time picker: limit analysis to active hours (Default: empty = 24/7) |
 | **Apply & Reload System** Button 🟨 | Applies module changes — system reload required |
 
 ### Tab: Storage & Retention
@@ -255,17 +255,17 @@ Every User Story and whether its acceptance criteria become visible in the front
 | US-B05 | Analysis status in dashboard | Dashboard + Inspector (BirdNET running/backlog) | ✅ |
 | US-B06 | Enable and disable BirdNET | Settings → Modules (BirdNET Toggle) | ✅ |
 
-### BatDetect (US-BD01–BD07)
+### Bats (US-BD01–BD07)
 
 | Story | Title | Frontend Feature | Covered? |
 |-------|-------|-----------------|------------|
 | US-BD01 | Detect bat species | Bats → Discovery + Analyzer | ✅ |
 | US-BD02 | Ultrasound microphones only | ⚙️ Backend-Only (Filter) — Dashboard shows qualifying mics | ✅ indirect |
-| US-BD03 | Analyze only during bat-active hours | Settings → Modules: BatDetect Analysis Window (Start/End Time) | ✅ |
-| US-BD04 | Adjust detection accuracy | Settings → Modules: BatDetect Min. Confidence Slider | ✅ |
+| US-BD03 | Analyze only during bat-active hours | Settings → Modules: Bats Analysis Window (Start/End Time) | ✅ |
+| US-BD04 | Adjust detection accuracy | Settings → Modules: Bats Min. Confidence Slider | ✅ |
 | US-BD05 | View detected species | Bats → Discovery (Species list + sorting) | ✅ |
-| US-BD06 | Analysis status in dashboard | Dashboard + Inspector (BatDetect status) | ✅ |
-| US-BD07 | Enable and disable BatDetect | Settings → Modules (BatDetect Toggle) | ✅ |
+| US-BD06 | Analysis status in dashboard | Dashboard + Inspector (Bats status) | ✅ |
+| US-BD07 | Enable and disable Bats | Settings → Modules (Bats Toggle) | ✅ |
 
 ### Gateway (US-GW01–GW03)
 
@@ -303,8 +303,8 @@ These features are **successfully validated in the `web-mock` UI prototype**, bu
 | 2 | **Watchdog Status** | US-R06 | Watchdog Health Card on Recorder Detail: Progress-Bar `restarts / max` | ✅ Web-Mock |
 | 3 | **Upload Bandwidth + Time Window** | US-U04 | Bandwidth Limit (KB/s) + Upload Window in Settings → Remotes and Cloud Sync Detail | ✅ Web-Mock |
 | 4 | **Upload Protocol (Audit-Log)** | US-U06 | Upload History Table on Cloud Sync Page (Status ✓/✗/⏳, Size, Duration, Error) | ✅ Web-Mock |
-| 5 | **BirdNET/BatDetect Confidence** | US-B04, US-BD04 | Min. Confidence Range-Slider in Settings → Modules (per service) | ✅ Web-Mock |
-| 6 | **Analysis Window** | US-BD03, US-B04 | Start/End time picker in Settings → Modules (BirdNET + BatDetect, Default: empty = 24/7) | ✅ Web-Mock |
+| 5 | **BirdNET/Bats Confidence** | US-B04, US-BD04 | Min. Confidence Range-Slider in Settings → Modules (per service) | ✅ Web-Mock |
+| 6 | **Analysis Window** | US-BD03, US-B04 | Start/End time picker in Settings → Modules (BirdNET + Bats, Default: empty = 24/7) | ✅ Web-Mock |
 
 ---
 
@@ -358,5 +358,5 @@ These features are essential but are **intentionally not** exposed in the fronte
 | v1.1.0 (Icecast) | ~4 (Livesound Player, Stream URL) |
 | v0.9.0 (BirdNET) | ~5 (Birds Discovery/Analyzer/Statistics) |
 | v1.2.0 (Weather) | ~4 (Weather Tabs) |
-| v1.3.0 (BatDetect) | ~4 (Bats Discovery/Analyzer/Statistics) |
+| v1.3.0 (Bats) | ~4 (Bats Discovery/Analyzer/Statistics) |
 | v1.5.0 (Tailscale) | ~3 (VPN Toggle, Status, Logs) |

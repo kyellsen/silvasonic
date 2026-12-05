@@ -43,7 +43,7 @@ The stack is [ADR-0036](../adr/0036-svelte-spa-frontend.md)'s; the look is in [U
 
 - **Look:** Shared design tokens and components per [UI, UX & Design System](../arch/frontend_design_system.md) and [ADR-0036](../adr/0036-svelte-spa-frontend.md).
 - **Typography:** Geist for UI text, Geist Mono for data values and log output.
-- **Data Visualization (TO-BE):** Apache ECharts for time-series, heatmaps, histograms. Wavesurfer.js v7 with Regions plugin for BirdNET/BatDetect annotation overlay, Timeline, Minimap, pre-computed peaks.
+- **Data Visualization (TO-BE):** Apache ECharts for time-series, heatmaps, histograms. Wavesurfer.js v7 with Regions plugin for BirdNET/Bats annotation overlay, Timeline, Minimap, pre-computed peaks.
 - **Offline:** All assets are part of the static build. No CDN at runtime.
 
 ---

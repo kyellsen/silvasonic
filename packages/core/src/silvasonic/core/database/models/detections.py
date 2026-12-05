@@ -10,7 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 
 class Detection(Base):
-    """Stores analysis results from various analyzers (BirdNET, BatDetect, etc.)."""
+    """Stores analysis results from various analyzers (BirdNET, Bats, etc.)."""
 
     __tablename__ = "detections"
 

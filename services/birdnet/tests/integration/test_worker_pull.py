@@ -324,7 +324,7 @@ async def test_stale_claim_is_taken_over_fresh_one_is_not(
         recs[0].analysis_state = {"birdnet": AnalysisClaim.at(now).to_json()}  # worker alive
         recs[1].analysis_state = {
             "birdnet": AnalysisClaim.at(now - CLAIM_LEASE - timedelta(minutes=1)).to_json(),
-            "batdetect": other,  # worker died; another analyzer is done
+            "bats": other,  # worker died; another analyzer is done
         }
         await session.commit()
         alive_id, stale_id = recs[0].id, recs[1].id
@@ -340,6 +340,6 @@ async def test_stale_claim_is_taken_over_fresh_one_is_not(
         alive = await session.get(Recording, alive_id)
     assert stale is not None
     assert alive is not None
-    assert stale.analysis_state["batdetect"] == other
+    assert stale.analysis_state["bats"] == other
     assert stale.analysis_state["birdnet"]["state"] == "done"
     assert alive.analysis_state["birdnet"]["state"] == "running"
