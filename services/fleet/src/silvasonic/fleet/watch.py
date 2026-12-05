@@ -10,8 +10,10 @@ After the pass, a round of sending starts in a task of its own: one message
 for each alert that was raised and one for each that ended.  An alert
 remembers when its message left, so a message is sent once, and one that no
 channel took is tried again with a later round.  The pass never waits for
-the round, and a round that still runs is not started twice: a channel that
-hangs delays the messages, never the judging of a station.
+the round, and a round that still runs is not started twice; it goes once
+more when it ends, so a message raised meanwhile does not wait for the
+next interval.  A channel that hangs delays the messages, never the
+judging of a station.
 
 A message that no channel takes, because the server has no network or the
 channel is down, waits and does not stop the watch.  Once one has waited
@@ -144,6 +146,8 @@ class Watch:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._sending: asyncio.Task[None] | None = None
+        #: Whether a pass ended while a round ran: then the round goes once more.
+        self._send_again = False
         self._last_pass = time.monotonic()
         #: Server time at which the first message no channel took was due.
         self._undelivered_since: datetime | None = None
@@ -222,16 +226,24 @@ class Watch:
             self._wake.clear()
 
     def _start_sending(self) -> None:
-        """Start a round of sending, unless the last one still runs."""
+        """Start a round of sending; while one runs, ask it to go once more."""
         if self._sending is None or self._sending.done():
-            self._sending = asyncio.create_task(self._send_round(), name="fleet-send")
+            self._sending = asyncio.create_task(self._send_rounds(), name="fleet-send")
+        else:
+            self._send_again = True
 
-    async def _send_round(self) -> None:
-        try:
-            await self.send_due()
-        except Exception:
-            # The next pass starts another round; the messages are still due.
-            logger.exception("fleet.sending_failed")
+    async def _send_rounds(self) -> None:
+        """Send, and again while passes ended meanwhile: their messages leave at once."""
+        while True:
+            self._send_again = False
+            try:
+                await self.send_due()
+            except Exception:
+                # The next pass starts another round; the messages are still due.
+                logger.exception("fleet.sending_failed")
+                return
+            if not self._send_again:
+                return
 
     def start(self) -> None:
         """Begin the passes as a task of the running event loop."""
