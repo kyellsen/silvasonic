@@ -4,7 +4,7 @@
 >
 > **Specification:** [Web Interface](../docs/services/web_interface.md) · [Shell and Interaction Model](../docs/arch/web_interface_shell.md) · [ADR-0036](../docs/adr/0036-svelte-spa-frontend.md)
 
-**AS-IS:** The shell and three views with data from the Station API: *Overview* (summary, latest detections, most heard species, timeline and heat map from the rollups), *Discover* (the detections of the range as a list with filters) and *Station* (identity, microphones, storage with its forecast). The app reads the station only through `/api/v1`; it writes nothing yet.
+**AS-IS:** The shell and four views with data from the Station API: *Overview* (summary, latest detections, most heard species, timeline and heat map from the rollups), *Discover* (the detections of the range as a list with filters), *Timeline* (recording coverage with its gaps, the recordings with audio and spectrogram) and *Station* (identity, microphones, storage with its forecast). The app reads the station only through `/api/v1`; it writes nothing yet.
 **Target:** Every page of the specification, sign-in against the API (ADR-0034), live state and media. Milestone: [v0.11.0](../docs/development/milestones/milestone_0_11_0.md).
 
 ---
@@ -19,7 +19,9 @@
 | Theme | Light and dark follow the device; the toggle overrides it |
 | Overview, Station | Real data, see above |
 | Discover | The detections of the range, 50 at a time, with the group switch (All · Birds · Bats) and filters for species, microphone, least confidence and order; all of them in the address (`?group=birds&species=…&microphone=…&confidence=0.7&sort=oldest`). A row opens in the inspector with its clip. Not built: review by keyboard (waits for the API's writes), the Statistics, Dawn chorus and Migration tabs, the species page |
-| Timeline, Live, Environment | A page that says it is not built yet |
+| Timeline | *Recording coverage*: a row per microphone, a cell per hour (ranges up to two days) or day, each recorded without a gap, with gaps, not at all, or not expected; a cell opens in the inspector and becomes the range. Under it the recordings of the range, 50 at a time, with filters for a microphone, *only with detections* and the order, in the address (`?microphone=…&detections=1&sort=oldest`). A recording opens in the inspector: listening (the 48 kHz file where the station keeps one, else the raw one), the spectrogram, its files and what each analyzer made of it. Not built: the detections of a recording marked on its spectrogram, an enlarged spectrogram, download |
+| Spectrogram | The station's intensity map of the raw stream (`GET /recordings/{id}/spectrogram`, an 8-bit image of levels), asked for at the width it is shown at; above 300 kHz sample rate it ends at 150 kHz. The app colours it with the token package's scale between the median and the loudest levels of that recording, says the two in dBFS under it, and draws the axes. While the station is busy drawing another one (`503` with `Retry-After`) it waits and asks again. While the recording plays, a line shows where; a click moves there. Nothing is computed from the audio in the browser |
+| Live, Environment | A page that says it is not built yet |
 | Settings | Language and theme of this browser; station settings wait for the API's writes |
 | Sign-in | None of its own: the Gateway's basic auth, until ADR-0034 is decided |
 
@@ -31,9 +33,9 @@ The app asks for these operations of the [contract](../docs/api/openapi.yaml) on
 | --- | --- |
 | `GET /station/status` | *Recording* tile, station dot in the header, *System* and *Services* under Station → Diagnostics |
 | `GET /sync` | *Upload* tile, *Upload* under Station → Storage and Sync |
-| `GET /stats/recordings/coverage` | *Recording coverage* under the timeline |
+| `GET /stats/recordings/coverage` | *Recording coverage* under the Overview's timeline and on Timeline |
 | `GET /alerts` | The bell in the header, which is not shown until the operation answers. Once it does, an alert is worded by its code and leads to the page of its cause |
-| Media (`clip_url` of a detection) | *Play clip* in the details of a detection |
+| Media (`clip_url` of a detection, audio and spectrogram of a recording) | *Play clip* in the details of a detection; *Listen* and the spectrogram in the details of a recording |
 
 An animal group is a species category (`bird`, `bat`). `GET /detections` has no filter for it, so Discover reads the species of the group that were detected in the range (`GET /species?category=…`, at most 500) and asks for the detections of those species.
 
@@ -64,7 +66,7 @@ Colours, type and chart colours come only from the token package `arbo-design` (
 
 ## 4. Tests
 
-*   **Unit (Vitest):** time range and zones, buckets of the charts, formats, navigation, theme rule; beside the code as `*.test.ts`.
+*   **Unit (Vitest):** time range and zones, buckets of the charts, the coverage grid, the levels and colours of the spectrogram, filters in the address, formats, navigation, theme rule; beside the code as `*.test.ts`.
 *   **Browser (Playwright):** the built app against the recorded answers of a real station (`e2e/recorded/`, played back by `e2e/api.ts` at a fixed clock), once in the wide shell and once in the phone shell. The answers of operations the API does not serve yet are written by hand in the contract's shapes (`e2e/reported.ts`) to show the cards filling in. No station and no stack is needed.
 
 ## 5. Out of Scope

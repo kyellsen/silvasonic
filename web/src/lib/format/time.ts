@@ -10,6 +10,11 @@ export function formatTime(instant: Date, locale: string, zone: string): string 
   return format(instant, locale, zone, { hour: "2-digit", minute: "2-digit" });
 }
 
+/** `14:20:07`, where a row is a few seconds long. */
+export function formatTimeExact(instant: Date, locale: string, zone: string): string {
+  return format(instant, locale, zone, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 /** `5 Dec 2026`. */
 export function formatDate(instant: Date, locale: string, zone: string): string {
   return format(instant, locale, zone, { day: "numeric", month: "short", year: "numeric" });
@@ -20,6 +25,11 @@ export function formatDay(instant: Date, locale: string, zone: string): string {
   return format(instant, locale, zone, { weekday: "short", day: "numeric", month: "short" });
 }
 
+/** `5/12` or `5.12.`, where a chart has little room under a day. */
+export function formatDayNumeric(instant: Date, locale: string, zone: string): string {
+  return format(instant, locale, zone, { day: "numeric", month: "numeric" });
+}
+
 /** `5 Dec, 14:20`. */
 export function formatDateTime(instant: Date, locale: string, zone: string): string {
   return format(instant, locale, zone, {
@@ -27,6 +37,17 @@ export function formatDateTime(instant: Date, locale: string, zone: string): str
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+/** `5 Dec, 14:20:07`. */
+export function formatDateTimeExact(instant: Date, locale: string, zone: string): string {
+  return format(instant, locale, zone, {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
   });
 }
 

@@ -9,12 +9,15 @@
 // the range (the list the species filter offers anyway) and asks for the
 // detections of those.
 import { untrack } from "svelte";
-import { type ApiResult, api, call, type Schemas } from "#lib/api/client.ts";
-import { Query, type QueryState, toQueryState } from "#lib/api/query.svelte.ts";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Listing } from "#lib/api/listing.svelte.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import DetectionRow from "#lib/components/DetectionRow.svelte";
+import ListFooter from "#lib/components/ListFooter.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
+import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import {
   CONFIDENCE_STEPS,
@@ -31,7 +34,7 @@ import {
   type Sort,
   withFilters,
 } from "#lib/discover/filters.ts";
-import { formatConfidence, formatNumber } from "#lib/format/number.ts";
+import { formatConfidence } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
@@ -44,15 +47,6 @@ const PAGE_SIZE = 50;
 /** The most species one request returns; a group with more is cut there. */
 const SPECIES_LIMIT = 500;
 
-type DetectionPage = Schemas["DetectionPage"];
-
-/** The detections on screen, and how to ask for those after them. */
-interface Listing {
-  items: Schemas["Detection"][];
-  next: string | null;
-  ask: ((cursor?: string) => Promise<ApiResult<DetectionPage>>) | null;
-}
-
 interface Option {
   value: string;
   label: string;
@@ -64,16 +58,13 @@ const GROUP_LABELS: Record<Group, () => string> = {
   bats: () => m.discover_group_bats(),
 };
 const SORT_LABELS: Record<Sort, () => string> = {
-  newest: () => m.discover_sort_newest(),
-  oldest: () => m.discover_sort_oldest(),
+  newest: () => m.list_sort_newest(),
+  oldest: () => m.list_sort_oldest(),
   confidence: () => m.discover_sort_confidence(),
 };
 
 const species = new Query<Schemas["SpeciesPage"]>();
-let listing = $state.raw<QueryState<Listing>>({ kind: "loading" });
-/** A later read is under way; the last answer stays on screen meanwhile. */
-let busy = $state(false);
-let adding = $state<"idle" | "loading" | "failed">("idle");
+const listing = new Listing<Schemas["Detection"]>();
 let runs = 0;
 /** The range and group the species were read for. */
 let speciesFor = "";
@@ -87,8 +78,7 @@ async function load(): Promise<void> {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const category = categoryOf(chosen.group);
-  busy = true;
-  adding = "idle";
+  listing.busy = true;
 
   const wanted = `${from}/${to}/${chosen.group}`;
   if (wanted !== speciesFor) {
@@ -116,20 +106,18 @@ async function load(): Promise<void> {
     ids = [chosen.species];
   } else if (category) {
     if (species.state.kind !== "ok") {
-      listing = species.state;
-      busy = false;
+      listing.show(species.state);
       return;
     }
     ids = species.state.data.items.map((item) => item.id);
     if (ids.length === 0) {
       // Nothing of the group was detected in the range: there is nothing to ask for.
-      listing = { kind: "ok", data: { items: [], next: null, ask: null } };
-      busy = false;
+      listing.show({ kind: "ok", data: { items: [], next: null } });
       return;
     }
   }
 
-  const ask = (cursor?: string): Promise<ApiResult<DetectionPage>> =>
+  await listing.load((cursor) =>
     call(
       api.GET("/detections", {
         params: {
@@ -145,36 +133,8 @@ async function load(): Promise<void> {
           },
         },
       }),
-    );
-  const state = toQueryState(await ask());
-  if (run !== runs) return;
-  busy = false;
-  listing =
-    state.kind === "ok"
-      ? { kind: "ok", data: { items: state.data.items, next: state.data.next_cursor, ask } }
-      : state;
-}
-
-async function showMore(): Promise<void> {
-  if (listing.kind !== "ok" || listing.data.next === null || listing.data.ask === null) return;
-  const run = runs;
-  const shown = listing.data;
-  adding = "loading";
-  const result = await shown.ask?.(shown.next ?? undefined);
-  if (run !== runs) return;
-  if (result?.kind !== "ok") {
-    adding = "failed";
-    return;
-  }
-  adding = "idle";
-  listing = {
-    kind: "ok",
-    data: {
-      ...shown,
-      items: [...shown.items, ...result.data.items],
-      next: result.data.next_cursor,
-    },
-  };
+    ),
+  );
 }
 
 // Reads again when the range or a filter changes. The clock alone does not
@@ -222,30 +182,6 @@ let confidenceOptions = $derived(
 let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABELS[sort]() })));
 </script>
 
-{#snippet field(
-  label: string,
-  value: string,
-  none: string | null,
-  options: Option[],
-  onchange: (value: string) => void,
-  testid: string,
-)}
-  <label class="block min-w-0 text-sm">
-    <span class="text-muted-foreground">{label}</span>
-    <select
-      class="mt-1 block h-11 w-full min-w-0 rounded-md border border-input bg-background px-3 text-base"
-      {value}
-      onchange={(event) => onchange(event.currentTarget.value)}
-      data-testid={testid}
-    >
-      {#if none !== null}<option value="">{none}</option>{/if}
-      {#each options as option (option.value)}
-        <option value={option.value}>{option.label}</option>
-      {/each}
-    </select>
-  </label>
-{/snippet}
-
 <PageHead title={m.nav_discover()} />
 
 <nav
@@ -271,38 +207,37 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
   onsubmit={(event) => event.preventDefault()}
   data-testid="discover-filters"
 >
-  {@render field(
-    m.discover_species(),
-    filters.species ?? "",
-    m.discover_species_all(),
-    speciesOptions,
-    (value) => set({ species: value === "" ? null : value }),
-    "filter-species",
-  )}
-  {@render field(
-    m.detection_microphone(),
-    filters.microphone ?? "",
-    m.discover_microphone_all(),
-    microphoneOptions,
-    (value) => set({ microphone: value === "" ? null : value }),
-    "filter-microphone",
-  )}
-  {@render field(
-    m.discover_confidence(),
-    filters.confidence === null ? "" : String(filters.confidence),
-    m.discover_confidence_any(),
-    confidenceOptions,
-    (value) => set({ confidence: value === "" ? null : Number(value) }),
-    "filter-confidence",
-  )}
-  {@render field(
-    m.discover_sort(),
-    filters.sort,
-    null,
-    sortOptions,
-    (value) => set({ sort: value as Sort }),
-    "filter-sort",
-  )}
+  <SelectField
+    label={m.discover_species()}
+    value={filters.species ?? ""}
+    none={m.discover_species_all()}
+    options={speciesOptions}
+    onchange={(value) => set({ species: value === "" ? null : value })}
+    testid="filter-species"
+  />
+  <SelectField
+    label={m.detection_microphone()}
+    value={filters.microphone ?? ""}
+    none={m.discover_microphone_all()}
+    options={microphoneOptions}
+    onchange={(value) => set({ microphone: value === "" ? null : value })}
+    testid="filter-microphone"
+  />
+  <SelectField
+    label={m.discover_confidence()}
+    value={filters.confidence === null ? "" : String(filters.confidence)}
+    none={m.discover_confidence_any()}
+    options={confidenceOptions}
+    onchange={(value) => set({ confidence: value === "" ? null : Number(value) })}
+    testid="filter-confidence"
+  />
+  <SelectField
+    label={m.list_sort()}
+    value={filters.sort}
+    options={sortOptions}
+    onchange={(value) => set({ sort: value as Sort })}
+    testid="filter-sort"
+  />
 </form>
 
 <Panel title={m.discover_detections()} follows="range">
@@ -313,7 +248,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
       </Button>
     {/if}
   {/snippet}
-  <QueryView state={listing} lines={8}>
+  <QueryView state={listing.state} lines={8}>
     {#snippet children(shown)}
       {#if shown.items.length === 0}
         <p class="text-sm text-muted-foreground" data-testid="discover-none">
@@ -322,26 +257,14 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
       {:else}
         <ul
           class="-mx-2 divide-y transition-opacity aria-busy:opacity-60"
-          aria-busy={busy}
+          aria-busy={listing.busy}
           data-testid="discover-detections"
         >
           {#each shown.items as detection (detection.id)}
             <li><DetectionRow {detection} scientific /></li>
           {/each}
         </ul>
-        <div class="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-          <p class="num mr-auto" data-testid="discover-shown">
-            {shown.next === null
-              ? m.discover_shown_all({ count: formatNumber(shown.items.length, i18n.locale) })
-              : m.discover_shown({ count: formatNumber(shown.items.length, i18n.locale) })}
-          </p>
-          {#if adding === "failed"}<p role="alert">{m.discover_more_failed()}</p>{/if}
-          {#if shown.next !== null}
-            <Button variant="outline" disabled={adding === "loading"} onclick={showMore}>
-              {m.discover_more()}
-            </Button>
-          {/if}
-        </div>
+        <ListFooter {listing} {shown} failed={m.discover_more_failed()} />
       {/if}
     {/snippet}
   </QueryView>

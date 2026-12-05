@@ -88,6 +88,30 @@ export function componentStateLabel(state: string): string {
   return word(COMPONENT, state);
 }
 
+const COVERAGE: Words = {
+  complete: () => m.coverage_state_complete(),
+  gaps: () => m.coverage_state_gaps(),
+  none: () => m.coverage_state_none(),
+  idle: () => m.coverage_state_idle(),
+};
+
+/** What a microphone recorded of an hour or a day (lib/timeline/coverage.ts). */
+export function coverageStateLabel(state: string): string {
+  return word(COVERAGE, state);
+}
+
+const ANALYSIS: Words = {
+  pending: () => m.analysis_pending(),
+  done: () => m.analysis_done(),
+  failed: () => m.analysis_failed(),
+  skipped: () => m.analysis_skipped(),
+};
+
+/** How far an analyzer is with a recording. */
+export function analysisStateLabel(state: string): string {
+  return word(ANALYSIS, state);
+}
+
 const ALERT: Words = {
   "recording.stalled": () => m.alert_recording_stalled(),
   "storage.warning": () => m.alert_storage_warning(),

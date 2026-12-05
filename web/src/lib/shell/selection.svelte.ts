@@ -4,11 +4,15 @@
 // phone shell shows the same content as a bottom sheet.
 import type { Schemas } from "#lib/api/client.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
+import type { CoverageCell } from "#lib/timeline/coverage.ts";
 import { panels } from "./panels.svelte.ts";
 
 export type Selection =
   | { kind: "detection"; detection: Schemas["Detection"] }
   | { kind: "microphone"; microphone: Schemas["Microphone"] }
+  | { kind: "recording"; recording: Schemas["Recording"] }
+  /** An hour or a day of one microphone in the coverage grid. */
+  | { kind: "coverage"; cell: CoverageCell }
   /** A bar of the timeline or a cell of the heat map: a stretch of time with its counts. */
   | {
       kind: "period";
@@ -25,6 +29,10 @@ export function selectionKey(selection: Selection): string {
       return `detection:${selection.detection.id}`;
     case "microphone":
       return `microphone:${selection.microphone.id}`;
+    case "recording":
+      return `recording:${selection.recording.id}`;
+    case "coverage":
+      return `coverage:${selection.cell.microphoneId}/${selection.cell.window.from.toISOString()}`;
     case "period":
       return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}`;
   }

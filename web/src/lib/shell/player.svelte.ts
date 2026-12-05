@@ -12,6 +12,8 @@ export interface Track {
   src: string;
   /** The detection the clip belongs to; selecting the bar opens it in the inspector. */
   detection: Schemas["Detection"] | null;
+  /** The recording that plays, where it is one; selecting the bar opens it. */
+  recording?: Schemas["Recording"] | null;
 }
 
 class Player {
@@ -67,6 +69,13 @@ class Player {
     if (!audio || this.failed) return;
     if (audio.paused) audio.play().catch(() => {});
     else audio.pause();
+  }
+
+  /** Moves to a place in what plays, 0 to 1. */
+  seek(share: number): void {
+    const audio = this.#audio;
+    if (!audio || this.failed || !(audio.duration > 0)) return;
+    audio.currentTime = Math.min(1, Math.max(0, share)) * audio.duration;
   }
 
   /** Stops the clip; the bar disappears. */

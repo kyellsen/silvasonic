@@ -1,25 +1,14 @@
 // Discover: the detections of the range as a list, the animal group, the
 // filters in the address and in the requests, and the next detections on
 // demand; from the recorded answers of a real station.
-import { expect, type Page, type Request, test } from "@playwright/test";
-import { onPhone, playBack, recorded, type Schemas } from "./api.ts";
+import { expect, type Page, test } from "@playwright/test";
+import { asked, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
 const season = recorded.detections.season.items;
 const FILTERED_NONE = "No detection in this range matches the filters.";
 
 function rows(page: Page) {
   return page.getByTestId("discover-detections").getByRole("button");
-}
-
-/** The next request of a path whose query holds every one of `wanted`. */
-function asked(page: Page, path: string, wanted: Record<string, string>): Promise<Request> {
-  return page.waitForRequest((request) => {
-    const url = new URL(request.url());
-    return (
-      url.pathname === `/api/v1${path}` &&
-      Object.entries(wanted).every(([name, value]) => url.searchParams.get(name) === value)
-    );
-  });
 }
 
 test("the list holds the detections of the range, newest first", async ({ page }, testInfo) => {
@@ -147,12 +136,12 @@ test("the next detections are read on demand and added to the list", async ({ pa
   });
   await page.goto("/discover?range=season");
   await expect(rows(page)).toHaveCount(50);
-  await expect(page.getByTestId("discover-shown")).toHaveText("Shown: 50");
+  await expect(page.getByTestId("list-shown")).toHaveText("Shown: 50");
   const next = asked(page, "/detections", { cursor: "after-50", limit: "50" });
   await page.getByRole("button", { name: "Show more" }).click();
   await next;
   await expect(rows(page)).toHaveCount(60);
-  await expect(page.getByTestId("discover-shown")).toHaveText("All shown: 60");
+  await expect(page.getByTestId("list-shown")).toHaveText("All shown: 60");
   await expect(page.getByRole("button", { name: "Show more" })).toHaveCount(0);
 });
 
