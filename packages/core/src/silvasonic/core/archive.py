@@ -15,7 +15,10 @@ from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from typing import Literal
 
+from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import ArchiveSettings
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Highest native sample rate of a microphone that is not ultrasonic.
 AUDIBLE_MAX_RATE_HZ = 48_000
@@ -125,3 +128,19 @@ def _exhausted_on(
     remaining = elapsed * ((budget_bytes - used_bytes) / used_bytes)
     day = now + remaining
     return day.date() if day < end else None
+
+
+async def archived_bytes(session: AsyncSession, start: datetime, end: datetime) -> int:
+    """FLAC bytes uploaded successfully from ``start`` up to ``end`` (ADR-0040 §2.4).
+
+    What the budget counts as used: the Upload Worker paces itself by it, the
+    Station API reports it.
+    """
+    result = await session.execute(
+        text(
+            "SELECT coalesce(sum(size_bytes), 0) FROM uploads "
+            "WHERE success = 1 AND attempted_at >= :start AND attempted_at < :end"
+        ),
+        {"start": to_epoch_us(start), "end": to_epoch_us(end)},
+    )
+    return int(result.scalar_one())

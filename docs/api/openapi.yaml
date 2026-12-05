@@ -1045,7 +1045,7 @@ paths:
     get:
       tags: [Sync]
       operationId: getSyncStatus
-      summary: Upload state, queue and target
+      summary: Upload state, queue, target and budget
       description: Switch uploading on and off through `PATCH /modules/cloud_sync`.
       x-maturity: core
       x-required-role: viewer
@@ -1891,7 +1891,13 @@ components:
             microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention
             level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
             `station.location_missing` (BirdNET is on and the station has no location),
-            `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer
+            `sync.failing` (an archive target is set and the upload fails; `params.pending_count`,
+            `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` or
+            `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget
+            faster than the pace of the period allows; `params.used_bytes`,
+            `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive
+            target is set and its budget is used up or its period has ended; the upload goes on;
+            `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer
             finished at least 20 recordings as failed in the last 30 minutes and none as done;
             subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled`
             (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30
@@ -1899,12 +1905,13 @@ components:
             stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`,
             `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the
             oldest recording made since its last switching on that still waits for it is older than
-            12 hours, half the archive's wait for an analysis, after which recordings are archived
-            without it: the worker does not keep up, a matter of resource limits or hardware; not
+            half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes),
+            after which recordings are archived without it: the worker does not keep up, a matter of
+            resource limits or hardware; not
             raised while the analyzer is `analysis.stalled`; subject: the module;
             `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server:
             `station.silent`.
-          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
+          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, sync.budget_ahead, sync.budget_exhausted, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}
         subject: {anyOf: [{$ref: '#/components/schemas/ResourceRef'}, {type: 'null'}]}
@@ -1918,9 +1925,9 @@ components:
             BirdNET's switch, for `sync.failing` the first upload that failed after the last
             success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled`
             the latest of the analyzer's last finished analysis, its switching on and the station's
-            boot, for `analysis.lagging` the moment the oldest waiting recording passed 12 hours.
-            Where the station knows no such time, when the API first saw the
-            condition; that resets when the API restarts.
+            boot, for `analysis.lagging` the moment the oldest waiting recording passed the lag.
+            Where the station knows no such time (`sync.budget_ahead` and `sync.budget_exhausted`
+            among them), when the API first saw the condition; that resets when the API restarts.
         acknowledged_at: {$ref: '#/components/schemas/NullableTimestamp'}
         acknowledged_by: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         resolved_at: {$ref: '#/components/schemas/NullableTimestamp'}
@@ -2249,7 +2256,7 @@ components:
       allOf:
         - {$ref: '#/components/schemas/StorageUsage'}
         - type: object
-          required: [thresholds, breakdown]
+          required: [thresholds, breakdown, held_for_archive_bytes]
           properties:
             thresholds:
               type: object
@@ -2268,6 +2275,13 @@ components:
             growth_bytes_per_day: {type: [number, 'null'], description: Average over the last days}
             days_until_cleanup: {type: [number, 'null'], description: Until the warning threshold at the current growth; `null` when unknown or already cleaning}
             oldest_recording_at: {$ref: '#/components/schemas/NullableTimestamp'}
+            held_for_archive_bytes:
+              type: integer
+              format: int64
+              description: >-
+                Raw and processed bytes on disk the archive still owes: recordings neither settled
+                nor deleted, while `SyncStatus.target_state` is `set`; 0 otherwise. Retention frees
+                them only at the level `emergency`.
 
     # ───── sync ─────
     SyncTarget:
@@ -2286,9 +2300,40 @@ components:
         - type: object
           properties:
             secret: {type: string, format: password, writeOnly: true, description: Password or secret key. Stored encrypted and never returned.}
+    SyncArchive:
+      type: object
+      description: >-
+        The archive's budget (ADR-0040). It only reports and warns; it never holds an upload back.
+        Present whether or not an archive exists: `phase: none` means no budget is set, "no
+        archive" is `SyncStatus.target_state`.
+      required: [phase, budget_bytes, used_bytes, allowance_bytes, budget_start, budget_end, exhausted_on]
+      properties:
+        phase:
+          type: string
+          enum: [none, not_started, running, ahead_of_pace, exhausted, ended]
+          description: >-
+            Open enum. `none` no budget, `not_started` before `budget_start`, `running` within the
+            pace, `ahead_of_pace` more used than the pace allows by now, `exhausted` the whole
+            budget used, `ended` after `budget_end`.
+        budget_bytes: {type: [integer, 'null'], format: int64, description: '`null` without a budget'}
+        used_bytes: {type: integer, format: int64, description: Bytes uploaded successfully within the budget period; 0 without a period}
+        allowance_bytes:
+          type: [integer, 'null']
+          format: int64
+          description: >-
+            Bytes the pace allows by now: the budget times the days since `budget_start`, plus
+            one, over the days of the period; `null` without a budget or outside the period.
+        budget_start: {type: [string, 'null'], format: date, description: First day of the period (UTC)}
+        budget_end: {type: [string, 'null'], format: date, description: Last day of the period (UTC), inclusive}
+        exhausted_on:
+          type: [string, 'null']
+          format: date
+          description: >-
+            The day the budget runs out at the average rate so far, if before `budget_end`; only
+            while `running` or `ahead_of_pace`, and `null` before anything went up.
     SyncStatus:
       type: object
-      required: [enabled, configured, target_state, state, pending_count]
+      required: [enabled, configured, target_state, state, pending_count, archive]
       properties:
         enabled: {type: boolean}
         configured: {type: boolean}
@@ -2319,6 +2364,7 @@ components:
             time: {$ref: '#/components/schemas/Timestamp'}
             message: {type: string}
         target: {anyOf: [{$ref: '#/components/schemas/SyncTarget'}, {type: 'null'}]}
+        archive: {$ref: '#/components/schemas/SyncArchive'}
     SyncTestResult:
       type: object
       required: [ok]
@@ -2405,6 +2451,25 @@ components:
       properties:
         bandwidth_limit_bytes_per_s: {type: [integer, 'null'], minimum: 1024, default: 1048576, description: '`null` is unlimited'}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Upload only within this window; `null` is always}
+        archive: {$ref: '#/components/schemas/ArchiveSettings'}
+    ArchiveSettings:
+      type: object
+      description: >-
+        What the station archives, and its budget (ADR-0040). Every stream of every microphone
+        goes up. Mirrors `ArchiveSettings` in `silvasonic.core.schemas.settings`; that model is
+        the source. A budget needs `budget_start` and `budget_end`, the end not before the start.
+      properties:
+        release_silent:
+          type: array
+          items: {type: string}
+          default: []
+          description: >-
+            Hardware IDs of microphones whose raw ultrasonic files the bat analysis judged silent
+            (no trigger, no detection) stay out of the archive. Needs the `bats` module.
+        analysis_wait_h: {type: number, minimum: 0, maximum: 336, default: 24, description: Hours such a file waits for the bat analysis; without a result by then it goes up}
+        budget_bytes: {type: [integer, 'null'], minimum: 1, default: null, description: Bytes the station expects to upload in the period; `null` is no budget and no warning}
+        budget_start: {type: [string, 'null'], format: date, default: null, description: First day of the period (UTC)}
+        budget_end: {type: [string, 'null'], format: date, default: null, description: Last day of the period (UTC), inclusive}
     BirdnetSettings:
       type: object
       properties:

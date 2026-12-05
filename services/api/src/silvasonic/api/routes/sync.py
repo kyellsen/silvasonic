@@ -26,6 +26,13 @@ the Processor's heartbeat:
     upload window (UTC, as the Upload Worker reads it).
 *   ``uploading`` — recordings wait, and the Upload Worker works through them.
 
+``archive`` is the archive's budget (ADR-0040 §2.4), read from
+``sync.archive`` and the bytes uploaded in its period by the rules of
+:mod:`silvasonic.core.archive`, which the Upload Worker paces itself by.  It
+is there whether or not an archive exists: ``phase: none`` means no budget,
+"no archive" is ``target_state``.  The budget only reports; it holds nothing
+back.
+
 The target is shown without anything secret: user names and passwords are
 stored encrypted (``enc:``) and stay so; only an allow-list of plain options
 is passed on.
@@ -43,11 +50,12 @@ from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
+from silvasonic.core.archive import archived_bytes, budget_state, period_bounds
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.cloud_sync import CONNECTION_ERROR_KIND
-from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
+from silvasonic.core.schemas.cloud_sync import CONNECTION_ERROR_KIND, TARGET_FULL_KIND
+from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings, TimeWindow
 from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -67,6 +75,22 @@ OPTION_KEYS = ("vendor", "region", "acl", "provider")
 
 #: Keys of ``remote_config`` that name the server, by preference.
 URL_KEYS = ("url", "endpoint", "host")
+
+#: Prefix of the Upload Worker's health details when a batch ended early;
+#: the rest is the reason (``connection_error``, ``target_full``,
+#: ``target_failing``).
+WORKER_ERROR_PREFIX = "error: "
+
+#: ``sync.failing``'s ``reason`` for the ``kind`` of a failed upload; any
+#: other failure is ``target_failing``.
+REASON_OF_KIND: Mapping[str, str] = {
+    CONNECTION_ERROR_KIND: "connection_error",
+    TARGET_FULL_KIND: "target_full",
+}
+
+#: ``sync.failing``'s ``reason`` when the Upload Worker reports a problem
+#: other than an ended batch (a crash, a missing encryption key).
+WORKER_FAILED_REASON = "worker_failed"
 
 _ATTEMPTED_US = type_coerce(Upload.attempted_at, Integer())
 
@@ -150,15 +174,93 @@ def worker_problem(heartbeats: Heartbeats) -> str | None:
     return None
 
 
-async def sync_settings(session: AsyncSession) -> SyncSettings:
-    """The ``sync`` settings section; defaults if it is missing or unreadable."""
-    row = await session.get(SettingsSection, "sync")
-    if row is None:
-        return SyncSettings()
+def error_kind(stored: str | None) -> str | None:
+    """The ``kind`` of a failed attempt's JSON ``error_message``, if it has one."""
+    if stored is None:
+        return None
     try:
-        return SyncSettings.model_validate(row.value)
+        meta = json.loads(stored)
+    except ValueError:
+        return None
+    kind = meta.get("kind") if isinstance(meta, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def failing_reason(problem: str | None, last_failure_kind: str | None) -> str:
+    """Why the upload fails (``sync.failing``'s ``params.reason``, an open enum).
+
+    The Upload Worker's own word comes first: the reason it ended its last
+    batch with, or ``worker_failed`` for any other problem it reports.
+    Otherwise the ``kind`` of the newest failed upload: ``connection_error``,
+    ``target_full``, and ``target_failing`` for a refusal of any other kind.
+    """
+    if problem is not None:
+        if problem.startswith(WORKER_ERROR_PREFIX):
+            return problem.removeprefix(WORKER_ERROR_PREFIX).strip() or WORKER_FAILED_REASON
+        return WORKER_FAILED_REASON
+    return REASON_OF_KIND.get(last_failure_kind or "", "target_failing")
+
+
+async def sync_settings(session: AsyncSession) -> SyncSettings:
+    """The ``sync`` settings section; defaults if it is missing or unreadable.
+
+    ``archive`` is read on its own: an unreadable archive falls back to its
+    defaults without hiding the target.
+    """
+    row = await session.get(SettingsSection, "sync")
+    if row is None or not isinstance(row.value, Mapping):
+        return SyncSettings()
+    value = dict(row.value)
+    stored_archive = value.pop("archive", None)
+    try:
+        settings = SyncSettings.model_validate(value)
     except ValidationError:
         return SyncSettings()
+    try:
+        archive = (
+            ArchiveSettings.model_validate(stored_archive)
+            if stored_archive is not None
+            else ArchiveSettings()
+        )
+    except ValidationError:
+        archive = ArchiveSettings()
+    return settings.model_copy(update={"archive": archive})
+
+
+def target_state_of(enabled: bool, settings: SyncSettings) -> v1.SyncTargetState:
+    """Whether an archive exists: ``off``, ``no_target`` or ``set``."""
+    if not enabled:
+        return "off"
+    return "set" if settings.remote_type else "no_target"
+
+
+async def module_enabled(session: AsyncSession) -> bool:
+    """Whether the ``cloud_sync`` module is switched on."""
+    module = await session.get(Module, SYNC_MODULE)
+    return module is not None and module.enabled
+
+
+async def target_state(session: AsyncSession) -> v1.SyncTargetState:
+    """Whether an archive exists, read from the module and the ``sync`` section."""
+    return target_state_of(await module_enabled(session), await sync_settings(session))
+
+
+async def archive_of(
+    session: AsyncSession, archive: ArchiveSettings, now: datetime
+) -> v1.SyncArchive:
+    """The archive's budget now: phase, bytes used in the period and the pace."""
+    bounds = period_bounds(archive)
+    used = await archived_bytes(session, *bounds) if bounds is not None else 0
+    state = budget_state(archive, used, now)
+    return v1.SyncArchive(
+        phase=state.phase.value,
+        budget_bytes=state.budget_bytes,
+        used_bytes=state.used_bytes,
+        allowance_bytes=state.allowance_bytes,
+        budget_start=archive.budget_start,
+        budget_end=archive.budget_end,
+        exhausted_on=state.exhausted_on,
+    )
 
 
 async def failing_since(session: AsyncSession) -> datetime | None:
@@ -175,21 +277,38 @@ async def failing_since(session: AsyncSession) -> datetime | None:
     return from_epoch_us(int(first)) if first is not None else None
 
 
+async def last_failure_kind(session: AsyncSession) -> str | None:
+    """The ``kind`` of the newest failed upload, if any."""
+    stored = (
+        await session.execute(
+            select(Upload.error_message)
+            .where(Upload.success.is_(False))
+            .order_by(_ATTEMPTED_US.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return error_kind(stored)
+
+
+async def sync_failing_reason(session: AsyncSession, heartbeats: Heartbeats) -> str:
+    """Why the upload fails, for ``sync.failing`` (see :func:`failing_reason`)."""
+    problem = worker_problem(heartbeats)
+    return failing_reason(problem, None if problem else await last_failure_kind(session))
+
+
 async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncStatus:
-    """The upload state, queue and target."""
-    module = await session.get(Module, SYNC_MODULE)
-    enabled = module is not None and module.enabled
+    """The upload state, queue, target and budget."""
+    now = datetime.now(UTC)
+    enabled = await module_enabled(session)
     settings = await sync_settings(session)
     target = target_of(settings)
     configured = target is not None and bool(settings.remote_config)
-    target_state: v1.SyncTargetState = (
-        "off" if not enabled else "set" if settings.remote_type else "no_target"
-    )
+    archive_state = target_state_of(enabled, settings)
 
     # Only an archive owes anything: without one, no recording waits.
     pending_count: int | None = None
     pending_bytes: int | None = None
-    if target_state == "set":
+    if archive_state == "set":
         count, size = (
             await session.execute(
                 select(func.count(), func.coalesce(func.sum(Recording.raw_size_bytes), 0)).where(
@@ -226,7 +345,7 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
         state = "failing"
     elif pending_count == 0:
         state = "idle"
-    elif not within_window(settings.window, datetime.now(UTC)):
+    elif not within_window(settings.window, now):
         state = "waiting_for_window"
     else:
         state = "uploading"
@@ -234,7 +353,7 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
     return v1.SyncStatus(
         enabled=enabled,
         configured=configured,
-        target_state=target_state,
+        target_state=archive_state,
         state=state,
         pending_count=pending_count,
         pending_bytes=pending_bytes,
@@ -251,6 +370,7 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
             else None
         ),
         target=target,
+        archive=await archive_of(session, settings.archive, now),
     )
 
 
@@ -269,7 +389,7 @@ def upload_of(upload: Upload) -> v1.Upload:
 
 @router.get("/sync", response_model=v1.SyncStatus)
 async def get_sync_status(session: Session, heartbeats: LiveStatus) -> v1.SyncStatus:
-    """Upload state, queue and target."""
+    """Upload state, queue, target and budget."""
     return await sync_status(session, heartbeats)
 
 

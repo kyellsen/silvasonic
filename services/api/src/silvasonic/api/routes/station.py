@@ -15,7 +15,6 @@ from fastapi import APIRouter, Response
 from pydantic import ValidationError
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
-    ANALYSIS_LAG,
     ANALYSIS_STALL,
     ANALYSIS_WINDOW,
     AnalysisReading,
@@ -23,6 +22,7 @@ from silvasonic.api.alerts import (
     OutcomeCache,
     StationFacts,
     alerts_of,
+    analysis_lag,
     conditions,
     counts,
 )
@@ -33,7 +33,12 @@ from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.recordings import enabled_analyzers
 from silvasonic.api.routes.storage import storage_usage
-from silvasonic.api.routes.sync import failing_since, sync_status
+from silvasonic.api.routes.sync import (
+    failing_since,
+    sync_failing_reason,
+    sync_settings,
+    sync_status,
+)
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.station_status import (
     LOCATION_ANALYZERS,
@@ -261,14 +266,17 @@ async def stall_facts(
 
 
 async def waiting(
-    session: AsyncSession, switched_on: Mapping[str, datetime | None], now: datetime
+    session: AsyncSession,
+    switched_on: Mapping[str, datetime | None],
+    now: datetime,
+    lag: timedelta,
 ) -> tuple[int, dict[str, tuple[int, datetime | None, int]]]:
     """Recordings on disk waiting for a switched-on analyzer, in one pass.
 
     ``switched_on`` maps each switched-on analyzer to when it was switched on,
     if known.  Returns the count waiting for at least one of them, and per
     analyzer how many wait for it, the oldest recording made since its
-    switching on that has waited longer than ``ANALYSIS_LAG``, and how many
+    switching on that has waited longer than ``lag``, and how many
     have.  A month of five
     microphones' 10-s segments takes about 1 s on the workstation for two
     analyzers — what the waiting count alone took on every status request
@@ -277,7 +285,7 @@ async def waiting(
     if not switched_on:
         return 0, {}
     analyzers = sorted(switched_on)
-    lagging_before = to_epoch_us(now - ANALYSIS_LAG)
+    lagging_before = to_epoch_us(now - lag)
     columns: list[Any] = [func.count(case((or_(*map(_waiting_for, analyzers)), 1)))]
     for analyzer in analyzers:
         lagging = and_(_waiting_for(analyzer), lagging_before >= _STARTED_US)
@@ -301,7 +309,7 @@ async def waiting(
 
 
 async def analysis_reading(
-    session: AsyncSession, enabled: set[str], now: datetime
+    session: AsyncSession, enabled: set[str], now: datetime, lag: timedelta
 ) -> AnalysisReading:
     """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``, and what waits.
 
@@ -316,7 +324,7 @@ async def analysis_reading(
     for analyzer in sorted(enabled):
         module = await session.get(Module, analyzer)
         switched_on[analyzer] = module.updated_at if module is not None else None
-    pending_count, lagging = await waiting(session, switched_on, now)
+    pending_count, lagging = await waiting(session, switched_on, now, lag)
     outcomes: list[AnalyzerOutcomes] = []
     for analyzer in sorted(enabled):
         entry = f"$.{analyzer}"
@@ -411,23 +419,25 @@ async def read_station(
         for analyzer in sorted(needing):
             module = await session.get(Module, analyzer)
             changes += [module.updated_at] if module is not None else []
-    analysis = await cache.get(enabled, now, lambda: analysis_reading(session, enabled, now))
+    lag = analysis_lag((await sync_settings(session)).archive)
+    analysis = await cache.get(
+        enabled, now, lambda: analysis_reading(session, enabled, now, lag), lag
+    )
+    failing = sync.target_state == "set" and sync.state == "failing"
     facts = StationFacts(
         rows=await microphone_rows(session),
         heartbeats=heartbeats,
         storage=await storage_usage(session, settings.API_STORAGE_PATH),
         clock_synced=clock_synced(heartbeats),
         sync=sync,
-        sync_failing_since=(
-            await failing_since(session)
-            if sync.target_state == "set" and sync.state == "failing"
-            else None
-        ),
+        sync_failing_since=await failing_since(session) if failing else None,
+        sync_failing_reason=await sync_failing_reason(session, heartbeats) if failing else None,
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
         analysis=analysis.outcomes,
         booted_at=now - timedelta(seconds=uptime) if (uptime := host.uptime_s()) else None,
         read_at=now,
+        analysis_lag=lag,
     )
     return StationReading(station=station, enabled=enabled, facts=facts, analysis=analysis)
 

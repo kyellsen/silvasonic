@@ -226,6 +226,15 @@ class TestSync:
             "last_connection_error_at": None,
             "last_error": None,
             "target": None,
+            "archive": {
+                "phase": "none",
+                "budget_bytes": None,
+                "used_bytes": 0,
+                "allowance_bytes": None,
+                "budget_start": None,
+                "budget_end": None,
+                "exhausted_on": None,
+            },
         }
 
     async def test_target_state_and_unreachable_target(
