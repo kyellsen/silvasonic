@@ -12,7 +12,7 @@ a centred, zero-padded STFT with a periodic Hann window, a Slaney mel filter
 bank with Slaney normalisation, and the original's per-segment normalisation.
 It was checked against the original on reference calls
 (``docs/development/research/bsg_bat_check_2026_12.md``); the golden values in
-``tests/fixtures`` keep it there.
+``golden/`` keep it there, in the tests and in the worker's self-test.
 """
 
 from __future__ import annotations

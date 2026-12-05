@@ -3,7 +3,7 @@
 Usage::
 
     uv run python make_golden.py --original-code DIR --pt-dir DIR --onnx-dir DIR \
-        --recording XC1195920.wav --out ../../services/bats/tests/fixtures
+        --recording XC1195920.wav --out ../../services/bats/src/silvasonic/bats/golden
 
 Cuts the first 1.1 s of a CC0 reference recording, sample for sample, into a
 FLAC file and records what the original produces for it: the authors'

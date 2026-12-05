@@ -15,6 +15,7 @@ import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
 from silvasonic.bats.pull import MAX_ATTEMPTS
+from silvasonic.bats.selftest import SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
@@ -22,6 +23,8 @@ from silvasonic.core.schemas.bats import BatsSettings
 from sqlalchemy.exc import OperationalError
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
+#: What the self-test returns for the real weights on a sound machine.
+PASSED = SelfTestResult(segment_deviation=3e-6, logit_deviation=5e-6, blas_core="Haswell")
 
 
 def _service(tmp_path: Path, model: Any = None) -> BatsService:
@@ -183,11 +186,56 @@ class TestModelStart:
         service = _service(tmp_path)
         service.bats_config = BatsSettings(thread_count=3)
         service._shutdown_event.set()
-        with patch.object(
-            service_module, "BsgBatModel", return_value=fake_classifier()
-        ) as open_model:
+        with (
+            patch.object(
+                service_module, "BsgBatModel", return_value=fake_classifier()
+            ) as open_model,
+            patch.object(service_module, "self_test", return_value=PASSED),
+        ):
             await service.run()
         open_model.assert_called_once_with(tmp_path / "models", 3)
+
+    async def test_the_opened_model_is_self_tested_before_it_is_registered(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        model = fake_classifier()
+        service = _service(tmp_path)
+        service._shutdown_event.set()
+        with (
+            patch.object(service_module, "BsgBatModel", return_value=model),
+            patch.object(service_module, "self_test", return_value=PASSED) as check,
+        ):
+            await service.run()
+        check.assert_called_once_with(model)
+        pull.model.assert_awaited_once_with(model.provenance)
+
+    async def test_a_failed_self_test_ends_the_worker(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """Wrong arithmetic stops the worker as wrong weights do: no row, no claim."""
+        service = _service(tmp_path)
+        with (
+            # The fake's answers are not the golden logits: the real self-test refuses them
+            patch.object(service_module, "BsgBatModel", return_value=fake_classifier()),
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            await service.run()
+
+        pull.model.assert_not_called()
+        pull.claim.assert_not_called()
+        status = service.health.get_status()
+        assert status["components"]["bats"]["healthy"] is False
+        assert "self-test" in status["components"]["bats"]["details"]
+        assert service.get_extra_meta()["model"] is None
+
+    async def test_a_given_classifier_is_not_self_tested(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        service._shutdown_event.set()
+        with patch.object(service_module, "self_test") as check:
+            await service.run()
+        check.assert_not_called()
 
     async def test_wrong_weights_end_the_worker(
         self, tmp_path: Path, pull: SimpleNamespace
