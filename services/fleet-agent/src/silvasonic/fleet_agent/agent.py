@@ -9,6 +9,7 @@ Nothing here ends the loop.  A failure of any kind is logged once when it
 starts and once when it ends, and the next turn follows.
 """
 
+import asyncio
 import random
 import uuid
 from collections.abc import Callable
@@ -24,6 +25,11 @@ logger = structlog.get_logger()
 #: The interval is stretched or shortened by up to this share, so that a
 #: fleet does not answer a restart of its server in one wave.
 JITTER = 0.10
+
+#: Seconds a whole turn may take, reading the Station API and delivering
+#: included.  A server that answers a byte at a time must not stop the loop;
+#: it stays below the liveness timeout of the health endpoint (60 s).
+TURN_TIMEOUT_S = 50.0
 
 
 def utc_now() -> datetime:
@@ -43,6 +49,7 @@ class Agent:
         new_id: Callable[[], uuid.UUID],
         clock: Callable[[], datetime] = utc_now,
         rng: random.Random | None = None,
+        turn_timeout_s: float = TURN_TIMEOUT_S,
     ) -> None:
         """Prepare the loop; :meth:`turn` runs one turn of it.
 
@@ -53,6 +60,7 @@ class Agent:
             new_id: Makes the id of a report (a UUIDv7).
             clock: The station's clock.  Tests pass one they can set.
             rng: Source of the jitter.  Tests pass a seeded one.
+            turn_timeout_s: Seconds one turn may take before it counts as lost.
         """
         self._collector = collector
         self._courier = courier
@@ -60,6 +68,7 @@ class Agent:
         self._new_id = new_id
         self._clock = clock
         self._rng = rng or random.Random()
+        self._turn_timeout_s = turn_timeout_s
         #: Reports lost since the last one that arrived.
         self.dropped_count = 0
         #: When a report last arrived.
@@ -79,14 +88,19 @@ class Agent:
     async def turn(self) -> float:
         """Build, deliver and remember one report; return the seconds until the next."""
         now = self._clock()
+        try:
+            outcome = await asyncio.wait_for(self._attempt(now), self._turn_timeout_s)
+        except TimeoutError:
+            outcome = Outcome(False, "timeout")
+        self._remember(outcome, now)
+        return self.delay(outcome)
+
+    async def _attempt(self, now: datetime) -> Outcome:
         parts = await self._collector.collect(now)
         if parts is None:
             # The station's identity has never been read: nothing to report with.
-            outcome = Outcome(False, "no_station")
-        else:
-            outcome = await self._courier.deliver(self.build(parts, now))
-        self._remember(outcome, now)
-        return self.delay(outcome)
+            return Outcome(False, "no_station")
+        return await self._courier.deliver(self.build(parts, now))
 
     def _remember(self, outcome: Outcome, now: datetime) -> None:
         previous = self.last
@@ -111,7 +125,12 @@ class Agent:
         self.last = outcome
 
     def delay(self, outcome: Outcome) -> float:
-        """Seconds until the next turn: the server's wish, or the interval with jitter."""
+        """Seconds until the next turn: the interval with jitter, or a longer wish.
+
+        A server's ``Retry-After`` may lengthen the wait, never shorten it
+        below the interval: every turn reads the Station API, and a fault of
+        the fleet must not make the station read its own API more often.
+        """
         if outcome.wait_s is not None:
-            return outcome.wait_s
+            return max(outcome.wait_s, self._interval_s)
         return self._interval_s * self._rng.uniform(1 - JITTER, 1 + JITTER)

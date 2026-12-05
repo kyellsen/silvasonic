@@ -8,13 +8,15 @@ One attempt, no queue.  What the answer means for the next attempt is an
     another station): refused; the next attempt waits 15 minutes.  Nothing
     on the station can fix it, so asking every minute only fills the log.
 *   ``429`` and ``503``: refused for now; the next attempt waits as long as
-    ``Retry-After`` says.
+    ``Retry-After`` says, and never less than the interval.
 *   Anything else, a timeout or no connection at all: not delivered; the
     next attempt follows the interval.
 
-The token is never logged.
+Of the answer only its first :data:`MAX_ANSWER_BYTES` are read: a server
+that sends more cannot fill the agent's memory.  The token is never logged.
 """
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +31,9 @@ REFUSED_RETRY_S = 15 * 60.0
 #: Bounds of a ``Retry-After`` the agent obeys, in seconds.
 MIN_RETRY_AFTER_S = 1.0
 MAX_RETRY_AFTER_S = 15 * 60.0
+
+#: Bytes of an answer that are read; a problem document is far smaller.
+MAX_ANSWER_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -69,13 +74,16 @@ class Courier:
     async def deliver(self, report: dict[str, Any]) -> Outcome:
         """Make one attempt to deliver ``report``."""
         try:
-            response = await self._client.post(REPORTS_PATH, json=report, headers=self._headers)
+            async with self._client.stream(
+                "POST", REPORTS_PATH, json=report, headers=self._headers
+            ) as response:
+                body = await _read_capped(response)
         except httpx.HTTPError:
             return Outcome(False, "unreachable")
         status = response.status_code
         if 200 <= status < 300:
             return Outcome(True, "delivered", status=status)
-        code = _problem_code(response)
+        code = _problem_code(body)
         if status in (401, 409):
             return Outcome(False, "refused", REFUSED_RETRY_S, status, code)
         if status in (429, 503):
@@ -83,11 +91,21 @@ class Courier:
         return Outcome(False, "rejected", None, status, code)
 
 
-def _problem_code(response: httpx.Response) -> str | None:
+async def _read_capped(response: httpx.Response) -> bytes:
+    """The answer's body up to :data:`MAX_ANSWER_BYTES`; the rest is not read."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) >= MAX_ANSWER_BYTES:
+            break
+    return bytes(body[:MAX_ANSWER_BYTES])
+
+
+def _problem_code(body: bytes) -> str | None:
     """The ``code`` of a problem document, for the log; ``None`` if there is none."""
     try:
-        body = response.json()
+        document = json.loads(body)
     except ValueError:
         return None
-    code = body.get("code") if isinstance(body, dict) else None
+    code = document.get("code") if isinstance(document, dict) else None
     return code if isinstance(code, str) else None

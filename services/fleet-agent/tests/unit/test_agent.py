@@ -1,5 +1,6 @@
 """The loop: one report per turn, dropped and counted when it does not arrive."""
 
+import asyncio
 import json
 import random
 import uuid
@@ -11,7 +12,7 @@ import httpx
 import pytest
 from silvasonic.fleet_agent.agent import Agent
 from silvasonic.fleet_agent.collect import Collector
-from silvasonic.fleet_agent.deliver import REFUSED_RETRY_S, Courier
+from silvasonic.fleet_agent.deliver import REFUSED_RETRY_S, Courier, Outcome
 from structlog.testing import capture_logs
 
 from ..conftest import StationApi
@@ -26,6 +27,7 @@ class FleetServer:
         """Take every report until a test writes a script."""
         self.answers: Iterator[int] = iter(())
         self.default = 204
+        self.headers: dict[str, str] = {}
         self.reports: list[dict[str, Any]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -34,7 +36,9 @@ class FleetServer:
             raise httpx.ConnectError("down", request=request)
         if status < 300:
             self.reports.append(json.loads(request.content))
-        return httpx.Response(status, json={"code": "x"} if status >= 400 else None)
+        return httpx.Response(
+            status, json={"code": "x"} if status >= 400 else None, headers=self.headers
+        )
 
 
 class Clock:
@@ -123,6 +127,20 @@ class TestDelay:
 
         assert await agent.turn() == REFUSED_RETRY_S
 
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_a_short_retry_after_never_shortens_the_interval(
+        self, agent: Agent, server: FleetServer, status: int
+    ) -> None:
+        """Every turn reads the Station API: a fault of the fleet must not multiply that."""
+        server.default, server.headers = status, {"Retry-After": "1"}
+
+        assert await agent.turn() == 60.0
+
+    async def test_a_long_retry_after_is_obeyed(self, agent: Agent, server: FleetServer) -> None:
+        server.default, server.headers = 503, {"Retry-After": "600"}
+
+        assert await agent.turn() == 600.0
+
     async def test_no_answer_ends_the_loop(self, agent: Agent, server: FleetServer) -> None:
         server.answers = iter([0, 401, 409, 413, 429, 500, 503])
 
@@ -148,3 +166,30 @@ class TestLog:
             "fleet_agent.delivering_again",
         ]
         assert logs[1]["dropped_count"] == 3
+
+
+class _Stuck:
+    """A Station API, or a fleet server, that never finishes answering."""
+
+    async def collect(self, now: datetime) -> dict[str, Any] | None:
+        await asyncio.sleep(3600)
+        return None
+
+
+@pytest.mark.unit
+class TestTurnTimeout:
+    async def test_a_turn_that_does_not_finish_is_a_lost_report(self) -> None:
+        stuck: Any = _Stuck()
+        agent = Agent(
+            stuck,
+            Courier(httpx.AsyncClient(), "sft_" + "c" * 43),
+            interval_s=60.0,
+            new_id=uuid.uuid4,
+            turn_timeout_s=0.05,
+        )
+
+        delay = await asyncio.wait_for(agent.turn(), 5)
+
+        assert agent.last == Outcome(False, "timeout")
+        assert agent.dropped_count == 1
+        assert delay > 0

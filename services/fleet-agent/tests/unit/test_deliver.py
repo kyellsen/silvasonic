@@ -5,7 +5,13 @@ from typing import Any
 
 import httpx
 import pytest
-from silvasonic.fleet_agent.deliver import REFUSED_RETRY_S, Courier, Outcome, retry_after
+from silvasonic.fleet_agent.deliver import (
+    MAX_ANSWER_BYTES,
+    REFUSED_RETRY_S,
+    Courier,
+    Outcome,
+    retry_after,
+)
 
 TOKEN = "sft_" + "b" * 43
 REPORT = {"id": "0193a000-0000-7000-8000-00000000abcd", "dropped_count": 0}
@@ -83,3 +89,27 @@ class TestRetryAfter:
 
     def test_absent(self) -> None:
         assert retry_after(httpx.Response(429)) is None
+
+
+class _Endless(httpx.AsyncByteStream):
+    """An answer that never ends; counts what was taken from it."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+
+    async def __aiter__(self):  # noqa: ANN204 - an async generator
+        while True:
+            self.sent += 4096
+            yield b"x" * 4096
+
+
+@pytest.mark.unit
+class TestAnswerSize:
+    async def test_of_an_endless_answer_only_the_first_bytes_are_read(self) -> None:
+        """A server that sends without end cannot fill the agent's memory."""
+        stream = _Endless()
+
+        outcome, _ = await _deliver(lambda _: httpx.Response(500, stream=stream))
+
+        assert outcome == Outcome(False, "rejected", None, 500, None)
+        assert stream.sent <= MAX_ANSWER_BYTES + 4096
