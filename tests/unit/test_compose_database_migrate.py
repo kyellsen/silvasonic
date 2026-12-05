@@ -53,12 +53,13 @@ class TestMigrationStepInCompose:
         volumes = [str(volume) for volume in _services()[_STEP]["volumes"]]
         assert volumes == ["${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z"]
 
-    def test_step_has_no_network_and_a_memory_limit(self) -> None:
-        """It talks to nobody, and it must not push a Recorder out of memory (ADR-0020)."""
+    def test_step_has_no_network_and_resource_limits(self) -> None:
+        """It talks to nobody, and it must not starve a Recorder of memory or CPU (ADR-0020)."""
         step = _services()[_STEP]
         assert step["network_mode"] == "none"
         assert "ports" not in step
         assert step["mem_limit"] == "256m"
+        assert step["cpus"] == 0.5
 
     def test_there_are_database_clients(self) -> None:
         """The test below must not pass because the mount was renamed."""
