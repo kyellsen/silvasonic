@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +173,7 @@ async def _run_two_recordings(
     recording.id = "rec"
     recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
     recording.processed_path = "mic/data/processed/seg.wav"
+    recording.analysis_state = {}
     claims = 0
 
     async def claim() -> Any:
@@ -378,17 +380,49 @@ class TestFallbackAtStart:
 
         assert steps == ["load", "gc", "load"]
 
-    async def test_ends_only_when_v24_itself_does_not_load(
-        self, service: BirdNETService, model_runtime: SimpleNamespace
+    async def test_holds_only_when_v24_itself_does_not_load(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        stop_soon: Callable[[BirdNETService], None],
     ) -> None:
-        """Without any model there is nothing to run: the worker ends and says why."""
+        """Without any model there is nothing to run: the worker holds and says why.
+
+        It does not end: the Controller would create the container again
+        within seconds, and every start reads and hashes the model files.
+        """
         model_runtime.load_engine.side_effect = RuntimeError("no model files")
+        stop_soon(service)
 
-        with patch("silvasonic.birdnet.service.asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        await service.run()
 
+        assert service._shutdown_event.is_set(), "run() returned before it was stopped"
         assert model_runtime.load_engine.call_count == 1
-        assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "no model files"
+
+    async def test_holds_when_neither_the_new_nor_the_old_model_loads(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        """A change to a model that fails, and the old one fails too: hold, claim nothing more."""
+        model_runtime.load_engine.side_effect = [
+            MagicMock(name="v24"),
+            RuntimeError("no such file"),
+            RuntimeError("gone as well"),
+        ]
+        stop_soon(service)
+
+        process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl", recordings=3)
+
+        assert service._shutdown_event.is_set(), "run() returned before it was stopped"
+        process.assert_awaited_once()
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "no model could be loaded"
 
 
 @pytest.mark.unit

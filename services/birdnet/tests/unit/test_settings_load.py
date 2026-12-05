@@ -143,7 +143,8 @@ class TestStartWithoutSettings:
         service.station_config = StationSettings.model_validate(STATION)
         reached_engine = MagicMock(side_effect=RuntimeError("stop at the engine"))
         monkeypatch.setattr(birdnet_service, "verify_files", reached_engine)
-        monkeypatch.setattr(birdnet_service.asyncio, "sleep", AsyncMock())
+        # The failed start holds until the shutdown, which is already set
+        service._shutdown_event.set()
 
         await service.run()
 

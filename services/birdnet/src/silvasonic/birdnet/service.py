@@ -1,13 +1,14 @@
 """BirdNET inference worker."""
 
 import asyncio
+import contextlib
 import gc
-import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,19 +32,24 @@ from silvasonic.birdnet.species import ModelLabel, label_species_id, register_sp
 from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
-from silvasonic.core.database.rollups import store_detections
+from silvasonic.core.database.pull import (
+    MAX_ATTEMPTS,
+    claim_attempt,
+    claim_next,
+    count_pending,
+    finish,
+)
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
-    CLAIM_LEASE,
+    REASON_ATTEMPTS_EXHAUSTED,
     REASON_FILE_MISSING,
     REASON_SAMPLE_RATE_UNSUPPORTED,
-    AnalysisClaim,
     AnalysisState,
 )
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from silvasonic.core.service import SilvaService
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -175,16 +181,6 @@ def birdnet_week(moment: datetime) -> int:
 
 
 ANALYZER_KEY = "birdnet"
-
-
-def _analysis_entry() -> Any:
-    """This analyzer's entry in ``recordings.analysis_state``, as an SQL expression."""
-    return func.json_extract(Recording.analysis_state, f"$.{ANALYZER_KEY}")
-
-
-def _analysis_field(name: str) -> Any:
-    """One field of this analyzer's entry, as an SQL expression."""
-    return func.json_extract(Recording.analysis_state, f"$.{ANALYZER_KEY}.{name}")
 
 
 def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_use: T | None) -> T:
@@ -536,53 +532,18 @@ class BirdNETService(SilvaService):
 
         The claim (``AnalysisClaim``) is committed before inference starts, so
         the database is free while the model runs (ADR-0037).  A claim older
-        than ``CLAIM_LEASE`` belongs to a worker that died and is taken over.
+        than ``CLAIM_LEASE`` belongs to a worker that died, or to a recording
+        whose scores were not finite, and is taken over; the claim counts the
+        attempts (``silvasonic.core.database.pull``).
         """
         assert self.birdnet_config is not None
-        now = datetime.now(UTC)
-        entry = _analysis_entry()
-        order = (
-            Recording.started_at.desc()
-            if self.birdnet_config.processing_order == "newest_first"
-            else Recording.started_at.asc()
+        return await claim_next(
+            ANALYZER_KEY, newest_first=self.birdnet_config.processing_order == "newest_first"
         )
-        candidate = (
-            select(Recording.id)
-            .where(Recording.deleted_at.is_(None))
-            .where(
-                or_(
-                    entry.is_(None),
-                    and_(
-                        _analysis_field("state") == "running",
-                        _analysis_field("claimed_at") < AnalysisClaim.timestamp(now - CLAIM_LEASE),
-                    ),
-                )
-            )
-            .order_by(order)
-            .limit(1)
-            .scalar_subquery()
-        )
-        stmt = (
-            update(Recording)
-            .where(Recording.id == candidate)
-            .values(
-                analysis_state=func.json_set(
-                    Recording.analysis_state,
-                    f"$.{ANALYZER_KEY}",
-                    func.json(AnalysisClaim.at(now).to_json_text()),
-                )
-            )
-            .returning(Recording)
-            .execution_options(synchronize_session=False)
-        )
-        async with get_session() as session:
-            recording = (await session.execute(stmt)).scalar_one_or_none()
-            await session.commit()
-        return recording
 
     async def _finish_recording(
         self,
-        recording_id: object,
+        recording_id: uuid.UUID,
         state: AnalysisState,
         detections: list[Detection] | None = None,
     ) -> None:
@@ -591,22 +552,7 @@ class BirdNETService(SilvaService):
         The detections are counted in the hourly rollups in that transaction
         too (ADR-0037).  Only this analyzer's entry in ``analysis_state`` changes.
         """
-        async with get_session() as session:
-            if detections:
-                await store_detections(session, detections)
-            await session.execute(
-                update(Recording)
-                .where(Recording.id == recording_id)
-                .values(
-                    analysis_state=func.json_set(
-                        Recording.analysis_state,
-                        f"$.{ANALYZER_KEY}",
-                        func.json(json.dumps(state.to_json())),
-                    )
-                )
-                .execution_options(synchronize_session=False)
-            )
-            await session.commit()
+        await finish(ANALYZER_KEY, recording_id, state, detections or ())
 
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
         """Describe detected labels as classes of the model's label set."""
@@ -749,9 +695,7 @@ class BirdNETService(SilvaService):
             engine, labels = await self._activate_or_fall_back(self.birdnet_config.model)
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
-            self.health.update_status("birdnet", False, str(e))
-            await asyncio.sleep(5)
-            # Crash fast
+            await self.hold_unhealthy("birdnet", str(e))
             return
 
         if self.model.key != self.birdnet_config.model:
@@ -783,8 +727,7 @@ class BirdNETService(SilvaService):
                 self._release_model()
                 switched = await self._switch_model(wanted, previous)
                 if switched is None:
-                    self.health.update_status("birdnet", False, "no model could be loaded")
-                    await asyncio.sleep(5)
+                    await self.hold_unhealthy("birdnet", "no model could be loaded")
                     return
                 engine, labels = switched
             # A new location invalidates every cached species mask
@@ -800,17 +743,8 @@ class BirdNETService(SilvaService):
                 )
 
             # Backlog update (for heartbeat meta)
-            try:
-                async with get_session() as session:
-                    count_result = await session.execute(
-                        select(func.count())
-                        .select_from(Recording)
-                        .where(Recording.deleted_at.is_(None))
-                        .where(_analysis_entry().is_(None))
-                    )
-                    self._backlog_pending = count_result.scalar_one()
-            except Exception:
-                pass  # Best-effort — keep last known value
+            with contextlib.suppress(Exception):  # Best-effort — keep last known value
+                self._backlog_pending = await count_pending(ANALYZER_KEY)
 
             try:
                 self.health.update_status("birdnet", True, "polling")
@@ -820,6 +754,25 @@ class BirdNETService(SilvaService):
                     # No work found, sleep
                     await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
                     continue
+
+                attempt = claim_attempt(recording.analysis_state, ANALYZER_KEY)
+                if attempt > MAX_ATTEMPTS:
+                    # It never finished: not-finite scores each time, or a
+                    # worker that died on it.  Give up instead of trying again.
+                    log.error(
+                        "birdnet.attempts_exhausted",
+                        recording_id=recording.id,
+                        attempts=attempt - 1,
+                    )
+                    await self._finish_recording(
+                        recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED)
+                    )
+                    self.stats.record_gave_up()
+                    continue
+                if attempt > 1:
+                    log.warning(
+                        "birdnet.claim_taken_over", recording_id=recording.id, attempt=attempt
+                    )
 
                 # Check file existence — DB stores relative paths, prefix with recordings_dir
                 rel_path = recording.processed_path or recording.raw_path
@@ -870,7 +823,8 @@ class BirdNETService(SilvaService):
 
                 except NonFiniteScoresError as e:
                     # Not final: the claim stays ``running`` and is taken over
-                    # after CLAIM_LEASE, like the claim of a worker that died.
+                    # after CLAIM_LEASE, like the claim of a worker that died;
+                    # the attempt after MAX_ATTEMPTS gives the recording up.
                     self.stats.record_error(recording.id, e)
 
                 except UnsupportedSampleRateError as e:
