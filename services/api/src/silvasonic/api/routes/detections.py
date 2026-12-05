@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
-from silvasonic.api.deps import Session, Settings, detection_clip_url
+from silvasonic.api.deps import VARY_ON_LANGUAGE, Session, Settings, detection_clip_url
 from silvasonic.api.localization import parse_accept_language, pick
 from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
@@ -111,7 +111,7 @@ def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
     )
 
 
-@router.get("/detections", response_model=v1.Page[v1.Detection])
+@router.get("/detections", response_model=v1.Page[v1.Detection], dependencies=[VARY_ON_LANGUAGE])
 async def list_detections(
     session: Session,
     from_: From = None,
@@ -165,7 +165,9 @@ async def list_detections(
     return v1.Page[v1.Detection](items=items, next_cursor=next_cursor)
 
 
-@router.get("/detections/{detection_id}", response_model=v1.Detection)
+@router.get(
+    "/detections/{detection_id}", response_model=v1.Detection, dependencies=[VARY_ON_LANGUAGE]
+)
 async def get_detection(
     session: Session, detection_id: uuid.UUID, accept_language: AcceptLanguage = None
 ) -> v1.Detection:

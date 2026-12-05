@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import Response
-from silvasonic.api.deps import Session, Settings, species_image_url
+from silvasonic.api.deps import VARY_ON_LANGUAGE, Session, Settings, species_image_url
 from silvasonic.api.localization import (
     language_candidates,
     localized_texts,
@@ -226,7 +226,7 @@ def species_of(row: Any, languages: Sequence[str]) -> v1.Species:
     )
 
 
-@router.get("/species", response_model=v1.Page[v1.Species])
+@router.get("/species", response_model=v1.Page[v1.Species], dependencies=[VARY_ON_LANGUAGE])
 async def list_species(
     session: Session,
     detected: Annotated[bool, Query()] = True,
@@ -277,7 +277,7 @@ async def list_species(
     return v1.Page[v1.Species](items=items, next_cursor=next_cursor)
 
 
-@router.get("/species/{species_id}", response_model=v1.Species)
+@router.get("/species/{species_id}", response_model=v1.Species, dependencies=[VARY_ON_LANGUAGE])
 async def get_species(
     session: Session,
     species_id: Annotated[str, Path(pattern=SLUG_PATTERN, max_length=100)],
