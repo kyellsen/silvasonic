@@ -18,6 +18,7 @@ from common import (
     check_group_membership,
     ensure_dir,
     get_workspace_path,
+    is_linked_worktree,
     print_banner,
     print_error,
     print_header,
@@ -263,6 +264,34 @@ def check_linger() -> None:
         print_warning(f"Could not check linger status: {e}")
 
 
+def install_git_hooks() -> None:
+    """Install the pre-commit and pre-push hooks, from the main checkout only.
+
+    A linked worktree runs the main checkout's hooks.  Installed from a
+    worktree they would call that worktree's virtual environment, and break
+    for every checkout once the worktree is removed.
+    """
+    if is_linked_worktree():
+        print_warning(
+            "Linked worktree: the Git hooks belong to the main checkout, not installing them."
+        )
+        return
+
+    run_command(
+        [
+            "uv",
+            "run",
+            "pre-commit",
+            "install",
+            "--hook-type",
+            "pre-commit",
+            "--hook-type",
+            "pre-push",
+        ]
+    )
+    print_success("Git hooks installed.")
+
+
 def main() -> None:
     """Main initialization routine."""
     print_banner()
@@ -300,19 +329,7 @@ def main() -> None:
 
     # 4. Git Hooks
     print_step("Installing Pre-Commit Hooks...")
-    run_command(
-        [
-            "uv",
-            "run",
-            "pre-commit",
-            "install",
-            "--hook-type",
-            "pre-commit",
-            "--hook-type",
-            "pre-push",
-        ]
-    )
-    print_success("Git hooks installed.")
+    install_git_hooks()
 
     # 5. Workspace Setup (Two-Worlds Architecture)
     print_step("Setting up Workspace (Two-Worlds Architecture)...")

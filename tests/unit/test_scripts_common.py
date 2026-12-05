@@ -1,16 +1,27 @@
-"""Unit tests for scripts/common.py — cross-distro group membership checks.
+"""Unit tests for scripts/common.py — group membership and Git hook checks.
 
 Verifies the 3-state logic (exists, is_in_db, is_active) that setup.py
 uses to determine whether the host user has the required groups (audio,
-dialout) configured correctly.  All OS-level calls are mocked.
+dialout) configured correctly, and where the scripts look for the Git
+hooks in a main checkout and in a linked worktree.  All OS-level calls
+are mocked.
 """
 
 from __future__ import annotations
 
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from common import check_group_membership, group_exists
+from common import (
+    check_group_membership,
+    ensure_initialized,
+    git_hooks_dir,
+    group_exists,
+    is_linked_worktree,
+)
 
 # ── group_exists ──────────────────────────────────────────────────────────────
 
@@ -124,3 +135,154 @@ class TestCheckGroupMembership:
         # group_exists returns False, so we short-circuit — the important
         # thing is that it didn't crash when user was None
         assert exists is False
+
+
+# ── Git hooks: main checkout and linked worktree ──────────────────────────────
+
+
+def _git_answers(
+    answers: dict[tuple[str, ...], list[str] | None],
+) -> Callable[..., list[str] | None]:
+    """Stand in for ``git rev-parse`` with the lines Git prints per argument list."""
+
+    def _rev_parse(*args: str) -> list[str] | None:
+        return answers[args]
+
+    return _rev_parse
+
+
+def _main_checkout(root: Path, *, hooks: bool) -> dict[tuple[str, ...], list[str] | None]:
+    """Lay out a main checkout and return what Git prints inside it."""
+    (root / ".venv").mkdir(parents=True)
+    (root / ".git" / "hooks").mkdir(parents=True)
+    if hooks:
+        (root / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    return {
+        ("--git-path", "hooks"): [".git/hooks"],
+        ("--git-dir", "--git-common-dir"): [".git", ".git"],
+    }
+
+
+def _linked_worktree(
+    main: Path, worktree: Path, *, hooks: bool
+) -> dict[tuple[str, ...], list[str] | None]:
+    """Lay out a linked worktree of ``main`` and return what Git prints inside it."""
+    _main_checkout(main, hooks=hooks)
+    git_dir = main / ".git" / "worktrees" / worktree.name
+    git_dir.mkdir(parents=True)
+    (worktree / ".venv").mkdir(parents=True)
+    # In a linked worktree ``.git`` is a file that names the Git directory.
+    (worktree / ".git").write_text(f"gitdir: {git_dir}\n")
+    return {
+        ("--git-path", "hooks"): [str(main / ".git" / "hooks")],
+        ("--git-dir", "--git-common-dir"): [str(git_dir), str(main / ".git")],
+    }
+
+
+@pytest.mark.unit
+class TestGitHooksLocation:
+    """Verify the hook directory and the worktree test follow Git's own answers."""
+
+    def test_main_checkout(self, tmp_path: Path) -> None:
+        """A main checkout keeps its hooks in ``.git/hooks`` and is no worktree."""
+        answers = _main_checkout(tmp_path, hooks=True)
+        with (
+            patch("common._PROJECT_ROOT", tmp_path),
+            patch("common._git_rev_parse", side_effect=_git_answers(answers)),
+        ):
+            assert git_hooks_dir() == tmp_path / ".git" / "hooks"
+            assert is_linked_worktree() is False
+
+    def test_linked_worktree(self, tmp_path: Path) -> None:
+        """A linked worktree uses the main checkout's hooks and is recognised."""
+        main, worktree = tmp_path / "main", tmp_path / "wt"
+        answers = _linked_worktree(main, worktree, hooks=True)
+        with (
+            patch("common._PROJECT_ROOT", worktree),
+            patch("common._git_rev_parse", side_effect=_git_answers(answers)),
+        ):
+            assert git_hooks_dir() == main / ".git" / "hooks"
+            assert is_linked_worktree() is True
+
+    def test_outside_a_repository(self, tmp_path: Path) -> None:
+        """Without a repository there is no hook directory and no worktree."""
+        with (
+            patch("common._PROJECT_ROOT", tmp_path),
+            patch("common._git_rev_parse", return_value=None),
+        ):
+            assert git_hooks_dir() is None
+            assert is_linked_worktree() is False
+
+    def test_rev_parse_asks_git_in_the_project_root(self, tmp_path: Path) -> None:
+        """The answers come from ``git rev-parse`` run in the project root."""
+        from common import _git_rev_parse
+
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout=".git/hooks\n", stderr="")
+        with (
+            patch("common._PROJECT_ROOT", tmp_path),
+            patch("common.subprocess.run", return_value=done) as run,
+        ):
+            assert _git_rev_parse("--git-path", "hooks") == [".git/hooks"]
+
+        assert run.call_args.args[0] == ["git", "rev-parse", "--git-path", "hooks"]
+        assert run.call_args.kwargs["cwd"] == tmp_path
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            OSError("git not found"),
+            subprocess.CompletedProcess(args=[], returncode=128, stdout="", stderr="fatal"),
+        ],
+        ids=["git-missing", "not-a-repository"],
+    )
+    def test_rev_parse_failure_is_none(self, outcome: object) -> None:
+        """A missing Git or a directory outside any repository yields ``None``."""
+        from common import _git_rev_parse
+
+        run = (
+            MagicMock(side_effect=outcome)
+            if isinstance(outcome, Exception)
+            else MagicMock(return_value=outcome)
+        )
+        with patch("common.subprocess.run", run):
+            assert _git_rev_parse("--git-dir") is None
+
+
+@pytest.mark.unit
+class TestEnsureInitializedHooks:
+    """Verify when a missing hook makes a ``just`` recipe run the setup."""
+
+    @staticmethod
+    def _run(root: Path, answers: dict[tuple[str, ...], list[str] | None]) -> MagicMock:
+        """Call ensure_initialized() in ``root`` and return the mocked setup call."""
+        done = subprocess.CompletedProcess(args=[], returncode=0)
+        with (
+            patch("common._PROJECT_ROOT", root),
+            patch("common._git_rev_parse", side_effect=_git_answers(answers)),
+            patch("common.subprocess.run", return_value=done) as setup,
+        ):
+            ensure_initialized()
+        return setup
+
+    def test_main_checkout_with_hooks_skips_setup(self, tmp_path: Path) -> None:
+        """Hooks in place: nothing runs."""
+        setup = self._run(tmp_path, _main_checkout(tmp_path, hooks=True))
+        setup.assert_not_called()
+
+    def test_main_checkout_without_hooks_runs_setup(self, tmp_path: Path) -> None:
+        """A main checkout without hooks installs them through the setup."""
+        setup = self._run(tmp_path, _main_checkout(tmp_path, hooks=False))
+        setup.assert_called_once()
+        assert setup.call_args.args[0][1].endswith("setup.py")
+
+    def test_worktree_sees_the_main_checkouts_hooks(self, tmp_path: Path) -> None:
+        """A worktree finds the shared hooks although its ``.git`` is a file."""
+        main, worktree = tmp_path / "main", tmp_path / "wt"
+        setup = self._run(worktree, _linked_worktree(main, worktree, hooks=True))
+        setup.assert_not_called()
+
+    def test_worktree_without_hooks_does_not_run_setup(self, tmp_path: Path) -> None:
+        """Missing shared hooks are the main checkout's to install, not a worktree's."""
+        main, worktree = tmp_path / "main", tmp_path / "wt"
+        setup = self._run(worktree, _linked_worktree(main, worktree, hooks=False))
+        setup.assert_not_called()

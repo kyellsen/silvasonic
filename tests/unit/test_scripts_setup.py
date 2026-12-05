@@ -15,6 +15,7 @@ from setup import (
     check_linger,
     ensure_env_file,
     ensure_gateway_credentials,
+    install_git_hooks,
 )
 
 # ── check_container_engine ────────────────────────────────────────────────────
@@ -304,3 +305,40 @@ class TestEnsureGatewayCredentials:
 
         assert env.read_text() == "# SILVASONIC_GATEWAY_PASSWORD_HASH=\n"
         assert "caddy hash-password" in capsys.readouterr().out
+
+
+# ── install_git_hooks ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.unit
+class TestInstallGitHooks:
+    """Verify only the main checkout installs the shared Git hooks."""
+
+    def test_main_checkout_installs_both_hooks(self) -> None:
+        """The main checkout installs the pre-commit and the pre-push hook."""
+        with (
+            patch("setup.is_linked_worktree", return_value=False),
+            patch("setup.run_command") as run,
+        ):
+            install_git_hooks()
+
+        run.assert_called_once()
+        cmd = run.call_args.args[0]
+        assert cmd[:4] == ["uv", "run", "pre-commit", "install"]
+        assert cmd.count("--hook-type") == 2
+        assert {"pre-commit", "pre-push"} <= set(cmd[4:])
+
+    def test_linked_worktree_leaves_the_shared_hooks_alone(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A linked worktree installs nothing and says so in one line."""
+        with (
+            patch("setup.is_linked_worktree", return_value=True),
+            patch("setup.run_command") as run,
+        ):
+            install_git_hooks()
+
+        run.assert_not_called()
+        out = capsys.readouterr().out.strip()
+        assert "main checkout" in out
+        assert len(out.splitlines()) == 1
