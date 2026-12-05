@@ -161,7 +161,7 @@ async def islands_by_microphone(
     microphones: Sequence[uuid.UUID],
 ) -> dict[uuid.UUID, list[Island]]:
     """The islands of recordings that may reach into ``[start_us, end_us)``."""
-    started = type_coerce(Recording.started_at, Integer)
+    started = type_coerce(Recording.started_at, Integer())
     ended = started + cast(Recording.duration_s * _US, Integer)
     conditions = [started < end_us]
     if start_us is not None:
@@ -215,7 +215,7 @@ async def islands_by_microphone(
         .order_by(numbered.c.microphone_id, func.min(numbered.c.start_us))
     )
     result: dict[uuid.UUID, list[Island]] = {}
-    for microphone_id, first, last, recorded in rows.tuples():
+    for microphone_id, first, last, recorded in rows:
         islands = result.setdefault(microphone_id, [])
         island = Island(int(first), int(last), int(recorded))
         if islands and island.start_us < islands[-1].end_us:
