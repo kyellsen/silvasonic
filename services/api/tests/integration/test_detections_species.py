@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 from silvasonic.core.database.models import Detection, Microphone, Recording
+from silvasonic.test_utils.analysis_models import TEST_MODEL
 
 from ._factories import T0, Station, detection, microphone, recording, species
 
@@ -86,7 +87,8 @@ class TestDetections:
         assert body["offset_s"] == 1.5
         assert body["started_at"] == "2026-11-09T06:00:01.500000Z"
         assert body["clip_url"] == f"/api/v1/detections/{best.id}/clip"
-        assert body["model_version"] == "v2.4"
+        # The version of the model row the detection names (ADR-0046)
+        assert body["model_version"] == TEST_MODEL.version
         assert body["review"]["state"] == "unreviewed"
         english = await client.get(f"/api/v1/detections/{best.id}")
         assert english.json()["common_name"] == "Common Blackbird"

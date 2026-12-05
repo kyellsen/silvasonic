@@ -9,8 +9,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import sqlalchemy as sa
+from silvasonic.birdnet.models import BIRDNET_V2_4
 from silvasonic.birdnet.service import MODEL_SR, BirdNETService
 from silvasonic.core.database.check import check_database_connection
+from silvasonic.core.database.models.analysis import AnalysisModel
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.profiles import MicrophoneProfile
 from silvasonic.core.database.models.recordings import Recording
@@ -156,6 +158,20 @@ class TestClipPipeline:
 
         assert len(detections) > 0
         det = detections[0]
+
+        # The detection names the model that made it, and the model has its row
+        assert det.model_id == BIRDNET_V2_4.acoustic.id
+        async with get_session() as session:
+            model = await session.get(AnalysisModel, det.model_id)
+            geo_model = await session.get(AnalysisModel, BIRDNET_V2_4.geo.id)
+        assert model is not None
+        assert model.weights_sha256 == BIRDNET_V2_4.acoustic.weights.sha256
+        assert model.license == "CC-BY-NC-SA-4.0"
+        assert geo_model is not None
+        assert species is not None
+        assert species.label_set == model.label_set == "birdnet-2-4"
+        # The location filter was off: no range model had a say
+        assert det.details["geo_model_id"] is None
 
         # The raw label is kept; its meaning is the species row
         assert det.label == "Erithacus_rubecula"

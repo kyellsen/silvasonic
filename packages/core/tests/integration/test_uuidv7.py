@@ -17,6 +17,7 @@ from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import Microphone, User
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.ids import uuid7
+from silvasonic.test_utils.analysis_models import TEST_LABEL_SET, add_test_model
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -137,6 +138,7 @@ class TestUuidv7Defaults:
             species = Species(
                 id=f"testus-{suffix}",
                 analyzer="birdnet",
+                label_set=TEST_LABEL_SET,
                 label=f"Testus {suffix}_Test bird",
                 scientific_name=f"Testus {suffix}",
                 common_names={"en": "Test bird"},
@@ -150,6 +152,7 @@ class TestUuidv7Defaults:
                 ended_at=now + timedelta(seconds=3),
                 recording_id=recording.id,
                 analyzer="birdnet",
+                model_id=await add_test_model(session),
                 confidence=0.9,
                 label=species.label,
                 species_id=species.id,

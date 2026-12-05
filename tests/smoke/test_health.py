@@ -258,6 +258,7 @@ _DB_ERROR_MARKERS = (
     "database is locked",
     "database.slow_transaction",
     "SchemaVersionError",
+    "database.schema_version_refused",
 )
 
 

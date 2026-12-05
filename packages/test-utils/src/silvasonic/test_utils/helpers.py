@@ -122,9 +122,24 @@ async def clean_database(path: Path) -> None:
                     "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
                 )
             ]
-            with con:
+            # A table that only grows (switches) refuses DELETE by trigger:
+            # the triggers are dropped and created again in the same transaction.
+            triggers = con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            ).fetchall()
+            con.isolation_level = None  # explicit BEGIN: the DDL is part of it too
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                for name, _ in triggers:
+                    con.execute(f'DROP TRIGGER "{name}"')
                 for table in tables:
                     con.execute(f'DELETE FROM "{table}"')
+                for _, sql in triggers:
+                    con.execute(sql)
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
         finally:
             con.close()
 

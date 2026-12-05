@@ -172,6 +172,7 @@ BirdNET uses the Snapshot Refresh pattern to dynamically react to configuration 
 - Reads configuration values every poll cycle.
 - If latitude/longitude changed, the species mask is recomputed from the meta-model.
 - Tuning parameters (`min_confidence`, `sensitivity`, `overlap_s`) take effect on the next recording.
+- A stored value the settings model rejects (`min_confidence: 0.0`, say) does not stop the worker: it analyses on with the values in use, or with the defaults if it has none yet, and logs `birdnet.settings_invalid` with every field at fault. Correct the row; the next refresh reads it. A database that cannot be read at the start is the same case: `birdnet.settings_unavailable`, then the defaults until the first refresh.
 
 ### Two-Phase Logging
 

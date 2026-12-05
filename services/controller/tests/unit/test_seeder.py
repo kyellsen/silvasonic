@@ -936,22 +936,10 @@ class TestDefaultsYamlParity:
 
     @staticmethod
     def _get_schema_map() -> dict[str, type]:
-        """Return the same schema_map the seeder uses at runtime."""
-        from silvasonic.core.schemas.settings import (
-            BirdnetSettings,
-            RecordingSettings,
-            StationSettings,
-            StorageSettings,
-            SyncSettings,
-        )
+        """Return the schema map the seeder uses at runtime."""
+        from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
 
-        return {
-            "station": StationSettings,
-            "recording": RecordingSettings,
-            "storage": StorageSettings,
-            "sync": SyncSettings,
-            "birdnet": BirdnetSettings,
-        }
+        return dict(SETTINGS_SECTIONS)
 
     def test_yaml_keys_covered_by_schema_map(self) -> None:
         """Every config key in defaults.yml (except 'auth') has a schema_map entry."""

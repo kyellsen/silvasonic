@@ -7,6 +7,8 @@ connection is configured identically:
 *   ``synchronous = NORMAL``: a power loss can drop the last commits, never
     corrupt the file.
 *   ``foreign_keys = ON``: SQLite enforces references only when asked.
+    It is switched on after the schema check: a new database is built with
+    foreign keys off, as a migration runs (ADR-0039).
 *   ``busy_timeout``: a writer waits for the lock instead of failing at once.
 
 Every transaction starts with ``BEGIN IMMEDIATE``.  It takes the write lock
@@ -24,6 +26,18 @@ never queue behind, or hold up, the services that write.
 
 The first connection to a new file creates the schema
 (:mod:`silvasonic.core.database.schema`), whether or not it is read-only.
+A file that holds a schema is never changed here: the migration step does
+that (:mod:`silvasonic.core.database.migrate`).
+
+**A database at another schema version is refused**, when a connection is
+opened and at every ``BEGIN``: a service that kept its connection open
+through a migration must not go on writing rows in the old form.  The
+refusal raises :class:`~silvasonic.core.database.schema.SchemaVersionError`
+and is reported as the health component ``database_schema``
+(:func:`silvasonic.core.health.report_condition`), so it does not look like
+a locked database: the service stays alive, its health endpoint answers
+``503`` and names the two versions, and the component clears with the first
+transaction that finds the version it expects.
 
 Engine and session factory are created on first use, not at import time.
 For **integration tests**, create an engine for a temporary file with
@@ -43,8 +57,14 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from silvasonic.core.database.schema import ensure_schema
+from silvasonic.core.database.schema import (
+    SCHEMA_VERSION,
+    SchemaVersionError,
+    enable_wal,
+    ensure_schema,
+)
 from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.health import report_condition
 from silvasonic.core.settings import DatabaseSettings
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
@@ -61,6 +81,9 @@ BUSY_TIMEOUT_MS = 5_000
 SLOW_TRANSACTION_S = 1.0
 _BEGIN_KEY = "silvasonic_transaction_started"
 
+#: The health component a refused schema version is reported as.
+SCHEMA_HEALTH_COMPONENT = "database_schema"
+
 # Raw SQL (``text()``) bypasses the SQLAlchemy column types.  These adapters
 # make a parameter bound there land in the same form the ORM stores: a UUID
 # as 32 hex digits (``Uuid`` on SQLite), a datetime as epoch microseconds
@@ -69,41 +92,42 @@ sqlite3.register_adapter(uuid.UUID, lambda value: value.hex)
 sqlite3.register_adapter(datetime, to_epoch_us)
 
 
-def _enable_wal(cursor: Any) -> None:
-    """Switch the file to WAL mode, waiting out a concurrent switch.
+def _version_refused(error: SchemaVersionError) -> None:
+    """Report a refused schema version; log it when that is news."""
+    if report_condition(SCHEMA_HEALTH_COMPONENT, str(error)):
+        logger.error(
+            "database.schema_version_refused",
+            found=error.found,
+            expected=error.expected,
+            error=str(error),
+        )
 
-    WAL mode is stored in the file, so only the first connection to a new
-    database changes it.  That change needs an exclusive lock and, unlike
-    other statements, does not wait for one: services that open a new
-    database at the same moment would fail with "database is locked".
-    """
-    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
-    while True:
-        cursor.execute("PRAGMA journal_mode")
-        if str(cursor.fetchone()[0]).lower() == "wal":
-            return
-        try:
-            cursor.execute("PRAGMA journal_mode = WAL")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc) or time.monotonic() > deadline:
-                raise
-            time.sleep(0.05)  # only on a station's very first start
+
+def _version_accepted() -> None:
+    """Clear a refusal reported earlier; log that the database fits again."""
+    if report_condition(SCHEMA_HEALTH_COMPONENT, None):
+        logger.info("database.schema_version_accepted", version=SCHEMA_VERSION)
 
 
 def _configure_connection(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Set the pragmas on a new connection and make sure the schema exists."""
+    """Set the pragmas on a new connection and make sure the schema fits."""
     # The driver must not start transactions itself; ``_begin`` does.
     dbapi_connection.isolation_level = None
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        _enable_wal(cursor)
+        enable_wal(cursor, timeout_s=BUSY_TIMEOUT_MS / 1000)
         cursor.execute("PRAGMA synchronous = NORMAL")
+        # Foreign keys are still off here, as the schema is built with.
+        try:
+            ensure_schema(dbapi_connection)
+        except SchemaVersionError as error:
+            _version_refused(error)
+            raise
+        # A refusal reported earlier is cleared by the first transaction, not here.
         cursor.execute("PRAGMA foreign_keys = ON")
     finally:
         cursor.close()
-    ensure_schema(dbapi_connection)
 
 
 def _configure_read_only_connection(dbapi_connection: Any, connection_record: Any) -> None:
@@ -120,15 +144,41 @@ def _configure_read_only_connection(dbapi_connection: Any, connection_record: An
         cursor.close()
 
 
+def _refuse_other_version(connection: Connection) -> None:
+    """End the transaction just begun unless the database is at this code's version.
+
+    Raises:
+        SchemaVersionError: If the file is at another version.  The
+            transaction is rolled back first, so the lock is free again.
+    """
+    # On the driver's cursor: the check belongs to BEGIN and is no statement
+    # of the caller, for the statement log as for a test that counts them.
+    cursor = connection.connection.cursor()
+    try:
+        cursor.execute("PRAGMA user_version")
+        version = int(cursor.fetchall()[0][0])
+    finally:
+        cursor.close()
+    if version == SCHEMA_VERSION:
+        _version_accepted()
+        return
+    connection.exec_driver_sql("ROLLBACK")
+    error = SchemaVersionError(version, SCHEMA_VERSION)
+    _version_refused(error)
+    raise error
+
+
 def _begin(connection: Connection) -> None:
-    """Start every transaction with the write lock."""
+    """Start every transaction with the write lock and check the version under it."""
     connection.exec_driver_sql("BEGIN IMMEDIATE")
+    _refuse_other_version(connection)
     connection.info[_BEGIN_KEY] = time.monotonic()
 
 
 def _begin_read(connection: Connection) -> None:
-    """Start a read transaction: a snapshot, no lock (WAL)."""
+    """Start a read transaction: a snapshot, no lock (WAL), at this code's version."""
     connection.exec_driver_sql("BEGIN")
+    _refuse_other_version(connection)
     connection.info[_BEGIN_KEY] = time.monotonic()
 
 

@@ -241,17 +241,17 @@ class TestBirdnetDetectionDetails:
     def test_valid_detection(self) -> None:
         """A fully complete detection payload parses properly."""
         payload = {
-            "model_version": "v2.4",
             "sensitivity": 1.0,
             "overlap_s": 0.0,
             "min_confidence": 0.5,
             "location_filter_active": True,
+            "geo_model_id": "birdnet-meta-model-2-4-2-1226f23f",
             "lat": 51.5,
             "lon": 10.5,
             "week": 22,
         }
         det = BirdnetDetectionDetails.model_validate(payload)
-        assert det.model_version == "v2.4"
+        assert det.geo_model_id == "birdnet-meta-model-2-4-2-1226f23f"
         assert det.lat == 51.5
         assert det.lon == 10.5
         assert det.week == 22
@@ -259,18 +259,18 @@ class TestBirdnetDetectionDetails:
     def test_missing_required_fields_raises(self) -> None:
         """Missing required fields raises ValidationError."""
         with pytest.raises(ValidationError):
-            BirdnetDetectionDetails.model_validate({"model_version": "v2.4"})
+            BirdnetDetectionDetails.model_validate({"sensitivity": 1.0})
 
     def test_optional_defaults(self) -> None:
         """Optional fields gracefully default to None."""
         payload = {
-            "model_version": "v2.4",
             "sensitivity": 1.0,
             "overlap_s": 0.0,
             "min_confidence": 0.5,
             "location_filter_active": False,
         }
         det = BirdnetDetectionDetails.model_validate(payload)
+        assert det.geo_model_id is None
         assert det.lat is None
         assert det.lon is None
         assert det.week is None

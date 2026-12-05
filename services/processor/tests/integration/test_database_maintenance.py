@@ -35,6 +35,7 @@ from silvasonic.processor.database_maintenance import (
     detection_cutoff,
     run_wal_checkpoint,
 )
+from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -114,18 +115,21 @@ async def _seed_detections(
             "started_at": to_epoch_us(started_at + timedelta(seconds=i)),
             "ended_at": to_epoch_us(started_at + timedelta(seconds=i + 3)),
             "recording_id": recording_id,
+            "model_id": TEST_MODEL_ID,
             "clip_path": clip_paths[i] if clip_paths else None,
         }
         for i in range(count)
     ]
     async with factory() as session:
+        await add_test_model(session)
         await session.execute(
             text("""
                 INSERT INTO detections (
-                    started_at, ended_at, recording_id, analyzer, label, confidence, clip_path
+                    started_at, ended_at, recording_id, analyzer, model_id, label, confidence,
+                    clip_path
                 ) VALUES (
-                    :started_at, :ended_at, :recording_id, 'birdnet', 'Turdus merula', 0.9,
-                    :clip_path
+                    :started_at, :ended_at, :recording_id, 'birdnet', :model_id, 'Turdus merula',
+                    0.9, :clip_path
                 )
             """),
             rows,

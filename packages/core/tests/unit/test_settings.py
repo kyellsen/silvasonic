@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
+from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.schemas.settings import BirdnetSettings, StorageSettings, SyncSettings
 from silvasonic.core.settings import DEFAULT_DB_PATH, DatabaseSettings
 
@@ -35,6 +36,18 @@ class TestDatabaseSettings:
         s = DatabaseSettings()
         assert target == s.SILVASONIC_DB_PATH
         assert s.database_url == f"sqlite+aiosqlite:///{target}"
+
+    @pytest.mark.parametrize("value", [None, "/somewhere/else/station.db", "relative.db"])
+    def test_migration_step_reads_the_same_location(
+        self, monkeypatch: pytest.MonkeyPatch, value: str | None
+    ) -> None:
+        """The step reads the variable without pydantic, and must land on the same file."""
+        if value is None:
+            monkeypatch.delenv(DB_PATH_ENV, raising=False)
+        else:
+            monkeypatch.setenv(DB_PATH_ENV, value)
+        assert DB_PATH_ENV == "SILVASONIC_DB_PATH"
+        assert database_path() == DatabaseSettings().SILVASONIC_DB_PATH
 
 
 @pytest.mark.unit
