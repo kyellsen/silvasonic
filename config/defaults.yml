@@ -132,7 +132,7 @@ bats:
   # Probability (0.01-0.99) a species must reach in an analysis window.
   # 0.5 is the model's own threshold.
   min_confidence: 0.5
-  # Padding (seconds) before and after a bat pass in its clip
+  # Padding (seconds) before and after a bat pass's strongest window in its clip
   clip_padding_s: 0.25
   # Number of inference threads (1-4), read at the worker's start; above the
   # worker's CPU limit (one CPU) more threads are only throttled

@@ -38,7 +38,7 @@
 *   **Activity trigger.** The first stage, in the worker and never in the Recorder. Every window gets a level: by how many decibels it rises above the recording's own noise floor. A window is active from `trigger_threshold_db` on, and only active windows reach the model; a recording without one is `done` with no detection and no inference. What the trigger found is stored with the recording, apart from what the model made of it ([Activity trigger](#activity-trigger), [`trigger.py`](src/silvasonic/bats/trigger.py)).
 *   **Model.** Windows of 1.024 s that advance by 0.5 s, plus one aligned to the recording's end so that every frame is analysed. The model answers each window with a probability per species; a species is reported in a window from `min_confidence` on.
 *   **Passes.** Windows of one species that overlap or touch are merged into one detection, a *pass*: from the first window's start to the last window's end, with the highest probability among them. A bat that calls for three seconds is one detection, not six. A pass never crosses a recording.
-*   **Clips.** Each pass is cut out of the raw recording with `clip_padding_s` before and after it: same sample rate, same sample format, no sample changed.
+*   **Clips.** The clip of a pass is its strongest window (1.024 s) with `clip_padding_s` before and after it, cut out of the raw recording: same sample rate, same sample format, no sample changed. Not the whole pass: a bat hunting through a 10 s segment would make every clip as long as the recording, once per species. The detection keeps the span of the whole pass (`started_at`, `ended_at`); its clip is an excerpt of that span, and `details` names where the clip lies in the recording (`clip_start_s`, `clip_end_s`, seconds from the recording's start; both `null` when no clip was written).
 
 ### Outputs
 
@@ -90,7 +90,7 @@
 | Setting            | Default        | Meaning                                                              |
 | ------------------ | -------------- | -------------------------------------------------------------------- |
 | `min_confidence`   | `0.5`          | Probability a species must reach in a window; 0.5 is the model's own threshold |
-| `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
+| `clip_padding_s`   | `0.25`         | Audio kept before and after the pass's strongest window in its clip  |
 | `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
 | `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
@@ -246,7 +246,7 @@ Bat species get what bird species get, from the same code (`silvasonic.core.enri
 └── {workspace_dir}/data/raw/*.wav   # input: 384 kHz
 ```
 
-A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB for a pass of one window with the default padding, at most the size of the recording.
+A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB with the default padding, however long the pass. When a bat hunts through a whole 10 s segment (7.7 MB), its clip takes about 15 % of the recording; a clip of the whole pass took about 105 %, and as much again for a second species in the same segment.
 
 #### Clips without a row
 

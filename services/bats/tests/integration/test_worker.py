@@ -240,11 +240,18 @@ class TestWorker:
         details = BatsDetectionDetails.model_validate(detection.details)
         assert details.min_confidence == 0.5
 
-        # ... with its clip, cut from the raw file at its own rate
+        # ... with its clip, cut from the raw file at its own rate: the pass's
+        # strongest window with the default padding on both sides
         assert detection.clip_path is not None
         clip = sf.info(str(tmp_path / "bats" / detection.clip_path))
         assert clip.samplerate == 384_000
-        assert clip.frames / 384_000 == pytest.approx(end_s - start_s + 0.5, abs=0.001)
+        assert clip.frames / 384_000 == pytest.approx(1.024 + 0.5, abs=0.001)
+        # ... an excerpt of the pass, which the details place in the recording
+        assert details.clip_start_s is not None and details.clip_end_s is not None
+        assert details.clip_end_s - details.clip_start_s == pytest.approx(
+            clip.frames / 384_000, abs=1e-5
+        )
+        assert start_s - 0.25 <= details.clip_start_s < details.clip_end_s <= end_s + 0.25
 
         # ... with its species registered as a bat
         async with get_session() as session:

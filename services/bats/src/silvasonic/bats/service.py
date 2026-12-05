@@ -10,7 +10,7 @@ from typing import Any
 import structlog
 from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
-from silvasonic.bats.detections import build_detection, pass_bounds_s
+from silvasonic.bats.detections import build_detection, clip_bounds_s, pass_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
 from silvasonic.bats.pull import (
     MAX_ATTEMPTS,
@@ -257,13 +257,11 @@ class BatsService(SilvaService):
         for bat_pass in analysis.passes:
             start_s, end_s = pass_bounds_s(bat_pass, analysis.duration_s)
             name = clip_filename(recording.id, start_s, end_s, LABELS[bat_pass.label_index])
+            clip_start_s, clip_end_s = clip_bounds_s(
+                bat_pass, analysis.duration_s, config.clip_padding_s
+            )
             written = await loop.run_in_executor(
-                None,
-                write_clip,
-                audio_path,
-                self.clips_dir / name,
-                start_s - config.clip_padding_s,
-                end_s + config.clip_padding_s,
+                None, write_clip, audio_path, self.clips_dir / name, clip_start_s, clip_end_s
             )
             detections.append(
                 build_detection(
@@ -274,6 +272,7 @@ class BatsService(SilvaService):
                     model_id=model.provenance.id,
                     min_confidence=config.min_confidence,
                     clip_path=f"{CLIPS_DIR}/{name}" if written else None,
+                    clip_span_s=(clip_start_s, clip_end_s) if written else None,
                 )
             )
         return analysis, detections

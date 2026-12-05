@@ -58,6 +58,14 @@ class TestMergeWindows:
         assert merged.window_count == 6
         assert merged.confidence == pytest.approx(0.95)
         assert merged.mean_confidence == pytest.approx(sum(scores) / 6)
+        assert merged.peak_frame == starts[2], "the clip is cut around the strongest window"
+
+    def test_the_first_of_equal_maxima_is_the_peak(self) -> None:
+        starts = [0, 250, 500]
+        passes = merge_windows(
+            starts, _probabilities([{PIP: 0.7}, {PIP: 0.9}, {PIP: 0.9}]), 0.5, 5001
+        )
+        assert passes[0].peak_frame == 250
 
     def test_touching_windows_are_one_pass(self) -> None:
         """The next window starts where the previous ends: still one pass."""
