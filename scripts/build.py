@@ -22,11 +22,27 @@ from common import (
 from compose import compose, fleet_agent_runs
 
 # Default services. database-migrate is the Controller's image under a second
-# name (ADR-0039): built from the cache, right after it.
-SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api"]
+# name (ADR-0039): built from the cache, right after it. gateway is Caddy with
+# the Station app built inside (ADR-0036).
+SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api", "gateway"]
 
 # Managed-profile services (require --profile managed to be visible)
 MANAGED_SERVICES = ["recorder", "birdnet", "bats"]
+
+
+def services_to_build(*, db_viewer: bool, fleet: bool) -> list[str]:
+    """Return the compose services ``just build`` builds, in build order.
+
+    Args:
+        db_viewer: Whether the DB-Viewer runs here (SILVASONIC_DB_VIEWER_RUN).
+        fleet: Whether this station reports to a fleet server (ADR-0047).
+    """
+    services = list(SERVICES)
+    if db_viewer:
+        services.append("db-viewer")
+    if fleet:
+        services.append("fleet-agent")
+    return [*services, *MANAGED_SERVICES]
 
 
 def _check_dangling_images() -> None:
@@ -61,9 +77,6 @@ def main() -> None:
         build_services = target_services
     else:
         print_header("Building Silvasonic Container Images")
-        build_services = list(SERVICES)
-
-        # Add db-viewer to SERVICES if enabled
         import os
 
         env_db_viewer = os.environ.get("SILVASONIC_DB_VIEWER_RUN")
@@ -73,13 +86,7 @@ def main() -> None:
             "1",
             "yes",
         )
-        if db_viewer_run:
-            build_services.append("db-viewer")
-        if fleet_agent_runs():
-            build_services.append("fleet-agent")
-
-        # Add managed services to the list
-        build_services.extend(MANAGED_SERVICES)
+        build_services = services_to_build(db_viewer=db_viewer_run, fleet=fleet_agent_runs())
 
     timings: list[tuple[str, float]] = []
     total_start = time.monotonic()
