@@ -156,8 +156,8 @@ _STARTED_US = type_coerce(Recording.started_at, Integer())
 
 def _waiting_for(analyzer: str) -> ColumnElement[bool]:
     """A recording the analyzer has not finished: no entry yet, or only a claim."""
-    entry = func.json_extract(Recording.analysis_state, f"$.{analyzer}", type_=String)
-    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String)
+    entry = func.json_extract(Recording.analysis_state, f"$.{analyzer}", type_=String())
+    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String())
     return or_(entry.is_(None), state == "running")
 
 
@@ -209,9 +209,9 @@ async def stall_facts(
     ).scalar_one_or_none()
     if oldest is None:
         return None, None
-    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String)
+    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String())
     finished = func.julianday(
-        func.json_extract(Recording.analysis_state, f"$.{analyzer}.finished_at", type_=String)
+        func.json_extract(Recording.analysis_state, f"$.{analyzer}.finished_at", type_=String())
     )
     final = state.in_(FINAL_STATES)
     before = (
@@ -241,9 +241,11 @@ async def analysis_outcomes(
     outcomes: list[AnalyzerOutcomes] = []
     for analyzer in sorted(enabled):
         entry = f"$.{analyzer}"
-        state = func.json_extract(Recording.analysis_state, f"{entry}.state", type_=String)
-        finished = func.json_extract(Recording.analysis_state, f"{entry}.finished_at", type_=String)
-        reason = func.json_extract(Recording.analysis_state, f"{entry}.reason", type_=String)
+        state = func.json_extract(Recording.analysis_state, f"{entry}.state", type_=String())
+        finished = func.json_extract(
+            Recording.analysis_state, f"{entry}.finished_at", type_=String()
+        )
+        reason = func.json_extract(Recording.analysis_state, f"{entry}.reason", type_=String())
         rows = await session.execute(
             select(state, finished, reason).where(
                 made_after < _STARTED_US,

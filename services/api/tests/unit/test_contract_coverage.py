@@ -125,29 +125,35 @@ def _contract_query_parameters(operation: Operation) -> set[str]:
     return {p["name"] for p in resolved if p["in"] == "query"}
 
 
-def _service_query_parameters(tmp_path: Path) -> dict[Operation, set[str]]:
-    """The query parameters each implemented operation reads, from the service's own schema."""
+def _service_schema(tmp_path: Path) -> dict[str, Any]:
+    """The service's own OpenAPI document.
+
+    Read from the schema, not by walking ``app.routes``: FastAPI 0.165 keeps
+    included routers nested there, earlier versions flattened them.
+    """
     app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a GET+HEAD route repeats its operation id
-        schema = app.openapi()
+        return app.openapi()
+
+
+def _service_query_parameters(tmp_path: Path) -> dict[Operation, set[str]]:
+    """The query parameters each implemented operation reads, from the service's own schema."""
     return {
         (method.upper(), path.removeprefix(API_PREFIX)): {
             p["name"] for p in operation.get("parameters", []) if p["in"] == "query"
         }
-        for path, item in schema["paths"].items()
+        for path, item in _service_schema(tmp_path)["paths"].items()
         for method, operation in item.items()
         if (method.upper(), path.removeprefix(API_PREFIX)) in IMPLEMENTED
     }
 
 
 def _service_operations(tmp_path: Path) -> set[Operation]:
-    app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
-    # The generated schema lists every served operation; app.routes holds an
-    # included router as one entry since FastAPI stopped flattening them.
+    """Every operation the service serves under the prefix; ``HEAD`` rides on ``GET``."""
     return {
         (method.upper(), path.removeprefix(API_PREFIX))
-        for path, item in app.openapi()["paths"].items()
+        for path, item in _service_schema(tmp_path)["paths"].items()
         if path.startswith(API_PREFIX + "/")
         for method in item
         if method in HTTP_METHODS

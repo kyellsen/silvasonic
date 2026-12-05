@@ -149,7 +149,8 @@ def activity_found(analyzers: Collection[str]) -> ColumnElement[bool]:
         and_(
             func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String())
             == "done",
-            func.json_extract(Recording.analysis_state, f"$.{analyzer}.{key}", type_=Integer()) == 1,
+            func.json_extract(Recording.analysis_state, f"$.{analyzer}.{key}", type_=Integer())
+            == 1,
         )
         for analyzer in sorted(analyzers)
         if (key := ACTIVITY_KEYS.get(analyzer)) is not None
