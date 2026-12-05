@@ -4,8 +4,8 @@
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a Python process; the [Fleet-Agent](../fleet-agent/README.md) reports to it, so far in tests only.
-**Target:** The container image with the Console's static build in it, and the example to run it behind a reverse proxy. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a container from [`deploy/fleet/`](../../deploy/fleet/compose.yml) on a VM or on a home machine such as `brain`, and the [Fleet-Agent](../fleet-agent/README.md) reports to it.
+**Target:** The Console's static build in the image. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 > [!WARNING]
 > **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. That route, `GET /api/v1/info` and `GET /api/v1/health` are all the public listener serves. Reading the fleet, deleting a station and the station tokens are on a second listener that answers whoever reaches its port; it binds to loopback unless `SILVASONIC_FLEET_SERVER_ADMIN_HOST` says otherwise. A login at the proxy in front of it, or a private network, keeps people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
@@ -54,7 +54,7 @@
 | **Concurrency**  | Event Loop (FastAPI / Uvicorn) with one background task, the watch           |
 | **State**        | Stateful: the database file on a volume                                      |
 | **Privileges**   | Rootless; one volume, no socket, no device                                   |
-| **Resources**    | Low. The limits (`256m`, `0.5` CPU for a few dozen stations) arrive with the image |
+| **Resources**    | Low: `256m`, `0.5` CPU in the template, for a machine with other duties. Measured: see below |
 | **QoS Priority** | n/a on a server: no Recorder runs beside it. ADR-0020 governs stations       |
 
 ## 5. Configuration & Environment
@@ -78,7 +78,7 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 | `SILVASONIC_FLEET_SERVER_LANGUAGE`        | Language of the messages (`en`, `de`)                                       | `en`                        |
 | `<volume>:/data/fleet:z`                  | Holds the database file                                                     | —                           |
 
-The server terminates no TLS. A URL in `NOTIFY_URLS` that Apprise does not know stops the start: an alarm that cannot leave is worse than none.
+The server terminates no TLS and opens no connection but those to its channels; it needs no public address and no internet to accept and judge. A URL in `NOTIFY_URLS` that Apprise does not know stops the start: an alarm that cannot leave is worse than none.
 
 ### Application Settings (Dynamic)
 
@@ -118,10 +118,22 @@ None. The server has no settings table; everything is in the variables above.
 *   **The words** are in `messages.py`, in English and German, chosen by `LANGUAGE`. Times are in the station's time zone. A returning station is said to have kept running when it has been up for longer than it was silent, and to have restarted otherwise.
 *   **A watch that stopped is told.** `GET /api/v1/health` answers `503` (`watch_stalled`) when no pass has finished for five minutes. Whatever polls the server from outside then learns that nobody is judging silence.
 
+### Moving to another machine
+
+Everything the server keeps is in the directory of [`deploy/fleet/`](../../deploy/fleet/compose.yml): the database with the station tokens in `data/`, the settings in `.env`, and with the proxy the `Caddyfile` and the certificates in `caddy/`. A VM and `brain` run the same template; only `.env` and the profile differ.
+
+1.  Stop the server on the old machine: `podman-compose down`. Stations go on reporting into the void and count what is lost.
+2.  Copy the whole directory while it is stopped, `data/` with any `-wal` file beside the database: `rsync -a <dir>/ <new machine>:<dir>/`.
+3.  On the new machine, build the image for its architecture from the same tag, adjust `.env` to the place (listener address, profile `proxy` or not) and start it: `podman-compose up -d`.
+4.  The stations' tokens are valid as they are. If the address the stations report to changes, set `SILVASONIC_FLEET_URL` on each station and restart its `fleet-agent`; a name that moves with the server spares this.
+
+The new server waits one silence period after its start before it judges anyone, so the move raises no alarm by itself; the stations' first reports carry the `dropped_count` of the gap.
+
 ## 9. References
 
 *   [ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md) — Fleet Stage 1: Stations Report Their Status
 *   [Fleet API contract](../../docs/api/index.md#fleet-api) · [`fleet-openapi.yaml`](../../docs/api/fleet-openapi.yaml)
-*   [Fleet Server Deployment](../../docs/deployment/fleet_server.md) — what a server has to provide
+*   [Fleet Server Deployment](../../docs/deployment/fleet_server.md) — what a server has to provide, on a VM or a home machine
+*   [`deploy/fleet/`](../../deploy/fleet/compose.yml) — the template
 *   [Fleet-Agent](../fleet-agent/README.md) — the service that reports
 *   [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md)

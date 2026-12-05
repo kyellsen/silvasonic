@@ -60,7 +60,7 @@
 | `SILVASONIC_FLEET_URL`                 | Address of the fleet server. Without it the service does not start, and `scripts/compose.py` leaves the profile `fleet` off | `https://fleet.example.org` |
 | `SILVASONIC_FLEET_TOKEN`               | The station token (`sft_…`), created on the fleet server. **A secret**: never logged, never shown in an error | — |
 | `SILVASONIC_FLEET_REPORT_INTERVAL_S`   | Seconds between reports, ±10 % jitter; at least 60                          | `60`                        |
-| `SILVASONIC_FLEET_ALLOW_HTTP`          | Accept `http://` for a server in the station's own network: a loopback or private address, `localhost`, or a name without a dot (desk test only) | `false` |
+| `SILVASONIC_FLEET_ALLOW_HTTP`          | Accept `http://` for a server in the station's own network: a loopback or private address, `localhost`, or a name without a dot: a home machine in the LAN, or a desk test | `false` |
 | `SILVASONIC_FLEET_STATION_API_URL`     | The Station API as this container reaches it (pinned in `compose.yml`)      | `http://api:8000`           |
 | `SILVASONIC_FLEET_AGENT_PORT`          | Port of the health endpoint (pinned in `compose.yml`)                       | `9300`                      |
 | `SILVASONIC_REDIS_URL`                 | Redis for the heartbeat                                                     | `redis://redis:6379/0`      |

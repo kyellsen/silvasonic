@@ -2,15 +2,26 @@
 
 > **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). **AS-IS:** the server exists as a Python package with the token command of §1 and the two listeners of §2 ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)). The Fleet-Agent and the compose profile `fleet` exist ([`services/fleet-agent`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md)). The fleet server's image, `deploy/fleet/` and the Console are not built, so nothing in §3 and §4 can be run yet.
 
-The [fleet server](../services/fleet.md) runs on a machine with a public address, not on a station. This repository delivers the image and an example of how to run it. The machine, its name and its certificate belong to whoever operates it and are set up from the operator's own infrastructure, which fetches the image and the example from here.
+The [fleet server](../services/fleet.md) runs on a machine of its own, not on a station: probably a VM (x86-64), or a home machine that runs day and night, such as `brain` (arm64), in the words of [ADR-0047 §2.7](../adr/0047-fleet-stage-1-status-reports.md#27-server-and-console). This repository delivers the image, a template to run it and the list below. The machine, its name, its certificate and its secrets belong to whoever operates it and are set up from that machine's own infrastructure repository, which fetches the image and the template from here; this repository writes into none of them.
 
 ## 1. What this repository delivers
 
-*   **The image** `silvasonic-fleet`, built from `services/fleet/Containerfile`: the Fleet API and the static Console in one container.
-*   **An example to run it,** `deploy/fleet/`: a compose file with the server and a stock Caddy in front of it, the Caddyfile, and an `.env.example`. Caddy shares the server's network namespace, so the server's loopback listener is reachable for Caddy and for nothing else.
-*   **A command to create station tokens** inside the container: `python -m silvasonic.fleet token create --name <station>`.
+*   **The image** `silvasonic-fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
+*   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`. Both containers use the host's network, so the listener for reading and administration stays on the machine's loopback.
+*   **A command to create station tokens** inside the container: `podman exec silvasonic-fleet python -m silvasonic.fleet token create --name <station>`.
 
-Until CI publishes images (v0.14.0), the image is built on the machine from a tagged checkout of this repository.
+### What a machine's infrastructure repository takes from here
+
+| Kind | What | Notes |
+| --- | --- | --- |
+| Directory | One directory with `compose.yml`, `.env`, `data/` and, with the proxy, `Caddyfile` and `caddy/` | Everything the server keeps. Copied while stopped, it moves the server ([README, Moving](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine)) |
+| Image | `localhost/silvasonic-fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
+| Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet |
+| Port 8001 | Reading and administration | `127.0.0.1` always, or a private address such as the tailnet's; never public |
+| Ports 80, 443 | Caddy, profile `proxy` | VM only. Rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` |
+| Variables | `SILVASONIC_FLEET_SERVER_*` in `.env` | The table in the [service README §5](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment). `NOTIFY_URLS` holds secrets and comes from where the machine keeps its secrets |
+| Limits | Server `256m`, `0.5` CPU; Caddy `128m`, `0.5` CPU | Set in the template; measured in the service README §4 |
+| Start at boot | `podman-compose up -d` from the directory, or Quadlet units the infrastructure repository generates from the template | Whichever the machine already uses for its containers |
 
 ## 2. What the server has to provide
 
@@ -23,23 +34,21 @@ The server listens twice ([ADR-0047 §2.3](../adr/0047-fleet-stage-1-status-repo
 
 The second listener asks nobody for a password. It listens on loopback behind the proxy's login, or on a private address the operator alone reaches, such as the machine's tailnet address; never on a public one. The server logs a warning when it is bound to every address.
 
-
-| Need | Why | Minimum |
-| --- | --- | --- |
-| A machine with a public address | Stations call it from behind their routers | 2 vCPU, 2 GB memory, 20 GB disk; x86_64 or aarch64; Podman or Docker with compose |
-| Inbound 443 and 80, nothing else | 443 serves reports and the Console; 80 redirects and proves the name to the certificate authority | A firewall that drops the rest; SSH limited to the operator |
-| A DNS name | Stations and browsers address the server by it | A and AAAA records pointing at the machine |
-| A certificate | Reports and the login travel over HTTPS only | None to buy: Caddy obtains and renews one from Let's Encrypt once name and ports are in place |
-| A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | The proxy forwards the public paths to the public listener without a login, and everything else to the second listener after one credential. Stricter: no route of the proxy to the second listener, which binds to a private network only |
-| A volume and its backup | The database is one SQLite file | A daily copy made with SQLite's backup command, kept off the machine |
-| A synchronised clock | The server's clock dates every contact and measures each station's clock | NTP |
-| A message channel | Alarms have to leave the server | An ntfy topic with its access token, a mailbox for sending, or both, as Apprise URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`. Each URL holds a secret and belongs where the machine keeps its secrets |
-| A watcher outside the machine | A server that is down raises no alarm | Anything that requests `GET /api/v1/health` every few minutes and tells when it fails. The answer is `503` too when the server runs and its judgement has stopped |
-| Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most |
+| Need | Why | On a VM | On a home machine (`brain`) |
+| --- | --- | --- | --- |
+| A machine that runs day and night | Stations report every minute | 2 vCPU, 2 GB memory, 20 GB disk; Podman with compose | Whatever it has; the server takes at most `256m` and half a CPU |
+| A way in for stations | Stations call it from behind their routers | Inbound 443 and 80, nothing else; a DNS name with A and AAAA records | The LAN, and the tailnet once stations have Tailscale (v0.12.0); nothing from the internet |
+| Encryption on the way | The token travels with every report | HTTPS: Caddy obtains and renews a certificate from Let's Encrypt | In the LAN plain HTTP with `SILVASONIC_FLEET_ALLOW_HTTP=true` on the station; over the tailnet WireGuard, or HTTPS through `tailscale serve` |
+| A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | Caddy forwards the public paths without a login and everything else after one credential | The second listener on loopback or the tailnet address; no proxy |
+| A backup | The database is one SQLite file | A daily copy made with SQLite's backup command, kept off the machine | The same |
+| A synchronised clock | The server's clock dates every contact and measures each station's clock | NTP | NTP; the server keeps judging without the internet, so the clock must hold through an outage |
+| A message channel | Alarms have to leave the server | ntfy, e-mail or both, as Apprise URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`, from where the machine keeps its secrets | The same. When the house is offline, messages wait; `GET /api/v1/health` then answers `503` (`messages_undelivered`) |
+| A watcher outside the machine | A server that is down raises no alarm | Home Assistant on `brain`, or any monitor, requests `GET /api/v1/health` every few minutes | A monitor outside the house; Home Assistant on the same machine sees `messages_undelivered`, not a dead machine |
+| Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most | No proxy |
 
 ## 3. What each station needs
 
-*   Outbound HTTPS to the server's name. No port forwarding and no VPN.
+*   Outbound HTTPS to the server's name; for a server in the house's LAN, HTTP to its address with `SILVASONIC_FLEET_ALLOW_HTTP=true`. No port forwarding and no VPN.
 *   One station token, created on the server, and the server's address, both in the station's `.env` (`SILVASONIC_FLEET_TOKEN`, `SILVASONIC_FLEET_URL`).
 *   The compose profile `fleet`, which starts the [Fleet-Agent](../services/fleet_agent.md).
 
