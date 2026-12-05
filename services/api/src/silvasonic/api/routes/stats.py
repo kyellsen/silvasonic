@@ -1,18 +1,35 @@
-"""Statistics: summary, detection timeline and heatmap.
+"""Statistics: summary, detection timeline and heatmap, recording coverage.
+
+Recording coverage is computed from the recordings themselves
+(``silvasonic.api.coverage``), in any time zone; the rest of this module is
+about detections.
 
 The detection counts come from ``detection_rollups`` (ADR-0037): detections
 per UTC hour, microphone and species, kept when detection retention deletes
 the detections themselves.  What an hourly counter cannot answer is refused
 with ``422`` rather than approximated:
 
-*   ``min_confidence`` — the rollups keep no confidence.
+*   A ``min_confidence`` between two tenths: the rollups count per
+    confidence band in tenths (``confidence_band``), so a whole tenth sums
+    the bands from it upward and finds what ``confidence >= b/10`` finds on
+    the detections, but a band cannot be split.
 *   A ``from`` or ``to`` that is not on a whole UTC hour.
 *   A time zone whose offset is not a whole number of hours, where a local
     day or hour does not consist of whole UTC hours.
 
 The rollups count every detection with a species, including those rejected
 in review later.  The species of a detection is the analyzer's, not a
-review's correction.
+review's correction.  A species count counts species (``record_type``
+``species``), not sound classes such as engines or speech; the detection
+counts include both.
+
+Every rollup row names the model that produced it (ADR-0046), and the counts
+of two models are not added up unasked: two models of one analyzer (BirdNET
+V2.4 beside V3.0, compared on the same recordings) would count the same call
+twice.  Where the rows of a request come from more than one model of an
+analyzer, it is refused with ``422`` and ``model_id`` chooses.  ``analyzer``
+selects by the model's analyzer, not by the species row's, which belongs to
+whichever analyzer first reported the species.
 """
 
 import uuid
@@ -23,6 +40,7 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query
+from silvasonic.api.coverage import MAX_BUCKETS, recording_coverage
 from silvasonic.api.deps import Session
 from silvasonic.api.params import (
     From,
@@ -35,34 +53,50 @@ from silvasonic.api.params import (
     split_list,
 )
 from silvasonic.api.problems import invalid_parameter
-from silvasonic.api.routes.station import STATION_TIMEZONE
-from silvasonic.core.database.models import DetectionRollup, Recording, Species
-from silvasonic.core.database.rollups import HOUR_US
+from silvasonic.api.routes.station import station_timezone
+from silvasonic.core.database.models import AnalysisModel, DetectionRollup, Recording, Species
+from silvasonic.core.database.rollups import CONFIDENCE_BANDS, HOUR_US
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import ColumnElement, Integer, func, select, type_coerce
+from sqlalchemy import ColumnElement, Integer, case, func, select, type_coerce
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Statistics"])
 
 Bucket = Literal["hour", "day", "week", "month"]
+CoverageBucket = Literal["hour", "day"]
 
-_hour_us = type_coerce(DetectionRollup.hour_started_at, Integer)
+_hour_us = type_coerce(DetectionRollup.hour_started_at, Integer())
 _UNANSWERABLE = "not_supported"
 
+#: The rollup rows of species, not of sound classes (``species.record_type``).
+_OF_SPECIES = DetectionRollup.species_id.in_(
+    select(Species.id).where(Species.record_type == "species")
+)
+#: The rollup row's species if it is one, else ``NULL`` (for a distinct count).
+_SPECIES_OR_NULL = case((_OF_SPECIES, DetectionRollup.species_id))
 
-def refuse_min_confidence(min_confidence: float | None) -> None:
-    """Refuse ``min_confidence``: the hourly rollups keep no confidence.
+
+def confidence_floor(min_confidence: float | None) -> list[ColumnElement[bool]]:
+    """The ``WHERE`` for ``min_confidence`` on the rollups: bands from its tenth up.
+
+    Band *b* holds ``b/10 <= confidence < (b+1)/10`` and 1.0 (ADR-0037), so
+    bands *b* to 9 hold exactly the detections with ``confidence >= b/10``.
 
     Raises:
-        ApiError: 422 if ``min_confidence`` is given.
+        ApiError: 422 if ``min_confidence`` is not a whole tenth from 0.0 to 0.9.
     """
-    if min_confidence is not None:
-        raise invalid_parameter(
-            "min_confidence",
-            _UNANSWERABLE,
-            "Detection statistics are counted per hour without confidence "
-            "(detection_rollups); they cannot be filtered by it.",
-        )
+    if min_confidence is None:
+        return []
+    for band in range(CONFIDENCE_BANDS):
+        if min_confidence == band / CONFIDENCE_BANDS:
+            return [DetectionRollup.confidence_band >= band] if band else []
+    raise invalid_parameter(
+        "min_confidence",
+        _UNANSWERABLE,
+        "Detection statistics are counted per hour and tenth of confidence "
+        "(detection_rollups); only 0.0, 0.1, ... 0.9 can be answered.",
+    )
 
 
 def hour_aligned(name: str, moment: datetime | None) -> int | None:
@@ -89,6 +123,9 @@ def rollup_conditions(
     species: Sequence[str],
     analyzers: Sequence[str],
     microphones: Sequence[uuid.UUID],
+    *,
+    categories: Sequence[str] = (),
+    models: Sequence[str] = (),
 ) -> list[ColumnElement[bool]]:
     """The ``WHERE`` of a query on ``detection_rollups`` for the given filters."""
     conditions: list[ColumnElement[bool]] = []
@@ -99,15 +136,59 @@ def rollup_conditions(
     if species:
         conditions.append(DetectionRollup.species_id.in_(species))
     if analyzers:
-        # A species belongs to the one analyzer that reports it (species.analyzer).
+        # By the model that counted the row: a species row belongs to whichever
+        # analyzer reported it first, and two analyzers may share it.
         conditions.append(
-            DetectionRollup.species_id.in_(
-                select(Species.id).where(Species.analyzer.in_(analyzers))
+            DetectionRollup.model_id.in_(
+                select(AnalysisModel.id).where(AnalysisModel.analyzer.in_(analyzers))
             )
         )
+    if models:
+        conditions.append(DetectionRollup.model_id.in_(models))
     if microphones:
         conditions.append(DetectionRollup.microphone_id.in_(microphones))
+    if categories:
+        conditions.append(of_categories(categories))
     return conditions
+
+
+async def refuse_mixed_models(session: AsyncSession, models: set[str]) -> None:
+    """Refuse counts that would add up two models of one analyzer.
+
+    Raises:
+        ApiError: 422 if ``models`` holds more than one model of an analyzer.
+    """
+    if len(models) < 2:
+        return
+    rows = await session.execute(
+        select(AnalysisModel.analyzer, AnalysisModel.id)
+        .where(AnalysisModel.id.in_(models))
+        .order_by(AnalysisModel.analyzer, AnalysisModel.id)
+    )
+    by_analyzer: dict[str, list[str]] = defaultdict(list)
+    for analyzer, model_id in rows:
+        by_analyzer[analyzer].append(model_id)
+    for analyzer, ids in by_analyzer.items():
+        if len(ids) > 1:
+            raise invalid_parameter(
+                "model_id",
+                _UNANSWERABLE,
+                f"These counts come from {len(ids)} models of {analyzer} "
+                f"({', '.join(ids)}); they are not added up. Choose with model_id.",
+            )
+
+
+async def models_of(session: AsyncSession, conditions: Sequence[ColumnElement[bool]]) -> set[str]:
+    """The models whose rollup rows match ``conditions``."""
+    result = await session.execute(select(DetectionRollup.model_id).where(*conditions).distinct())
+    return set(result.scalars())
+
+
+def of_categories(categories: Sequence[str]) -> ColumnElement[bool]:
+    """Rollups of species in ``categories``; an open enum, so an unknown one matches nothing."""
+    return DetectionRollup.species_id.in_(
+        select(Species.id).where(Species.category.in_(categories))
+    )
 
 
 def local_hour(hour_us: int, zone: ZoneInfo) -> datetime:
@@ -140,9 +221,13 @@ def bucket_start(local: datetime, bucket: str, zone: ZoneInfo) -> datetime:
 
 
 def timeline(
-    rows: Sequence[tuple[int, str, int]], bucket: str, zone: ZoneInfo
+    rows: Sequence[tuple[int, str | None, int]], bucket: str, zone: ZoneInfo
 ) -> list[v1.TimelineBucket]:
-    """Sum ``(hour_us, species_id, count)`` rows into buckets; empty buckets are left out."""
+    """Sum ``(hour_us, species_id, count)`` rows into buckets; empty buckets are left out.
+
+    A row whose ``species_id`` is ``None`` (a sound class) adds to the
+    detections, not to the species.
+    """
     counts: dict[datetime, int] = defaultdict(int)
     species: dict[datetime, set[str]] = defaultdict(set)
     starts: dict[int, datetime] = {}
@@ -151,7 +236,8 @@ def timeline(
         if start is None:
             start = starts[hour_us] = bucket_start(local_hour(hour_us, zone), bucket, zone)
         counts[start] += count
-        species[start].add(species_id)
+        if species_id is not None:
+            species[start].add(species_id)
     return [
         v1.TimelineBucket(
             start=start, detection_count=counts[start], species_count=len(species[start])
@@ -178,10 +264,18 @@ async def get_stats_summary(
     from_: From = None,
     to: To = None,
     min_confidence: MinConfidence = None,
+    category: ListParam = None,
+    model_id: ListParam = None,
 ) -> v1.StatsSummary:
-    """Headline numbers for a window: recordings, detections, species, new species."""
+    """Headline numbers for a window: recordings, detections, species, new species.
+
+    ``category`` narrows the detection and species figures to species of
+    those categories (e.g. the animals, without noise classes); the
+    recording figures do not depend on a species and stay as they are.
+    """
     check_range(from_, to)
-    refuse_min_confidence(min_confidence)
+    categories = split_list(category)
+    floor = confidence_floor(min_confidence)
     start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
 
     recordings = select(func.count(), func.coalesce(func.sum(Recording.duration_s), 0.0))
@@ -191,19 +285,29 @@ async def get_stats_summary(
         recordings = recordings.where(Recording.started_at < to)
     recording_count, recorded_s = (await session.execute(recordings)).one()
 
-    conditions = rollup_conditions(start_us, end_us, (), (), ())
+    models = split_list(model_id)
+    conditions = [
+        *rollup_conditions(start_us, end_us, (), (), (), categories=categories, models=models),
+        *floor,
+    ]
+    await refuse_mixed_models(session, await models_of(session, conditions))
     detection_count, species_count = (
         await session.execute(
             select(
                 func.coalesce(func.sum(DetectionRollup.detection_count), 0),
-                func.count(func.distinct(DetectionRollup.species_id)),
+                func.count(func.distinct(_SPECIES_OR_NULL)),
             ).where(*conditions)
         )
     ).one()
 
-    first_hours = (
-        select(func.min(_hour_us).label("first_us")).group_by(DetectionRollup.species_id).subquery()
+    first = (
+        select(func.min(_hour_us).label("first_us"))
+        .where(_OF_SPECIES, *floor, *rollup_conditions(None, None, (), (), (), models=models))
+        .group_by(DetectionRollup.species_id)
     )
+    if categories:
+        first = first.where(of_categories(categories))
+    first_hours = first.subquery()
     new_species = select(func.count()).select_from(first_hours)
     if start_us is not None:
         new_species = new_species.where(first_hours.c.first_us >= start_us)
@@ -233,24 +337,36 @@ async def get_detection_timeline(
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     min_confidence: MinConfidence = None,
+    model_id: ListParam = None,
 ) -> v1.DetectionTimeline:
     """Detections and distinct species per hour, day, week or month (local time)."""
     check_range(from_, to)
-    refuse_min_confidence(min_confidence)
-    zone = parse_timezone(timezone, STATION_TIMEZONE)
-    conditions = rollup_conditions(
-        hour_aligned("from", from_),
-        hour_aligned("to", to),
-        split_list(species_id),
-        split_list(analyzer),
-        parse_uuids("microphone_id", microphone_id),
-    )
+    floor = confidence_floor(min_confidence)
+    zone = parse_timezone(timezone, await station_timezone(session))
+    conditions = [
+        *rollup_conditions(
+            hour_aligned("from", from_),
+            hour_aligned("to", to),
+            split_list(species_id),
+            split_list(analyzer),
+            parse_uuids("microphone_id", microphone_id),
+            models=split_list(model_id),
+        ),
+        *floor,
+    ]
     result = await session.execute(
-        select(_hour_us, DetectionRollup.species_id, func.sum(DetectionRollup.detection_count))
+        select(
+            _hour_us,
+            _SPECIES_OR_NULL,
+            func.sum(DetectionRollup.detection_count),
+            DetectionRollup.model_id,
+        )
         .where(*conditions)
-        .group_by(_hour_us, DetectionRollup.species_id)
+        .group_by(_hour_us, DetectionRollup.species_id, DetectionRollup.model_id)
     )
-    rows: list[Any] = list(result)
+    selected = list(result)
+    await refuse_mixed_models(session, {row[3] for row in selected})
+    rows: list[Any] = [row[:3] for row in selected]
     return v1.DetectionTimeline(
         bucket=bucket, timezone=zone.key, items=timeline(rows, bucket, zone)
     )
@@ -266,22 +382,64 @@ async def get_detection_heatmap(
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     min_confidence: MinConfidence = None,
+    model_id: ListParam = None,
 ) -> v1.DetectionHeatmap:
     """Detections by local date and hour of day; cells without detections are left out."""
     check_range(from_, to)
-    refuse_min_confidence(min_confidence)
-    zone = parse_timezone(timezone, STATION_TIMEZONE)
-    conditions = rollup_conditions(
-        hour_aligned("from", from_),
-        hour_aligned("to", to),
-        split_list(species_id),
-        split_list(analyzer),
-        parse_uuids("microphone_id", microphone_id),
-    )
+    floor = confidence_floor(min_confidence)
+    zone = parse_timezone(timezone, await station_timezone(session))
+    conditions = [
+        *rollup_conditions(
+            hour_aligned("from", from_),
+            hour_aligned("to", to),
+            split_list(species_id),
+            split_list(analyzer),
+            parse_uuids("microphone_id", microphone_id),
+            models=split_list(model_id),
+        ),
+        *floor,
+    ]
     result = await session.execute(
-        select(_hour_us, func.sum(DetectionRollup.detection_count))
+        select(_hour_us, func.sum(DetectionRollup.detection_count), DetectionRollup.model_id)
         .where(*conditions)
-        .group_by(_hour_us)
+        .group_by(_hour_us, DetectionRollup.model_id)
     )
-    rows: list[Any] = list(result)
+    selected = list(result)
+    await refuse_mixed_models(session, {row[2] for row in selected})
+    rows: list[Any] = [row[:2] for row in selected]
     return v1.DetectionHeatmap(timezone=zone.key, items=heatmap(rows, zone))
+
+
+@router.get("/stats/recordings/coverage", response_model=v1.RecordingCoverage)
+async def get_recording_coverage(
+    session: Session,
+    bucket: Annotated[CoverageBucket, Query()],
+    from_: From = None,
+    to: To = None,
+    timezone: Annotated[str | None, Query()] = None,
+    microphone_id: ListParam = None,
+) -> v1.RecordingCoverage:
+    """Recorded and expected seconds and gaps per microphone and local hour or day.
+
+    Without ``from`` the window starts when the first microphone became
+    expected or recorded; without ``to`` it ends now.
+    """
+    check_range(from_, to)
+    zone = parse_timezone(timezone, await station_timezone(session))
+    items = await recording_coverage(
+        session,
+        bucket=bucket,
+        start=from_,
+        end=to,
+        zone=zone,
+        microphone_ids=parse_uuids("microphone_id", microphone_id),
+        now=datetime.now(UTC),
+    )
+    if items is None:
+        raise invalid_parameter(
+            "from",
+            "range_too_large",
+            f"At most {MAX_BUCKETS} buckets per request; narrow 'from' and 'to' "
+            "or choose a larger bucket.",
+        )
+    return v1.RecordingCoverage(bucket=bucket, timezone=zone.key, items=items)

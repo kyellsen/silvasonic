@@ -1,0 +1,384 @@
+"""Alerts: the conditions that need attention now — derived, not stored.
+
+The station keeps no alert table yet: no history, no acknowledgement.  An
+alert is a condition read from the same sources as ``GET /station/status``
+at the moment of the request, so ``state`` is always ``active`` and a
+condition that clears simply disappears (the fleet server keeps the
+history).  The codes and their severities are
+:mod:`silvasonic.core.schemas.alerts`, shared with the fleet server.
+
+*   ``recording.stalled`` — a microphone that should record has failed
+    (subject: the microphone; ``params.reason`` as in its recording state).
+    A Recorder still ``starting`` is not stalled, and nothing is judged while
+    the heartbeats cannot be read.
+*   ``storage.warning`` / ``storage.critical`` — the retention level is
+    ``warning``, or ``critical`` or worse.
+*   ``clock.unsynced`` — a Recorder reports a clock without a time source.
+*   ``station.location_missing`` — BirdNET is switched on and the station
+    has no latitude or longitude.
+*   ``sync.failing`` — an archive target is set and the upload state is
+    ``failing``.
+*   ``analysis.failing`` — a switched-on analyzer finished at least
+    :data:`ANALYSIS_FAILURES` recordings as ``failed`` in the last
+    :data:`ANALYSIS_WINDOW` and none as ``done`` (subject: the module;
+    ``params.failed_count``, ``params.last_reason``).  ``skipped`` counts
+    neither way, or the recordings an analyzer passes over would hide a
+    failure; the first ``done`` clears it.
+*   ``analysis.stalled`` — a switched-on analyzer has finished nothing
+    (``done``, ``skipped`` or ``failed``) for :data:`ANALYSIS_STALL` while a
+    recording on disk, made in the last day but longer ago than that, waits
+    for it: its worker is dead or stuck, since a working one finishes
+    recordings of any age
+    (subject: the module; ``params.oldest_waiting_at``,
+    ``params.last_finished_at``).  Its switching on and the station's boot
+    count as a start, so a worker loading its model, or a backlog after a
+    restart, does not raise it.  A Recorder that stops leaves nothing
+    waiting: that is ``recording.stalled``.  The remedy is a restart.
+*   ``analysis.lagging`` — a switched-on analyzer works (it is not
+    ``analysis.stalled``), but the oldest recording on disk made since its
+    last switching on that still waits for it is older than
+    :data:`ANALYSIS_LAG`: it does not keep up, and after
+    :data:`ANALYSIS_WAIT` the Upload Worker archives such recordings without
+    their analysis (ADR-0040) (subject: the module;
+    ``params.oldest_waiting_at``, ``params.lagging_count``).  A backlog from
+    before the switching on does not count.  The remedy is resource limits
+    or hardware.
+
+**Identity.**  ``id`` is a UUIDv5 of the station, the code and the subject
+(``alert_id`` in core): the same while the condition holds, across restarts
+of the API, and the same again if it returns.
+
+**Since when.**  ``raised_at`` is the earliest time the station knows the
+condition held: the start of a stalled microphone's newest segment (or when
+it was first seen), the later of the last change to the location and to
+BirdNET's switch, the first upload that failed after the last success, the
+oldest failure of a failing analyzer in the window, the latest of a stalled
+analyzer's last finished analysis, its switching on and the station's boot,
+the moment the oldest recording waiting for a lagging analyzer passed
+:data:`ANALYSIS_LAG`.
+Where the station knows no such time, it is when this API process first
+saw the condition; that resets when the API restarts.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from silvasonic.api.activity import activity_of, expected_to_record
+from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.pagination import SortOrder
+from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+
+#: How far back ``analysis.failing`` looks at finished analyses.
+ANALYSIS_WINDOW = timedelta(minutes=30)
+
+#: Failures in the window, with no success, that make ``analysis.failing``.
+ANALYSIS_FAILURES = 20
+
+#: How long a switched-on analyzer may finish nothing, while a recording older
+#: than this waits, before it is ``analysis.stalled``.  A restart of the stack
+#: and the model's loading take minutes; a backlog does not count, since a
+#: working worker finishes something whatever the backlog's size.  Half an
+#: hour is far inside the day the Upload Worker waits for an analysis.
+ANALYSIS_STALL = timedelta(minutes=30)
+
+#: How long the Upload Worker waits for an analysis before it archives a
+#: recording without it: the default of the archive's
+#: ``sync.archive.analysis_wait_h`` (ADR-0040) — for ultrasound up to 38 GB a
+#: day.  A constant until that setting reaches this branch.
+ANALYSIS_WAIT = timedelta(hours=24)
+
+#: How long a recording may wait for a working analyzer before it is
+#: ``analysis.lagging``: half the archive's wait, so there is time to act
+#: before recordings are archived unanalysed.
+ANALYSIS_LAG = ANALYSIS_WAIT / 2
+
+#: Severities, most urgent first.
+SEVERITY_RANK: Mapping[str, int] = {"critical": 0, "warning": 1, "info": 2}
+
+#: The order of ``GET /alerts``: most urgent first, then newest, then id.
+ALERT_ORDER = SortOrder("severity,-raised_at", (), (), (int, int, uuid.UUID))
+
+
+@dataclass(frozen=True)
+class Condition:
+    """One thing that is wrong now.
+
+    Attributes:
+        code: What is wrong.
+        subject: What it is about, if one resource.
+        params: Values for the client's message.
+        since: The earliest time the station knows it held, if any.
+    """
+
+    code: AlertCode
+    subject: v1.ResourceRef | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
+    since: datetime | None = None
+
+
+@dataclass(frozen=True)
+class AnalyzerOutcomes:
+    """How one analyzer's analyses finished in the window.
+
+    Attributes:
+        analyzer: The analyzer's module id.
+        failed_count: Analyses that ended ``failed``.
+        done_count: Analyses that ended ``done``.
+        first_failed_at: The oldest of the failures.
+        last_reason: The ``reason`` of the newest failure.
+        oldest_waiting_at: Start of the oldest recording on disk that waits for
+            the analyzer and was made at least :data:`ANALYSIS_STALL` ago.
+        last_finished_at: The newest ``finished_at`` of the analyzer, looked
+            for where a working worker writes it: beside the oldest waiting
+            recording and after it.  Only read when a recording waits.
+        enabled_at: When the analyzer's module was last switched.
+        oldest_lagging_at: Start of the oldest recording on disk, made since
+            ``enabled_at``, that has waited for the analyzer longer than
+            :data:`ANALYSIS_LAG`.
+        lagging_count: The recordings that have.
+    """
+
+    analyzer: str
+    failed_count: int
+    done_count: int
+    first_failed_at: datetime | None
+    last_reason: str | None
+    oldest_waiting_at: datetime | None = None
+    last_finished_at: datetime | None = None
+    enabled_at: datetime | None = None
+    oldest_lagging_at: datetime | None = None
+    lagging_count: int = 0
+
+
+@dataclass(frozen=True)
+class AnalysisReading:
+    """The analyzers' outcomes and the recordings waiting, read in one go.
+
+    Attributes:
+        outcomes: Per switched-on analyzer.
+        pending_count: Recordings on disk that wait for at least one of them.
+        pending_by_analyzer: Recordings on disk that wait, per analyzer.
+    """
+
+    outcomes: Sequence[AnalyzerOutcomes]
+    pending_count: int
+    pending_by_analyzer: Mapping[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StationFacts:
+    """What the conditions are judged from (gathered by ``routes.station``)."""
+
+    rows: Sequence[MicrophoneRow]
+    heartbeats: Heartbeats
+    storage: v1.StorageUsage
+    clock_synced: bool | None
+    sync: v1.SyncStatus
+    sync_failing_since: datetime | None
+    #: BirdNET is switched on and the station has no latitude or longitude.
+    location_missing: bool
+    location_missing_since: datetime | None
+    #: Per switched-on analyzer, how its analyses ended in :data:`ANALYSIS_WINDOW`.
+    analysis: Sequence[AnalyzerOutcomes] = ()
+    #: When the station's computer booted, if known.
+    booted_at: datetime | None = None
+    #: When the facts were read; the stalled analyzers are judged against it.
+    read_at: datetime | None = None
+
+
+def conditions(facts: StationFacts) -> list[Condition]:
+    """Every condition that holds (see the module docstring)."""
+    found: list[Condition] = []
+    if facts.heartbeats.available:
+        for row in facts.rows:
+            microphone = row.microphone
+            if not expected_to_record(microphone):
+                continue
+            activity = activity_of(microphone, row.last_segment_at, facts.heartbeats)
+            if activity.state != "failed":
+                continue
+            found.append(
+                Condition(
+                    AlertCode.RECORDING_STALLED,
+                    v1.ResourceRef(type="microphone", id=str(microphone.id)),
+                    {"reason": activity.failure_reason} if activity.failure_reason else {},
+                    row.last_segment_at or microphone.first_seen_at,
+                )
+            )
+
+    level = facts.storage.retention_level
+    if level != "normal":
+        code = AlertCode.STORAGE_WARNING if level == "warning" else AlertCode.STORAGE_CRITICAL
+        found.append(
+            Condition(
+                code,
+                params={"used_percent": facts.storage.used_percent, "retention_level": level},
+            )
+        )
+    if facts.clock_synced is False:
+        found.append(Condition(AlertCode.CLOCK_UNSYNCED))
+    if facts.location_missing:
+        found.append(
+            Condition(AlertCode.STATION_LOCATION_MISSING, since=facts.location_missing_since)
+        )
+    if facts.sync.target_state == "set" and facts.sync.state == "failing":
+        found.append(
+            Condition(
+                AlertCode.SYNC_FAILING,
+                params={"pending_count": facts.sync.pending_count},
+                since=facts.sync_failing_since,
+            )
+        )
+    for outcome in facts.analysis:
+        if outcome.failed_count >= ANALYSIS_FAILURES and outcome.done_count == 0:
+            found.append(
+                Condition(
+                    AlertCode.ANALYSIS_FAILING,
+                    v1.ResourceRef(type="module", id=outcome.analyzer),
+                    {"failed_count": outcome.failed_count, "last_reason": outcome.last_reason},
+                    outcome.first_failed_at,
+                )
+            )
+        stalled = stalled_since(outcome, facts.booted_at, facts.read_at or datetime.now(UTC))
+        if stalled is not None:
+            found.append(
+                Condition(
+                    AlertCode.ANALYSIS_STALLED,
+                    v1.ResourceRef(type="module", id=outcome.analyzer),
+                    {
+                        "oldest_waiting_at": outcome.oldest_waiting_at,
+                        "last_finished_at": outcome.last_finished_at,
+                    },
+                    stalled,
+                )
+            )
+        elif outcome.oldest_lagging_at is not None:
+            # A dead worker lags too; it is told apart, as its remedy differs.
+            found.append(
+                Condition(
+                    AlertCode.ANALYSIS_LAGGING,
+                    v1.ResourceRef(type="module", id=outcome.analyzer),
+                    {
+                        "oldest_waiting_at": outcome.oldest_lagging_at,
+                        "lagging_count": outcome.lagging_count,
+                    },
+                    outcome.oldest_lagging_at + ANALYSIS_LAG,
+                )
+            )
+    return found
+
+
+def stalled_since(
+    outcome: AnalyzerOutcomes, booted_at: datetime | None, now: datetime
+) -> datetime | None:
+    """Since when an analyzer with a waiting recording has finished nothing, if stalled.
+
+    The start is the latest of its last finished analysis, its switching on
+    and the station's boot; it is stalled once that lies
+    :data:`ANALYSIS_STALL` back.
+    """
+    if outcome.oldest_waiting_at is None:
+        return None
+    starts = [
+        moment
+        for moment in (outcome.last_finished_at, outcome.enabled_at, booted_at)
+        if moment is not None
+    ]
+    since = max(starts, default=outcome.oldest_waiting_at)
+    return since if now - since >= ANALYSIS_STALL else None
+
+
+class OutcomeCache:
+    """The analyzers' reading, taken from the database at most every ``refresh_s``.
+
+    It reads a JSON document per recording on disk; the status is polled
+    every few seconds, while the alerts' windows are half an hour and a day.
+    """
+
+    def __init__(self, refresh_s: float) -> None:
+        """Reuse a reading for ``refresh_s`` seconds."""
+        self._refresh = timedelta(seconds=refresh_s)
+        self._read: tuple[datetime, frozenset[str], AnalysisReading] | None = None
+
+    async def get(
+        self,
+        enabled: Iterable[str],
+        now: datetime,
+        read: Callable[[], Awaitable[AnalysisReading]],
+    ) -> AnalysisReading:
+        """The reading of ``enabled``: the last one if fresh, else ``read()``."""
+        key = frozenset(enabled)
+        if self._read is not None:
+            at, analyzers, reading = self._read
+            if analyzers == key and now - at < self._refresh:
+                return reading
+        reading = await read()
+        self._read = (now, key, reading)
+        return reading
+
+
+class FirstSeen:
+    """When this API process first saw each alert that is active now."""
+
+    def __init__(self) -> None:
+        """Nothing seen yet."""
+        self._seen: dict[uuid.UUID, datetime] = {}
+
+    def update(self, active: Iterable[uuid.UUID], now: datetime) -> Mapping[uuid.UUID, datetime]:
+        """Forget alerts no longer active; stamp new ones with ``now``."""
+        current = set(active)
+        for gone in self._seen.keys() - current:
+            del self._seen[gone]
+        for alert in current:
+            self._seen.setdefault(alert, now)
+        return self._seen
+
+
+def alerts_of(
+    found: Iterable[Condition],
+    station_id: uuid.UUID | None,
+    first_seen: FirstSeen,
+    now: datetime,
+) -> list[v1.Alert]:
+    """The contract's alerts for ``found``."""
+    keyed = {
+        alert_id(station_id, c.code, (c.subject.type, c.subject.id) if c.subject else None): c
+        for c in found
+    }
+    seen = first_seen.update(keyed, now)
+    return [
+        v1.Alert(
+            id=key,
+            code=condition.code,
+            severity=ALERT_SEVERITY[condition.code],
+            state="active",
+            subject=condition.subject,
+            params=dict(condition.params),
+            raised_at=condition.since or seen[key],
+            acknowledged_at=None,
+            acknowledged_by=None,
+            resolved_at=None,
+        )
+        for key, condition in keyed.items()
+    ]
+
+
+def counts(alerts: Iterable[v1.Alert]) -> v1.AlertCounts:
+    """Active alerts by severity, for ``StationStatus.alerts``."""
+    severities = [alert.severity for alert in alerts if alert.state == "active"]
+    return v1.AlertCounts(
+        critical_count=severities.count("critical"), warning_count=severities.count("warning")
+    )
+
+
+def sort_key(alert: v1.Alert) -> tuple[int, int, uuid.UUID]:
+    """The position of an alert in :data:`ALERT_ORDER` (ascending)."""
+    return SEVERITY_RANK[alert.severity], -to_epoch_us(alert.raised_at), alert.id

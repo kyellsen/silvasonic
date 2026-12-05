@@ -14,7 +14,7 @@ import base64
 import binascii
 import json
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -141,3 +141,28 @@ async def fetch_page[T](
     rows = (await session.execute(statement.order_by(*order.order_by()).limit(limit + 1))).all()
     next_cursor = encode_cursor(order, key_of(rows[limit - 1])) if len(rows) > limit else None
     return [item_of(row) for row in rows[:limit]], next_cursor
+
+
+def page_of_sorted[T](
+    items: Iterable[T],
+    order: SortOrder,
+    *,
+    limit: int,
+    cursor: str | None,
+    key_of: Callable[[T], tuple[Any, ...]],
+) -> tuple[list[T], str | None]:
+    """One page of a list built in memory, ordered ascending by ``key_of``.
+
+    ``order`` names the order and the types of the key in the cursor; its
+    columns are not used.  The key must end with a unique id.
+
+    Raises:
+        ApiError: 422 if the cursor is malformed or belongs to another order.
+    """
+    ordered = sorted(items, key=key_of)
+    if cursor is not None:
+        after: tuple[Any, ...] = decode_cursor(cursor, order)
+        ordered = [item for item in ordered if key_of(item) > after]
+    page = ordered[:limit]
+    next_cursor = encode_cursor(order, key_of(page[-1])) if len(ordered) > limit else None
+    return page, next_cursor

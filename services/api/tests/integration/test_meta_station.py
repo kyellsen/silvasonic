@@ -1,6 +1,8 @@
 """Integration tests: GET /info, /health, /station and the request ID."""
 
+import sqlite3
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -39,7 +41,7 @@ class TestInfoAndHealth:
 
     async def test_unknown_path_under_the_api(self, client: httpx.AsyncClient) -> None:
         """An operation the contract reserves but this step lacks is a 404 problem."""
-        response = await client.get("/api/v1/station/status")
+        response = await client.get("/api/v1/events")
         assert response.status_code == 404
         assert response.headers["content-type"] == PROBLEM
 
@@ -80,11 +82,16 @@ class TestStation:
         assert body["id"] == str(station_id)
         assert body["name"] == "Garten Nord"
         assert body["location"] == {"latitude": 53.55, "longitude": 9.99, "elevation_m": None}
-        assert body["timezone"] == "UTC"
+        assert body["timezone"] is None
         assert body["language"] == "en"
         assert body["software"]["api_version"] == "1.0.0-draft.1"
         assert body["created_at"].endswith("Z")
         assert response.headers["etag"] == '"1"'
+
+    async def test_station_timezone(self, client: httpx.AsyncClient, station: Station) -> None:
+        """The time zone the station has set, as stored."""
+        await station.identity(timezone="Europe/Berlin")
+        assert (await client.get("/api/v1/station")).json()["timezone"] == "Europe/Berlin"
 
     async def test_station_without_location(
         self, client: httpx.AsyncClient, station: Station
@@ -93,6 +100,36 @@ class TestStation:
         await station.identity(latitude=None, longitude=None)
         response = await client.get("/api/v1/station")
         assert response.json()["location"] is None
+
+    async def test_stored_location_out_of_bounds(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A stored latitude beyond 90° reads as no location, not as a 500."""
+        await station.identity(latitude=123.0, longitude=9.99, timezone="Europe/Berlin")
+        await station.modules(birdnet=True)
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 200, response.text
+        assert response.json()["location"] is None
+        assert response.json()["timezone"] == "Europe/Berlin"
+        status = await client.get("/api/v1/station/status")
+        assert status.status_code == 200, status.text
+        codes = [item["code"] for item in (await client.get("/api/v1/alerts")).json()["items"]]
+        assert "station.location_missing" in codes
+
+    async def test_database_at_another_schema_version(
+        self, client: httpx.AsyncClient, station: Station, tmp_path: Path
+    ) -> None:
+        """A file the API's code does not read is 503 with a code; the API stays up."""
+        await station.identity()
+        assert (await client.get("/api/v1/station")).status_code == 200
+        with sqlite3.connect(tmp_path / "silvasonic.db") as connection:
+            connection.execute("PRAGMA user_version = 99")
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 503
+        assert response.headers["content-type"] == PROBLEM
+        assert response.json()["code"] == "database_schema_mismatch"
+        assert "99" in response.json()["detail"]
+        assert (await client.get("/api/v1/health")).status_code == 200
 
     async def test_station_before_the_controller_seeded_it(self, client: httpx.AsyncClient) -> None:
         """No identity yet: 503 with a code and Retry-After, not a made-up station."""

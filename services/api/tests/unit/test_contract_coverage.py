@@ -6,6 +6,7 @@ service, or the contract changes under it, until the lists below say so:
 the gap to the contract stays visible and changes only on purpose.
 """
 
+import warnings
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -27,18 +28,30 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/info"),
         ("GET", "/health"),
         ("GET", "/station"),
+        ("GET", "/station/status"),
+        ("GET", "/modules"),
+        ("GET", "/modules/{module_id}"),
+        ("PATCH", "/modules/{module_id}"),
         ("GET", "/microphones"),
         ("GET", "/microphones/{microphone_id}"),
         ("GET", "/recordings"),
         ("GET", "/recordings/{recording_id}"),
+        ("GET", "/recordings/{recording_id}/audio"),
+        ("GET", "/recordings/{recording_id}/spectrogram"),
         ("GET", "/detections"),
         ("GET", "/detections/{detection_id}"),
+        ("GET", "/detections/{detection_id}/clip"),
         ("GET", "/species"),
         ("GET", "/species/{species_id}"),
+        ("GET", "/species/{species_id}/image"),
         ("GET", "/stats/summary"),
         ("GET", "/stats/detections/timeline"),
         ("GET", "/stats/detections/heatmap"),
+        ("GET", "/stats/recordings/coverage"),
         ("GET", "/storage"),
+        ("GET", "/sync"),
+        ("GET", "/sync/uploads"),
+        ("GET", "/alerts"),
     }
 )
 
@@ -61,11 +74,8 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PATCH", "/users/{user_id}"),
         ("DELETE", "/users/{user_id}"),
         ("PATCH", "/station"),
-        ("GET", "/station/status"),
         ("GET", "/events"),
         ("GET", "/events/stream"),
-        ("GET", "/alerts"),
-        ("POST", "/alerts/{alert_id}/acknowledge"),
         ("GET", "/audit-log"),
         ("PATCH", "/microphones/{microphone_id}"),
         ("GET", "/microphone-profiles"),
@@ -74,21 +84,12 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PUT", "/microphone-profiles/{profile_slug}"),
         ("DELETE", "/microphone-profiles/{profile_slug}"),
         ("DELETE", "/recordings/{recording_id}"),
-        ("GET", "/recordings/{recording_id}/audio"),
         ("GET", "/detections/export"),
         ("PATCH", "/detections/{detection_id}"),
-        ("GET", "/detections/{detection_id}/clip"),
-        ("GET", "/species/{species_id}/image"),
-        ("GET", "/stats/recordings/coverage"),
-        ("GET", "/sync"),
-        ("GET", "/sync/uploads"),
         ("GET", "/sync/target"),
         ("PUT", "/sync/target"),
         ("DELETE", "/sync/target"),
         ("POST", "/sync/target/test"),
-        ("GET", "/modules"),
-        ("GET", "/modules/{module_id}"),
-        ("PATCH", "/modules/{module_id}"),
         ("GET", "/settings"),
         ("GET", "/settings/{section}"),
         ("PATCH", "/settings/{section}"),
@@ -114,13 +115,45 @@ def _contract_operations(maturity: str | None = None) -> set[Operation]:
     }
 
 
-def _service_operations(tmp_path: Path) -> set[Operation]:
+def _contract_query_parameters(operation: Operation) -> set[str]:
+    """The query parameters the contract declares for ``operation``, references resolved."""
+    method, path = operation
+    item = _contract()["paths"][path]
+    parameters = [*item.get("parameters", []), *item[method.lower()].get("parameters", [])]
+    components = _contract()["components"]["parameters"]
+    resolved = [components[p["$ref"].rsplit("/", 1)[-1]] if "$ref" in p else p for p in parameters]
+    return {p["name"] for p in resolved if p["in"] == "query"}
+
+
+def _service_schema(tmp_path: Path) -> dict[str, Any]:
+    """The service's own OpenAPI document.
+
+    Read from the schema, not by walking ``app.routes``: FastAPI 0.165 keeps
+    included routers nested there, earlier versions flattened them.
+    """
     app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
-    # The generated schema lists every served operation; app.routes holds an
-    # included router as one entry since FastAPI stopped flattening them.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a GET+HEAD route repeats its operation id
+        return app.openapi()
+
+
+def _service_query_parameters(tmp_path: Path) -> dict[Operation, set[str]]:
+    """The query parameters each implemented operation reads, from the service's own schema."""
+    return {
+        (method.upper(), path.removeprefix(API_PREFIX)): {
+            p["name"] for p in operation.get("parameters", []) if p["in"] == "query"
+        }
+        for path, item in _service_schema(tmp_path)["paths"].items()
+        for method, operation in item.items()
+        if (method.upper(), path.removeprefix(API_PREFIX)) in IMPLEMENTED
+    }
+
+
+def _service_operations(tmp_path: Path) -> set[Operation]:
+    """Every operation the service serves under the prefix; ``HEAD`` rides on ``GET``."""
     return {
         (method.upper(), path.removeprefix(API_PREFIX))
-        for path, item in app.openapi()["paths"].items()
+        for path, item in _service_schema(tmp_path)["paths"].items()
         if path.startswith(API_PREFIX + "/")
         for method in item
         if method in HTTP_METHODS
@@ -151,6 +184,17 @@ class TestContractCoverage:
         """A planned operation added to or removed from the contract is noticed."""
         assert len(_contract_operations("planned")) == PLANNED_COUNT
         assert _contract_operations("planned") & IMPLEMENTED == set()
+
+    def test_query_parameters_match_the_contract(self, tmp_path: Path) -> None:
+        """Every implemented operation reads exactly the query parameters the contract names."""
+        service = _service_query_parameters(tmp_path)
+        assert set(service) == IMPLEMENTED
+        mismatches = {
+            operation: (sorted(names), sorted(_contract_query_parameters(operation)))
+            for operation, names in service.items()
+            if names != _contract_query_parameters(operation)
+        }
+        assert mismatches == {}
 
     def test_contract_version_matches_the_schemas(self) -> None:
         """The shapes in silvasonic.core.schemas.api name the contract version they follow."""

@@ -1,12 +1,20 @@
-"""Detections: ``GET /detections`` and ``GET /detections/{detection_id}``."""
+"""Detections: ``GET /detections``, ``GET /detections/{detection_id}`` and its clip."""
 
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query
-from silvasonic.api.deps import Session, detection_clip_url
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import Response
+from silvasonic.api.deps import (
+    VARY_ON_LANGUAGE,
+    MediaSession,
+    Session,
+    Settings,
+    detection_clip_url,
+)
 from silvasonic.api.localization import parse_accept_language, pick
+from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import (
     DEFAULT_LIMIT,
@@ -22,7 +30,8 @@ from silvasonic.api.params import (
     parse_uuids,
     split_list,
 )
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, not_found
+from silvasonic.api.routes.recordings import AUDIO_WAV
 from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -108,12 +117,13 @@ def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
     )
 
 
-@router.get("/detections", response_model=v1.Page[v1.Detection])
+@router.get("/detections", response_model=v1.Page[v1.Detection], dependencies=[VARY_ON_LANGUAGE])
 async def list_detections(
     session: Session,
     from_: From = None,
     to: To = None,
     species_id: ListParam = None,
+    category: ListParam = None,
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     recording_id: Annotated[uuid.UUID | None, Query()] = None,
@@ -129,7 +139,8 @@ async def list_detections(
     microphones = parse_uuids("microphone_id", microphone_id)
     reviews = parse_choices("review_state", review_state, REVIEW_STATES)
     species = split_list(species_id)
-    analyzers = split_list(analyzer)  # an open enum: an unknown value matches nothing
+    categories = split_list(category)  # open enums: an unknown value matches nothing
+    analyzers = split_list(analyzer)
 
     query = statement()
     if from_ is not None:
@@ -138,6 +149,8 @@ async def list_detections(
         query = query.where(Detection.started_at < to)
     if species:
         query = query.where(Detection.species_id.in_(species))
+    if categories:
+        query = query.where(Species.category.in_(categories))
     if analyzers:
         query = query.where(Detection.analyzer.in_(analyzers))
     if microphones:
@@ -162,7 +175,9 @@ async def list_detections(
     return v1.Page[v1.Detection](items=items, next_cursor=next_cursor)
 
 
-@router.get("/detections/{detection_id}", response_model=v1.Detection)
+@router.get(
+    "/detections/{detection_id}", response_model=v1.Detection, dependencies=[VARY_ON_LANGUAGE]
+)
 async def get_detection(
     session: Session, detection_id: uuid.UUID, accept_language: AcceptLanguage = None
 ) -> v1.Detection:
@@ -171,3 +186,31 @@ async def get_detection(
     if row is None:
         raise not_found("detection", detection_id)
     return detection_of(row, parse_accept_language(accept_language))
+
+
+@router.api_route(
+    "/detections/{detection_id}/clip", methods=["GET", "HEAD"], response_class=Response
+)
+async def get_detection_clip(
+    request: Request, session: MediaSession, settings: Settings, detection_id: uuid.UUID
+) -> Response:
+    """The clip of a detection: its window with padding before and after (WAV).
+
+    The analyzer writes it into its own workspace, which the API reads under
+    ``API_ANALYZER_WORKSPACES_PATH/<analyzer>``.
+    """
+    row = (await session.execute(statement().where(Detection.id == detection_id))).first()
+    if row is None:
+        raise not_found("detection", detection_id)
+    detection: Detection = row.Detection
+    if not detection.clip_path:
+        raise ApiError(404, "not_found", f"Detection {detection_id} has no clip.")
+    workspace = analyzer_workspace(settings.API_ANALYZER_WORKSPACES_PATH, detection.analyzer)
+    path = resolve(workspace, detection.clip_path) if workspace is not None else None
+    if path is None:
+        raise media_unavailable("clip of this detection")
+    response = await file_response(
+        request, path, AUDIO_WAV, missing=media_unavailable("clip of this detection")
+    )
+    response.headers["Content-Disposition"] = f'inline; filename="{detection_id}.wav"'
+    return response

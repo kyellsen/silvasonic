@@ -1,0 +1,303 @@
+"""Integration tests: audio, clips and pictures, read from the read-only workspaces."""
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.models import Recording
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy.pool import QueuePool
+from starlette.types import Message, Scope
+
+from ._factories import (
+    T0,
+    StaticStatus,
+    Station,
+    detection,
+    microphone,
+    recording,
+    species,
+    write_wav,
+)
+
+PROBLEM = "application/problem+json"
+
+
+async def stored_recording(station: Station, workspace: Path, **values: object) -> Recording:
+    """A recording whose two files are in the Recorder workspace."""
+    mic = microphone()
+    rec = recording(mic, T0, **values)
+    await station.add(mic)
+    await station.add(rec)
+    write_wav(workspace / "recorder" / rec.raw_path, rate=384_000)
+    if rec.processed_path:
+        write_wav(workspace / "recorder" / rec.processed_path)
+    return rec
+
+
+@pytest.mark.integration
+class TestRecordingAudio:
+    """``GET /recordings/{id}/audio``: whole, ranged, cached, gone."""
+
+    async def test_whole_file_of_each_stream(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """``processed`` by default, ``raw`` on request; immutable and rangeable."""
+        rec = await stored_recording(station, workspace)
+        processed = (workspace / "recorder" / str(rec.processed_path)).read_bytes()
+        raw = (workspace / "recorder" / rec.raw_path).read_bytes()
+
+        response = await client.get(f"/api/v1/recordings/{rec.id}/audio")
+        assert response.status_code == 200
+        assert response.content == processed
+        assert response.headers["content-type"] == "audio/wav"
+        assert response.headers["content-length"] == str(len(processed))
+        assert response.headers["accept-ranges"] == "bytes"
+        assert "immutable" in response.headers["cache-control"]
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert f"{rec.id}_processed.wav" in response.headers["content-disposition"]
+
+        response = await client.get(f"/api/v1/recordings/{rec.id}/audio", params={"stream": "raw"})
+        assert response.content == raw
+
+    async def test_ranges(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """One range is a 206; a suffix range counts from the end; past the end is 416."""
+        rec = await stored_recording(station, workspace)
+        data = (workspace / "recorder" / str(rec.processed_path)).read_bytes()
+        url = f"/api/v1/recordings/{rec.id}/audio"
+
+        response = await client.get(url, headers={"Range": "bytes=0-99"})
+        assert response.status_code == 206
+        assert response.content == data[:100]
+        assert response.headers["content-range"] == f"bytes 0-99/{len(data)}"
+
+        response = await client.get(url, headers={"Range": "bytes=100-"})
+        assert (response.status_code, response.content) == (206, data[100:])
+
+        response = await client.get(url, headers={"Range": "bytes=-10"})
+        assert (response.status_code, response.content) == (206, data[-10:])
+
+        response = await client.get(url, headers={"Range": f"bytes=0-{len(data) * 2}"})
+        assert (response.status_code, response.content) == (206, data)
+
+        response = await client.get(url, headers={"Range": f"bytes={len(data)}-"})
+        assert response.status_code == 416
+        assert response.headers["content-type"] == PROBLEM
+        assert response.json()["code"] == "range_not_satisfiable"
+        assert response.headers["content-range"] == f"bytes */{len(data)}"
+
+    async def test_ignored_ranges(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """Malformed, multiple or outdated (If-Range) ranges get the whole file."""
+        rec = await stored_recording(station, workspace)
+        url = f"/api/v1/recordings/{rec.id}/audio"
+        size = (workspace / "recorder" / str(rec.processed_path)).stat().st_size
+        for headers in (
+            {"Range": "items=0-1"},
+            {"Range": "bytes=0-1,5-9"},
+            {"Range": "bytes=9-1"},
+            {"Range": "bytes=-0"},
+            {"Range": "bytes=0-9", "If-Range": '"another-version"'},
+        ):
+            response = await client.get(url, headers=headers)
+            assert response.status_code == 200, headers
+            assert len(response.content) == size
+
+    async def test_not_modified_and_head(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """A client with the current version gets a 304; HEAD sends no body."""
+        rec = await stored_recording(station, workspace)
+        url = f"/api/v1/recordings/{rec.id}/audio"
+        etag = (await client.get(url)).headers["etag"]
+
+        response = await client.get(url, headers={"If-None-Match": etag})
+        assert (response.status_code, response.content) == (304, b"")
+        response = await client.get(url, headers={"Range": "bytes=0-9", "If-Range": etag})
+        assert response.status_code == 206
+
+        response = await client.head(url)
+        assert response.status_code == 200
+        assert response.content == b""
+        assert int(response.headers["content-length"]) > 0
+
+    async def test_missing_audio(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """Deleted or vanished audio is 410; a stream the recording lacks, or none at all, 404."""
+        deleted = await stored_recording(station, workspace, deleted_at=T0)
+        response = await client.get(f"/api/v1/recordings/{deleted.id}/audio")
+        assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
+
+        raw_only = await stored_recording(station, workspace, processed_path=None)
+        response = await client.get(f"/api/v1/recordings/{raw_only.id}/audio")
+        assert (response.status_code, response.json()["code"]) == (404, "not_found")
+
+        vanished = await stored_recording(station, workspace)
+        (workspace / "recorder" / vanished.raw_path).unlink()
+        response = await client.get(f"/api/v1/recordings/{vanished.id}/audio?stream=raw")
+        assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
+
+        unknown = "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f"
+        response = await client.get(f"/api/v1/recordings/{unknown}/audio")
+        assert (response.status_code, response.json()["code"]) == (404, "not_found")
+
+        response = await client.get(f"/api/v1/recordings/{unknown}/audio?stream=wav")
+        assert response.status_code == 422
+
+    async def test_paths_stay_inside_the_workspace(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """A stored path that climbs out of the workspace is never followed."""
+        secret = workspace / "secret.wav"
+        write_wav(secret)
+        mic = microphone()
+        rec = recording(mic, T0, raw_path="../secret.wav", processed_path="/etc/hostname")
+        await station.add(mic)
+        await station.add(rec)
+        for stream in ("raw", "processed"):
+            response = await client.get(f"/api/v1/recordings/{rec.id}/audio?stream={stream}")
+            assert response.status_code == 410, stream
+
+
+@pytest.mark.integration
+async def test_stream_holds_no_database_connection(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> None:
+    """A file still being sent (a paused player) holds no snapshot and no pooled connection."""
+    rec = await stored_recording(station, workspace)
+    write_wav(workspace / "recorder" / str(rec.processed_path), seconds=2.0)  # several chunks
+    reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+    )
+    app = create_app(settings, engine=reader, status_source=status)
+    pool = reader.sync_engine.pool
+    assert isinstance(pool, QueuePool)
+    held: list[int] = []
+    requested = False
+
+    async def receive() -> Message:
+        nonlocal requested
+        if not requested:
+            requested = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()  # the client stays connected
+        raise AssertionError("unreachable")
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body"):
+            # The client has the first chunk and the rest is still to come.
+            held.append(pool.checkedout())
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/api/v1/recordings/{rec.id}/audio",
+        "raw_path": f"/api/v1/recordings/{rec.id}/audio".encode(),
+        "query_string": b"",
+        "headers": [(b"host", b"station")],
+        "client": ("127.0.0.1", 1),
+        "server": ("station", 80),
+        "root_path": "",
+    }
+    try:
+        await app(scope, receive, send)
+    finally:
+        await reader.dispose()
+    assert held, "the file was sent in one chunk; the test needs several"
+    assert set(held) == {0}
+
+
+@pytest.mark.integration
+class TestDetectionClip:
+    """``GET /detections/{id}/clip`` from the analyzer's workspace."""
+
+    async def test_clip(self, client: httpx.AsyncClient, station: Station, workspace: Path) -> None:
+        """A stored clip is served; none or a vanished one are 404 and 410."""
+        rec = await stored_recording(station, workspace)
+        bird = species("Turdus merula", {"en": "Common Blackbird"})
+        await station.add(bird)
+        with_clip = detection(rec, bird, 1.0, clip_path="clips/a.wav")
+        without = detection(rec, bird, 4.0)
+        vanished = detection(rec, bird, 7.0, clip_path="clips/gone.wav")
+        await station.detect(with_clip, without, vanished)
+        clip = write_wav(workspace / "birdnet" / "clips" / "a.wav", seconds=0.5)
+
+        response = await client.get(f"/api/v1/detections/{with_clip.id}/clip")
+        assert response.status_code == 200
+        assert response.content == clip
+        assert response.headers["content-type"] == "audio/wav"
+
+        response = await client.get(
+            f"/api/v1/detections/{with_clip.id}/clip", headers={"Range": "bytes=0-43"}
+        )
+        assert (response.status_code, len(response.content)) == (206, 44)
+
+        response = await client.get(f"/api/v1/detections/{without.id}/clip")
+        assert (response.status_code, response.json()["code"]) == (404, "not_found")
+        response = await client.get(f"/api/v1/detections/{vanished.id}/clip")
+        assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
+
+    async def test_odd_analyzer_name(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """An analyzer name that is no plain directory name is not followed."""
+        rec = await stored_recording(station, workspace)
+        odd = species("Odd odd", {"en": "Odd"}, analyzer="../recorder")
+        await station.add(odd)
+        found = detection(rec, odd, clip_path=str(rec.raw_path))
+        await station.detect(found)
+        response = await client.get(f"/api/v1/detections/{found.id}/clip")
+        assert response.status_code == 410
+
+
+@pytest.mark.integration
+class TestSpeciesImage:
+    """``GET /species/{id}/image``: the picture stored by the analyzer."""
+
+    async def test_picture(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """The stored picture with its type; it may change, so it is revalidated."""
+        picture = workspace / "birdnet" / "wiki" / "img" / "turdus-merula.jpg"
+        picture.parent.mkdir(parents=True)
+        picture.write_bytes(b"\xff\xd8\xff\xe0JFIF")
+        await station.add(
+            species(
+                "Turdus merula", {"en": "Common Blackbird"}, image_path="wiki/img/turdus-merula.jpg"
+            )
+        )
+        response = await client.get("/api/v1/species/turdus-merula/image")
+        assert response.status_code == 200
+        assert response.content == picture.read_bytes()
+        assert response.headers["content-type"] == "image/jpeg"
+        assert response.headers["cache-control"] == "private, max-age=86400"
+
+    async def test_no_picture(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """No picture, an odd type, a vanished file or an unknown species: 404."""
+        (workspace / "birdnet" / "wiki").mkdir()
+        (workspace / "birdnet" / "wiki" / "x.svg").write_text("<svg/>")
+        await station.add(
+            species("Erithacus rubecula", {"en": "European Robin"}),
+            species("Parus major", {"en": "Great Tit"}, image_path="wiki/x.svg"),
+            species("Sitta europaea", {"en": "Nuthatch"}, image_path="wiki/gone.png"),
+        )
+        for species_id in ("erithacus-rubecula", "parus-major", "sitta-europaea", "no-bird"):
+            response = await client.get(f"/api/v1/species/{species_id}/image")
+            assert (response.status_code, response.json()["code"]) == (404, "not_found"), species_id
+        response = await client.get("/api/v1/species/Not A Slug/image")
+        assert response.status_code == 422

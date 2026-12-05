@@ -1,4 +1,8 @@
-"""Microphones: ``GET /microphones`` and ``GET /microphones/{microphone_id}``."""
+"""Microphones: ``GET /microphones`` and ``GET /microphones/{microphone_id}``.
+
+The recording state comes from the database and the Recorders' heartbeats
+(``silvasonic.api.activity``).
+"""
 
 import uuid
 from collections.abc import Mapping
@@ -8,7 +12,9 @@ from typing import Annotated, Any
 import structlog
 from fastapi import APIRouter, Query
 from pydantic import ValidationError
-from silvasonic.api.deps import Session
+from silvasonic.api.activity import activity_of
+from silvasonic.api.deps import LiveStatus, Session
+from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.problems import not_found
 from silvasonic.core.database.models import Microphone, MicrophoneProfile, Recording
 from silvasonic.core.database.types import from_epoch_us
@@ -46,24 +52,6 @@ def capture_of(config: Mapping[str, Any] | None, slug: str | None) -> v1.Capture
     )
 
 
-def activity_of(microphone: Microphone, last_segment_at: datetime | None) -> v1.RecordingActivity:
-    """The recording state the database can tell.
-
-    A microphone that is switched off, not enrolled or disconnected is
-    ``stopped`` (the contract's definition).  Whether any other one records
-    right now is in the Recorder's heartbeat, which this step does not read:
-    its state is ``unknown``.
-    """
-    stopped = (
-        not microphone.enabled
-        or microphone.enrollment_state != "enrolled"
-        or microphone.connection_state != "connected"
-    )
-    return v1.RecordingActivity(
-        state="stopped" if stopped else "unknown", last_segment_at=last_segment_at
-    )
-
-
 def _statement() -> Select[*tuple[Any, ...]]:
     last_segment = (
         select(func.max(Recording.started_at))
@@ -78,7 +66,7 @@ def _statement() -> Select[*tuple[Any, ...]]:
     )
 
 
-def _item(row: Any) -> v1.Microphone:
+def _item(row: Any, heartbeats: Heartbeats) -> v1.Microphone:
     microphone: Microphone = row.Microphone
     return v1.Microphone(
         id=microphone.id,
@@ -94,7 +82,7 @@ def _item(row: Any) -> v1.Microphone:
         enabled=microphone.enabled,
         profile_slug=microphone.profile_slug,
         capture=capture_of(row.config, microphone.profile_slug),
-        recording=activity_of(microphone, _utc(row.last_segment_at)),
+        recording=activity_of(microphone, _utc(row.last_segment_at), heartbeats),
         hardware=dict(microphone.hardware or {}),
     )
 
@@ -107,14 +95,15 @@ def _utc(value: Any) -> datetime | None:
 
 
 async def _microphones(
-    session: AsyncSession, statement: Select[*tuple[Any, ...]]
+    session: AsyncSession, statement: Select[*tuple[Any, ...]], heartbeats: Heartbeats
 ) -> list[v1.Microphone]:
-    return [_item(row) for row in (await session.execute(statement)).all()]
+    return [_item(row, heartbeats) for row in (await session.execute(statement)).all()]
 
 
 @router.get("/microphones", response_model=v1.Page[v1.Microphone])
 async def list_microphones(
     session: Session,
+    heartbeats: LiveStatus,
     enrollment_state: Annotated[v1.EnrollmentState | None, Query()] = None,
     connection_state: Annotated[v1.ConnectionState | None, Query()] = None,
 ) -> v1.Page[v1.Microphone]:
@@ -124,13 +113,17 @@ async def list_microphones(
         statement = statement.where(Microphone.enrollment_state == enrollment_state)
     if connection_state is not None:
         statement = statement.where(Microphone.connection_state == connection_state)
-    return v1.Page[v1.Microphone](items=await _microphones(session, statement), next_cursor=None)
+    items = await _microphones(session, statement, heartbeats)
+    return v1.Page[v1.Microphone](items=items, next_cursor=None)
 
 
 @router.get("/microphones/{microphone_id}", response_model=v1.Microphone)
-async def get_microphone(session: Session, microphone_id: uuid.UUID) -> v1.Microphone:
+async def get_microphone(
+    session: Session, heartbeats: LiveStatus, microphone_id: uuid.UUID
+) -> v1.Microphone:
     """One microphone with its recording state."""
-    items = await _microphones(session, _statement().where(Microphone.id == microphone_id))
+    statement = _statement().where(Microphone.id == microphone_id)
+    items = await _microphones(session, statement, heartbeats)
     if not items:
         raise not_found("microphone", microphone_id)
     return items[0]

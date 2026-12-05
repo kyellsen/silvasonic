@@ -1,9 +1,17 @@
 """Choosing a language for ``common_name`` and ``description`` (AGENTS.md §2).
 
-The database keeps every name as a dictionary by language tag; the response
+The database keeps every name as a dictionary by language tag.  A species
 carries the whole dictionary (``common_names``) and, for convenience, the
-entry for the language the client asked for (``common_name``), chosen here
-from ``Accept-Language``.  The client still owns all wording of its own.
+entry for the language the client asked for (``common_name``); a detection
+carries only the chosen name, since a dictionary of dozens of languages in
+every row of a page would cost more than it helps.  The client still owns
+all wording of its own.
+
+**The chain** is the same wherever a text is chosen: the languages of
+``Accept-Language``, best first; then English; then nothing — a name falls
+back to the scientific name, a description to ``null``.  A response chosen
+this way carries ``Vary: Accept-Language``, so no cache hands one language's
+names to another.
 """
 
 import re
@@ -11,6 +19,9 @@ from collections.abc import Mapping, Sequence
 
 #: The station's language until it has a setting of its own (see README).
 STATION_LANGUAGE = "en"
+
+#: The language tried after the client's, before giving up on a text.
+FALLBACK_LANGUAGE = "en"
 
 # Only tags of this form are used; anything else in the header is ignored.
 _TAG = re.compile(r"^[a-z]{1,8}(?:-[a-z0-9]{1,8})*$")
@@ -52,19 +63,18 @@ def parse_accept_language(header: str | None) -> list[str]:
 
 
 def language_candidates(preferred: Sequence[str]) -> list[str]:
-    """The languages to try in order: the client's, then the station's."""
+    """The languages to try in order: the client's, then English."""
     candidates = list(preferred)
-    if STATION_LANGUAGE not in candidates:
-        candidates.append(STATION_LANGUAGE)
+    if FALLBACK_LANGUAGE not in candidates:
+        candidates.append(FALLBACK_LANGUAGE)
     return candidates
 
 
 def pick(texts: Mapping[str, object], preferred: Sequence[str]) -> tuple[str, str] | None:
     """Return ``(language, text)`` of the best entry of ``texts``, or ``None``.
 
-    The client's languages come first, then the station's; when none of them
-    has an entry, the first language in alphabetical order is taken, so a
-    name is shown in some language rather than not at all.
+    The client's languages come first, then English; when neither has an
+    entry, ``None`` — the caller shows the scientific name, or no description.
     """
     available = {
         key.lower(): (key, value)
@@ -75,9 +85,6 @@ def pick(texts: Mapping[str, object], preferred: Sequence[str]) -> tuple[str, st
         if tag in available:
             key, value = available[tag]
             return key, str(value)
-    if available:
-        key, value = available[min(available)]
-        return key, str(value)
     return None
 
 

@@ -4,6 +4,9 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+#: The contract in a checkout of the repository; the image sets its own path.
+_REPOSITORY_CONTRACT = Path(__file__).resolve().parents[5] / "docs" / "api" / "openapi.yaml"
+
 
 class ApiSettings(BaseSettings):
     """What the API needs before it starts.
@@ -26,3 +29,27 @@ class ApiSettings(BaseSettings):
     #: A path on the filesystem that holds the recordings; ``GET /storage``
     #: reports its usage, as the Janitor measures it.
     API_STORAGE_PATH: Path = Path("/data/recorder")
+
+    #: The Recorder workspace, mounted read-only: ``recordings.raw_path`` and
+    #: ``processed_path`` are relative to it.
+    API_RECORDINGS_PATH: Path = Path("/data/recorder")
+
+    #: Holds one read-only workspace per analyzer, named after it
+    #: (``/data/birdnet``): clips and species pictures are relative to that.
+    API_ANALYZER_WORKSPACES_PATH: Path = Path("/data")
+
+    #: Seconds a read of the services' heartbeats may take.
+    API_STATUS_TIMEOUT_S: float = 1.0
+
+    #: Seconds the analyzers' reading (the analysis alerts, the status's
+    #: ``analysis.pending_count``) is reused before the database is read again.
+    API_ANALYSIS_REFRESH_S: float = 60.0
+
+    #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
+    #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
+    #: Gateway's single per-installation login (``silvasonic.api.writes``).
+    API_WRITES_ENABLED: bool = False
+
+    #: The Station API contract: its ``planned`` operations answer
+    #: ``module_unavailable``.
+    API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT

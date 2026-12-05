@@ -11,6 +11,9 @@ from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import Microphone, SettingsSection
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
+from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model, other_test_model
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._factories import T0, Station, detection, microphone, recording, species
 
@@ -90,10 +93,34 @@ class TestSummary:
         earlier = await _get(client, SUMMARY, to="2026-11-10T00:00:00Z")
         assert (earlier["detection_count"], earlier["species_count"]) == (3, 1)
 
+    async def test_category(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Detection and species figures of the given categories; recordings stay."""
+        await _rollups(station)
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        bat = species("Pipistrellus pipistrellus", {"en": "Common Pipistrelle"}, category="bat")
+        await station.add(engine, bat)
+        mic = microphone()
+        await station.add(mic)
+        late = recording(mic, T0 + timedelta(days=2))
+        await station.add(late)
+        await station.detect(detection(late, engine, 1.0), detection(late, engine, 3.0))
+        await station.detect(detection(late, bat, 2.0))
+
+        everything = await _get(client, SUMMARY)
+        assert (everything["detection_count"], everything["species_count"]) == (7, 4)
+        animals = await _get(client, SUMMARY, category="bird,bat,mammal,amphibian,insect")
+        assert animals["recording_count"] == everything["recording_count"]
+        assert (animals["detection_count"], animals["species_count"]) == (5, 3)
+        assert animals["new_species_count"] == 3
+        noise = await _get(client, SUMMARY, category="environment")
+        assert (noise["detection_count"], noise["species_count"]) == (2, 1)
+        unknown = await _get(client, SUMMARY, category="dragon")
+        assert (unknown["detection_count"], unknown["species_count"]) == (0, 0)
+
     @pytest.mark.parametrize(
         ("params", "pointer", "code"),
         [
-            ({"min_confidence": 0.5}, "min_confidence", "not_supported"),
+            ({"min_confidence": 0.55}, "min_confidence", "not_supported"),
             ({"from": "2026-11-10T00:30:00Z"}, "from", "not_on_hour"),
             ({"to": "2026-11-10T00:00:01Z"}, "to", "not_on_hour"),
             ({"from": "yesterday"}, "from", "invalid_format"),
@@ -167,7 +194,7 @@ class TestTimeline:
         assert [item["detection_count"] for item in by_mic["items"]] == [1]
         by_species = await _get(client, TIMELINE, bucket="month", species_id="turdus-merula")
         assert [item["detection_count"] for item in by_species["items"]] == [3]
-        assert (await _get(client, TIMELINE, bucket="day", analyzer="batdetect"))["items"] == []
+        assert (await _get(client, TIMELINE, bucket="day", analyzer="bats"))["items"] == []
         windowed = await _get(client, TIMELINE, bucket="hour", **{"from": "2026-11-09T07:00:00Z"})
         assert [item["start"] for item in windowed["items"]] == [
             "2026-11-09T07:00:00Z",
@@ -180,7 +207,7 @@ class TestTimeline:
             ({}, "bucket"),
             ({"bucket": "year"}, "bucket"),
             ({"bucket": "day", "timezone": "Mars/Olympus"}, "timezone"),
-            ({"bucket": "day", "min_confidence": 0.7}, "min_confidence"),
+            ({"bucket": "day", "min_confidence": 0.72}, "min_confidence"),
             ({"bucket": "day", "microphone_id": "a"}, "microphone_id"),
             ({"bucket": "day", "from": "2026-11-09T06:15:00Z"}, "from"),
         ],
@@ -226,11 +253,128 @@ class TestHeatmap:
             ("2026-11-09", 8, 1),
         ]
 
-    async def test_min_confidence_is_refused(self, client: httpx.AsyncClient) -> None:
-        """The rollups keep no confidence."""
-        response = await client.get(HEATMAP, params={"min_confidence": 0.5})
-        assert response.status_code == 422
-        assert response.json()["errors"][0]["code"] == "not_supported"
+    @pytest.mark.parametrize(
+        ("stored", "used"), [("Europe/Berlin", "Europe/Berlin"), ("Mars/Olympus", "UTC")]
+    )
+    async def test_station_timezone_is_the_default(
+        self, client: httpx.AsyncClient, station: Station, stored: str, used: str
+    ) -> None:
+        """Without ``timezone`` the station's counts; one the database does not know, UTC."""
+        await station.identity(timezone=stored)
+        await _rollups(station)
+        body = await _get(client, HEATMAP, species_id="turdus-merula")
+        assert body["timezone"] == used
+        hours = [c["hour"] for c in body["items"]]
+        assert hours == ([7, 8] if used == "Europe/Berlin" else [6, 7])
+        explicit = await _get(client, HEATMAP, timezone="UTC", species_id="turdus-merula")
+        assert explicit["timezone"] == "UTC"
+
+
+@pytest.mark.integration
+class TestMinConfidence:
+    """A whole tenth of confidence from the rollups' bands; the same as on the detections."""
+
+    async def test_whole_tenth(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Bands 7 to 9 hold what ``confidence >= 0.7`` finds, 1.0 and the boundary included."""
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        robin = species("Erithacus rubecula", {"en": "European Robin"})
+        first, second = recording(mic, T0), recording(mic, T0 + timedelta(hours=1))
+        await station.add(mic, blackbird, robin)
+        await station.add(first, second)
+        await station.detect(
+            detection(first, blackbird, 1.0, confidence=0.7),
+            detection(first, blackbird, 2.0, confidence=0.6999999999999999),
+            detection(first, robin, 3.0, confidence=0.65),
+            detection(second, blackbird, 1.0, confidence=1.0),
+        )
+        params = {"min_confidence": 0.7}
+        summary = await _get(client, SUMMARY, **params)
+        assert (summary["detection_count"], summary["species_count"]) == (2, 1)
+        assert summary["new_species_count"] == 1  # the robin never reached 0.7
+        timeline = await _get(client, TIMELINE, bucket="hour", timezone="UTC", **params)
+        assert [item["detection_count"] for item in timeline["items"]] == [1, 1]
+        heatmap = await _get(client, HEATMAP, timezone="UTC", **params)
+        assert [cell["detection_count"] for cell in heatmap["items"]] == [1, 1]
+        detections = await _get(client, "/api/v1/detections", **params)
+        assert len(detections["items"]) == summary["detection_count"]
+
+        everything = await _get(client, SUMMARY, min_confidence=0.0)
+        assert (everything["detection_count"], everything["species_count"]) == (4, 2)
+
+    async def test_inside_a_band_is_refused(self, client: httpx.AsyncClient) -> None:
+        """0.75 lies inside band 7: refused, not rounded."""
+        for path in (SUMMARY, TIMELINE, HEATMAP):
+            params: dict[str, Any] = {"min_confidence": 0.75, "bucket": "day"}
+            response = await client.get(path, params=params)
+            assert response.status_code == 422, path
+            assert response.json()["errors"][0]["code"] == "not_supported"
+
+
+async def _register(station: Station, *models: AnalysisModelInfo) -> list[str]:
+    """Register further analysis models; the test model comes with ``detect``."""
+    async with AsyncSession(station.engine) as session:
+        ids = [await add_test_model(session, info) for info in models]
+        await session.commit()
+    return ids
+
+
+@pytest.mark.integration
+class TestModels:
+    """Counts by the model that made them; species without sound classes."""
+
+    async def test_shared_species_and_sound_class(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A species both analyzers report counts for each; an engine is no species."""
+        (bats_model,) = await _register(
+            station, other_test_model("bats-1").model_copy(update={"analyzer": "bats"})
+        )
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        engine.record_type = "sound_class"
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, engine)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0),
+            detection(rec, blackbird, 2.0, analyzer="bats", model_id=bats_model),
+            detection(rec, engine, 3.0),
+        )
+        summary = await _get(client, SUMMARY)
+        assert (summary["detection_count"], summary["species_count"]) == (3, 1)
+        assert summary["new_species_count"] == 1
+        for analyzer, detections, species_count in (("bats", 1, 1), ("birdnet", 2, 1)):
+            body = await _get(client, TIMELINE, bucket="day", analyzer=analyzer)
+            [item] = body["items"]
+            assert (item["detection_count"], item["species_count"]) == (detections, species_count)
+
+    async def test_two_models_of_one_analyzer(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Two BirdNET versions on the same recording are not added up: 422 until chosen."""
+        (newer,) = await _register(station, other_test_model("2.0"))
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0),
+            detection(rec, blackbird, 1.0, model_id=newer),
+        )
+        for path in (SUMMARY, TIMELINE, HEATMAP):
+            response = await client.get(path, params={"bucket": "day"})
+            assert response.status_code == 422, path
+            error = response.json()["errors"][0]
+            assert (error["pointer"], error["code"]) == ("model_id", "not_supported")
+            assert newer in error["detail"]
+        for model in (TEST_MODEL_ID, newer):
+            summary = await _get(client, SUMMARY, model_id=model)
+            assert (summary["detection_count"], summary["new_species_count"]) == (1, 1)
+            body = await _get(client, HEATMAP, model_id=model)
+            assert [cell["detection_count"] for cell in body["items"]] == [1]
 
 
 @pytest.mark.integration

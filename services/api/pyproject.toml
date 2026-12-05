@@ -10,6 +10,8 @@ requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
+    "numpy>=2.0",  # Spectrograms; 2.0 transforms in single precision
+    "pyyaml>=6.0",  # Reads the contract's planned operations (safe_load only)
     "silvasonic-core",
 ]
 dynamic = ["version"]

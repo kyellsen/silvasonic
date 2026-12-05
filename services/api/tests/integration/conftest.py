@@ -14,7 +14,7 @@ from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.session import create_station_engine
 
-from ._factories import Station
+from ._factories import StaticStatus, Station
 
 
 @pytest.fixture
@@ -26,10 +26,32 @@ async def station(tmp_path: Path) -> AsyncIterator[Station]:
 
 
 @pytest.fixture
-async def client(station: Station, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+def status() -> StaticStatus:
+    """The services' heartbeats; none report until the test adds some."""
+    return StaticStatus(beats=[])
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    """The workspace directory: ``recorder/`` and one directory per analyzer."""
+    for name in ("recorder", "birdnet"):
+        (tmp_path / "workspace" / name).mkdir(parents=True)
+    return tmp_path / "workspace"
+
+
+@pytest.fixture
+async def client(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> AsyncIterator[httpx.AsyncClient]:
     """The API on the test's database, read-only, as in the container."""
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
-    app = create_app(ApiSettings(API_STORAGE_PATH=tmp_path), engine=reader)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+        API_ANALYSIS_REFRESH_S=0,
+    )
+    app = create_app(settings, engine=reader, status_source=status)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
         yield http

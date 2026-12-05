@@ -1,4 +1,4 @@
-"""Species: ``GET /species`` and ``GET /species/{species_id}``.
+"""Species: ``GET /species``, ``GET /species/{species_id}`` and its picture.
 
 The statistics of a species (``SpeciesStats``) come from the ``detections``
 table, because they need what the hourly rollups do not keep: exact times,
@@ -9,15 +9,24 @@ only those that remain; see the service README.
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from pathlib import PurePath
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Path, Query
-from silvasonic.api.deps import Session, species_image_url
+from fastapi import APIRouter, Path, Query, Request
+from fastapi.responses import Response
+from silvasonic.api.deps import VARY_ON_LANGUAGE, MediaSession, Session, Settings, species_image_url
 from silvasonic.api.localization import (
     language_candidates,
     localized_texts,
     parse_accept_language,
     pick,
+)
+from silvasonic.api.media import (
+    IMAGE_TYPES,
+    REVALIDATE_DAILY,
+    analyzer_workspace,
+    file_response,
+    resolve,
 )
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import (
@@ -32,7 +41,7 @@ from silvasonic.api.params import (
     check_range,
     split_list,
 )
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, not_found
 from silvasonic.core.database.models import Detection, Species
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -217,7 +226,7 @@ def species_of(row: Any, languages: Sequence[str]) -> v1.Species:
     )
 
 
-@router.get("/species", response_model=v1.Page[v1.Species])
+@router.get("/species", response_model=v1.Page[v1.Species], dependencies=[VARY_ON_LANGUAGE])
 async def list_species(
     session: Session,
     detected: Annotated[bool, Query()] = True,
@@ -268,7 +277,7 @@ async def list_species(
     return v1.Page[v1.Species](items=items, next_cursor=next_cursor)
 
 
-@router.get("/species/{species_id}", response_model=v1.Species)
+@router.get("/species/{species_id}", response_model=v1.Species, dependencies=[VARY_ON_LANGUAGE])
 async def get_species(
     session: Session,
     species_id: Annotated[str, Path(pattern=SLUG_PATTERN, max_length=100)],
@@ -281,3 +290,31 @@ async def get_species(
     if row is None:
         raise not_found("species", species_id)
     return species_of(row, parse_accept_language(accept_language))
+
+
+@router.api_route("/species/{species_id}/image", methods=["GET", "HEAD"], response_class=Response)
+async def get_species_image(
+    request: Request,
+    session: MediaSession,
+    settings: Settings,
+    species_id: Annotated[str, Path(pattern=SLUG_PATTERN, max_length=100)],
+) -> Response:
+    """The picture of a species, stored on the station by its analyzer.
+
+    Attribution is in ``Species.image_attribution``.  A picture the station
+    has not fetched (yet) is a ``404``.
+    """
+    species = await session.get(Species, species_id)
+    if species is None:
+        raise not_found("species", species_id)
+    no_picture = ApiError(404, "not_found", f"There is no picture of {species_id} on the station.")
+    media_type = IMAGE_TYPES.get(PurePath(species.image_path or "").suffix.lower())
+    workspace = analyzer_workspace(settings.API_ANALYZER_WORKSPACES_PATH, species.analyzer)
+    if not species.image_path or media_type is None or workspace is None:
+        raise no_picture
+    path = resolve(workspace, species.image_path)
+    if path is None:
+        raise no_picture
+    return await file_response(
+        request, path, media_type, missing=no_picture, cache_control=REVALIDATE_DAILY
+    )

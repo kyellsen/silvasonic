@@ -5,7 +5,15 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from ._factories import T0, Station, microphone, profile, recording
+from ._factories import (
+    T0,
+    StaticStatus,
+    Station,
+    microphone,
+    profile,
+    recorder_heartbeat,
+    recording,
+)
 
 
 @pytest.mark.integration
@@ -18,13 +26,14 @@ class TestMicrophones:
         assert (response.status_code, response.json()) == (200, {"items": [], "next_cursor": None})
 
     async def test_list_with_profile_and_last_segment(
-        self, client: httpx.AsyncClient, station: Station
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:
         """A microphone shows its profile's capture settings and its latest segment."""
         await station.add(profile())
         mic = microphone(profile_slug="ultramic_384_evo")
         await station.add(mic)
         await station.add(recording(mic, T0), recording(mic, T0 + timedelta(seconds=10)))
+        status.beats.append(recorder_heartbeat(mic, watchdog_restarts=1))
 
         response = await client.get("/api/v1/microphones")
         assert response.status_code == 200
@@ -32,8 +41,49 @@ class TestMicrophones:
         assert item["id"] == str(mic.id)
         assert item["capture"]["sample_rate_hz"] == 384000
         assert item["capture"]["segment_duration_s"] == 10
-        assert item["recording"] == {"state": "unknown", "last_segment_at": "2026-11-09T06:00:10Z"}
+        assert item["recording"] == {
+            "state": "recording",
+            "last_segment_at": "2026-11-09T06:00:10Z",
+            "segment_count": 42,
+            "restart_count": 1,
+            "restart_limit": 5,
+            "failure_reason": None,
+        }
         assert item["hardware"]["alsa_name"] == "UltraMic384K"
+
+    async def test_recording_state_from_the_heartbeats(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """Without a Recorder it failed; with a gave-up watchdog too; unknown without status."""
+        await station.add(profile())
+        silent = microphone(profile_slug="ultramic_384_evo")
+        broken = microphone(profile_slug="ultramic_384_evo")
+        bare = microphone()
+        await station.add(silent, broken, bare)
+        status.beats.append(
+            recorder_heartbeat(
+                broken, active=False, watchdog_giving_up=True, watchdog_last_failure="stall"
+            )
+        )
+
+        response = await client.get("/api/v1/microphones")
+        states = {
+            item["id"]: (item["recording"]["state"], item["recording"]["failure_reason"])
+            for item in response.json()["items"]
+        }
+        assert states == {
+            str(silent.id): ("failed", "no_heartbeat"),
+            str(broken.id): ("failed", "stall"),
+            str(bare.id): ("failed", "no_profile"),
+        }
+
+        status.available = False
+        response = await client.get(f"/api/v1/microphones/{silent.id}")
+        assert response.json()["recording"] == {
+            "state": "unknown",
+            "last_segment_at": None,
+            "failure_reason": None,
+        }
 
     async def test_filters(self, client: httpx.AsyncClient, station: Station) -> None:
         """Enrollment and connection state filter the list."""

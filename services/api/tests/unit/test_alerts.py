@@ -1,0 +1,343 @@
+"""Unit tests: the alerts derived from the station's state, their ids, times and pages."""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from silvasonic.api import alerts
+from silvasonic.api.alerts import Condition, FirstSeen, StationFacts, alerts_of, conditions
+from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.pagination import page_of_sorted
+from silvasonic.api.problems import ApiError
+from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.core.database.models import Microphone
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.alerts import AlertCode, alert_id
+
+NOW = datetime(2026, 11, 9, 6, tzinfo=UTC)
+STATION = uuid.UUID(int=7)
+
+
+def mic(number: int = 1, **values: Any) -> Microphone:
+    """An enrolled, connected, enabled microphone with a profile."""
+    defaults: dict[str, Any] = {
+        "id": uuid.UUID(int=number),
+        "hardware_id": f"0869-0389-{number}",
+        "enabled": True,
+        "enrollment_state": "enrolled",
+        "connection_state": "connected",
+        "profile_slug": "ultramic_384_evo",
+        "first_seen_at": NOW - timedelta(days=3),
+    }
+    return Microphone(**(defaults | values))
+
+
+def facts(**values: Any) -> StationFacts:
+    """A calm station, changed by ``values``."""
+    defaults: dict[str, Any] = {
+        "rows": [],
+        "heartbeats": Heartbeats(True, {}),
+        "storage": v1.StorageUsage(
+            total_bytes=100, used_bytes=50, free_bytes=50, used_percent=50.0,
+            retention_level="normal",
+        ),
+        "clock_synced": True,
+        "sync": v1.SyncStatus(
+            enabled=False, configured=False, target_state="off", state="disabled",
+            pending_count=None, pending_bytes=None, last_success_at=None,
+            last_connection_error_at=None, last_error=None, target=None,
+        ),
+        "sync_failing_since": None,
+        "location_missing": False,
+        "location_missing_since": None,
+    }  # fmt: skip
+    return StationFacts(**(defaults | values))
+
+
+def codes(found: list[Condition]) -> list[str]:
+    return [condition.code for condition in found]
+
+
+@pytest.mark.unit
+class TestConditions:
+    """What counts as wrong."""
+
+    def test_calm(self) -> None:
+        """A calm station has no condition."""
+        assert conditions(facts()) == []
+
+    def test_stalled_microphone(self) -> None:
+        """An expected microphone without a Recorder; since its newest segment or first sighting."""
+        segment = NOW - timedelta(hours=2)
+        rows = [
+            MicrophoneRow(mic(1), segment),
+            MicrophoneRow(mic(2), None),
+            MicrophoneRow(mic(3, enabled=False), None),
+        ]
+        found = conditions(facts(rows=rows))
+        assert codes(found) == [AlertCode.RECORDING_STALLED] * 2
+        assert found[0].subject == v1.ResourceRef(type="microphone", id=str(uuid.UUID(int=1)))
+        assert found[0].params == {"reason": "no_heartbeat"}
+        assert found[0].since == segment
+        assert found[1].since == NOW - timedelta(days=3)
+
+    def test_nothing_judged_without_heartbeats(self) -> None:
+        """While the heartbeats cannot be read, no microphone counts as stalled."""
+        rows = [MicrophoneRow(mic(1), None)]
+        assert conditions(facts(rows=rows, heartbeats=Heartbeats(False))) == []
+
+    @pytest.mark.parametrize(
+        ("level", "code"),
+        [
+            ("warning", AlertCode.STORAGE_WARNING),
+            ("critical", AlertCode.STORAGE_CRITICAL),
+            ("emergency", AlertCode.STORAGE_CRITICAL),
+        ],
+    )
+    def test_storage(self, level: v1.RetentionLevel, code: AlertCode) -> None:
+        """Warning is a warning; critical and emergency are critical."""
+        storage = v1.StorageUsage(
+            total_bytes=100, used_bytes=90, free_bytes=10, used_percent=90.0, retention_level=level
+        )
+        (found,) = conditions(facts(storage=storage))
+        assert found.code == code
+        assert found.params == {"used_percent": 90.0, "retention_level": level}
+
+    def test_clock_location_and_sync(self) -> None:
+        """An unsynchronised clock, BirdNET without a location, failing uploads."""
+        sync = facts().sync.model_copy(
+            update={"target_state": "set", "state": "failing", "pending_count": 4}
+        )
+        since = NOW - timedelta(hours=1)
+        found = conditions(
+            facts(
+                clock_synced=False,
+                location_missing=True,
+                location_missing_since=since,
+                sync=sync,
+                sync_failing_since=since,
+            )
+        )
+        assert codes(found) == [
+            AlertCode.CLOCK_UNSYNCED,
+            AlertCode.STATION_LOCATION_MISSING,
+            AlertCode.SYNC_FAILING,
+        ]
+        assert found[1].since == since
+        assert found[2].params == {"pending_count": 4}
+        assert conditions(facts(clock_synced=None)) == []
+        no_target = sync.model_copy(update={"target_state": "no_target"})
+        assert conditions(facts(sync=no_target)) == []
+
+
+@pytest.mark.unit
+class TestAnalysisFailing:
+    """An analyzer that fails on everything it finishes."""
+
+    def outcome(self, failed: int, done: int = 0) -> alerts.AnalyzerOutcomes:
+        return alerts.AnalyzerOutcomes(
+            analyzer="bats",
+            failed_count=failed,
+            done_count=done,
+            first_failed_at=NOW - timedelta(minutes=25) if failed else None,
+            last_reason="error" if failed else None,
+        )
+
+    def test_threshold_and_success(self) -> None:
+        """Twenty failures and no success raise it; one success or fewer failures do not."""
+        (found,) = conditions(facts(analysis=[self.outcome(alerts.ANALYSIS_FAILURES)]))
+        assert found.code == AlertCode.ANALYSIS_FAILING
+        assert found.subject == v1.ResourceRef(type="module", id="bats")
+        assert found.params == {"failed_count": 20, "last_reason": "error"}
+        assert found.since == NOW - timedelta(minutes=25)
+        assert conditions(facts(analysis=[self.outcome(19)])) == []
+        assert conditions(facts(analysis=[self.outcome(50, done=1)])) == []
+
+
+@pytest.mark.unit
+class TestAnalysisStalled:
+    """An analyzer that finishes nothing while recordings wait."""
+
+    def outcome(self, **values: Any) -> alerts.AnalyzerOutcomes:
+        defaults: dict[str, Any] = {
+            "oldest_waiting_at": NOW - timedelta(hours=2),
+            "last_finished_at": NOW - timedelta(hours=3),
+            "enabled_at": NOW - timedelta(days=2),
+        }
+        return alerts.AnalyzerOutcomes("bats", 0, 0, None, None, **(defaults | values))
+
+    def judged(self, booted_at: datetime | None = None, **values: Any) -> list[Condition]:
+        return conditions(
+            facts(analysis=[self.outcome(**values)], booted_at=booted_at, read_at=NOW)
+        )
+
+    def test_raised_since_the_last_finish(self) -> None:
+        """Nothing finished for longer than the stall, a recording waiting: raised."""
+        (found,) = self.judged(booted_at=NOW - timedelta(days=5))
+        assert found.code == AlertCode.ANALYSIS_STALLED
+        assert found.subject == v1.ResourceRef(type="module", id="bats")
+        assert found.since == NOW - timedelta(hours=3)
+        assert found.params == {
+            "oldest_waiting_at": NOW - timedelta(hours=2),
+            "last_finished_at": NOW - timedelta(hours=3),
+        }
+
+    def test_starts_that_hold_it_back(self) -> None:
+        """A recent finish, switching on or boot hold it back; nothing waiting clears it."""
+        recent = NOW - alerts.ANALYSIS_STALL + timedelta(minutes=1)
+        assert self.judged(last_finished_at=recent) == []
+        assert self.judged(enabled_at=recent) == []
+        assert self.judged(booted_at=recent) == []
+        assert self.judged(oldest_waiting_at=None) == []
+
+    def test_never_finished(self) -> None:
+        """No finish and no other start known: since the oldest waiting recording."""
+        (found,) = self.judged(last_finished_at=None, enabled_at=None)
+        assert found.since == NOW - timedelta(hours=2)
+
+
+@pytest.mark.unit
+class TestAnalysisLagging:
+    """A working analyzer that does not keep up."""
+
+    def test_raised_once_the_lag_has_passed(self) -> None:
+        """Since the oldest lagging recording passed the lag; nothing lagging, nothing raised."""
+        oldest = NOW - timedelta(hours=15)
+        lagging = alerts.AnalyzerOutcomes(
+            "bats", 0, 0, None, None, oldest_lagging_at=oldest, lagging_count=7
+        )
+        (found,) = conditions(facts(analysis=[lagging], read_at=NOW))
+        assert found.code == AlertCode.ANALYSIS_LAGGING
+        assert found.subject == v1.ResourceRef(type="module", id="bats")
+        assert found.since == oldest + alerts.ANALYSIS_LAG
+        assert found.params == {"oldest_waiting_at": oldest, "lagging_count": 7}
+        assert alerts.ANALYSIS_LAG == alerts.ANALYSIS_WAIT / 2
+        in_time = alerts.AnalyzerOutcomes("bats", 0, 0, None, None)
+        assert conditions(facts(analysis=[in_time], read_at=NOW)) == []
+
+    def test_a_stalled_analyzer_is_not_also_lagging(self) -> None:
+        """A dead worker lags too; only the stall is raised, as its remedy differs."""
+        dead = alerts.AnalyzerOutcomes(
+            "bats",
+            0,
+            0,
+            None,
+            None,
+            oldest_waiting_at=NOW - timedelta(hours=2),
+            last_finished_at=NOW - timedelta(hours=20),
+            enabled_at=NOW - timedelta(days=2),
+            oldest_lagging_at=NOW - timedelta(hours=20),
+            lagging_count=3,
+        )
+        found = conditions(facts(analysis=[dead], read_at=NOW))
+        assert codes(found) == [AlertCode.ANALYSIS_STALLED]
+
+
+@pytest.mark.unit
+class TestOutcomeCache:
+    """The analyzers' outcomes are read again only once the reading is stale."""
+
+    async def test_reuse_and_refresh(self) -> None:
+        """Fresh: reused. Stale, or other analyzers switched on: read again."""
+        reads: list[int] = []
+
+        async def read() -> alerts.AnalysisReading:
+            reads.append(len(reads))
+            return alerts.AnalysisReading([], pending_count=len(reads))
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        first = await cache.get({"bats"}, NOW, read)
+        assert await cache.get({"bats"}, NOW + timedelta(seconds=59), read) is first
+        assert await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=59), read) != first
+        await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=120), read)
+        assert len(reads) == 3
+
+    async def test_zero_never_reuses(self) -> None:
+        """``refresh_s=0`` reads on every request."""
+        reads: list[None] = []
+
+        async def read() -> alerts.AnalysisReading:
+            reads.append(None)
+            return alerts.AnalysisReading([], pending_count=0)
+
+        cache = alerts.OutcomeCache(refresh_s=0)
+        await cache.get(set(), NOW, read)
+        await cache.get(set(), NOW, read)
+        assert len(reads) == 2
+
+
+@pytest.mark.unit
+class TestAlerts:
+    """Ids, times, counts and order."""
+
+    def test_ids(self) -> None:
+        """Stable for station, code and subject; different when any of them differs."""
+        first = alert_id(STATION, "recording.stalled", ("microphone", "a"))
+        assert first == alert_id(STATION, "recording.stalled", ("microphone", "a"))
+        assert first.version == 5
+        assert first != alert_id(STATION, "recording.stalled", ("microphone", "b"))
+        assert first != alert_id(uuid.UUID(int=8), "recording.stalled", ("microphone", "a"))
+        assert alert_id(STATION, "clock.unsynced") != alert_id(STATION, "storage.warning")
+
+    def test_first_seen(self) -> None:
+        """Kept while active, forgotten when it clears, new when it returns."""
+        seen = FirstSeen()
+        a, b = uuid.UUID(int=1), uuid.UUID(int=2)
+        assert seen.update([a], NOW) == {a: NOW}
+        later = NOW + timedelta(minutes=5)
+        assert seen.update([a, b], later) == {a: NOW, b: later}
+        assert seen.update([b], later + timedelta(minutes=1)) == {b: later}
+        assert seen.update([a, b], later + timedelta(minutes=2))[a] == later + timedelta(minutes=2)
+
+    def test_alerts_of(self) -> None:
+        """A known start wins; otherwise the first sighting; always active, never acknowledged."""
+        seen = FirstSeen()
+        since = NOW - timedelta(hours=3)
+        found = [
+            Condition(AlertCode.CLOCK_UNSYNCED),
+            Condition(AlertCode.SYNC_FAILING, since=since),
+        ]
+        clock, sync = alerts_of(found, STATION, seen, NOW)
+        assert (clock.raised_at, sync.raised_at) == (NOW, since)
+        assert (clock.severity, clock.state, clock.acknowledged_at) == ("warning", "active", None)
+        assert clock.id == alert_id(STATION, "clock.unsynced")
+        again, _ = alerts_of(found, STATION, seen, NOW + timedelta(minutes=1))
+        assert again.raised_at == NOW
+        stalled = Condition(
+            AlertCode.RECORDING_STALLED, v1.ResourceRef(type="microphone", id="m"), since=since
+        )
+        (alert,) = alerts_of([stalled], STATION, seen, NOW)
+        assert alert.id == alert_id(STATION, "recording.stalled", ("microphone", "m"))
+        assert alerts.counts([alert, clock, sync]) == v1.AlertCounts(
+            critical_count=1, warning_count=2
+        )
+
+    def test_pages(self) -> None:
+        """Most urgent first, then newest; the cursor walks the list without gaps."""
+        found = [
+            Condition(AlertCode.SYNC_FAILING, since=NOW - timedelta(hours=2)),
+            Condition(AlertCode.STORAGE_CRITICAL, since=NOW - timedelta(hours=5)),
+            Condition(AlertCode.CLOCK_UNSYNCED, since=NOW - timedelta(hours=1)),
+            Condition(AlertCode.RECORDING_STALLED, v1.ResourceRef(type="microphone", id="m")),
+        ]
+        items = alerts_of(found, STATION, FirstSeen(), NOW)
+        walked: list[str] = []
+        cursor = None
+        while True:
+            page, cursor = page_of_sorted(
+                items, alerts.ALERT_ORDER, limit=1, cursor=cursor, key_of=alerts.sort_key
+            )
+            walked += [alert.code for alert in page]
+            if cursor is None:
+                break
+        assert walked == [
+            "recording.stalled",
+            "storage.critical",
+            "clock.unsynced",
+            "sync.failing",
+        ]
+        with pytest.raises(ApiError):
+            page_of_sorted(
+                items, alerts.ALERT_ORDER, limit=1, cursor="bm9wZQ", key_of=alerts.sort_key
+            )

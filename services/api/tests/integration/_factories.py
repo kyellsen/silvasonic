@@ -7,10 +7,13 @@ read are real.
 
 import itertools
 import uuid
+import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.core.database.models import (
     Detection,
     Microphone,
@@ -19,8 +22,10 @@ from silvasonic.core.database.models import (
     Recording,
     SettingsSection,
     Species,
+    Upload,
 )
 from silvasonic.core.database.rollups import store_detections
+from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.ids import uuid7
 from silvasonic.test_utils.analysis_models import TEST_LABEL_SET, TEST_MODEL_ID, add_test_model
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -157,4 +162,81 @@ def detection(
         species_id=sp.id if sp is not None else None,
         details=values.pop("details", {"sensitivity": 1.0}),
         **values,
+    )
+
+
+@dataclass
+class StaticStatus:
+    """A status source whose heartbeats the test sets (``StatusSource``)."""
+
+    beats: list[HeartbeatPayload]
+    available: bool = True
+
+    async def read(self) -> Heartbeats:
+        """The heartbeats set by the test."""
+        if not self.available:
+            return Heartbeats.unavailable()
+        return Heartbeats(True, {beat.instance_id: beat for beat in self.beats})
+
+    async def close(self) -> None:
+        """Nothing to close."""
+
+
+def heartbeat(
+    service: str,
+    instance_id: str | None = None,
+    *,
+    status: str = "ok",
+    components: dict[str, Any] | None = None,
+    at: datetime | None = None,
+    **meta: Any,
+) -> HeartbeatPayload:
+    """A heartbeat as ``silvasonic.core.heartbeat`` publishes it."""
+    return HeartbeatPayload(
+        service=service,
+        instance_id=instance_id or service,
+        timestamp=(at or datetime.now(UTC)).timestamp(),
+        health={"status": status, "live": True, "components": components or {}},
+        activity="idle",
+        meta={"resources": {}, **meta},
+    )
+
+
+def recorder_heartbeat(mic: Microphone, **recording: Any) -> HeartbeatPayload:
+    """The heartbeat of the Recorder of ``mic``: recording, unless told otherwise."""
+    values: dict[str, Any] = {
+        "active": True,
+        "segments_promoted": 42,
+        "watchdog_restarts": 0,
+        "watchdog_max_restarts": 5,
+        "watchdog_giving_up": False,
+        "watchdog_last_failure": None,
+        "clock_synchronized": True,
+        **recording,
+    }
+    return heartbeat("recorder", mic.hardware_id, recording=values)
+
+
+def write_wav(path: Path, seconds: float = 0.1, rate: int = 48_000) -> bytes:
+    """Write a short 16-bit mono WAV file, as a service would, and return its bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(b"\x00\x01" * int(seconds * rate))
+    return path.read_bytes()
+
+
+def upload(rec: Recording, at: datetime, *, success: bool = True, **values: Any) -> Upload:
+    """One upload attempt of ``rec``, as the Upload Worker records it."""
+    return Upload(
+        id=uuid7(),
+        recording_id=rec.id,
+        attempted_at=at,
+        filename=f"{rec.id}.flac",
+        remote_path=values.pop("remote_path", f"silvasonic/garten/{rec.id}.flac"),
+        size_bytes=values.pop("size_bytes", 3_000_000),
+        success=success,
+        error_message=values.pop("error_message", None if success else "connection refused"),
     )
