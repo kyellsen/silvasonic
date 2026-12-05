@@ -30,7 +30,7 @@ AnalysisStateValue = Literal["done", "failed", "skipped"]
 CLAIM_LEASE = timedelta(minutes=10)
 
 #: ``modules`` ids of the analyzers that write ``analysis_state`` entries.
-ANALYZER_MODULES: tuple[str, ...] = ("birdnet",)
+ANALYZER_MODULES: tuple[str, ...] = ("birdnet", "bats")
 
 
 class AnalysisClaim(BaseModel):
