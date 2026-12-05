@@ -10,12 +10,16 @@ from __future__ import annotations
 import os
 import struct
 import wave
+from collections.abc import MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
+import structlog
+from silvasonic.recorder import ffmpeg_pipeline
 from silvasonic.recorder.ffmpeg_pipeline import segment_start_time, wav_duration_s
-from structlog.testing import capture_logs
+from structlog.testing import LogCapture
 
 _PLACEHOLDER = 0xFFFFFFFF
 
@@ -59,6 +63,23 @@ def _write_riff_wav(
     path.write_bytes(b"RIFF" + struct.pack("<I", declared_riff) + body)
 
 
+@pytest.fixture
+def pipeline_logs(monkeypatch: pytest.MonkeyPatch) -> list[MutableMapping[str, Any]]:
+    """Capture what the pipeline module logs, whatever structlog's global state.
+
+    ``capture_logs`` changes the global configuration, which a logger cached
+    under an earlier ``configure_logging`` (``cache_logger_on_first_use``) no
+    longer reads after logging was configured again: the warning then went to
+    stdout, and the test failed only after such tests had run before it.
+    """
+    capture = LogCapture()
+    logger = structlog.wrap_logger(
+        structlog.ReturnLogger(), processors=[capture], wrapper_class=structlog.BoundLogger
+    )
+    monkeypatch.setattr(ffmpeg_pipeline, "log", logger)
+    return capture.entries
+
+
 def _set_mtime(path: Path, when: datetime) -> None:
     """Set a file's mtime to the given aware datetime."""
     ts = when.timestamp()
@@ -69,16 +90,19 @@ def _set_mtime(path: Path, when: datetime) -> None:
 class TestWavDurationUnfinalizedHeader:
     """A killed FFmpeg leaves size placeholders; the file size bounds the duration."""
 
-    def test_finalised_header_is_trusted(self, tmp_path: Path) -> None:
+    def test_finalised_header_is_trusted(
+        self, tmp_path: Path, pipeline_logs: list[MutableMapping[str, Any]]
+    ) -> None:
         """A complete header yields its own duration without a warning."""
         seg = tmp_path / "seg.wav"
         _write_riff_wav(seg, 2.5, list_chunk=True)
 
-        with capture_logs() as logs:
-            assert wav_duration_s(seg) == pytest.approx(2.5)
-        assert not [e for e in logs if e["event"] == "segment.header_unfinalized"]
+        assert wav_duration_s(seg) == pytest.approx(2.5)
+        assert not [e for e in pipeline_logs if e["event"] == "segment.header_unfinalized"]
 
-    def test_placeholder_sizes_use_file_size(self, tmp_path: Path) -> None:
+    def test_placeholder_sizes_use_file_size(
+        self, tmp_path: Path, pipeline_logs: list[MutableMapping[str, Any]]
+    ) -> None:
         """RIFF and data sizes of 0xFFFFFFFF give the frames the file holds."""
         seg = tmp_path / "seg.wav"
         _write_riff_wav(seg, 2.73, riff_size=_PLACEHOLDER, data_size=_PLACEHOLDER)
@@ -87,9 +111,8 @@ class TestWavDurationUnfinalizedHeader:
         with wave.open(str(seg), "rb") as wav:
             assert wav.getnframes() / wav.getframerate() > 40_000
 
-        with capture_logs() as logs:
-            assert wav_duration_s(seg) == pytest.approx(2.73)
-        warnings = [e for e in logs if e["event"] == "segment.header_unfinalized"]
+        assert wav_duration_s(seg) == pytest.approx(2.73)
+        warnings = [e for e in pipeline_logs if e["event"] == "segment.header_unfinalized"]
         assert len(warnings) == 1
         assert warnings[0]["log_level"] == "warning"
         assert warnings[0]["file_frames"] == int(2.73 * 48000)
