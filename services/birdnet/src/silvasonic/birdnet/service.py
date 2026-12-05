@@ -15,6 +15,7 @@ import numpy as np
 import soundfile as sf
 import structlog
 from ai_edge_litert.interpreter import Interpreter
+from pydantic import BaseModel, ValidationError
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
 from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.models import BIRDNET_V2_4, BirdnetModel, verify_files
@@ -169,6 +170,28 @@ def _analysis_field(name: str) -> Any:
     return func.json_extract(Recording.analysis_state, f"$.{ANALYZER_KEY}.{name}")
 
 
+def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_use: T | None) -> T:
+    """The stored section as its model, or what to run on when the model rejects it.
+
+    A stored value the model rejects must not stop the analysis: the values in
+    use stay, or the defaults when there are none yet.  The error is logged
+    with every field at fault; the stored row is left as it is.
+    """
+    try:
+        return model.model_validate(stored)
+    except ValidationError as exc:
+        log.error(
+            "birdnet.settings_invalid",
+            section=section,
+            errors=[
+                {"field": ".".join(str(part) for part in error["loc"]), "error": error["msg"]}
+                for error in exc.errors()
+            ],
+            running_on="values in use" if in_use is not None else "defaults",
+        )
+        return in_use if in_use is not None else model()
+
+
 def _flat_sigmoid(x: np.ndarray, sensitivity: float = 1.0) -> np.ndarray:
     """BirdNET sigmoid calculation (negative sensitivity matches birdnetlib/analyzer)."""
     res = 1.0 / (1.0 + np.exp(sensitivity * np.clip(x, -15, 15)))
@@ -235,7 +258,10 @@ class BirdNETService(SilvaService):
         }
 
     async def load_config(self) -> None:
-        """Load runtime configuration from the database."""
+        """Load runtime configuration from the database.
+
+        A section the model rejects does not end the worker (:func:`valid_settings`).
+        """
         from silvasonic.core.database.models.system import SettingsSection
         from sqlalchemy import select
 
@@ -246,8 +272,12 @@ class BirdNETService(SilvaService):
             result = await session.execute(stmt)
             configs = {row.section: row.value for row in result.scalars()}
 
-            self.birdnet_config = BirdnetSettings(**configs.get("birdnet", {}))
-            self.station_config = StationSettings(**configs.get("station", {}))
+            self.birdnet_config = valid_settings(
+                BirdnetSettings, "birdnet", configs.get("birdnet", {}), self.birdnet_config
+            )
+            self.station_config = valid_settings(
+                StationSettings, "station", configs.get("station", {}), self.station_config
+            )
 
     def _get_allowed_species_mask(self, labels: list[str], week: int) -> tuple[np.ndarray, bool]:
         """Build the boolean mask of species plausible at the location in ``week``.
@@ -579,8 +609,24 @@ class BirdNETService(SilvaService):
 
     async def run(self) -> None:
         """Main inference loop."""
-        assert self.birdnet_config is not None, "BirdNET DB config not loaded"
-        assert self.station_config is not None, "Station DB config not loaded"
+        if self.birdnet_config is None or self.station_config is None:
+            # The database could not be read at the start (``load_config_failed``).
+            # The first refresh of the loop reads the stored values before any
+            # recording is claimed; until then the defaults hold.
+            log.error(
+                "birdnet.settings_unavailable",
+                sections=[
+                    section
+                    for section, config in (
+                        ("birdnet", self.birdnet_config),
+                        ("station", self.station_config),
+                    )
+                    if config is None
+                ],
+                running_on="defaults",
+            )
+            self.birdnet_config = self.birdnet_config or BirdnetSettings()
+            self.station_config = self.station_config or StationSettings()
 
         self.health.update_status("birdnet", True, "initializing native engine")
 
