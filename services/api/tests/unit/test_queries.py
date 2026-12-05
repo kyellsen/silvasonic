@@ -203,7 +203,7 @@ class TestStatistics:
     """What the hourly rollups can and cannot answer."""
 
     def test_min_confidence_is_refused(self) -> None:
-        """The rollups keep no confidence."""
+        """Not served from the rollups' confidence bands yet."""
         stats.refuse_min_confidence(None)
         with pytest.raises(ApiError) as raised:
             stats.refuse_min_confidence(0.5)

@@ -267,7 +267,7 @@ class TestHeatmap:
         assert explicit["timezone"] == "UTC"
 
     async def test_min_confidence_is_refused(self, client: httpx.AsyncClient) -> None:
-        """The rollups keep no confidence."""
+        """Not served from the rollups' confidence bands yet."""
         response = await client.get(HEATMAP, params={"min_confidence": 0.5})
         assert response.status_code == 422
         assert response.json()["errors"][0]["code"] == "not_supported"
