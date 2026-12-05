@@ -85,7 +85,23 @@ class TestSpeciesRow:
             "common_names": {"en": "Eurasian Blackbird"},
             "descriptions": {},
             "category": "bird",
+            "record_type": "species",
         }
+
+    def test_v24_engine_is_a_sound_class(self) -> None:
+        """V2.4 states no record type: a class of a non-species category is a sound class."""
+        assert species_row(v24_label("Engine_Engine"), LABEL_SET)["record_type"] == "sound_class"
+
+    def test_stated_record_type_wins_over_the_category(self) -> None:
+        """A label set that says what a class is (V3.0 ``record_type``) is taken at its word."""
+        call = ModelLabel(
+            label="Strix aluco_Tawny Owl (call)",
+            scientific_name="Strix aluco",
+            category="other",
+            stated_record_type="species",
+        )
+
+        assert species_row(call, "birdnet-plus-3-0")["record_type"] == "species"
 
     def test_row_takes_every_language_and_the_group_of_the_class(self) -> None:
         """A label set with a taxonomy of its own fills the row from it."""

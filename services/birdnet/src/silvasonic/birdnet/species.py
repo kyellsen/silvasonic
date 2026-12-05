@@ -21,7 +21,13 @@ from typing import Any
 
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
-from silvasonic.core.schemas.species import SPECIES_CATEGORIES, SpeciesCategory, species_id
+from silvasonic.core.schemas.species import (
+    SPECIES_CATEGORIES,
+    SpeciesCategory,
+    SpeciesRecordType,
+    record_type_of,
+    species_id,
+)
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,11 +44,18 @@ class ModelLabel:
     category: SpeciesCategory
     #: The common name by language tag, as far as the label set gives one.
     common_names: Mapping[str, str] = field(default_factory=dict)
+    #: As the label set states it; ``None`` where it states none (V2.4).
+    stated_record_type: SpeciesRecordType | None = None
 
     @property
     def species_id(self) -> str:
         """The ``species.id`` this class stands for."""
         return species_id(self.scientific_name)
+
+    @property
+    def record_type(self) -> SpeciesRecordType:
+        """Taxon or sound class: as stated, else from the category."""
+        return self.stated_record_type or record_type_of(self.category)
 
 
 def split_label(label: str) -> tuple[str, str]:
@@ -92,6 +105,7 @@ def species_row(model_label: ModelLabel, label_set: str) -> dict[str, Any]:
         "common_names": dict(model_label.common_names),
         "descriptions": {},
         "category": model_label.category,
+        "record_type": model_label.record_type,
     }
 
 

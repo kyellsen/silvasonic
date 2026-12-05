@@ -81,6 +81,36 @@ class Module(Base):
     )
 
 
+class Switch(Base):
+    """One state a microphone or a module was switched to (ADR-0037).
+
+    Written by database triggers on ``microphones`` and ``modules``, never by
+    the code; triggers also refuse every change and deletion.  Read the
+    history through the views ``switch_intervals`` ("on at t") and
+    ``switched_on`` ("on since"), described in ``services/database/README.md``.
+    """
+
+    __tablename__ = "switches"
+
+    # The order of writing, also where the clock went back
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # microphone | module
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    # microphones.id (hex) or modules.id; no reference, the history outlives the row
+    subject_id: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # microphones.enrollment_state; None for a module
+    enrollment_state: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # As the station's clock said when the state was written
+    switched_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
+    )
+    # Estimated by a migration, not seen when it happened
+    estimated: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"), nullable=False
+    )
+
+
 class User(Base):
     """Authentication credentials (ADR-0023)."""
 

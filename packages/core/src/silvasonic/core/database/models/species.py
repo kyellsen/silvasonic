@@ -39,6 +39,11 @@ class Species(Base):
     category: Mapped[str] = mapped_column(
         Text, default="other", server_default=text("'other'"), nullable=False
     )
+    # species | sound_class (silvasonic.core.schemas.species.SpeciesRecordType):
+    # a sound class such as an engine or a voice is not counted as a species
+    record_type: Mapped[str] = mapped_column(
+        Text, default="species", server_default=text("'species'"), nullable=False
+    )
     watched: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("0"), nullable=False
     )
