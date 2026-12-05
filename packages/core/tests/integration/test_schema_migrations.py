@@ -49,7 +49,7 @@ from silvasonic.test_utils.schema import (
     table_rows,
 )
 from sqlalchemy import event
-from structlog.testing import capture_logs
+from structlog.testing import CapturingLogger
 
 V = SCHEMA_VERSION
 
@@ -805,28 +805,35 @@ class TestServiceRefusesAnotherVersion:
             raw.close()
             await engine.dispose()
 
-    async def test_refusal_is_logged_once_and_its_end_once(self, tmp_path: Path) -> None:
+    async def test_refusal_is_logged_once_and_its_end_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Every transaction is refused; the log says so when it begins and when it is over."""
         path = tmp_path / "silvasonic.db"
         engine = create_station_engine(path)
         raw = connect(path)
+        # The module's own logger, not capture_logs(): a logger keeps the
+        # processors of the configuration at its first use, and a test in the
+        # same process that configures logging again leaves it on those,
+        # where capture_logs() does not reach.
+        recorded = CapturingLogger()
         try:
             await _begin_and_insert(engine, "before")
-            with capture_logs() as logs:
-                raw.execute(f"PRAGMA user_version = {V + 1}")
-                for module in ("first", "second"):
-                    with pytest.raises(SchemaVersionError):
-                        await _begin_and_insert(engine, module)
-                raw.execute(f"PRAGMA user_version = {V}")
-                for module in ("third", "fourth"):
+            monkeypatch.setattr(session, "logger", recorded)
+            raw.execute(f"PRAGMA user_version = {V + 1}")
+            for module in ("first", "second"):
+                with pytest.raises(SchemaVersionError):
                     await _begin_and_insert(engine, module)
+            raw.execute(f"PRAGMA user_version = {V}")
+            for module in ("third", "fourth"):
+                await _begin_and_insert(engine, module)
         finally:
             raw.close()
             await engine.dispose()
         events = [
-            (entry["event"], entry["log_level"])
-            for entry in logs
-            if str(entry["event"]).startswith("database.schema_version")
+            (call.args[0], call.method_name)
+            for call in recorded.calls
+            if str(call.args[0]).startswith("database.schema_version")
         ]
         assert events == [
             ("database.schema_version_refused", "error"),
