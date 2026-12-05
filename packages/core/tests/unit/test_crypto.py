@@ -68,3 +68,27 @@ class TestCrypto:
         # Verify it can encrypt/decrypt
         token = f.encrypt(b"test")
         assert f.decrypt(token) == b"test"
+
+
+# Written by an earlier release (cryptography 47.0.0) with a key made for
+# this test only.  Credentials in a station's settings stay encrypted across
+# updates, so every later release must read them.
+_EARLIER_KEY = b"K82ZQ4TK8tSTLtevpamFDbssUI5bb7q9GgjP3IaFDIc="
+_EARLIER_VALUE = (
+    "enc:gAAAAABrFG2rHdpjom5RwcS-DM92r_bX58GK_G4palg9Yop1HASAi0bmx-0k6SSun4I-7O-r7IPp05a9qm3D"
+    "nCLIwIZWsP53Nr-uMM_Zc6T3eO0ACfJtPPNq393DOP5d4GL5rakfPbCC"
+)
+
+
+@pytest.mark.unit
+class TestValuesOfEarlierReleases:
+    """Values encrypted by an earlier release decrypt unchanged."""
+
+    def test_earlier_value_decrypts(self) -> None:
+        """A stored token from an earlier release yields its plaintext."""
+        assert decrypt_value(_EARLIER_VALUE, _EARLIER_KEY) == "webdav-app-password: Zaunkönig 7/ä"
+
+    def test_earlier_value_needs_its_key(self) -> None:
+        """The same token refuses another key, as before."""
+        with pytest.raises(InvalidToken):
+            decrypt_value(_EARLIER_VALUE, Fernet.generate_key())
