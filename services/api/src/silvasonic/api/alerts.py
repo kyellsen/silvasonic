@@ -1,0 +1,190 @@
+"""Alerts: the conditions that need attention now — derived, not stored.
+
+The station keeps no alert table yet: no history, no acknowledgement.  An
+alert is a condition read from the same sources as ``GET /station/status``
+at the moment of the request, so ``state`` is always ``active`` and a
+condition that clears simply disappears (the fleet server keeps the
+history).  The codes and their severities are
+:mod:`silvasonic.core.schemas.alerts`, shared with the fleet server.
+
+*   ``recording.stalled`` — a microphone that should record has failed
+    (subject: the microphone; ``params.reason`` as in its recording state).
+    A Recorder still ``starting`` is not stalled, and nothing is judged while
+    the heartbeats cannot be read.
+*   ``storage.warning`` / ``storage.critical`` — the retention level is
+    ``warning``, or ``critical`` or worse.
+*   ``clock.unsynced`` — a Recorder reports a clock without a time source.
+*   ``station.location_missing`` — BirdNET is switched on and the station
+    has no latitude or longitude.
+*   ``sync.failing`` — the upload state is ``failing``.
+
+**Identity.**  ``id`` is a UUIDv5 of the station, the code and the subject
+(``alert_id`` in core): the same while the condition holds, across restarts
+of the API, and the same again if it returns.
+
+**Since when.**  ``raised_at`` is the earliest time the station knows the
+condition held: the start of a stalled microphone's newest segment (or when
+it was first seen), the later of the last change to the location and to
+BirdNET's switch, the first upload that failed after the last success.
+Where the station knows no such time, it is when this API process first
+saw the condition; that resets when the API restarts.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from silvasonic.api.activity import activity_of, expected_to_record
+from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.pagination import SortOrder
+from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+
+#: Severities, most urgent first.
+SEVERITY_RANK: Mapping[str, int] = {"critical": 0, "warning": 1, "info": 2}
+
+#: The order of ``GET /alerts``: most urgent first, then newest, then id.
+ALERT_ORDER = SortOrder("severity,-raised_at", (), (), (int, int, uuid.UUID))
+
+
+@dataclass(frozen=True)
+class Condition:
+    """One thing that is wrong now.
+
+    Attributes:
+        code: What is wrong.
+        subject: What it is about, if one resource.
+        params: Values for the client's message.
+        since: The earliest time the station knows it held, if any.
+    """
+
+    code: AlertCode
+    subject: v1.ResourceRef | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
+    since: datetime | None = None
+
+
+@dataclass(frozen=True)
+class StationFacts:
+    """What the conditions are judged from (gathered by ``routes.station``)."""
+
+    rows: Sequence[MicrophoneRow]
+    heartbeats: Heartbeats
+    storage: v1.StorageUsage
+    clock_synced: bool | None
+    sync: v1.SyncStatus
+    sync_failing_since: datetime | None
+    #: BirdNET is switched on and the station has no latitude or longitude.
+    location_missing: bool
+    location_missing_since: datetime | None
+
+
+def conditions(facts: StationFacts) -> list[Condition]:
+    """Every condition that holds (see the module docstring)."""
+    found: list[Condition] = []
+    if facts.heartbeats.available:
+        for row in facts.rows:
+            microphone = row.microphone
+            if not expected_to_record(microphone):
+                continue
+            activity = activity_of(microphone, row.last_segment_at, facts.heartbeats)
+            if activity.state != "failed":
+                continue
+            found.append(
+                Condition(
+                    AlertCode.RECORDING_STALLED,
+                    v1.ResourceRef(type="microphone", id=str(microphone.id)),
+                    {"reason": activity.failure_reason} if activity.failure_reason else {},
+                    row.last_segment_at or microphone.first_seen_at,
+                )
+            )
+
+    level = facts.storage.retention_level
+    if level != "normal":
+        code = AlertCode.STORAGE_WARNING if level == "warning" else AlertCode.STORAGE_CRITICAL
+        found.append(
+            Condition(
+                code,
+                params={"used_percent": facts.storage.used_percent, "retention_level": level},
+            )
+        )
+    if facts.clock_synced is False:
+        found.append(Condition(AlertCode.CLOCK_UNSYNCED))
+    if facts.location_missing:
+        found.append(
+            Condition(AlertCode.STATION_LOCATION_MISSING, since=facts.location_missing_since)
+        )
+    if facts.sync.state == "failing":
+        found.append(
+            Condition(
+                AlertCode.SYNC_FAILING,
+                params={"pending_count": facts.sync.pending_count},
+                since=facts.sync_failing_since,
+            )
+        )
+    return found
+
+
+class FirstSeen:
+    """When this API process first saw each alert that is active now."""
+
+    def __init__(self) -> None:
+        """Nothing seen yet."""
+        self._seen: dict[uuid.UUID, datetime] = {}
+
+    def update(self, active: Iterable[uuid.UUID], now: datetime) -> Mapping[uuid.UUID, datetime]:
+        """Forget alerts no longer active; stamp new ones with ``now``."""
+        current = set(active)
+        for gone in self._seen.keys() - current:
+            del self._seen[gone]
+        for alert in current:
+            self._seen.setdefault(alert, now)
+        return self._seen
+
+
+def alerts_of(
+    found: Iterable[Condition],
+    station_id: uuid.UUID | None,
+    first_seen: FirstSeen,
+    now: datetime,
+) -> list[v1.Alert]:
+    """The contract's alerts for ``found``."""
+    keyed = {
+        alert_id(station_id, c.code, (c.subject.type, c.subject.id) if c.subject else None): c
+        for c in found
+    }
+    seen = first_seen.update(keyed, now)
+    return [
+        v1.Alert(
+            id=key,
+            code=condition.code,
+            severity=ALERT_SEVERITY[condition.code],
+            state="active",
+            subject=condition.subject,
+            params=dict(condition.params),
+            raised_at=condition.since or seen[key],
+            acknowledged_at=None,
+            acknowledged_by=None,
+            resolved_at=None,
+        )
+        for key, condition in keyed.items()
+    ]
+
+
+def counts(alerts: Iterable[v1.Alert]) -> v1.AlertCounts:
+    """Active alerts by severity, for ``StationStatus.alerts``."""
+    severities = [alert.severity for alert in alerts if alert.state == "active"]
+    return v1.AlertCounts(
+        critical_count=severities.count("critical"), warning_count=severities.count("warning")
+    )
+
+
+def sort_key(alert: v1.Alert) -> tuple[int, int, uuid.UUID]:
+    """The position of an alert in :data:`ALERT_ORDER` (ascending)."""
+    return SEVERITY_RANK[alert.severity], -to_epoch_us(alert.raised_at), alert.id

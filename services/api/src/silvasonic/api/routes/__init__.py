@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.routes import (
+    alerts,
     detections,
     meta,
     microphones,
@@ -25,5 +26,6 @@ for _module in (
     stats,
     storage,
     sync,
+    alerts,
 ):
     router.include_router(_module.router)

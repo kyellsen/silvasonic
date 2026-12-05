@@ -38,7 +38,7 @@ from silvasonic.core.database.models import Module, Recording, SettingsSection, 
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
-from sqlalchemy import Integer, func, select, type_coerce
+from sqlalchemy import Integer, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Sync"])
@@ -122,6 +122,20 @@ async def sync_settings(session: AsyncSession) -> SyncSettings:
         return SyncSettings.model_validate(row.value)
     except ValidationError:
         return SyncSettings()
+
+
+async def failing_since(session: AsyncSession) -> datetime | None:
+    """The first upload that failed after the last successful one, if any."""
+    last_success = select(func.max(_ATTEMPTED_US)).where(Upload.success.is_(True)).scalar_subquery()
+    first = (
+        await session.execute(
+            select(func.min(_ATTEMPTED_US)).where(
+                Upload.success.is_(False),
+                or_(last_success.is_(None), last_success < _ATTEMPTED_US),
+            )
+        )
+    ).scalar_one()
+    return from_epoch_us(int(first)) if first is not None else None
 
 
 async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncStatus:

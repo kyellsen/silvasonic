@@ -2,6 +2,7 @@
 
 import platform
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
@@ -10,13 +11,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 from fastapi import APIRouter, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
-from silvasonic.api.deps import Host, LiveStatus, Session, Settings
+from silvasonic.api.alerts import StationFacts, alerts_of, conditions, counts
+from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Session, Settings
+from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.recordings import enabled_analyzers
 from silvasonic.api.routes.storage import storage_usage
-from silvasonic.api.routes.sync import sync_status
+from silvasonic.api.routes.sync import failing_since, sync_status
+from silvasonic.api.settings import ApiSettings
 from silvasonic.api.station_status import (
+    LOCATION_ANALYZERS,
     MicrophoneRow,
     analyzer_components,
     capture_components,
@@ -25,7 +30,7 @@ from silvasonic.api.station_status import (
     processor_components,
 )
 from silvasonic.core import __version__
-from silvasonic.core.database.models import Microphone, Recording, SettingsSection
+from silvasonic.core.database.models import Microphone, Module, Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
@@ -178,17 +183,52 @@ async def microphone_rows(session: AsyncSession) -> list[MicrophoneRow]:
     ]
 
 
+@dataclass(frozen=True)
+class StationReading:
+    """What the live status and the alerts are judged from, read once per request."""
+
+    station: StationSettings
+    enabled: set[str]
+    facts: StationFacts
+
+
+async def read_station(
+    session: AsyncSession, settings: ApiSettings, heartbeats: Heartbeats
+) -> StationReading:
+    """Read microphones, storage, upload state, analyzers and the station's settings."""
+    sync = await sync_status(session, heartbeats)
+    enabled = await enabled_analyzers(session)
+    row = await session.get(SettingsSection, "station")
+    station = StationSettings.model_validate(row.value) if row is not None else StationSettings()
+    needing = LOCATION_ANALYZERS & enabled
+    location_missing = bool(needing) and (station.latitude is None or station.longitude is None)
+    changes = [row.updated_at] if row is not None else []
+    if location_missing:
+        for analyzer in sorted(needing):
+            module = await session.get(Module, analyzer)
+            changes += [module.updated_at] if module is not None else []
+    facts = StationFacts(
+        rows=await microphone_rows(session),
+        heartbeats=heartbeats,
+        storage=await storage_usage(session, settings.API_STORAGE_PATH),
+        clock_synced=clock_synced(heartbeats),
+        sync=sync,
+        sync_failing_since=await failing_since(session) if sync.state == "failing" else None,
+        location_missing=location_missing,
+        location_missing_since=max(changes) if location_missing and changes else None,
+    )
+    return StationReading(station=station, enabled=enabled, facts=facts)
+
+
 @router.get("/station/status", response_model=v1.StationStatus)
 async def get_station_status(
-    session: Session, settings: Settings, heartbeats: LiveStatus, host: Host
+    session: Session, settings: Settings, heartbeats: LiveStatus, host: Host, seen: AlertsSeen
 ) -> v1.StationStatus:
     """Is everything running: recording, analysis, upload, storage and the computer."""
     now = datetime.now(UTC)
-    storage = await storage_usage(session, settings.API_STORAGE_PATH)
-    rows = await microphone_rows(session)
-    enabled = await enabled_analyzers(session)
-    sync = await sync_status(session, heartbeats)
-    station = await station_settings(session)
+    reading = await read_station(session, settings, heartbeats)
+    facts, enabled, station = reading.facts, reading.enabled, reading.station
+    storage, rows, sync, synced = facts.storage, facts.rows, facts.sync, facts.clock_synced
 
     expected = [row for row in rows if expected_to_record(row.microphone)]
     recording_count = sum(
@@ -206,13 +246,12 @@ async def get_station_status(
             enabled,
             heartbeats,
             now,
-            location_known=station.latitude is not None and station.longitude is not None,
+            location_known=not facts.location_missing,
         ),
         controller_component(heartbeats, now),
         v1.ComponentStatus(id="database", kind="database", state="running", updated_at=now),
         v1.ComponentStatus(id="api", kind="api", state="running", updated_at=now),
     ]
-    synced = clock_synced(heartbeats)
     return v1.StationStatus(
         state=overall_state(
             heartbeats_available=heartbeats.available,
@@ -234,6 +273,6 @@ async def get_station_status(
         ),
         analysis=v1.AnalysisSummary(pending_count=await analysis_pending(session, enabled)),
         sync=v1.SyncSummary(state=sync.state, pending_count=sync.pending_count),
-        alerts=v1.AlertCounts(critical_count=0, warning_count=0),
+        alerts=counts(alerts_of(conditions(facts), station.id, seen, now)),
         components=components,
     )

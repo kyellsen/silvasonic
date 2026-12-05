@@ -276,6 +276,8 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/sync", {}, none
     yield "/sync/uploads", {}, none
     yield "/sync/uploads", {"success": "false", "limit": 1}, none
+    yield "/alerts", {}, none
+    yield "/alerts", {"state": "active", "min_severity": "warning", "limit": 1}, none
 
 
 @pytest.mark.integration
