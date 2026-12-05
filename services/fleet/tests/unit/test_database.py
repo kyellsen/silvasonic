@@ -8,8 +8,14 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from silvasonic.core.database.schema import Migration, MigrationError, SchemaVersionError
-from silvasonic.fleet.database import ensure_schema, migrations
+from silvasonic.core.database.schema import (
+    STATION_APPLICATION_ID,
+    ForeignDatabaseError,
+    Migration,
+    MigrationError,
+    SchemaVersionError,
+)
+from silvasonic.fleet.database import FLEET_APPLICATION_ID, ensure_schema, migrations
 
 
 def _connection() -> sqlite3.Connection:
@@ -91,6 +97,7 @@ class TestEnsureSchema:
     def test_a_database_of_a_newer_server_is_refused(self) -> None:
         connection = _connection()
         connection.execute(f"PRAGMA user_version = {len(migrations()) + 1}")
+        connection.execute(f"PRAGMA application_id = {FLEET_APPLICATION_ID}")
         with pytest.raises(SchemaVersionError, match="newer than this server") as refused:
             ensure_schema(connection)
         assert refused.value.found == len(migrations()) + 1
@@ -107,3 +114,29 @@ class TestEnsureSchema:
             writer.execute("ROLLBACK")
             reader.close()
             writer.close()
+
+
+@pytest.mark.unit
+class TestIdentity:
+    def test_a_new_database_is_marked_as_the_fleets(self) -> None:
+        connection = _connection()
+        ensure_schema(connection)
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == FLEET_APPLICATION_ID
+        assert FLEET_APPLICATION_ID != STATION_APPLICATION_ID
+
+    @pytest.mark.parametrize("found", [0, STATION_APPLICATION_ID])
+    def test_a_current_file_of_another_kind_is_refused(self, found: int) -> None:
+        connection = _connection()
+        ensure_schema(connection)
+        connection.execute(f"PRAGMA application_id = {found}")
+        with pytest.raises(ForeignDatabaseError):
+            ensure_schema(connection)
+
+    def test_an_older_file_of_another_kind_is_not_migrated(self) -> None:
+        connection = _connection()
+        first = _file(1, "CREATE TABLE a (x TEXT);\n")
+        ensure_schema(connection, (first,))
+        connection.execute(f"PRAGMA application_id = {STATION_APPLICATION_ID}")
+        with pytest.raises(ForeignDatabaseError):
+            ensure_schema(connection, (first, _file(2, "CREATE TABLE b (x TEXT);\n")))
+        assert _version(connection) == 1
