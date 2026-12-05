@@ -336,8 +336,66 @@ test("modules show whether they are wanted, their state and what they do", async
   await expect(page.locator('[data-module="weather"]')).toContainText(
     "This station cannot run this module.",
   );
-  // Read only until the station takes changes: no switch.
+  // The recorded station takes no changes: no switch, and one sentence says so.
   await expect(page.locator("main").getByRole("switch")).toHaveCount(0);
+  await expect(page.getByTestId("modules-read-only")).toContainText("can only be read");
+});
+
+const BATS = { ...MODULE, id: "bats", enabled: false, state: "disabled", activity: {} };
+
+test("a module is switched where the station takes changes, and shows what the API answers", async ({
+  page,
+}) => {
+  const requests: unknown[] = [];
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await page.route("**/api/v1/modules/bats", async (route) => {
+    requests.push({
+      method: route.request().method(),
+      type: route.request().headers()["content-type"],
+      body: route.request().postDataJSON(),
+    });
+    // Switched on, but not running yet: the card shows this, not "Running".
+    await route.fulfill({ json: { ...BATS, enabled: true, state: "starting" } });
+  });
+  await page.goto("/station/modules");
+  await expect(page.getByTestId("modules-read-only")).toHaveCount(0);
+  const toggle = page.getByRole("switch", { name: "Switched on" });
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  const bats = page.locator('[data-module="bats"]');
+  await expect(bats.getByTestId("module-state")).toHaveText("Starting");
+  expect(requests).toEqual([
+    { method: "PATCH", type: "application/merge-patch+json", body: { enabled: true } },
+  ]);
+});
+
+test("a busy station database means try again, and the switch stays as it was", async ({
+  page,
+}) => {
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await page.route("**/api/v1/modules/bats", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "2" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "database_busy" }),
+    }),
+  );
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Switched on" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText(
+    "The station's database is busy; try again in a moment.",
+  );
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
 });
 
 test("the modules page says when the station does not list its modules", async ({ page }) => {
