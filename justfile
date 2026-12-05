@@ -45,6 +45,13 @@ restart:
     @{{ BOOTSTRAP_PYTHON }} scripts/stop.py --keep-tier2
     @{{ BOOTSTRAP_PYTHON }} scripts/start.py
 
+# 🗄️ Migriert die Datenbank mit den Images dieses Stands; der Stack läuft weiter (ADR-0039)
+migrate:
+    @{{ BOOTSTRAP_PYTHON }} scripts/migrate.py
+
+# ⬆️ Update nach neuen Images: erst migrieren, nur bei Exit 0 neu starten (Recorder laufen weiter)
+update: migrate restart
+
 # 🔄 Startet einen bestimmten Service neu (z.B. just rs api)
 rs service:
     @{{ BOOTSTRAP_PYTHON }} -c 'import sys; sys.path.insert(0, "./scripts"); from compose import compose; compose("restart", "{{service}}")'

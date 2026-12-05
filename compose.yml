@@ -45,11 +45,13 @@ services:
   # thing that changes a database which holds a schema. It runs the
   # Controller's image, so a station needs no image of its own for it.
   #
-  # Order starts this step first, it stops nothing: whoever starts an update
-  # stops the database clients the Controller started (BirdNET) before.
-  # podman-compose waits for the step to end and does not read its exit code:
-  # after a failed step the services start, refuse the version they find and
-  # report `database_schema` in their health (services/database/README.md).
+  # An update runs it first on its own, while the old stack keeps running
+  # (`just update`: `just migrate`, then `just restart` on exit 0 only), so a
+  # failed step stops nothing and the Recorders record on. On `up` it runs
+  # again and finds nothing pending. podman-compose waits for the step to end
+  # and does not read its exit code: after a failed step the services start,
+  # refuse the database they find and report `database_schema` in their
+  # health (services/database/README.md).
   database-migrate:
     container_name: silvasonic-database-migrate
     build:
