@@ -50,7 +50,7 @@ Whether a 48 kHz station may run from an endurance SD card without an NVMe is op
 
 ## Measurement Device
 
-> **Status:** AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply. One five-minute run; nothing on PoE, nothing with the case closed for hours.
+> **Status:** AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply. Two five-minute runs; nothing on PoE, nothing with the case closed for hours.
 
 The one device the hardware measurements of v0.8.1, v0.9.0, v0.13.0 and v0.14.0 run on. It runs stock Raspberry Pi OS Lite (Debian 13, kernel 6.18) from the NVMe until the station image of v0.14.0 exists.
 
@@ -67,15 +67,17 @@ Two things the stock operating system does differently from what the stack expec
 *   The memory controller of cgroups is off (`cgroup_disable=memory` on the kernel command line). Container memory limits ([ADR-0020](adr/0020-resource-limits-qos.md)) and the measurement of memory per container need it on.
 *   `vcgencmd` answers only to root.
 
-First run of the stack on 2026-12-05, five minutes, two microphones (UltraMic 384K EVO at 384 kHz, RØDE NT-USB at 48 kHz) and BirdNET analysing:
+First runs of the stack on 2026-12-05, two microphones (UltraMic 384K EVO at 384 kHz, RØDE NT-USB at 48 kHz) and BirdNET analysing. Five minutes right after the start, and five minutes 45 minutes later:
 
-| | Measured |
-| --- | --- |
-| Recording | 30 of 30 segments in each of the three streams, no gap, no Recorder restart |
-| CPU | 59 % of all four cores. The Controller takes 95 % of one core and Podman's API service, which it queries every second, most of another; both Recorders together 8 %, BirdNET 11 % |
-| Memory | 596 MiB private in all containers; 6.6 GB of 8 GB never used |
-| Temperature | 67 °C peak with the fan at full speed, `get_throttled` `0x0` |
-| Storage | 115 GB written per day, 91 GB of it audio |
+| | After the start | Settled |
+| --- | --- | --- |
+| Recording | 30 of 30 segments in each of the three streams, no gap, no Recorder restart | 29 of 29, no gap, no restart |
+| CPU | 59 % of all four cores: the Controller at 95 % of one core, Podman's API service at about as much | 7 % of all four cores: BirdNET 10 % of one core, both Recorders 6 %, the Controller 3 % |
+| Memory | 596 MiB private in all containers; 6.6 GB of 8 GB never used | the same |
+| Temperature | 67 °C peak, fan at full speed, `get_throttled` `0x0` | 57 °C peak, fan at 3800 rpm, `0x0` |
+| Storage | 115 GB written per day, 91 GB of it audio | 120 GB per day, 88 GB of it audio |
+
+The load after the start lasted about 25 minutes and ended by itself while the Controller kept reconciling once a second. Its cause is not found.
 
 The device takes its installation over USB from a laptop's USB-C port with HAT, SSD and fan attached. One of two attempts stopped while the Pi loaded its boot files and went through after reconnecting.
 
