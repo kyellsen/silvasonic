@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import Response
-from silvasonic.api.deps import VARY_ON_LANGUAGE, Session, Settings, species_image_url
+from silvasonic.api.deps import VARY_ON_LANGUAGE, MediaSession, Session, Settings, species_image_url
 from silvasonic.api.localization import (
     language_candidates,
     localized_texts,
@@ -295,7 +295,7 @@ async def get_species(
 @router.api_route("/species/{species_id}/image", methods=["GET", "HEAD"], response_class=Response)
 async def get_species_image(
     request: Request,
-    session: Session,
+    session: MediaSession,
     settings: Settings,
     species_id: Annotated[str, Path(pattern=SLUG_PATTERN, max_length=100)],
 ) -> Response:
