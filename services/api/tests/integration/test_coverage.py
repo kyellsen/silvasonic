@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 import pytest
+from silvasonic.api import coverage
 from silvasonic.core.database.models import Microphone, Recording
 
 from ._factories import T0, Station, microphone, recording
@@ -101,6 +102,28 @@ class TestRecordingCoverage:
             ("2026-11-09T00:00:00Z", 0.0, 86400.0, 1),
         ]
 
+    async def test_recorded_before_the_window(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A recording before ``from`` makes the microphone expected from the window's start.
+
+        Even where ``first_seen_at`` is later (a clock set after the first
+        recordings): it was there, so the hours without recordings are gaps.
+        """
+        mic = microphone(first_seen_at=T0 + timedelta(hours=1))
+        await station.add(mic)
+        await station.add(
+            *segments(mic, T0 - timedelta(hours=3), T0 - timedelta(hours=3, seconds=-10))
+        )
+        params = {"bucket": "hour", "from": "2026-11-09T06:00:00Z", "to": "2026-11-09T08:00:00Z"}
+        body = (await client.get(URL, params=params)).json()
+        assert [
+            (item["start"], item["expected_s"], item["gap_count"]) for item in body["items"]
+        ] == [
+            ("2026-11-09T06:00:00Z", 3600.0, 1),
+            ("2026-11-09T07:00:00Z", 3600.0, 1),
+        ]
+
     async def test_who_is_expected(self, client: httpx.AsyncClient, station: Station) -> None:
         """A switched-off or pending microphone is not expected; its recordings still count."""
         off = microphone(enabled=False)
@@ -153,3 +176,23 @@ class TestRecordingCoverage:
             assert response.status_code == 422, params
             assert response.json()["errors"][0]["pointer"] == pointer
             assert response.json()["errors"][0]["code"] == code
+
+    async def test_too_long_is_refused_before_the_islands_are_read(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A window over the limit, given or from first sight, never reaches the island scan."""
+
+        async def unexpected(*_: Any, **__: Any) -> Any:
+            raise AssertionError("islands read for a window that is refused")
+
+        monkeypatch.setattr(coverage, "islands_by_microphone", unexpected)
+        mic = microphone(first_seen_at=T0 - timedelta(days=800))
+        await station.add(mic)
+        await station.add(*segments(mic, T0, T0 + timedelta(minutes=1)))
+        for params in (
+            {"bucket": "hour", "from": "2020-01-01T00:00:00Z"},
+            {"bucket": "hour"},  # from first sight, 800 days back
+        ):
+            response = await client.get(URL, params=params)
+            assert response.status_code == 422, params
+            assert response.json()["errors"][0]["code"] == "range_too_large"
