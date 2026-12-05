@@ -212,6 +212,16 @@ class DiskSample:
     flush_ms: int
 
 
+def read_throttled() -> str:
+    """Return the firmware's throttling flags, e.g. ``throttled=0x0``.
+
+    On Raspberry Pi OS for Debian 13 the firmware device answers only to root,
+    so the unprivileged call fails and the station user's sudo is tried.
+    """
+    command = ["vcgencmd", "get_throttled"]
+    return (run(command) or run(["sudo", "-n", *command])).strip()
+
+
 def sample_host() -> HostSample:
     """Read load, memory, CPU time, temperature and throttling of the host."""
     load = read(Path("/proc/loadavg")).split()
@@ -220,7 +230,7 @@ def sample_host() -> HostSample:
     jiffies = [int(v) for v in cpu_line[0].split()[1:9]] if cpu_line else []
     idle = jiffies[3] + jiffies[4] if len(jiffies) >= 5 else 0
     temp_raw = read(Path("/sys/class/thermal/thermal_zone0/temp")).strip()
-    throttled = run(["vcgencmd", "get_throttled"]).strip() if shutil.which("vcgencmd") else ""
+    throttled = read_throttled() if shutil.which("vcgencmd") else ""
     return HostSample(
         load1=float(load[0]) if load else 0.0,
         mem_available_mib=meminfo.get("MemAvailable", 0) / 1024,

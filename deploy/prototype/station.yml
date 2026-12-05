@@ -14,7 +14,9 @@
   vars:
     # Any commit, branch or tag of the control checkout.
     silvasonic_ref: HEAD
-    silvasonic_home: "{{ ansible_facts['user_dir'] }}"
+    # The play's environment is templated for the fact gathering too, before
+    # any fact exists; the defaults keep that one task from failing.
+    silvasonic_home: "{{ ansible_facts['user_dir'] | default('') }}"
     silvasonic_user: "{{ ansible_facts['user_id'] }}"
     silvasonic_bare: "{{ silvasonic_home }}/silvasonic.git"
     silvasonic_dir: "{{ silvasonic_home }}/silvasonic"
@@ -31,7 +33,7 @@
 
   environment:
     PATH: "{{ silvasonic_path }}"
-    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] | default('') }}"
 
   tasks:
     - name: Refuse anything but a 64-bit Debian 13
@@ -68,6 +70,17 @@
         append: true
       notify: Reboot the station
 
+    # Raspberry Pi OS boots with cgroup_disable=memory; the firmware drops it
+    # when the command line asks for the controller. Without it no container
+    # gets its memory limit (ADR-0020) and measure_station.py reads no memory.
+    - name: Turn on the memory controller of cgroups
+      become: true
+      ansible.builtin.replace:
+        path: /boot/firmware/cmdline.txt
+        regexp: '^(?!.*\bcgroup_enable=memory\b)(.*\S)[ \t]*$'
+        replace: '\1 cgroup_enable=memory'
+      notify: Reboot the station
+
     - name: Keep the user's services running without a login session
       become: true
       ansible.builtin.command:
@@ -78,8 +91,22 @@
     # Controller starts Recorders through that manager's Podman socket, so a
     # new audio group only reaches them after a reboot, and before anything
     # below starts a container.
-    - name: Reboot now if the audio group was just added
+    - name: Reboot now if the audio group or the kernel command line changed
       ansible.builtin.meta: flush_handlers
+
+    - name: Read the cgroup controllers the kernel offers
+      ansible.builtin.slurp:
+        src: /sys/fs/cgroup/cgroup.controllers
+      register: silvasonic_cgroup_controllers
+      check_mode: false
+
+    - name: Refuse a station without the memory controller
+      ansible.builtin.assert:
+        that: "'memory' in (silvasonic_cgroup_controllers.content | b64decode).split()"
+        fail_msg: >-
+          The kernel offers no memory controller
+          ({{ silvasonic_cgroup_controllers.content | b64decode | trim }}):
+          /boot/firmware/cmdline.txt needs cgroup_enable=memory and a reboot.
 
     - name: Install uv for the station user
       ansible.builtin.command:
@@ -101,6 +128,8 @@
         cmd: git init --bare {{ silvasonic_bare }}
         creates: "{{ silvasonic_bare }}/HEAD"
 
+    # --no-verify: the checkout's pre-push hook is the gate for publishing to
+    # GitHub. This push only carries an existing commit to the station.
     - name: Push the requested ref from the control checkout
       delegate_to: localhost
       ansible.builtin.command:
@@ -108,6 +137,7 @@
           - git
           - push
           - --force
+          - --no-verify
           - "ssh://{{ ansible_user | default(silvasonic_user) }}@{{ ansible_host | default(inventory_hostname) }}{{ silvasonic_bare }}"
           - "{{ silvasonic_ref }}:refs/heads/deploy"
         chdir: "{{ silvasonic_control_checkout }}"
