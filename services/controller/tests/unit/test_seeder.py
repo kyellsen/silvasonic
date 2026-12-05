@@ -765,7 +765,7 @@ class TestRunAllSeeders:
         return factory, sessions
 
     async def test_run_all_seeders_happy_path(self) -> None:
-        """Happy path: all seeders succeed → empty list, 5 commits."""
+        """Happy path: all seeders succeed → empty list, 6 commits."""
         factory, sessions = self._make_session_factory()
 
         with (
@@ -786,6 +786,10 @@ class TestRunAllSeeders:
                 new_callable=AsyncMock,
             ),
             patch(
+                "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
+                new_callable=AsyncMock,
+            ),
+            patch(
                 "silvasonic.controller.seeder.AuthSeeder.seed",
                 new_callable=AsyncMock,
             ),
@@ -793,7 +797,7 @@ class TestRunAllSeeders:
             result = await run_all_seeders(factory)
 
         assert result == [], "All seeders succeeded → no failures"
-        assert len(sessions) == 5, "Each seeder gets its own session"
+        assert len(sessions) == 6, "Each seeder gets its own session"
         for i, s in enumerate(sessions):
             s.commit.assert_awaited_once(), f"Session {i} must commit exactly once"
 
@@ -818,6 +822,9 @@ class TestRunAllSeeders:
 
         def _track_cloud(*a: object, **kw: object) -> None:
             call_order.append("cloud_sync")
+
+        def _track_budget(*a: object, **kw: object) -> None:
+            call_order.append("archive_budget")
 
         def _track_auth(*a: object, **kw: object) -> None:
             call_order.append("auth")
@@ -844,6 +851,11 @@ class TestRunAllSeeders:
                 side_effect=_track_cloud,
             ),
             patch(
+                "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
+                new_callable=AsyncMock,
+                side_effect=_track_budget,
+            ),
+            patch(
                 "silvasonic.controller.seeder.AuthSeeder.seed",
                 new_callable=AsyncMock,
                 side_effect=_track_auth,
@@ -856,6 +868,7 @@ class TestRunAllSeeders:
             "profiles",
             "modules",
             "cloud_sync",
+            "archive_budget",
             "auth",
         ]
 
@@ -886,6 +899,10 @@ class TestRunAllSeeders:
                 new_callable=AsyncMock,
             ),
             patch(
+                "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
+                new_callable=AsyncMock,
+            ),
+            patch(
                 "silvasonic.controller.seeder.AuthSeeder.seed",
                 new_callable=AsyncMock,
             ),
@@ -893,7 +910,7 @@ class TestRunAllSeeders:
             result = await run_all_seeders(factory)
 
         assert result == ["config"], "Only the failed seeder should be in the list"
-        assert len(sessions) == 5, "All 5 seeders attempted (each gets a session)"
+        assert len(sessions) == 6, "All 6 seeders attempted (each gets a session)"
 
         # First session (config) should have been rolled back
         sessions[0].rollback.assert_awaited_once()
