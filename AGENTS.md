@@ -63,6 +63,7 @@ Full details: **[ADR-0010](https://github.com/kyellsen/silvasonic/blob/main/docs
 | System   | `psutil` (process + host resource monitoring, ADR-0019)                   |
 | Web      | `fastapi` (Station API, ADR-0032); `jinja2`, `htmx`, `alpine.js`, `daisyui` only in the dev tools `web-mock`, `db-viewer` until retired |
 | Frontend | SvelteKit (Svelte 5, TypeScript, static build), `tailwindcss` (v4), `shadcn-svelte` on `bits-ui`, Biome, Paraglide, `echarts`, `wavesurfer.js` (v7) (ADR-0036) |
+| Notify   | `apprise`, in the fleet server (`services/fleet`) only: every channel is one URL (ADR-0047) |
 | Data     | `numpy`, `polars` (**no** `pandas`)                                       |
 | Audio    | `ffmpeg` (capture & resample — ADR-0024), `soundfile` (analysis services only)    |
 | Test     | `pytest`, `pytest-xdist`, `playwright`, `testcontainers`, `polyfactory`    |

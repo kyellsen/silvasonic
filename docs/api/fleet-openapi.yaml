@@ -1,0 +1,538 @@
+openapi: 3.1.0
+info:
+  title: Silvasonic Fleet API
+  version: 1.0.0-draft.1
+  summary: What a fleet server accepts from its stations and shows to its Console.
+  description: |
+    **Status: partial — design draft of stage 1** (ADR-0047, Proposed). The
+    fleet server (`services/fleet`) implements every `core` operation,
+    raises and resolves the alerts and sends their messages. No station
+    reports yet, and the Console does not exist.
+
+    Stage 1 is overview and alarm: a station reports its status, the fleet
+    server keeps it and tells when a station falls silent or a microphone
+    stops recording. Nothing flows from the server to a station, and no
+    audio, detection or species ever arrives here.
+
+    ## Two audiences
+
+    - **A station** calls one operation, `POST /reports`, with its station
+      token. It can read nothing.
+    - **People and the Console** read everything else.
+
+    The fleet server serves them on two listeners. The public one answers
+    `POST /reports`, `GET /info` and `GET /health`, and `404` to every
+    other path. The whole contract is served on a second listener, bound
+    to loopback unless the operator binds it to a private address.
+
+    ## Conventions
+
+    Those of the Station API (`openapi.yaml`): names, identifiers, time,
+    units, lists, open enums, problem documents, `X-Request-Id`, rate limits
+    and additive compatibility within `/api/v1`. They are not repeated here.
+
+    ## Station documents are the station's
+
+    A report is an envelope around documents the Station API serves. Their
+    schemas are referenced from `openapi.yaml`, never copied. A station
+    resource the fleet server serves keeps its path under
+    `/stations/{station_id}/…` and its schema; stage 1 serves one, the daily
+    detection timeline. Any other station path answers `404` with problem
+    code `module_unavailable`.
+
+    ## Maturity and roles
+
+    `x-maturity` is `core` (stage 1) or `planned` (name and shape reserved).
+    `x-required-role` is `public`, `station` (a station token), `viewer` or
+    `admin`.
+
+    ## Authentication
+
+    A station authenticates with its station token (ADR-0047 §2.3). People
+    authenticate as on a station (ADR-0034) once that is implemented. Until
+    then the fleet server's reverse proxy asks for one login in front of
+    everything but `POST /reports`, `GET /info` and `GET /health`, and that
+    login holds every role.
+  license:
+    name: See LICENCE in the repository
+    url: https://github.com/kyellsen/silvasonic/blob/main/LICENCE
+servers:
+  - url: /api/v1
+    description: Same origin as the Console
+tags:
+  - {name: Meta, description: Discovery and liveness}
+  - {name: Reports, description: What a station sends}
+  - {name: Stations, description: The stations that report and what they last said}
+  - {name: Alerts, description: Conditions the fleet server found}
+  - {name: Station Tokens, description: Credentials with which stations report}
+security:
+  - sessionCookie: []
+  - bearerToken: []
+
+paths:
+  # ─────────────────────────────── Meta ───────────────────────────────
+  /info:
+    get:
+      tags: [Meta]
+      operationId: getFleetInfo
+      summary: What this server speaks
+      description: The station's `Info` document. `capabilities` contains `fleet`, which is how the Console knows it faces a fleet server.
+      x-maturity: core
+      x-required-role: public
+      security: []
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: 'openapi.yaml#/components/schemas/Info'}}}}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /health:
+    get:
+      tags: [Meta]
+      operationId: getFleetHealth
+      summary: Liveness of the fleet server
+      description: Answers `200` while the server can accept reports, judge silence and send its messages, and `503` otherwise, with the code `watch_stalled` when it runs and its judgement has stopped, and `messages_undelivered` when a message has waited 15 minutes for a channel that takes it (no network, or every channel down). An outside monitor polls it, because a server that is down, or cut off, raises no alarm anyone hears.
+      x-maturity: core
+      x-required-role: public
+      security: []
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: 'openapi.yaml#/components/schemas/Health'}}}}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+
+  # ─────────────────────────────── Reports ───────────────────────────────
+  /reports:
+    post:
+      tags: [Reports]
+      operationId: submitReport
+      summary: A station reports its status
+      description: |
+        The first report a token delivers binds the token to the report's
+        `station.id` and creates the station. Later reports replace the
+        station's last report.
+
+        - A report whose `id` was already accepted is answered `204` again
+          and changes nothing.
+        - A token bound to another station is refused with `409` and code
+          `station_mismatch`.
+        - An unknown and a revoked token are answered alike, `401`.
+        - A body above 256 KB is refused with `413` (`payload_too_large`).
+        - More than one report in ten seconds from one token is refused with
+          `429`.
+
+        The answer carries nothing a station acts on.
+      x-maturity: core
+      x-required-role: station
+      security: [{stationToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StationReport'}
+            examples:
+              two-microphones: {$ref: '#/components/examples/StationReport'}
+      responses:
+        '204': {description: Accepted}
+        '401': {$ref: 'openapi.yaml#/components/responses/Unauthenticated'}
+        '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
+        '413': {$ref: 'openapi.yaml#/components/responses/Problem'}
+        '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
+        '429': {$ref: 'openapi.yaml#/components/responses/RateLimited'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+
+  # ─────────────────────────────── Stations ───────────────────────────────
+  /stations:
+    get:
+      tags: [Stations]
+      operationId: listStations
+      summary: Every station that has reported, with its last report
+      description: Ordered by name. A station appears with its first report; a token that has not reported yet is in `/station-tokens`.
+      x-maturity: core
+      x-required-role: viewer
+      parameters:
+        - {name: state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/FleetStationState'}}, style: form, explode: false}
+        - {$ref: 'openapi.yaml#/components/parameters/Limit'}
+        - {$ref: 'openapi.yaml#/components/parameters/Cursor'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStationPage'}}}}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /stations/{station_id}:
+    parameters: [{$ref: '#/components/parameters/StationId'}]
+    get:
+      tags: [Stations]
+      operationId: getFleetStation
+      summary: One station with its last report
+      x-maturity: core
+      x-required-role: viewer
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStation'}}}}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+    delete:
+      tags: [Stations]
+      operationId: deleteFleetStation
+      summary: Forget a station
+      description: Deletes the station with its reports, daily counts and alerts and revokes its tokens. A station that reports again needs a new token.
+      x-maturity: core
+      x-required-role: admin
+      responses:
+        '204': {description: Deleted}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /stations/{station_id}/reports:
+    parameters: [{$ref: '#/components/parameters/StationId'}]
+    get:
+      tags: [Stations]
+      operationId: listReportSamples
+      summary: The numbers of past reports, newest first
+      description: One row per report of the last 90 days. A gap between rows is a time the station did not report.
+      x-maturity: planned
+      x-required-role: viewer
+      parameters:
+        - {$ref: 'openapi.yaml#/components/parameters/From'}
+        - {$ref: 'openapi.yaml#/components/parameters/To'}
+        - {$ref: 'openapi.yaml#/components/parameters/Limit'}
+        - {$ref: 'openapi.yaml#/components/parameters/Cursor'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ReportSamplePage'}}}}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /stations/{station_id}/stats/detections/timeline:
+    parameters: [{$ref: '#/components/parameters/StationId'}]
+    get:
+      tags: [Stations]
+      operationId: getFleetDetectionTimeline
+      summary: Detections and species per day, as the station counted them
+      description: |
+        The station's `GET /stats/detections/timeline` through the fleet,
+        answered from the daily counts the station reported. Stage 1 keeps
+        days only: any `bucket` but `day` is refused with `422` and code
+        `not_supported`. The days are those of the station's time zone, named
+        in the answer. A day the station never reported is left out.
+      x-maturity: core
+      x-required-role: viewer
+      parameters:
+        - {name: bucket, in: query, required: true, schema: {type: string, enum: [day]}}
+        - {$ref: 'openapi.yaml#/components/parameters/From'}
+        - {$ref: 'openapi.yaml#/components/parameters/To'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: 'openapi.yaml#/components/schemas/DetectionTimeline'}}}}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+
+  # ─────────────────────────────── Alerts ───────────────────────────────
+  /alerts:
+    get:
+      tags: [Alerts]
+      operationId: listFleetAlerts
+      summary: Silent stations and silent microphones, newest first
+      x-maturity: core
+      x-required-role: viewer
+      parameters:
+        - {name: state, in: query, schema: {type: array, items: {$ref: 'openapi.yaml#/components/schemas/AlertState'}}, style: form, explode: false}
+        - {name: station_id, in: query, schema: {type: array, items: {$ref: 'openapi.yaml#/components/schemas/Uuid'}}, style: form, explode: false}
+        - {$ref: 'openapi.yaml#/components/parameters/Limit'}
+        - {$ref: 'openapi.yaml#/components/parameters/Cursor'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FleetAlertPage'}}}}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /alerts/{alert_id}/acknowledge:
+    post:
+      tags: [Alerts]
+      operationId: acknowledgeFleetAlert
+      summary: Mark an alert as seen
+      description: Reserved together with repeated reminders, which acknowledging stops. Stage 1 sends one message when an alert is raised and one when it is resolved.
+      x-maturity: planned
+      x-required-role: viewer
+      parameters: [{$ref: 'openapi.yaml#/components/parameters/AlertId'}]
+      responses:
+        '200': {description: Acknowledged, content: {application/json: {schema: {$ref: '#/components/schemas/FleetAlert'}}}}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+
+  # ─────────────────────────────── Station tokens ───────────────────────────────
+  /station-tokens:
+    get:
+      tags: [Station Tokens]
+      operationId: listStationTokens
+      summary: The tokens stations report with
+      x-maturity: core
+      x-required-role: admin
+      parameters:
+        - {$ref: 'openapi.yaml#/components/parameters/Limit'}
+        - {$ref: 'openapi.yaml#/components/parameters/Cursor'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenPage'}}}}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+    post:
+      tags: [Station Tokens]
+      operationId: createStationToken
+      summary: Create a token for one station
+      description: The secret is in this response and nowhere else. The token belongs to no station until its first report.
+      x-maturity: core
+      x-required-role: admin
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreate'}}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreated'}}}}
+        '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+  /station-tokens/{token_id}:
+    delete:
+      tags: [Station Tokens]
+      operationId: revokeStationToken
+      summary: Revoke a token
+      description: The station's next report is refused with `401`. Its data stays.
+      x-maturity: core
+      x-required-role: admin
+      parameters: [{$ref: 'openapi.yaml#/components/parameters/TokenId'}]
+      responses:
+        '204': {description: Revoked}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+
+components:
+  securitySchemes:
+    stationToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: 'A station token, sent as `Authorization: Bearer sft_…`. Created with `POST /station-tokens`, bound to one station by its first report, good for `POST /reports` and nothing else.'
+    sessionCookie: {$ref: 'openapi.yaml#/components/securitySchemes/sessionCookie'}
+    bearerToken: {$ref: 'openapi.yaml#/components/securitySchemes/bearerToken'}
+
+  parameters:
+    StationId: {name: station_id, in: path, required: true, description: The station's own identifier (`Station.id`), schema: {$ref: 'openapi.yaml#/components/schemas/Uuid'}}
+
+  schemas:
+    # ───── what a station sends ─────
+    StationReport:
+      type: object
+      description: |
+        The station's own documents at one moment, as its API served them.
+        A part the station could not produce is `null`; `station` is always
+        there, from the reporter's memory if need be.
+      required: [id, sent_at, station, status, microphones, storage, detection_timeline, dropped_count]
+      properties:
+        id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: Chosen by the station. A report delivered twice has no second effect.}
+        sent_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: The station clock when the report was sent}
+        station:
+          $ref: 'openapi.yaml#/components/schemas/Station'
+          description: '`GET /station`. The location is rounded to two decimals and carries no elevation.'
+        status:
+          anyOf: [{$ref: 'openapi.yaml#/components/schemas/StationStatus'}, {type: 'null'}]
+          description: '`GET /station/status`'
+        microphones:
+          type: [array, 'null']
+          items: {$ref: 'openapi.yaml#/components/schemas/Microphone'}
+          description: '`GET /microphones`, every microphone'
+        storage:
+          anyOf: [{$ref: 'openapi.yaml#/components/schemas/Storage'}, {type: 'null'}]
+          description: '`GET /storage`'
+        detection_timeline:
+          anyOf: [{$ref: 'openapi.yaml#/components/schemas/DetectionTimeline'}, {type: 'null'}]
+          description: '`GET /stats/detections/timeline` with `bucket=day`: today and the seven days before, in the station''s time zone'
+        dropped_count:
+          type: integer
+          minimum: 0
+          description: Reports the station could not deliver since the last one that arrived. A count that fits the gap means the station kept running.
+
+    # ───── what the fleet server makes of it ─────
+    FleetStationState:
+      type: string
+      enum: [ok, degraded, error, silent]
+      description: |
+        Open enum; the server's judgement of the last report.
+        `silent`: no report within the silence period. `error`: an enrolled,
+        enabled microphone does not record, or the station calls itself
+        `error`. `degraded`: the station calls itself `degraded`, a part of
+        the report is `null`, the clock is not synchronised or off by more
+        than 30 s, or the disk is at retention level `critical` or above.
+    AlertCounts:
+      type: object
+      required: [critical_count, warning_count]
+      properties:
+        critical_count: {type: integer}
+        warning_count: {type: integer}
+    FleetStation:
+      type: object
+      required: [id, name, state, first_report_at, last_report_at, silent_since, clock_offset_s, alerts, report]
+      properties:
+        id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: The station's own identifier}
+        name: {type: string, description: As the last report named the station, examples: [Garten Nord]}
+        state: {$ref: '#/components/schemas/FleetStationState'}
+        first_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock}
+        last_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock; the last contact}
+        silent_since: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: The last contact of a station that is `silent`; `null` otherwise}
+        clock_offset_s:
+          type: [number, 'null']
+          description: Server time at arrival minus `sent_at` of the last report. Positive when the station clock is behind. It includes the time the report travelled.
+        alerts: {$ref: '#/components/schemas/AlertCounts', description: Active alerts of this station}
+        report: {$ref: '#/components/schemas/StationReport', description: The last report, as received}
+    FleetStationPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/FleetStation'}}
+        next_cursor: {$ref: 'openapi.yaml#/components/schemas/Cursor'}
+    ReportSample:
+      type: object
+      description: The numbers the server keeps of one report after the next has replaced it
+      required: [received_at, sent_at, state, clock_offset_s, dropped_count]
+      properties:
+        received_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock}
+        sent_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Station clock}
+        state: {$ref: '#/components/schemas/FleetStationState'}
+        clock_offset_s: {type: [number, 'null']}
+        dropped_count: {type: integer}
+        recording_count: {type: [integer, 'null'], description: '`status.recording.recording_count`'}
+        expected_count: {type: [integer, 'null'], description: '`status.recording.expected_count`'}
+        clock_synced: {type: [boolean, 'null'], description: '`status.clock.synced`'}
+        uptime_s: {type: [integer, 'null'], description: '`status.uptime_s`'}
+        used_percent: {type: [number, 'null'], description: '`storage.used_percent`'}
+        days_until_cleanup: {type: [number, 'null'], description: '`storage.days_until_cleanup`'}
+        upload_state: {type: [string, 'null'], description: '`status.sync.state`; open enum'}
+        upload_pending_count: {type: [integer, 'null'], description: '`status.sync.pending_count`: recordings waiting for upload'}
+        software_version: {type: [string, 'null'], description: '`station.software.version`'}
+    ReportSamplePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/ReportSample'}}
+        next_cursor: {$ref: 'openapi.yaml#/components/schemas/Cursor'}
+
+    # ───── alerts ─────
+    FleetAlert:
+      description: |
+        The station contract's `Alert`, with the station it concerns. Stage 1
+        raises two codes: `station.silent` (no subject) and
+        `recording.stalled` (the subject is the microphone).
+
+        An alert is one occurrence: a condition that returns is a new alert
+        with a new `id`, and a resolved one stays in the list. The list is
+        the record of what was disturbed when.
+
+        `params` holds, for `station.silent`, `last_report_at`; for
+        `recording.stalled`, `microphone_name` and `last_segment_at`. A
+        resolved alert adds `resolution` (`reported`: the station reported
+        again; `recording`: a newer segment; `not_expected`: the microphone
+        was disabled, unenrolled or removed) and `duration_s`, the seconds
+        the condition lasted, where it can be measured. A resolved
+        `station.silent` adds `uptime_s` and `dropped_count` of the report
+        that ended it: a station up for longer than it was silent kept
+        running.
+      allOf:
+        - {$ref: 'openapi.yaml#/components/schemas/Alert'}
+        - type: object
+          required: [station_id]
+          properties:
+            station_id: {$ref: 'openapi.yaml#/components/schemas/Uuid'}
+    FleetAlertPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/FleetAlert'}}
+        next_cursor: {$ref: 'openapi.yaml#/components/schemas/Cursor'}
+
+    # ───── station tokens ─────
+    StationToken:
+      type: object
+      required: [id, name, token_prefix, station_id, created_at, last_used_at]
+      properties:
+        id: {$ref: 'openapi.yaml#/components/schemas/Uuid'}
+        name: {type: string, description: Chosen by the operator; the station it is meant for, examples: [Garten Nord]}
+        token_prefix: {type: string, description: 'First characters of the secret, to recognise it', examples: [sft_9c1e]}
+        station_id: {anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}], description: The station whose first report bound the token; `null` until then}
+        created_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp'}
+        last_used_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp'}
+    StationTokenCreate:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 100}
+    StationTokenCreated:
+      allOf:
+        - {$ref: '#/components/schemas/StationToken'}
+        - type: object
+          required: [token]
+          properties:
+            token: {type: string, description: The secret. Shown once; the server keeps only a hash.}
+    StationTokenPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/StationToken'}}
+        next_cursor: {$ref: 'openapi.yaml#/components/schemas/Cursor'}
+
+  examples:
+    StationReport:
+      summary: A station with two microphones, both recording
+      value:
+        id: 0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f
+        sent_at: '2027-01-01T06:30:02Z'
+        dropped_count: 0
+        station:
+          id: 0193a000-0000-7000-8000-000000000001
+          name: Garten Nord
+          location: {latitude: 54.32, longitude: 10.14, elevation_m: null}
+          timezone: UTC
+          language: en
+          software: {version: 0.10.0, api_version: 1.0.0-draft.1}
+          hardware: {model: Raspberry Pi 5 Model B Rev 1.0, architecture: aarch64, serial_number: null}
+          created_at: '2026-12-20T10:00:00Z'
+        status:
+          state: ok
+          time: '2027-01-01T06:30:01Z'
+          clock: {synced: true}
+          uptime_s: 864000
+          resources: {cpu_percent: 12.5, cpu_count: 4, memory_total_bytes: 8323072000, memory_used_bytes: 1310720000, temperature_c: 41.2}
+          storage: {total_bytes: 1000000000000, used_bytes: 310000000000, free_bytes: 690000000000, used_percent: 31.0, retention_level: normal}
+          recording: {recording_count: 2, expected_count: 2, last_segment_at: '2027-01-01T06:29:50Z'}
+          analysis: {pending_count: 3}
+          sync: {state: idle, pending_count: 4}
+          alerts: {critical_count: 0, warning_count: 0}
+          components:
+            - {id: 'capture:0193a000-0000-7000-8000-0000000000a1', kind: capture, state: running, message: null, microphone_id: 0193a000-0000-7000-8000-0000000000a1, updated_at: '2027-01-01T06:29:58Z'}
+            - {id: indexing, kind: indexing, state: running, message: null, microphone_id: null, updated_at: '2027-01-01T06:29:59Z'}
+        microphones:
+          - id: 0193a000-0000-7000-8000-0000000000a1
+            hardware_id: 0869-0389-00000000034F
+            name: Teich
+            model: UltraMic 384K EVO
+            serial_number: 00000000034F
+            connection_state: connected
+            first_seen_at: '2026-12-20T10:01:00Z'
+            last_seen_at: '2027-01-01T06:29:58Z'
+            enrollment_state: enrolled
+            enabled: true
+            profile_slug: ultramic_384_evo
+            capture: {sample_rate_hz: 384000, channels: 1, sample_format: S16LE, segment_duration_s: 10, raw_enabled: true, processed_enabled: true, gain_db: 0.0}
+            recording: {state: recording, last_segment_at: '2027-01-01T06:29:50Z'}
+            hardware: {}
+          - id: 0193a000-0000-7000-8000-0000000000a2
+            hardware_id: 19f7-0003-usb-1.2
+            name: Hecke
+            model: RØDE NT-USB
+            serial_number: null
+            connection_state: connected
+            first_seen_at: '2026-12-20T10:01:00Z'
+            last_seen_at: '2027-01-01T06:29:58Z'
+            enrollment_state: enrolled
+            enabled: true
+            profile_slug: rode_nt_usb
+            capture: {sample_rate_hz: 48000, channels: 2, sample_format: S16LE, segment_duration_s: 10, raw_enabled: true, processed_enabled: true, gain_db: 0.0}
+            recording: {state: recording, last_segment_at: '2027-01-01T06:29:50Z'}
+            hardware: {}
+        storage:
+          total_bytes: 1000000000000
+          used_bytes: 310000000000
+          free_bytes: 690000000000
+          used_percent: 31.0
+          retention_level: normal
+          thresholds: {warning_percent: 70.0, critical_percent: 80.0, emergency_percent: 90.0}
+          breakdown: {recordings_raw_bytes: 250000000000, recordings_processed_bytes: 40000000000}
+          growth_bytes_per_day: 43000000000.0
+          days_until_cleanup: 9.07
+          oldest_recording_at: '2026-12-24T00:00:00Z'
+        detection_timeline:
+          bucket: day
+          timezone: UTC
+          items:
+            - {start: '2026-12-31T00:00:00Z', detection_count: 412, species_count: 19}
+            - {start: '2027-01-01T00:00:00Z', detection_count: 37, species_count: 6}

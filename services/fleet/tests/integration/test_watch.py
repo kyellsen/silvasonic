@@ -1,0 +1,716 @@
+"""The watch: one message when something goes wrong, one when it is over (ADR-0047 §2.6).
+
+The server's clock is set by the test, and the watch passes when the test
+says so: ``watch.run_once()`` is what the background task does every half
+minute and after every report.
+"""
+
+import asyncio
+import copy
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.fleet import models
+from silvasonic.fleet import watch as watch_module
+from silvasonic.fleet.settings import FleetServerSettings
+from silvasonic.fleet.watch import Watch
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
+
+from ._support import PREFIX, T0, Contract, FakeClock, Fleet, Outbox, iso, restarted
+
+ALERTS = PREFIX + "/alerts"
+STATIONS = PREFIX + "/stations"
+HEALTH = PREFIX + "/health"
+
+type Sessions = async_sessionmaker[AsyncSession]
+
+
+async def _alerts(client: httpx.AsyncClient, **params: str) -> list[dict[str, Any]]:
+    response = await client.get(ALERTS, params=params)
+    assert response.status_code == 200, response.text
+    items: list[dict[str, Any]] = response.json()["items"]
+    return items
+
+
+async def _station(client: httpx.AsyncClient) -> dict[str, Any]:
+    [item] = (await client.get(STATIONS)).json()["items"]
+    station: dict[str, Any] = item
+    return station
+
+
+async def _count(sessions: Sessions, model: type[models.Base]) -> int:
+    async with sessions() as session:
+        return int((await session.execute(select(func.count()).select_from(model))).scalar_one())
+
+
+def _microphones(
+    example: dict[str, Any], sent_at: datetime, *ages: timedelta
+) -> list[dict[str, Any]]:
+    """The example's microphones, each with a last segment of its own age."""
+    microphones: list[dict[str, Any]] = copy.deepcopy(example["microphones"])
+    for microphone, age in zip(microphones, ages, strict=True):
+        microphone["recording"]["last_segment_at"] = iso(sent_at - age)
+    return microphones
+
+
+async def _until(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "the watch did not get there in time"
+        await asyncio.sleep(0.01)
+
+
+FRESH = timedelta(seconds=10)
+STALE = timedelta(minutes=20)
+
+
+@pytest.mark.integration
+class TestSilentStation:
+    async def test_silence_raises_one_alert_and_sends_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=14, seconds=59)
+        await watch.run_once()
+        too_early = (outbox.take(), await _alerts(client))
+        clock.advance(seconds=1)
+
+        await watch.run_once()
+
+        assert too_early == ([], [])
+        [message] = outbox.take()
+        assert message.title == "Garten Nord is silent"
+        assert message.urgent is True
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [alert] = response.json()["items"]
+        assert alert["station_id"] == station.id
+        assert (alert["code"], alert["severity"], alert["state"]) == (
+            "station.silent",
+            "critical",
+            "active",
+        )
+        assert alert["subject"] is None
+        assert alert["raised_at"] == iso(clock())
+        assert alert["params"] == {"last_report_at": iso(T0)}
+        shown = await _station(client)
+        assert shown["state"] == "silent"
+        assert shown["alerts"] == {"critical_count": 1, "warning_count": 0}
+
+    async def test_a_second_pass_sends_nothing(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        outbox.take()
+
+        for _ in range(3):
+            clock.advance(minutes=30)
+            await watch.run_once()
+
+        assert outbox.take() == []
+        assert len(await _alerts(client)) == 1
+
+    async def test_a_report_resolves_the_alert_and_sends_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        """Up for ten days, silent for forty minutes: the connection was down."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        raised_at = iso(clock())
+        outbox.take()
+        clock.advance(minutes=25)
+        await fleet.report(station, dropped_count=39)
+
+        await watch.run_once()
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == "Garten Nord reports again"
+        assert message.body == (
+            "It was silent for 40 min, since 2027-01-01 06:30 UTC. "
+            "The station kept running; 39 reports did not arrive."
+        )
+        assert message.urgent is False
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [alert] = response.json()["items"]
+        assert alert["state"] == "resolved"
+        assert (alert["raised_at"], alert["resolved_at"]) == (raised_at, iso(clock()))
+        assert alert["params"] == {
+            "last_report_at": iso(T0),
+            "resolution": "reported",
+            "duration_s": 2400,
+            "uptime_s": 864000,
+            "dropped_count": 39,
+        }
+        shown = await _station(client)
+        assert (shown["state"], shown["alerts"]["critical_count"]) == ("ok", 0)
+
+    async def test_the_message_tells_a_station_that_restarted(
+        self,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Up for five minutes after forty minutes of silence: the station was off."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        outbox.take()
+        clock.advance(minutes=25)
+        await fleet.report(station, status={**example["status"], "uptime_s": 300})
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.body.endswith("The station restarted 5 min ago.")
+
+    async def test_a_silence_that_returns_is_a_new_alert(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """The list of alerts is the history: one row per occurrence."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station)
+        await watch.run_once()
+        clock.advance(minutes=15)
+
+        await watch.run_once()
+
+        titles = [message.title for message in outbox.take()]
+        assert titles == [
+            "Garten Nord is silent",
+            "Garten Nord reports again",
+            "Garten Nord is silent",
+        ]
+        newest, oldest = await _alerts(client)
+        assert (newest["state"], oldest["state"]) == ("active", "resolved")
+        assert newest["id"] != oldest["id"]
+
+    async def test_each_station_is_judged_by_its_own_last_report(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        awake = await fleet.add("Garten Nord")
+        asleep = await fleet.add("Waldrand")
+        clock.advance(minutes=14)
+        await fleet.report(awake)
+        clock.advance(minutes=1)
+
+        await watch.run_once()
+
+        assert [message.title for message in outbox.take()] == ["Waldrand is silent"]
+        [alert] = await _alerts(client)
+        assert alert["station_id"] == asleep.id
+
+    async def test_the_messages_are_in_the_language_of_the_setting(
+        self,
+        fleet: Fleet,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+    ) -> None:
+        await fleet.add("Garten Nord")
+        german = settings.model_copy(
+            update={"LANGUAGE": "de", "PUBLIC_URL": "https://fleet.example.org"}
+        )
+        clock.advance(days=-1)
+        async with restarted(german, engine, clock, outbox) as server:
+            clock.advance(days=1, minutes=15)
+
+            await server.watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == "Garten Nord meldet sich nicht"
+        assert message.body.endswith("\nhttps://fleet.example.org")
+
+
+@pytest.mark.integration
+class TestRestart:
+    async def test_nothing_is_judged_silent_before_the_waiting_period_has_passed(
+        self,
+        fleet: Fleet,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+    ) -> None:
+        """While the server was down no station could report: that is not their silence."""
+        await fleet.add("Garten Nord")
+        clock.advance(hours=3)
+        async with restarted(settings, engine, clock, outbox) as server:
+            await server.watch.run_once()
+            at_start = outbox.take()
+            clock.advance(minutes=14, seconds=59)
+            await server.watch.run_once()
+            before = outbox.take()
+            clock.advance(seconds=1)
+
+            await server.watch.run_once()
+
+        assert (at_start, before) == ([], [])
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_an_alert_from_before_the_restart_holds_and_is_told_once(
+        self,
+        fleet: Fleet,
+        watch: Watch,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+    ) -> None:
+        """A restart neither ends a silence nor announces it a second time."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        told_before = [message.title for message in outbox.take()]
+        clock.advance(minutes=5)
+
+        async with restarted(settings, engine, clock, outbox) as server:
+            await server.watch.run_once()
+            shown = await _station(server.client)
+            filtered = await server.client.get(STATIONS, params={"state": "silent"})
+            clock.advance(minutes=15)
+            await server.watch.run_once()
+            during = outbox.take()
+            alerts = await _alerts(server.client)
+            await fleet.report(station)
+            await server.watch.run_once()
+
+        assert told_before == ["Garten Nord is silent"]
+        assert (shown["state"], shown["silent_since"]) == ("silent", iso(T0))
+        assert len(filtered.json()["items"]) == 1
+        assert during == []
+        assert [alert["state"] for alert in alerts] == ["active"]
+        assert [message.title for message in outbox.take()] == ["Garten Nord reports again"]
+
+
+@pytest.mark.integration
+class TestStalledMicrophone:
+    async def test_a_stalled_microphone_on_a_reporting_station_raises_an_alert(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        stalled = example["microphones"][0]
+
+        await watch.run_once()
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == f"Garten Nord: {stalled['name']} records nothing"
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [alert] = response.json()["items"]
+        assert (alert["code"], alert["severity"], alert["state"]) == (
+            "recording.stalled",
+            "critical",
+            "active",
+        )
+        assert alert["subject"] == {"type": "microphone", "id": stalled["id"]}
+        assert alert["station_id"] == station.id
+        assert alert["params"] == {
+            "microphone_name": stalled["name"],
+            "last_segment_at": iso(clock() - STALE),
+        }
+        shown = await _station(client)
+        assert (shown["state"], shown["alerts"]["critical_count"]) == ("error", 1)
+
+    async def test_a_newer_segment_resolves_the_alert_and_sends_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+        clock.advance(minutes=30)
+        await fleet.report(station)
+
+        await watch.run_once()
+        await watch.run_once()
+
+        [message] = outbox.take()
+        name = example["microphones"][0]["name"]
+        assert message.title == f"Garten Nord: {name} records again"
+        assert "It recorded nothing for 50 min" in message.body
+        [alert] = await _alerts(client)
+        assert alert["state"] == "resolved"
+        assert alert["params"]["resolution"] == "recording"
+        assert (await _station(client))["state"] == "ok"
+
+    async def test_two_microphones_stall_and_recover_separately(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, STALE)
+        )
+        await watch.run_once()
+        raised = outbox.take()
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=_microphones(example, clock(), FRESH, STALE))
+
+        await watch.run_once()
+
+        first, second = example["microphones"]
+        assert sorted(message.title for message in raised) == sorted(
+            f"Garten Nord: {microphone['name']} records nothing" for microphone in (first, second)
+        )
+        assert [message.title for message in outbox.take()] == [
+            f"Garten Nord: {first['name']} records again"
+        ]
+        [still] = await _alerts(client, state="active")
+        assert still["subject"]["id"] == second["id"]
+
+    async def test_a_microphone_that_is_switched_off_is_not_said_to_record_again(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+        clock.advance(minutes=1)
+        microphones = _microphones(example, clock(), STALE + timedelta(minutes=1), FRESH)
+        microphones[0]["enabled"] = False
+        await fleet.report(station, microphones=microphones)
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        name = example["microphones"][0]["name"]
+        assert message.title == f"Garten Nord: {name} is no longer meant to record"
+        [alert] = await _alerts(client)
+        assert (alert["state"], alert["params"]["resolution"]) == ("resolved", "not_expected")
+
+    async def test_a_report_without_the_microphones_decides_nothing(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """The part could not be read on the station: the stall is neither over nor new."""
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=None)
+
+        await watch.run_once()
+
+        assert outbox.take() == []
+        assert [alert["state"] for alert in await _alerts(client)] == ["active"]
+
+    async def test_a_stall_stands_through_a_silence_and_both_end_with_a_good_report(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        clock.advance(minutes=15)
+        await watch.run_once()
+        raised = [message.title for message in outbox.take()]
+        active = await _alerts(client, state="active")
+        clock.advance(minutes=30)
+        await fleet.report(station)
+
+        await watch.run_once()
+
+        name = example["microphones"][0]["name"]
+        assert raised == [f"Garten Nord: {name} records nothing", "Garten Nord is silent"]
+        assert sorted(alert["code"] for alert in active) == ["recording.stalled", "station.silent"]
+        assert sorted(message.title for message in outbox.take()) == [
+            "Garten Nord reports again",
+            f"Garten Nord: {name} records again",
+        ]
+        assert await _alerts(client, state="active") == []
+
+
+@pytest.mark.integration
+class TestAMessageThatDoesNotLeave:
+    async def test_it_stays_due_and_leaves_once_when_the_channel_is_back(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        outbox.down = True
+        await watch.run_once()
+        await watch.run_once()
+        raised_while_down = await _alerts(client)
+        outbox.down = False
+
+        await watch.run_once()
+        await watch.run_once()
+
+        assert [alert["state"] for alert in raised_while_down] == ["active"]
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_an_alert_that_ended_meanwhile_is_told_once_as_over(
+        self, fleet: Fleet, clock: FakeClock, watch: Watch, outbox: Outbox
+    ) -> None:
+        """The message that it is over carries both times; the first one is skipped."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        outbox.down = True
+        await watch.run_once()
+        clock.advance(minutes=25)
+        await fleet.report(station)
+        await watch.run_once()
+        outbox.down = False
+
+        await watch.run_once()
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == "Garten Nord reports again"
+        assert "It was silent for 40 min" in message.body
+
+    async def test_health_says_when_alarms_have_not_left_for_a_quarter_of_an_hour(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        """Without a network the server keeps judging, and says that nobody hears it."""
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        outbox.down = True
+        with capture_logs() as logs:
+            await watch.run_once()
+            clock.advance(minutes=14, seconds=59)
+            await watch.run_once()
+            waiting = await client.get(HEALTH)
+            clock.advance(seconds=1)
+            undelivered = await client.get(HEALTH)
+            outbox.down = False
+            await watch.run_once()
+        delivered = await client.get(HEALTH)
+
+        assert waiting.status_code == 200
+        assert undelivered.status_code == 503
+        contract.assert_conforms(undelivered)
+        assert undelivered.json()["code"] == "messages_undelivered"
+        assert delivered.status_code == 200
+        assert [
+            entry["event"] for entry in logs if entry["event"].startswith("fleet.messages")
+        ] == [
+            "fleet.messages_undelivered",
+            "fleet.messages_delivered_again",
+        ]
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_a_forgotten_station_sends_nothing_any_more(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        outbox.down = True
+        await watch.run_once()
+        await client.delete(f"{STATIONS}/{station.id}")
+        outbox.down = False
+
+        await watch.run_once()
+
+        assert outbox.take() == []
+        assert await _alerts(client) == []
+
+
+@pytest.mark.integration
+class TestHistory:
+    async def test_rows_older_than_the_history_are_deleted_once_a_day(
+        self, fleet: Fleet, sessions: Sessions, clock: FakeClock, watch: Watch
+    ) -> None:
+        """Ninety days of rows; the daily counts and the alerts stay without limit."""
+        await fleet.add("Garten Nord")
+        days_reported = await _count(sessions, models.DailyCount)
+        clock.advance(days=90)
+        await watch.run_once()
+        on_the_day = await _count(sessions, models.Sample)
+        clock.advance(seconds=1)
+        await watch.run_once()
+        not_yet_again = await _count(sessions, models.Sample)
+        clock.advance(days=1)
+
+        await watch.run_once()
+
+        assert (on_the_day, not_yet_again) == (1, 1)
+        assert await _count(sessions, models.Sample) == 0
+        assert await _count(sessions, models.DailyCount) == days_reported > 0
+        assert await _count(sessions, models.Alert) == 1
+
+    async def test_the_length_of_the_history_is_a_setting(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+    ) -> None:
+        station = await fleet.add("Garten Nord")
+        clock.advance(days=20)
+        await fleet.report(station)
+        short = settings.model_copy(update={"HISTORY_DAYS": 30})
+        clock.advance(days=15)
+
+        async with restarted(short, engine, clock) as server:
+            await server.watch.run_once()
+
+        assert await _count(sessions, models.Sample) == 1
+
+
+@pytest.mark.integration
+class TestTheTask:
+    async def test_a_report_is_judged_at_once_not_at_the_next_interval(
+        self, fleet: Fleet, clock: FakeClock, watch: Watch, outbox: Outbox
+    ) -> None:
+        """The end of a silence is told within seconds of the report."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        watch.start()
+        try:
+            await _until(lambda: len(outbox.messages) == 1)
+            clock.advance(minutes=5)
+            await fleet.report(station)
+
+            await _until(lambda: len(outbox.messages) == 2)
+        finally:
+            await watch.stop()
+
+        assert [message.title for message in outbox.take()] == [
+            "Garten Nord is silent",
+            "Garten Nord reports again",
+        ]
+
+    async def test_a_pass_that_fails_does_not_end_the_watch(
+        self, watch: Watch, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        passes: list[str] = []
+
+        async def flaky() -> None:
+            passes.append("failed" if not passes else "passed")
+            if passes == ["failed"]:
+                raise RuntimeError("the database went away")
+
+        monkeypatch.setattr(watch, "run_once", flaky)
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        watch.start()
+        try:
+            await _until(lambda: len(passes) >= 3)
+        finally:
+            await watch.stop()
+
+        assert passes[:3] == ["failed", "passed", "passed"]
+
+    async def test_health_says_when_nobody_judges_any_more(
+        self,
+        client: httpx.AsyncClient,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+        contract: Contract,
+    ) -> None:
+        """A server whose watch has stopped raises no alarm: the outside monitor must see it."""
+        watch.start()
+        try:
+            passing = await client.get(HEALTH)
+            monkeypatch.setattr(watch_module, "STALLED_AFTER_S", -1.0)
+
+            stalled = await client.get(HEALTH)
+        finally:
+            await watch.stop()
+
+        assert passing.status_code == 200
+        assert stalled.status_code == 503
+        contract.assert_conforms(stalled)
+        assert stalled.json()["code"] == "watch_stalled"

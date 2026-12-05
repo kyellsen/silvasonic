@@ -1,0 +1,87 @@
+# Fleet Server Deployment
+
+> **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). **AS-IS:** the server exists as a Python package with the token command of §1 and the two listeners of §2 ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)). The Fleet-Agent and the compose profile `fleet` exist ([`services/fleet-agent`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md)). The image and `deploy/fleet/` exist and were tried in a clone on the workstation: x86-64 and arm64 (under emulation), the proxy's routes and login, two reporting stations, a move between the two. Not yet on a VM or on `brain`; the Console is not built.
+
+The [fleet server](../services/fleet.md) runs on a machine of its own, not on a station: probably a VM (x86-64), or a home machine that runs day and night, such as `brain` (arm64), in the words of [ADR-0047 §2.7](../adr/0047-fleet-stage-1-status-reports.md#27-server-and-console). This repository delivers the image, a template to run it and the list below. The machine, its name, its certificate and its secrets belong to whoever operates it and are set up from that machine's own infrastructure repository, which fetches the image and the template from here; this repository writes into none of them.
+
+## 1. What this repository delivers
+
+*   **The image** `silvasonic-fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
+*   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`. Both containers use the host's network, so the listener for reading and administration stays on the machine's loopback.
+*   **A command to create station tokens** inside the container: `podman exec silvasonic-fleet python -m silvasonic.fleet token create --name <station>`.
+
+### What a machine's infrastructure repository takes from here
+
+| Kind | What | Notes |
+| --- | --- | --- |
+| Directory | One directory with `compose.yml`, `.env`, `data/` and, with the proxy, `Caddyfile` and `caddy/` | Everything the server keeps. Copied while stopped, it moves the server ([README, Moving](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine)) |
+| Image | `localhost/silvasonic-fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
+| Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet |
+| Port 8001 | Reading and administration | `127.0.0.1` always, or a private address such as the tailnet's; never public |
+| Ports 80, 443 | Caddy, profile `proxy` | VM only. Rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` |
+| Variables | `SILVASONIC_FLEET_SERVER_*` in `.env` | The table in the [service README §5](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment). `NOTIFY_URLS` holds secrets and comes from where the machine keeps its secrets |
+| Limits | Server `256m`, `0.5` CPU; Caddy `128m`, `0.5` CPU | Set in the template; measured in the service README §4 |
+| Start at boot | `podman-compose up -d` from the directory, or Quadlet units the infrastructure repository generates from the template | Whichever the machine already uses for its containers |
+
+## 2. What the server has to provide
+
+The server listens twice ([ADR-0047 §2.3](../adr/0047-fleet-stage-1-status-reports.md#23-station-token)):
+
+| Listener | Serves | Binds by default | Variables |
+| --- | --- | --- | --- |
+| Public | `POST /api/v1/reports`, `GET /api/v1/info`, `GET /api/v1/health`; every other path is `404` | every address, port 8000 | `SILVASONIC_FLEET_SERVER_HOST`, `_PORT` |
+| Reading and administration | The whole Fleet API and the Console: the station list, deleting a station, station tokens | loopback, port 8001 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`, `_ADMIN_PORT` |
+
+The second listener asks nobody for a password. It listens on loopback behind the proxy's login, or on a private address the operator alone reaches, such as the machine's tailnet address; never on a public one. The server logs a warning when it is bound to every address.
+
+| Need | Why | On a VM | On a home machine (`brain`) |
+| --- | --- | --- | --- |
+| A machine that runs day and night | Stations report every minute | 2 vCPU, 2 GB memory, 20 GB disk; Podman with compose | Whatever it has; the server takes at most `256m` and half a CPU |
+| A way in for stations | Stations call it from behind their routers | Inbound 443 and 80, nothing else; a DNS name with A and AAAA records | The LAN, and the tailnet once stations have Tailscale (v0.12.0); nothing from the internet |
+| Encryption on the way | The token travels with every report | HTTPS: Caddy obtains and renews a certificate from Let's Encrypt | In the LAN plain HTTP with `SILVASONIC_FLEET_ALLOW_HTTP=true` on the station; over the tailnet WireGuard, or HTTPS through `tailscale serve` |
+| A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | Caddy forwards the public paths without a login and everything else after one credential | The second listener on loopback or the tailnet address; no proxy |
+| A backup | The database is one SQLite file | A daily copy made with SQLite's backup command, kept off the machine | The same |
+| A synchronised clock | The server's clock dates every contact and measures each station's clock | NTP | NTP; the server keeps judging without the internet, so the clock must hold through an outage |
+| A message channel | Alarms have to leave the server | ntfy, e-mail or both, as Apprise URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`, from where the machine keeps its secrets | The same. When the house is offline, messages wait; `GET /api/v1/health` then answers `503` (`messages_undelivered`) |
+| A watcher outside the machine | A server that is down raises no alarm | Home Assistant on `brain`, or any monitor, requests `GET /api/v1/health` every few minutes | A monitor outside the house; Home Assistant on the same machine sees `messages_undelivered`, not a dead machine |
+| Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most | No proxy |
+
+### Before the server goes to a public address
+
+**TO-BE.** The review of 2026-12-05 found six faults that matter once anyone on the internet reaches the public listener. In the LAN or the tailnet they wait; on a public address the server does not run until each is fixed and tested:
+
+| Fault | What it allows | The fix |
+| --- | --- | --- |
+| `started_at` and the rate limit go by the wall clock | A clock that jumps forward after boot (a Raspberry Pi without a real-time clock) raises a `station.silent` for every station at once; one that jumps back refuses every report with `429` for as long as the jump | A monotonic clock for "has listened one period", and a rate limit that ignores a negative age |
+| A token not yet bound binds to whatever station id its first report names | A token that leaks before it is used overwrites another station's report and keeps it from ever falling silent | A token is bound to its station when it is created, or rebinding is allowed only as an explicit rotation |
+| `NaN`, `Infinity` and integers past 64 bits pass validation | One station's report answers `500` every minute, and the station shows as silent | Refuse non-finite numbers in the JSON parser and bound the integers |
+| Uvicorn trusts `X-Forwarded-For` from everyone | Any client writes the address it likes into the access log | Trust forwarded headers from the proxy's address only, on the public listener |
+| The template's healthcheck asks `127.0.0.1` | A public listener bound to one address shows the container as unhealthy for good | Ask the address the listener binds to |
+| Messages leave one after the other, each channel allowed 30 seconds | A hanging channel beside a working one stalls the watch: 15 waiting alerts keep it from judging for about seven minutes | Send on a time budget per pass, or each channel in its own task, so judging never waits on a message |
+
+## 3. What each station needs
+
+*   Outbound HTTPS to the server's name; for a server in the house's LAN, HTTP to its address with `SILVASONIC_FLEET_ALLOW_HTTP=true`. No port forwarding and no VPN.
+*   One station token, created on the server, and the server's address, both in the station's `.env` (`SILVASONIC_FLEET_TOKEN`, `SILVASONIC_FLEET_URL`).
+*   The compose profile `fleet`, which starts the [Fleet-Agent](../services/fleet_agent.md).
+
+## 4. Checking the stage without a server
+
+**Without hardware.** A system test starts the fleet server and two simulated stations (the Fleet-Agent in front of a stand-in Station API) with periods of seconds: both stations appear, one stops and is reported silent, it resumes and the alert resolves.
+
+**On a desk, with two stations and a workstation in one network.** The workstation runs the fleet server from `deploy/fleet/` without the proxy, its public listener bound to the workstation's address in the network and the second listener left on loopback, where the workstation's browser reads it. Each station gets `SILVASONIC_FLEET_URL=http://<workstation>:<public port>` and `SILVASONIC_FLEET_ALLOW_HTTP=true`. The silence and stall periods are set to 120 seconds and the message channel is left empty, so messages appear in the server's log.
+
+| Step | Expected |
+| --- | --- |
+| Start both stations | Both appear in the Console within two minutes, state `ok`, both microphones recording |
+| Pull one station's network cable | `station.silent` after two minutes; the other station stays `ok` |
+| Plug it back in | The alert resolves; the message says how long it lasted and that the station kept running (`dropped_count` fits the gap) |
+| Unplug one microphone | `recording.stalled` for that microphone after two minutes; resolved after it is plugged back in and records |
+| Power one station off and on | Silent, then back with a short uptime and a small `dropped_count` |
+| Stop the fleet server for five minutes, start it | No station is reported silent; the stations' next reports carry a `dropped_count` of about five |
+| Set one station's clock an hour off | The station turns `degraded`; the Console shows the offset |
+| Revoke one station's token | Its reports are refused; it turns silent; recording on it continues |
+
+Recording is checked throughout: neither station loses a segment in any step.
+
+The same steps, with the real periods and over HTTPS, accept the server once it exists.

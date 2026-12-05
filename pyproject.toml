@@ -13,6 +13,8 @@ dependencies = [
     "silvasonic-db-viewer",
     "silvasonic-birdnet",
     "silvasonic-api",
+    "silvasonic-fleet",
+    "silvasonic-fleet-agent",
 ]
 
 [tool.uv.workspace]
@@ -40,6 +42,8 @@ silvasonic-web-mock = { workspace = true }
 silvasonic-db-viewer = { workspace = true }
 silvasonic-birdnet = { workspace = true }
 silvasonic-api = { workspace = true }
+silvasonic-fleet = { workspace = true }
+silvasonic-fleet-agent = { workspace = true }
 silvasonic-test-utils = { workspace = true }
 
 

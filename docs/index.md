@@ -18,7 +18,7 @@
 - [Microphone Profiles](arch/microphone_profiles.md)
 - [Lifecycle Configuration](arch/lifecycle-configuration.md)
 - [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md) · [Web Interface Shell](arch/web_interface_shell.md)
-- [Station API contract](api/index.md) *(draft)*
+- [Station API contract](api/index.md) *(draft)* · [Fleet API contract](api/index.md#fleet-api) *(proposed)*
 
 ## Services
 
@@ -31,10 +31,12 @@
 ### Planned
 - [Web-Interface](services/web_interface.md) · [Icecast](services/icecast.md)
 - [BatDetect](services/batdetect.md) · [Weather](services/weather.md) · [Tailscale](services/tailscale.md)
+- [Fleet-Agent](services/fleet_agent.md) · [Fleet Server](services/fleet.md)
 
 ## Deployment
 
 - [Deployment Guide (Placeholder)](deployment/README.md)
+- [Fleet Server Deployment](deployment/fleet_server.md) *(TO-BE)*
 
 ## ADRs
 
@@ -82,6 +84,7 @@
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
+- [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(proposed)*
 
 ## Development
 
@@ -104,6 +107,7 @@
 - [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
+- [Milestone: Fleet Stage 1](development/milestones/milestone_fleet_stage_1.md) — Overview and alarm for several stations *(planned; the roadmap assigns the version)*
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
 - [Testing Guide](development/testing.md)

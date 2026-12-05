@@ -1,0 +1,82 @@
+"""Settings of the fleet server, from ``SILVASONIC_FLEET_SERVER_*`` variables.
+
+The periods, the history and the channels are the questions ADR-0047 leaves
+to the operator; each default is that ADR's recommendation.
+"""
+
+from datetime import timedelta
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: Addresses that bind a listener to every interface of the machine.
+EVERY_ADDRESS = frozenset({"0.0.0.0", "::", ""})
+
+
+class FleetServerSettings(BaseSettings):
+    """What the fleet server needs before it starts."""
+
+    model_config = SettingsConfigDict(env_prefix="SILVASONIC_FLEET_SERVER_")
+
+    #: Address of the public listener: ``POST /reports``, ``GET /info`` and
+    #: ``GET /health``, nothing else.  A reverse proxy stands in front of it.
+    HOST: str = "0.0.0.0"
+
+    #: Port of the public listener.
+    PORT: int = Field(default=8000, ge=0, le=65535)
+
+    #: Address of the listener for reading and administration: the station
+    #: list, deleting a station, station tokens.  Loopback unless set, so it
+    #: is reached through a proxy on the same machine or not at all.  Set it
+    #: to a private address, such as the machine's tailnet address, to reach
+    #: it from there.  It asks nobody for a password.
+    ADMIN_HOST: str = "127.0.0.1"
+
+    #: Port of the listener for reading and administration.
+    ADMIN_PORT: int = Field(default=8001, ge=0, le=65535)
+
+    #: The server's own database file. Its directory must exist.
+    DB_PATH: Path = Path("/data/fleet/fleet.db")
+
+    #: Seconds without a report until a station is silent.
+    SILENT_AFTER_S: float = Field(default=900, gt=0)
+
+    #: Seconds without a segment, by the station's clock, until a microphone is stalled.
+    STALLED_AFTER_S: float = Field(default=900, gt=0)
+
+    #: Days the row of numbers of a report is kept.
+    HISTORY_DAYS: int = Field(default=90, ge=1)
+
+    #: Channels for messages: one Apprise URL each, separated by spaces or line
+    #: breaks.  Empty: a message is written to the log only.  A URL holds its
+    #: channel's secret and is never logged.
+    NOTIFY_URLS: str = ""
+
+    #: Address of the Console, for the link in a message.
+    PUBLIC_URL: str | None = None
+
+    #: Language of the messages.
+    LANGUAGE: Literal["en", "de"] = "en"
+
+    @model_validator(mode="after")
+    def _two_ports(self) -> FleetServerSettings:
+        if self.PORT == self.ADMIN_PORT != 0:
+            raise ValueError("PORT and ADMIN_PORT must differ: they are two listeners")
+        return self
+
+    @property
+    def admin_on_every_address(self) -> bool:
+        """Whether reading and administration listen on every interface."""
+        return self.ADMIN_HOST.strip() in EVERY_ADDRESS
+
+    @property
+    def silent_after(self) -> timedelta:
+        """``SILENT_AFTER_S`` as a duration."""
+        return timedelta(seconds=self.SILENT_AFTER_S)
+
+    @property
+    def stalled_after(self) -> timedelta:
+        """``STALLED_AFTER_S`` as a duration."""
+        return timedelta(seconds=self.STALLED_AFTER_S)
