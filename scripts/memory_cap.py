@@ -14,7 +14,8 @@ user scope:
   script is killed itself.
 - Once the command returns, or this script is interrupted (Ctrl-C, SIGTERM
   to ``just``), the scope is stopped, which ends whatever it left behind: a
-  scope lives on as long as one of its processes does.
+  scope lives on as long as one of its processes does. Before that, systemd
+  is asked why the scope ended, so a stage over a cap says which one.
 
 Elsewhere (the CI runner, a container) the stage runs in a process group of
 its own, which is ended the same way: SIGTERM, then SIGKILL after a grace
@@ -39,13 +40,20 @@ DEFAULT_RUNTIME_MAX_S = 3600
 MEMORY_MAX_VAR = "SILVASONIC_TEST_MEMORY_MAX"
 RUNTIME_MAX_VAR = "SILVASONIC_TEST_RUNTIME_MAX_S"
 
-# How long a process group gets between SIGTERM and SIGKILL.
+# How long a process group gets between SIGTERM and SIGKILL, and how long a
+# stage gets after Ctrl-C to print its summary before it is ended.
 GRACE_S = 5.0
 
-# Exit codes of a stage whose scope was stopped: SIGKILL (memory cap) and
-# SIGTERM (runtime cap), as a shell (128 + n) and as subprocess (-n) reports them.
-_KILLED = {137, -9}
-_TERMINATED = {143, -15}
+# How long systemd waits for a stopped scope's processes before SIGKILL; its
+# default (90 s) would hold a stage whose process ignores SIGTERM.
+STOP_TIMEOUT_S = 10
+
+# How long to wait for a scope that is being stopped to reach its result.
+SETTLE_S = 5.0
+
+# Exit codes of a process ended by SIGKILL or SIGTERM, as a shell (128 + n)
+# and as subprocess (-n) reports them.
+_SIGNALLED = {137, -9, 143, -15}
 
 
 def memory_max() -> str:
@@ -93,7 +101,8 @@ def scope_prefix(unit: str) -> list[str]:
         "--user",
         "--scope",
         "--quiet",
-        "--collect",
+        # No --collect: a failed scope stays loaded until its result is read,
+        # then _end_scope resets it.
         f"--unit={unit}",
         "-p",
         f"MemoryMax={memory_max()}",
@@ -101,6 +110,8 @@ def scope_prefix(unit: str) -> list[str]:
         "MemorySwapMax=0",
         "-p",
         f"RuntimeMaxSec={runtime_max_s()}",
+        "-p",
+        f"TimeoutStopSec={STOP_TIMEOUT_S}",
         "--",
     ]
 
@@ -151,13 +162,52 @@ def _sigterm_raises() -> Generator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
-def _stop_scope(unit: str) -> None:
-    """Stop the scope; one that has already ended is fine."""
-    subprocess.run(
-        ["systemctl", "--user", "stop", f"{unit}.scope"],
-        capture_output=True,
-        check=False,
-    )
+def scope_result(unit: str, settle_s: float = SETTLE_S) -> str:
+    """Why the scope ended, as systemd says: ``oom-kill``, ``timeout``, ``success`` ...
+
+    The exit code cannot tell: when the kernel kills one xdist worker,
+    systemd stops the rest of the scope with SIGTERM (``OOMPolicy=stop``),
+    so the stage ends as if a signal had stopped it. A scope still being
+    stopped is waited for up to ``settle_s``; an unknown one reads ``success``.
+    """
+    deadline = time.monotonic() + settle_s
+    while True:
+        shown = subprocess.run(
+            ["systemctl", "--user", "show", f"{unit}.scope", "-p", "ActiveState", "-p", "Result"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        props = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+        if props.get("ActiveState") != "deactivating" or time.monotonic() >= deadline:
+            return props.get("Result", "")
+        time.sleep(0.1)
+
+
+def _end_scope(unit: str) -> None:
+    """Stop the scope, which ends what it left running, and drop a failed one."""
+    for verb in ("stop", "reset-failed"):
+        subprocess.run(
+            ["systemctl", "--user", verb, f"{unit}.scope"],
+            capture_output=True,
+            check=False,
+        )
+
+
+def _report(stage: str, returncode: int, reason: str) -> None:
+    """Say why a stage was ended, if a cap or a signal ended it."""
+    if reason == "oom-kill":
+        print(
+            f"\033[91m❌ {stage} hit the memory cap ({MEMORY_MAX_VAR}={memory_max()}): "
+            "the kernel killed a process and systemd stopped the stage.\033[0m"
+        )
+    elif reason == "timeout":
+        print(
+            f"\033[91m❌ {stage} hit the runtime cap "
+            f"({RUNTIME_MAX_VAR}={runtime_max_s()} s) and was stopped.\033[0m"
+        )
+    elif returncode in _SIGNALLED:
+        print(f"\033[91m❌ {stage} was ended by a signal (exit {returncode}).\033[0m")
 
 
 def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
@@ -175,6 +225,7 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
     unit = unit_name(stage)
     argv = [*scope_prefix(unit), *cmd] if capped else cmd
 
+    reason = ""
     with _sigterm_raises():
         # In a scope the stage stays in the terminal's process group and gets
         # Ctrl-C itself; without one it leads a group of its own.
@@ -186,25 +237,18 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
                 # The terminal's Ctrl-C reaches only the foreground group.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGINT)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=GRACE_S)
+            # A moment for pytest's summary before what is left is ended.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=GRACE_S)
             raise
         finally:
             if capped:
-                _stop_scope(unit)
+                reason = scope_result(unit)
+                _end_scope(unit)
             else:
                 end_process_group(proc.pid, reap=proc.poll)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=GRACE_S)
 
-    if returncode in _KILLED:
-        print(
-            f"\033[91m❌ {stage} hit the memory cap ({MEMORY_MAX_VAR}={memory_max()}): "
-            "the kernel killed a process and systemd stopped the stage.\033[0m"
-        )
-    elif returncode in _TERMINATED:
-        print(
-            f"\033[91m❌ {stage} was stopped after its runtime cap "
-            f"({RUNTIME_MAX_VAR}={runtime_max_s()} s) or by a signal.\033[0m"
-        )
+    _report(stage, returncode, reason)
     return subprocess.CompletedProcess(argv, returncode)
