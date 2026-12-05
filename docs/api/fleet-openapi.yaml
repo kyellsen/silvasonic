@@ -40,6 +40,18 @@ info:
     detection timeline. Any other station path answers `404` with problem
     code `module_unavailable`.
 
+    ## Server and stations at different versions
+
+    A server and its stations are updated at different times, so the
+    server takes the report of every station version before its own. A
+    field that joins a report, in the envelope or in a station document it
+    carries, is optional or has a default: required, it would make the
+    server refuse every station not yet updated (`422`), and each of them
+    would fall silent. A test replays a frozen report of every station
+    version (`services/fleet/tests/fixtures/reports/`) and fails on such a
+    field. A part a station serves in a shape this contract does not know
+    is left out of its report (`null`), not sent for the server to refuse.
+
     ## Maturity and roles
 
     `x-maturity` is `core` (stage 1) or `planned` (name and shape reserved).
