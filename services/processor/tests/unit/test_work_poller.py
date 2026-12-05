@@ -33,6 +33,7 @@ def _row(**overrides: Any) -> tuple[Any, ...]:
     row: dict[str, Any] = {
         "id": uuid.UUID(int=42).hex,
         "raw_path": "ultramic-384-evo-034f/data/raw/2026-04-03T18-05-21Z_10s_8a4b57f5_00000000.wav",
+        "raw_size_bytes": 7_680_044,
         "processed_path": (
             "ultramic-384-evo-034f/data/processed/2026-04-03T18-05-21Z_10s_8a4b57f5_00000000.wav"
         ),
@@ -80,6 +81,7 @@ async def test_row_becomes_pending_recording(mock_session: AsyncMock, recordings
     assert rec.bat_activity is True
     assert rec.bat_detection_count == 2
     assert rec.uploaded_streams == {"processed", "raw"}
+    assert rec.raw_indexed is True
     assert rec.station_name == ""
 
 

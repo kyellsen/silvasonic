@@ -44,7 +44,7 @@ _PENDING_SQL = f"""
               NOT IN ({_NEUTRAL})
         GROUP BY recording_id
     )
-    SELECT r.id, r.raw_path, r.processed_path, r.sample_rate_hz, r.started_at,
+    SELECT r.id, r.raw_path, r.raw_size_bytes, r.processed_path, r.sample_rate_hz, r.started_at,
            m.hardware_id, m.profile_slug,
            json_extract(r.analysis_state, '$.{BAT_ANALYZER}.state'),
            json_extract(r.analysis_state, '$.{BAT_ANALYZER}.ultrasonic_activity'),
@@ -92,6 +92,9 @@ class PendingRecording:
     bat_detection_count: int | None = None
     #: Streams already uploaded successfully.
     uploaded_streams: set[str] = field(default_factory=set)
+    #: The Indexer had registered the raw file (``raw_size_bytes > 0``) when
+    #: the row was read; a row registered with its processed file alone has not.
+    raw_indexed: bool = True
     station_name: str = ""
 
 
@@ -151,6 +154,7 @@ async def find_pending_uploads(
         (
             rec_id,
             raw_path,
+            raw_size_bytes,
             processed_path,
             sample_rate_hz,
             started_at,
@@ -176,6 +180,7 @@ async def find_pending_uploads(
                 if bat_detection_count is None
                 else int(bat_detection_count),
                 uploaded_streams=set(uploaded_streams.split(",")) if uploaded_streams else set(),
+                raw_indexed=bool(raw_size_bytes),
             )
         )
     return pending

@@ -347,6 +347,47 @@ class TestLateProcessedFile:
         assert await station.settled(rec)
 
 
+class TestLateRawFile:
+    """The mirror case: a row registered with its processed file alone gets its raw file."""
+
+    async def test_during_the_batch_the_row_stays_open(self, station: Station, mocker: Any) -> None:
+        """The raw file is on disk, the Indexer registers it while the batch uploads."""
+        rec = await station.recording("ultra", NIGHT)
+        async with station.factory() as session:
+            await session.execute(
+                text("UPDATE recordings SET raw_size_bytes = 0 WHERE id = :id"), {"id": rec.hex}
+            )
+            await session.commit()
+        registered = False
+
+        async def upload(_self: Any, local: Path, _remote: str) -> RcloneResult:
+            nonlocal registered
+            if not registered:
+                registered = True
+                async with station.factory() as session:  # what indexer._complete writes
+                    await session.execute(
+                        text(
+                            "UPDATE recordings SET raw_size_bytes = 1000, uploaded_at = NULL "
+                            "WHERE id = :id"
+                        ),
+                        {"id": rec.hex},
+                    )
+                    await session.commit()
+            return RcloneResult(True, local.stat().st_size, None, 0.0, False)
+
+        mocker.patch(
+            "silvasonic.processor.modules.rclone_client.RcloneClient.upload_file",
+            side_effect=upload,
+            autospec=True,
+        )
+        await _run(station, _settings())
+        assert not await station.settled(rec)
+
+        await _run(station, _settings())
+        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert await station.settled(rec)
+
+
 class TestBudget:
     """The budget counts what went up and warns; it never holds anything back."""
 
