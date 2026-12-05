@@ -21,8 +21,9 @@ from common import (
 )
 from compose import compose
 
-# Default services
-SERVICES = ["controller", "processor", "web-mock", "api"]
+# Default services. database-migrate is the Controller's image under a second
+# name (ADR-0039): built from the cache, right after it.
+SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api"]
 
 # Managed-profile services (require --profile managed to be visible)
 MANAGED_SERVICES = ["recorder", "birdnet"]
