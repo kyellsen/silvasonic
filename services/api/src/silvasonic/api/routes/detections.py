@@ -117,6 +117,7 @@ async def list_detections(
     from_: From = None,
     to: To = None,
     species_id: ListParam = None,
+    category: ListParam = None,
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     recording_id: Annotated[uuid.UUID | None, Query()] = None,
@@ -132,7 +133,8 @@ async def list_detections(
     microphones = parse_uuids("microphone_id", microphone_id)
     reviews = parse_choices("review_state", review_state, REVIEW_STATES)
     species = split_list(species_id)
-    analyzers = split_list(analyzer)  # an open enum: an unknown value matches nothing
+    categories = split_list(category)  # open enums: an unknown value matches nothing
+    analyzers = split_list(analyzer)
 
     query = statement()
     if from_ is not None:
@@ -141,6 +143,8 @@ async def list_detections(
         query = query.where(Detection.started_at < to)
     if species:
         query = query.where(Detection.species_id.in_(species))
+    if categories:
+        query = query.where(Species.category.in_(categories))
     if analyzers:
         query = query.where(Detection.analyzer.in_(analyzers))
     if microphones:

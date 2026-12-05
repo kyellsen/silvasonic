@@ -250,6 +250,7 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}/spectrogram", {}, none
     yield "/detections", {}, de
     yield "/detections", {"sort": "-confidence", "limit": 1}, none
+    yield "/detections", {"category": "bird,bat"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}", {}, de
     yield "/detections", {"review_state": "maybe"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, none

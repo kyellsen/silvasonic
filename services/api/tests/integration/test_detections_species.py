@@ -134,6 +134,27 @@ class TestDetections:
         assert await ids(analyzer="bats") == []
         assert await ids(**{"from": "2026-11-10T00:00:00Z"}) == [id_of("red"), id_of("rejected")]
 
+    async def test_category(self, client: httpx.AsyncClient, station: Station) -> None:
+        """The detected species' category, comma-separated or repeated; unknown matches nothing."""
+        rows = await _birds(station)
+        daubenton = species("Myotis daubentonii", {"en": "Daubenton's Bat"}, category="bat")
+        await station.add(daubenton)
+        bat = detection(rows.rec_a, daubenton, offset_s=9.0, analyzer="bats")
+        await station.detect(bat)
+
+        async def ids(params: Any) -> set[str]:
+            response = await client.get("/api/v1/detections", params=params)
+            assert response.status_code == 200, response.text
+            return {item["id"] for item in response.json()["items"]}
+
+        birds = {str(d.id) for d in (rows.best, rows.weak, rows.rejected, rows.red)}
+        assert await ids({"category": "bat"}) == {str(bat.id)}
+        assert await ids({"category": "bird"}) == birds
+        assert await ids({"category": "bird,bat"}) == birds | {str(bat.id)}
+        assert await ids([("category", "bird"), ("category", "bat")]) == birds | {str(bat.id)}
+        assert await ids({"category": "dragon"}) == set()
+        assert await ids({"category": "bat", "species_id": "turdus-merula"}) == set()
+
     async def test_paging_by_confidence(self, client: httpx.AsyncClient, station: Station) -> None:
         """Paging over a float key returns every detection once."""
         await _birds(station)
