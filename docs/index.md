@@ -112,6 +112,7 @@
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
 - [Testing Guide](development/testing.md)
 - [Prior-Art Survey 2026-11](development/research/prior_art_2026_11.md) — Open-source stations, tools, models and standards Silvasonic can learn from or reuse
+- [BSG-BAT Model Check 2026-12](development/research/bsg_bat_check_2026_12.md) — The bat model's files, its input rebuilt with NumPy, cost, and what is still open
 - [Release Checklist](development/release_checklist.md) — Step-by-step guide for tagging a release
 
 ## User Stories

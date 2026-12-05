@@ -1,0 +1,26 @@
+[project]
+name = "bat-model-check"
+version = "0.0.0"
+description = "Check of the BSG-BAT model before the bat worker is built (milestone v0.15.0, phase 1)"
+requires-python = ">=3.14, <3.15"
+dependencies = [
+    "numpy",
+    "soundfile",
+    "onnxruntime",
+    "psutil",
+    # The original's side of the comparison
+    "librosa",
+    "torch",
+]
+
+# CPU-only PyTorch: the default wheel on Linux pulls the CUDA libraries.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.uv]
+package = false
