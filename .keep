@@ -38,6 +38,8 @@ scripts/
 services/
 tests/
 prompts/
+# The Station app (SvelteKit, ADR-0036); the Gateway image builds it
+web/
 
 # === VCS & IDE (hidden, always kept) ===
 .agent/

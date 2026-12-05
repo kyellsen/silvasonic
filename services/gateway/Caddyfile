@@ -1,6 +1,7 @@
-http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
-    #tls internal
-
+# Every name and address on port 80: the station's IP address from a phone,
+# localhost, or whatever host name the device has. A host name counts again
+# with TLS (SILVASONIC_DOMAIN_NAME), since a certificate needs one.
+:80 {
     # Per-installation login from .env: `just setup` generates the password,
     # prints it once and stores only its bcrypt hash (scripts/setup.py).
     basic_auth /* {
@@ -11,11 +12,14 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
         output file /var/log/caddy/access.log
     }
 
-    # Redirect root to Web-Mock (exact match on /)
-    redir / /web-mock/
+    # The redirects to the trailing slash sit inside `handle`: a bare `redir`
+    # runs before `basic_auth` in Caddy's directive order and would answer
+    # without a login.
 
-    # Proxy to Web-Mock
-    redir /web-mock /web-mock/
+    # Proxy to Web-Mock (dev tool; stays until the Station app covers its views)
+    handle /web-mock {
+        redir * /web-mock/
+    }
     handle_path /web-mock/* {
         reverse_proxy web-mock:8001
     }
@@ -27,13 +31,17 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
     }
 
     # Proxy to DB Viewer
-    redir /db-viewer /db-viewer/
+    handle /db-viewer {
+        redir * /db-viewer/
+    }
     handle_path /db-viewer/* {
         reverse_proxy db-viewer:8002
     }
 
     # Proxy to Docs (MkDocs running on host)
-    redir /docs /docs/
+    handle /docs {
+        redir * /docs/
+    }
     handle_path /docs/* {
         reverse_proxy host.containers.internal:8085
     }
@@ -42,4 +50,34 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
     # handle /stream/* {
     #     reverse_proxy icecast:8080
     # }
+
+    # The Station app (ADR-0036): the static build inside this image
+    # (Containerfile). Every path no route above takes belongs to the app; its
+    # router resolves the path in the browser, so a page address gets
+    # index.html. A missing build asset stays a 404.
+    handle {
+        root * /srv/station
+
+        # Build assets carry a content hash in their name and never change.
+        # Only one that exists: a 404 must not be kept by a browser.
+        @immutable {
+            path /_app/immutable/*
+            file
+        }
+        header @immutable Cache-Control "public, max-age=31536000, immutable"
+        # Everything else is asked for again, so a new build shows at once.
+        @mutable not path /_app/immutable/*
+        header @mutable Cache-Control "no-cache"
+
+        @page {
+            not path /_app/*
+            file {
+                try_files {path} /index.html
+            }
+        }
+        rewrite @page {file_match.relative}
+        file_server {
+            precompressed br gzip
+        }
+    }
 }

@@ -1,0 +1,12 @@
+# pnpm's settings for the web package (pnpm 12 reads them here, not from package.json).
+# Every version in package.json is pinned exactly; a new one is written the same way.
+saveExact: true
+peerDependencyRules:
+  allowedVersions:
+    # openapi-typescript names TypeScript 5 as its peer; it runs on the project's 6,
+    # so pnpm takes that one for it and installs no second TypeScript.
+    openapi-typescript>typescript: "6"
+    # runed (under bits-ui) names SvelteKit 2 as an optional peer; it works on 3.
+    runed>@sveltejs/kit: "3"
+minimumReleaseAgeExclude:
+  - "@lucide/svelte@1.88.0"

@@ -1,0 +1,59 @@
+{
+  "name": "silvasonic-web",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  },
+  "description": "The Station app of Silvasonic: a SvelteKit single-page app, built into web/build and served by the Gateway (ADR-0036)",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "svelte-kit sync && vite build",
+    "preview": "vite preview",
+    "i18n": "node scripts/compile-i18n.mjs",
+    "check": "svelte-kit sync && node scripts/compile-i18n.mjs && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "lint": "biome ci .",
+    "format:check": "biome format .",
+    "fix": "biome check --write .",
+    "test:unit": "vitest run",
+    "test:e2e": "playwright test",
+    "gen:api": "node scripts/gen-api.mjs",
+    "gen:api:check": "node scripts/gen-api.mjs --check",
+    "design:sync": "node scripts/sync-design.mjs",
+    "design:check": "node scripts/sync-design.mjs --check",
+    "gate": "pnpm run lint && pnpm run design:check && pnpm run gen:api:check && pnpm run check && pnpm run test:unit",
+    "test:e2e:container": "node scripts/e2e-container.mjs",
+    "record:api": "node e2e/record.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
+    "@lucide/svelte": "1.88.0",
+    "arbo-design": "link:./vendor/arbo-design",
+    "bits-ui": "2.21.0",
+    "clsx": "2.1.1",
+    "echarts": "6.1.0",
+    "openapi-fetch": "0.17.0",
+    "svelte": "5.57.3",
+    "tailwind-merge": "3.7.0",
+    "tailwind-variants": "3.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.7",
+    "@inlang/paraglide-js": "2.29.3",
+    "@inlang/plugin-message-format": "4.6.0",
+    "@playwright/test": "1.64.1",
+    "@sveltejs/adapter-static": "4.0.1",
+    "@sveltejs/kit": "3.1.1",
+    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.6",
+    "openapi-typescript": "7.13.0",
+    "svelte-check": "4.7.8",
+    "tailwindcss": "4.3.5",
+    "typescript": "6.0.3",
+    "vite": "8.3.8",
+    "vitest": "5.1.0"
+  },
+  "packageManager": "pnpm@12.18.0"
+}

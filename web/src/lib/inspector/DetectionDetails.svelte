@@ -1,0 +1,100 @@
+<script lang="ts">
+// A detection in the inspector (web_interface_shell.md §4): what was heard,
+// how sure the analyzer is, where and when, its review, and its clip. The
+// spectrogram is drawn in the browser from the clip (ADR-0036), so both wait
+// for the station to serve media.
+import AudioLines from "@lucide/svelte/icons/audio-lines";
+import Bird from "@lucide/svelte/icons/bird";
+import Play from "@lucide/svelte/icons/play";
+import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
+import type { Schemas } from "#lib/api/client.ts";
+import EmptyState from "#lib/components/EmptyState.svelte";
+import Facts from "#lib/components/Facts.svelte";
+import { Button } from "#lib/components/ui/button/index.ts";
+import { formatDuration } from "#lib/format/duration.ts";
+import { formatConfidence } from "#lib/format/number.ts";
+import { formatDateTimeFull } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { analyzerLabel, reviewLabel } from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { detectionCaption } from "#lib/shell/held.ts";
+import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
+import { player } from "#lib/shell/player.svelte.ts";
+import { station } from "#lib/shell/station.svelte.ts";
+import { page } from "$app/state";
+
+let { detection }: { detection: Schemas["Detection"] } = $props();
+
+let started = $derived(new Date(detection.started_at));
+let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
+let microphone = $derived(station.microphoneName(detection.microphone_id));
+let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
+
+function play(): void {
+  if (!detection.clip_url) return;
+  player.play({ ...detectionCaption(detection), src: detection.clip_url, detection });
+}
+</script>
+
+<div class="space-y-4" data-testid="detection-details">
+  <div>
+    <h3 class="text-xl font-semibold">{detection.common_name}</h3>
+    <!-- A sound class that is no species (an engine, speech) has one name for both. -->
+    {#if detection.scientific_name !== detection.common_name}
+      <p class="text-muted-foreground italic">{detection.scientific_name}</p>
+    {/if}
+  </div>
+
+  <div>
+    <div class="flex items-baseline justify-between text-sm">
+      <span class="text-muted-foreground">{m.detection_confidence()}</span>
+      <span class="num font-medium">{formatConfidence(detection.confidence, i18n.locale)}</span>
+    </div>
+    <div class="mt-1 h-2 overflow-hidden rounded-full bg-muted">
+      <div class="h-full rounded-full bg-primary" style:width="{detection.confidence * 100}%"></div>
+    </div>
+  </div>
+
+  {#if detection.clip_url && !player.mediaUnavailable}
+    <Button class="w-full" onclick={play}>
+      <Play aria-hidden="true" />{m.detection_play()}
+    </Button>
+  {:else}
+    <EmptyState
+      kind="unavailable"
+      icon={AudioLines}
+      title={m.detection_media_unavailable_title()}
+      text={m.detection_media_unavailable_text()}
+    />
+  {/if}
+
+  {#if detection.clock_synced === false}
+    <p class="flex items-start gap-2 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-text">
+      <TriangleAlert class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      {m.detection_clock_unsynced()}
+    </p>
+  {/if}
+
+  <Facts
+    rows={[
+      { term: m.detection_time(), value: when },
+      { term: m.detection_duration(), value: formatDuration(seconds, i18n.locale) },
+      { term: m.detection_microphone(), value: microphone },
+      { term: m.detection_review(), value: reviewLabel(detection.review.state) },
+      {
+        term: m.detection_analyzer(),
+        value: [analyzerLabel(detection.analyzer), detection.model_version]
+          .filter(Boolean)
+          .join(" "),
+      },
+    ]}
+  />
+
+  <!-- A species is a place: its page; not offered on that page itself. -->
+  {#if !page.url.pathname.startsWith(`${SPECIES_PATH}/`)}
+    <Button variant="outline" class="w-full" href={range.href(speciesPath(detection.species_id))}>
+      <Bird aria-hidden="true" />{m.species_page_link()}
+    </Button>
+  {/if}
+</div>

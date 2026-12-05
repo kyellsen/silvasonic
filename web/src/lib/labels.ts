@@ -1,0 +1,273 @@
+// The words for the enum values of the contract. Enums are open (contract,
+// Conventions): a value the app does not know is shown as it came.
+import type { Schemas } from "#lib/api/client.ts";
+import { m } from "#lib/paraglide/messages.js";
+
+type Words = Record<string, () => string>;
+
+function word(words: Words, value: string): string {
+  return words[value]?.() ?? value;
+}
+
+const RECORDING: Words = {
+  recording: () => m.recording_state_recording(),
+  starting: () => m.recording_state_starting(),
+  stopped: () => m.recording_state_stopped(),
+  failed: () => m.recording_state_failed(),
+  unknown: () => m.recording_state_unknown(),
+};
+
+/** A microphone's recording state. */
+export function recordingStateLabel(state: string): string {
+  return word(RECORDING, state);
+}
+
+const CONNECTION: Words = {
+  connected: () => m.connection_connected(),
+  disconnected: () => m.connection_disconnected(),
+};
+
+export function connectionLabel(state: string): string {
+  return word(CONNECTION, state);
+}
+
+const ENROLLMENT: Words = {
+  pending: () => m.enrollment_pending(),
+  enrolled: () => m.enrollment_enrolled(),
+  ignored: () => m.enrollment_ignored(),
+};
+
+export function enrollmentLabel(state: string): string {
+  return word(ENROLLMENT, state);
+}
+
+const REVIEW: Words = {
+  unreviewed: () => m.review_unreviewed(),
+  confirmed: () => m.review_confirmed(),
+  rejected: () => m.review_rejected(),
+};
+
+export function reviewLabel(state: string): string {
+  return word(REVIEW, state);
+}
+
+const RETENTION: Words = {
+  normal: () => m.retention_normal(),
+  warning: () => m.retention_warning(),
+  critical: () => m.retention_critical(),
+  emergency: () => m.retention_emergency(),
+};
+
+export function retentionLabel(level: string): string {
+  return word(RETENTION, level);
+}
+
+const SYNC: Words = {
+  disabled: () => m.sync_state_disabled(),
+  unconfigured: () => m.sync_state_unconfigured(),
+  idle: () => m.sync_state_idle(),
+  uploading: () => m.sync_state_uploading(),
+  waiting_for_window: () => m.sync_state_waiting(),
+  failing: () => m.sync_state_failing(),
+};
+
+export function syncStateLabel(state: string): string {
+  return word(SYNC, state);
+}
+
+const COMPONENT: Words = {
+  running: () => m.component_running(),
+  idle: () => m.component_idle(),
+  starting: () => m.component_starting(),
+  stopped: () => m.component_stopped(),
+  failed: () => m.component_failed(),
+  unknown: () => m.component_unknown(),
+};
+
+export function componentStateLabel(state: string): string {
+  return word(COMPONENT, state);
+}
+
+const MODULE_STATE: Words = {
+  disabled: () => m.module_state_disabled(),
+  unavailable: () => m.module_state_unavailable(),
+};
+
+/** What a module is doing; a state the app does not know shows as it is. */
+export function moduleStateLabel(state: string): string {
+  return MODULE_STATE[state]?.() ?? componentStateLabel(state);
+}
+
+const MODULE_CATEGORY: Words = {
+  analysis: () => m.module_category_analysis(),
+  sync: () => m.module_category_sync(),
+  environment: () => m.module_category_environment(),
+  audio: () => m.module_category_audio(),
+  network: () => m.module_category_network(),
+};
+
+export function moduleCategoryLabel(category: string): string {
+  return word(MODULE_CATEGORY, category);
+}
+
+const MODULE_NAME: Words = {
+  cloud_sync: () => m.component_kind_sync(),
+  weather: () => m.component_kind_weather(),
+  livesound: () => m.component_kind_live_audio(),
+};
+
+/** A module by name: an analyzer under its maker's name, the others in the app's words. */
+export function moduleLabel(id: string): string {
+  return MODULE_NAME[id]?.() ?? analyzerLabel(id);
+}
+
+const COMPONENT_KIND: Words = {
+  capture: () => m.component_kind_capture(),
+  indexing: () => m.component_kind_indexing(),
+  retention: () => m.component_kind_retention(),
+  sync: () => m.component_kind_sync(),
+  analysis: () => m.component_kind_analysis(),
+  orchestration: () => m.component_kind_orchestration(),
+  database: () => m.component_kind_database(),
+  api: () => m.component_kind_api(),
+  weather: () => m.component_kind_weather(),
+  live_audio: () => m.component_kind_live_audio(),
+};
+
+export function componentKindLabel(kind: string): string {
+  return word(COMPONENT_KIND, kind);
+}
+
+const COMPONENT_MESSAGE: Words = {
+  no_heartbeat: () => m.component_message_no_heartbeat(),
+  no_location: () => m.component_message_no_location(),
+};
+
+/** What a service reports: the words for a code the app knows, else the service's own text. */
+export function componentMessage(message: string): string {
+  return word(COMPONENT_MESSAGE, message);
+}
+
+const STATION_STATE: Words = {
+  ok: () => m.station_state_ok(),
+  degraded: () => m.station_state_degraded(),
+  error: () => m.station_state_error(),
+};
+
+export function stationStateLabel(state: string): string {
+  return word(STATION_STATE, state);
+}
+
+const DELETION: Words = {
+  retention: () => m.deletion_retention(),
+  manual: () => m.deletion_manual(),
+};
+
+/** What deleted the audio of a recording. */
+export function deletionLabel(reason: string): string {
+  return word(DELETION, reason);
+}
+
+/** The kinds of upload target under the names of their protocols; they are not translated. */
+const SYNC_TARGETS: Record<string, string> = { webdav: "WebDAV", s3: "S3", sftp: "SFTP" };
+
+export function syncTargetLabel(type: string): string {
+  return SYNC_TARGETS[type] ?? type;
+}
+
+const SPECIES_CATEGORY: Words = {
+  bird: () => m.species_category_bird(),
+  bat: () => m.species_category_bat(),
+  mammal: () => m.species_category_mammal(),
+  amphibian: () => m.species_category_amphibian(),
+  insect: () => m.species_category_insect(),
+  human: () => m.species_category_human(),
+  environment: () => m.species_category_environment(),
+  other: () => m.species_category_other(),
+};
+
+/** The group a species belongs to; `human` and `environment` are sound classes, not species. */
+export function speciesCategoryLabel(category: string): string {
+  return word(SPECIES_CATEGORY, category);
+}
+
+/**
+ * The categories that are animal species. An analyzer also reports sound
+ * classes (`human`, `environment`, and what it files as `other`, such as an
+ * engine); a count or a list of species leaves those out.
+ */
+export const ANIMAL_CATEGORIES = ["bird", "bat", "mammal", "amphibian", "insect"] as const;
+
+const COVERAGE: Words = {
+  complete: () => m.coverage_state_complete(),
+  gaps: () => m.coverage_state_gaps(),
+  none: () => m.coverage_state_none(),
+  idle: () => m.coverage_state_idle(),
+};
+
+/** What a microphone recorded of an hour or a day (lib/timeline/coverage.ts). */
+export function coverageStateLabel(state: string): string {
+  return word(COVERAGE, state);
+}
+
+const ANALYSIS: Words = {
+  pending: () => m.analysis_pending(),
+  done: () => m.analysis_done(),
+  failed: () => m.analysis_failed(),
+  skipped: () => m.analysis_skipped(),
+};
+
+/** How far an analyzer is with a recording. */
+export function analysisStateLabel(state: string): string {
+  return word(ANALYSIS, state);
+}
+
+const ALERT: Words = {
+  "recording.stalled": () => m.alert_recording_stalled(),
+  "storage.warning": () => m.alert_storage_warning(),
+  "storage.critical": () => m.alert_storage_critical(),
+  "clock.unsynced": () => m.alert_clock_unsynced(),
+  "station.location_missing": () => m.alert_location_missing(),
+  "sync.failing": () => m.alert_sync_failing(),
+  "analysis.failing": () => m.alert_analysis_failing(),
+  "analysis.stalled": () => m.alert_analysis_stalled(),
+  "analysis.lagging": () => m.alert_analysis_lagging(),
+  "sync.budget_exhausted": () => m.alert_sync_budget_exhausted(),
+};
+
+/**
+ * What an alert says is wrong; the contract sends a code, the wording is the
+ * app's. A code the app does not know yet is shown as it is.
+ */
+export function alertTitle(code: string): string {
+  return word(ALERT, code);
+}
+
+/** Whether the app has its own words for an alert code. */
+export function isKnownAlert(code: string): boolean {
+  return code in ALERT;
+}
+
+/** The analyzers under the names their makers give them; they are not translated. */
+const ANALYZERS: Record<string, string> = { birdnet: "BirdNET", bats: "BatDetect" };
+
+export function analyzerLabel(analyzer: string): string {
+  return ANALYZERS[analyzer] ?? analyzer;
+}
+
+/** How a state is coloured: the state colours of the tokens, only where there is a state. */
+export type Tone = "success" | "warning" | "danger" | "neutral";
+
+/** The tone of a microphone's recording state. `stopped` is a choice, not a fault. */
+export function recordingTone(activity: Schemas["RecordingActivity"]): Tone {
+  switch (activity.state) {
+    case "recording":
+      return "success";
+    case "starting":
+      return "warning";
+    case "failed":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "package": "arbo-design",
+  "tag": "v0.1.0",
+  "commit": "688d064e500bb769d5dc2beb97de1514bf898cdb",
+  "files": {
+    "css/daisyui.css": "3f31d29e6a6186537089113fc9709992e788a5b22adea5ade608476fd78ad5de",
+    "css/echarts.json": "5843a5ccaa9a62d6726bcc8066afbad354e3c198df969a9a2928a1e28f971193",
+    "css/palette.css": "f10ba2e230df48a0c769f1349d0f96b40e5df8d439a004fa83a2a728eba9476a",
+    "css/shadcn.css": "ee697406ac49223f7fd8b1cb478bb7e62919535217c784798599c3d1f12cf434",
+    "css/tokens.css": "82677f12f9772f8bf532e17c444f32ef41f18d9beebdbb77b8b325fa5a18b5d8",
+    "css/tokens.json": "dbc4537ae68c14d93ca5da83a6e2e6117eed5552162d415f932e0a8c16eab3de",
+    "css/uplot.css": "0effe0a08dc521f566ea23a42e1ed4ba42a7f3bee797ee34b3f8ad656c15c9be",
+    "css/uplot.json": "8c4b49ef2f82061ee1086e14a5c73592a5828adfdcbb98dcbc6f9b0f4753a968",
+    "package.json": "0b31b318a0e961ce5c98350f520a12baa1b26cf403ac5074d3650ffbf659e304"
+  }
+}

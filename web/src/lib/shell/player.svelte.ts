@@ -1,0 +1,93 @@
+// What is sounding (web_interface_shell.md §7): one clip at a time, played by
+// one audio element, shown in the player bar while it plays. The media come
+// from the URL fields of the API (`clip_url`); a station that does not serve
+// them yet answers with an error, which the bar and the inspector say.
+import type { Schemas } from "#lib/api/client.ts";
+
+export interface Track {
+  /** What is playing, such as a species name. */
+  title: string;
+  /** Where and when, such as a microphone and a time. */
+  subtitle: string;
+  src: string;
+  /** The detection the clip belongs to; selecting the bar opens it in the inspector. */
+  detection: Schemas["Detection"] | null;
+  /** The recording that plays, where it is one; selecting the bar opens it. */
+  recording?: Schemas["Recording"] | null;
+}
+
+class Player {
+  track = $state<Track | null>(null);
+  playing = $state(false);
+  /** 0 to 1. */
+  progress = $state(0);
+  /** The station did not deliver the clip. */
+  failed = $state(false);
+  /** Set once a clip failed to load: the station serves no media (yet). */
+  mediaUnavailable = $state(false);
+  #audio: HTMLAudioElement | null = null;
+
+  #element(): HTMLAudioElement {
+    if (this.#audio) return this.#audio;
+    const audio = new Audio();
+    audio.addEventListener("playing", () => {
+      this.playing = true;
+    });
+    audio.addEventListener("pause", () => {
+      this.playing = false;
+    });
+    audio.addEventListener("ended", () => {
+      this.playing = false;
+      this.progress = 1;
+    });
+    audio.addEventListener("timeupdate", () => {
+      this.progress = audio.duration > 0 ? audio.currentTime / audio.duration : 0;
+    });
+    audio.addEventListener("error", () => {
+      this.playing = false;
+      this.failed = true;
+      this.mediaUnavailable = true;
+    });
+    this.#audio = audio;
+    return audio;
+  }
+
+  /** Starts a clip; the bar appears. */
+  play(track: Track): void {
+    const audio = this.#element();
+    this.track = track;
+    this.failed = false;
+    this.progress = 0;
+    audio.src = track.src;
+    // A refused or failed start arrives as the element's `error` event too.
+    audio.play().catch(() => {});
+  }
+
+  /** Pauses or resumes the clip. */
+  toggle(): void {
+    const audio = this.#audio;
+    if (!audio || this.failed) return;
+    if (audio.paused) audio.play().catch(() => {});
+    else audio.pause();
+  }
+
+  /** Moves to a place in what plays, 0 to 1. */
+  seek(share: number): void {
+    const audio = this.#audio;
+    if (!audio || this.failed || !(audio.duration > 0)) return;
+    audio.currentTime = Math.min(1, Math.max(0, share)) * audio.duration;
+  }
+
+  /** Stops the clip; the bar disappears. */
+  stop(): void {
+    this.#audio?.pause();
+    this.#audio?.removeAttribute("src");
+    this.track = null;
+    this.playing = false;
+    this.failed = false;
+    this.progress = 0;
+  }
+}
+
+/** The app's one player. */
+export const player = new Player();

@@ -1,6 +1,6 @@
 # Web Interface
 
-> **Status:** planned — v0.11.0 ([Milestone](../development/milestones/milestone_0_11_0.md)) · **Served by:** the Gateway, as static files; no container and no port of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md))
+> **Status:** partial — v0.11.0 ([Milestone](../development/milestones/milestone_0_11_0.md)); what is built: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md) · **Served by:** the Gateway, as static files; no container and no port of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md))
 > **Prototype:** The `web-mock` service (since v0.2.0, Port 8001) implements the full UI shell with mock data. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md).
 
 The Web-Interface is the local management console for the Silvasonic recording station. It provides a real-time system dashboard, device management, service configuration, and live audio monitoring — all from a browser, without SSH.

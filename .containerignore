@@ -50,6 +50,14 @@ LICENCE
 
 # Frontend
 node_modules/
+# The Station app (web/): the Gateway image installs and builds it itself.
+web/node_modules/
+web/build/
+web/.svelte-kit/
+web/src/lib/paraglide/
+web/test-results/
+web/playwright-report/
+web/e2e/
 
 # Deployment / Temporary
 .gemini/

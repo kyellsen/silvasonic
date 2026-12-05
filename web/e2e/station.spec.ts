@@ -1,0 +1,476 @@
+// The Station pages: identity, microphones, storage with its forecast, from
+// the recorded answers of a real station.
+import { expect, type Page, test } from "@playwright/test";
+import { asked, onPhone, playBack, recorded } from "./api.ts";
+import { deleted, reported, syncOff, uploads } from "./reported.ts";
+
+function details(page: Page, phone: boolean) {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector");
+}
+
+/** Answers `GET /sync/uploads` from the written attempts, with the filters of the request. */
+async function playUploads(page: Page): Promise<void> {
+  await page.route("**/api/v1/sync/uploads?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const success = params.get("success");
+    const recording = params.get("recording_id");
+    const items = uploads.filter(
+      (upload) =>
+        (success === null || String(upload.success) === success) &&
+        (recording === null || upload.recording_id === recording),
+    );
+    await route.fulfill({ json: { items, next_cursor: null } });
+  });
+}
+
+test("names the station and lists its microphones", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station");
+  const line = page.getByTestId("station-identity-line");
+  await expect(line).toContainText(recorded.station.name);
+  await expect(line).toContainText(recorded.station.software.version);
+  const cards = page.getByTestId("microphone-card");
+  await expect(cards).toHaveCount(recorded.microphones.items.length);
+  for (const [index, microphone] of recorded.microphones.items.entries()) {
+    await expect(cards.nth(index)).toContainText(microphone.name);
+    // The API knows no live state yet and says so; the card does not guess.
+    await expect(cards.nth(index)).toContainText("State unknown");
+  }
+});
+
+test("a microphone that reports its state shows it", async ({ page }) => {
+  await playBack(page, reported);
+  await page.goto("/station");
+  const cards = page.getByTestId("microphone-card");
+  await expect(cards.nth(0)).toContainText("Recording");
+  await expect(cards.nth(1)).toContainText("Recording failed");
+});
+
+test("a microphone opens in the details", async ({ page }, testInfo) => {
+  await playBack(page);
+  await page.goto("/station");
+  await page.getByTestId("microphone-card").first().click();
+  const shown = page
+    .getByTestId(onPhone(testInfo.project.name) ? "inspector-sheet" : "inspector")
+    .getByTestId("microphone-details");
+  await expect(shown).toBeVisible();
+  await expect(shown).toContainText(recorded.microphones.items[0]?.name ?? "");
+});
+
+test("storage shows usage, thresholds and the forecast", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station");
+  await page.getByRole("link", { name: "Storage and Sync" }).click();
+  await expect(page).toHaveURL(/\/station\/storage$/);
+  const storage = recorded.storage;
+  const percent = new Intl.NumberFormat("en", { style: "percent" });
+  await expect(page.getByTestId("storage-usage")).toContainText(
+    percent.format(storage.used_percent / 100),
+  );
+  await expect(page.getByTestId("storage-usage")).toContainText(
+    percent.format(storage.thresholds.warning_percent / 100),
+  );
+  // Past a year the forecast gives no count of days.
+  const left = storage.days_until_cleanup ?? 0;
+  const days = new Intl.NumberFormat("en").format(Math.round(left));
+  await expect(page.getByTestId("storage-forecast")).toContainText(
+    left > 365 ? "in more than a year" : `${days} days`,
+  );
+  // The upload state is not served yet.
+  await expect(page.locator('main [data-state="unavailable"]')).toContainText(
+    "Upload state is not reported yet",
+  );
+});
+
+test("diagnostics hold the identity of the station", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/diagnostics");
+  const identity = page.getByTestId("station-identity");
+  await expect(identity).toContainText(recorded.station.id);
+  await expect(identity).toContainText(recorded.station.timezone ?? "Not set");
+  await expect(identity).toContainText(recorded.station.hardware?.architecture ?? "");
+});
+
+test("the upload shows its state, its queue and its target", async ({ page }) => {
+  await playBack(page, reported);
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const sync = page.getByTestId("sync");
+  await expect(sync).toHaveAttribute("data-target", "set");
+  await expect(sync).toContainText("Up to date");
+  await expect(sync).toContainText("WebDAV");
+  await expect(sync).toContainText("https://archive.example.org/remote.php/dav");
+  await expect(sync).toContainText("connection timed out");
+  // The last success is newer than the last attempt that did not reach the target.
+  await expect(sync).not.toContainText("Target not reached");
+});
+
+test("an upload that is switched off says so and shows no queue", async ({ page }) => {
+  await playBack(page, { ...reported, "/sync": syncOff });
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const sync = page.getByTestId("sync");
+  await expect(sync).toHaveAttribute("data-target", "off");
+  await expect(sync).toContainText("Upload is switched off");
+  await expect(sync).not.toContainText("In the queue");
+});
+
+test("upload attempts are listed and filtered, and one opens with the others for its recording", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const failed = uploads.filter((upload) => !upload.success);
+  const retried = uploads.filter((upload) => upload.recording_id === failed[0]?.recording_id);
+  const recording = recorded.recordings.season.items.find(
+    (item) => item.id === failed[0]?.recording_id,
+  );
+  if (!recording) throw new Error("the written attempts name no recorded recording");
+  await playBack(page, { ...reported, [`/recordings/${recording.id}`]: recording });
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const rows = page.getByTestId("uploads").getByRole("button");
+  await expect(rows).toHaveCount(uploads.length);
+
+  const request = asked(page, "/sync/uploads", { success: "false" });
+  await page.getByTestId("filter-uploads").selectOption("failed");
+  await request;
+  await expect(page).toHaveURL(/[?&]uploads=failed\b/);
+  await expect(rows).toHaveCount(failed.length);
+  await page.reload();
+  await expect(page.getByTestId("filter-uploads")).toHaveValue("failed");
+  await expect(rows).toHaveCount(failed.length);
+
+  await rows.first().click();
+  const shown = details(page, phone).getByTestId("upload-details");
+  await expect(shown).toContainText("connection timed out");
+  await expect(shown.getByTestId("upload-attempts").getByRole("listitem")).toHaveCount(
+    retried.length,
+  );
+  await shown.getByRole("button", { name: "Show the recording" }).click();
+  await expect(details(page, phone).getByTestId("recording-details")).toBeVisible();
+});
+
+test("deleted recordings are listed with when and by what, and open as recordings", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.route("**/api/v1/recordings?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("deleted") !== "only") return route.fallback();
+    expect(params.get("sort")).toBe("-deleted_at");
+    await route.fulfill({ json: { items: deleted, next_cursor: null } });
+  });
+  await page.goto("/station/storage");
+  const rows = page.getByTestId("deleted-recordings").getByRole("button");
+  await expect(rows).toHaveCount(deleted.length);
+  await expect(rows.first()).toContainText("Clean-up");
+  await rows.first().click();
+  const shown = details(page, phone).getByTestId("recording-details");
+  await expect(shown).toContainText("Audio deleted");
+  await expect(shown.getByRole("button", { name: "Listen" })).toHaveCount(0);
+});
+
+test("a station that has deleted nothing says so", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/storage");
+  await expect(page.getByTestId("deleted-none")).toHaveText(
+    "The station has deleted no recording yet.",
+  );
+});
+
+test("diagnostics name the services, and a service opens with what it reports", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [first] = recorded.microphones.items;
+  await playBack(page, reported);
+  await page.goto("/station/diagnostics");
+  const services = page.getByTestId("services").getByRole("button");
+  await expect(services).toHaveCount(4);
+  await expect(services.first()).toContainText(`Capture · ${first?.name ?? ""}`);
+  await expect(services.first()).toContainText("Running");
+  const birdnet = services.filter({ hasText: "BirdNET" });
+  await expect(birdnet).toContainText("The station has no location");
+  await birdnet.click();
+  const shown = details(page, phone).getByTestId("component-details");
+  await expect(shown).toContainText("Analysis");
+  await expect(shown).toContainText("birdnet");
+});
+
+test("diagnostics list the active alerts, each leading to its cause", async ({ page }) => {
+  await playBack(page, {
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfa",
+          code: "analysis.stalled",
+          severity: "warning",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", last_finished_at: null },
+          raised_at: "2026-12-05T18:20:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfc",
+          code: "module.failed",
+          severity: "critical",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { restarts: 3 },
+          raised_at: "2026-12-05T18:00:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/station/diagnostics");
+  const alerts = page.locator("main").getByTestId("alerts");
+  const items = alerts.getByRole("listitem");
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toContainText("An analysis has stopped finishing recordings");
+  await expect(items.first()).toContainText("BatDetect · oldest recorded 1 hr. ago");
+  await expect(items.first()).toContainText("restarting it helps");
+  // A code the app has no words for yet: the code and what the API sent with it.
+  await expect(items.nth(1)).toContainText("module.failed");
+  await expect(items.nth(1)).toContainText("module bats · restarts: 3");
+  await expect(items.nth(1).getByRole("link")).toHaveCount(0);
+  await alerts.getByRole("link", { name: /Storage is filling up/ }).click();
+  await expect(page).toHaveURL(/\/station\/storage$/);
+});
+
+test("diagnostics say when the station lists no alert", async ({ page }) => {
+  await playBack(page, { "/alerts": { items: [], next_cursor: null } });
+  await page.goto("/station/diagnostics");
+  await expect(page.getByTestId("alerts-none")).toBeVisible();
+});
+
+test("a busy station is told calmly in the app's words, not the server's", async ({ page }) => {
+  await playBack(page);
+  await page.route("**/api/v1/alerts?**", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "5" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "busy" }),
+    }),
+  );
+  await page.goto("/station/diagnostics");
+  const card = page.locator("main").getByTestId("query-busy").first();
+  await expect(card).toHaveText("The station is busy for a moment. The page asks again by itself.");
+  await expect(card).not.toContainText("Service Unavailable");
+  // Busy for a moment is not a fault: no alert and no danger colour.
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+const MODULE = {
+  category: "analysis",
+  available: true,
+  message: null,
+  updated_at: "2026-12-05T08:00:00Z",
+};
+
+test("modules show whether they are wanted, their state and what they do", async ({ page }) => {
+  await playBack(page, {
+    "/modules": {
+      items: [
+        {
+          ...MODULE,
+          id: "birdnet",
+          enabled: true,
+          state: "running",
+          activity: {
+            pending_count: 1385,
+            processed_count: 240,
+            error_count: 0,
+            average_duration_ms: 850,
+            last_activity_at: "2026-12-05T18:20:00Z",
+            model_version: "2.4",
+          },
+        },
+        { ...MODULE, id: "bats", enabled: false, state: "disabled", activity: {} },
+        {
+          ...MODULE,
+          id: "cloud_sync",
+          category: "sync",
+          enabled: true,
+          state: "rebooting",
+          message: "no_heartbeat",
+          activity: {},
+        },
+        {
+          ...MODULE,
+          id: "weather",
+          category: "environment",
+          available: false,
+          enabled: false,
+          state: "unavailable",
+          activity: {},
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/station/modules");
+  const modules = page.getByTestId("module");
+  await expect(modules).toHaveCount(4);
+  const birdnet = page.locator('[data-module="birdnet"]');
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Running");
+  await expect(birdnet).toContainText("1,385");
+  await expect(birdnet).toContainText("850 ms");
+  await expect(birdnet).toContainText("2.4");
+  await expect(page.locator('[data-module="bats"]').getByTestId("module-state")).toHaveText(
+    "Switched off",
+  );
+  // A state the app does not know yet shows as the station sends it.
+  const upload = page.locator('[data-module="cloud_sync"]');
+  await expect(upload.getByTestId("module-state")).toHaveText("rebooting");
+  await expect(upload).toContainText("sends no heartbeat");
+  await expect(page.locator('[data-module="weather"]')).toContainText(
+    "This station cannot run this module.",
+  );
+  // The recorded station takes no changes: no switch, and one sentence says so.
+  await expect(page.locator("main").getByRole("switch")).toHaveCount(0);
+  await expect(page.getByTestId("modules-read-only")).toContainText("can only be read");
+});
+
+const BATS = { ...MODULE, id: "bats", enabled: false, state: "disabled", activity: {} };
+
+test("a module is switched where the station takes changes, and shows what the API answers", async ({
+  page,
+}) => {
+  const requests: unknown[] = [];
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await page.route("**/api/v1/modules/bats", async (route) => {
+    requests.push({
+      method: route.request().method(),
+      type: route.request().headers()["content-type"],
+      body: route.request().postDataJSON(),
+    });
+    // Switched on, but not running yet: the card shows this, not "Running".
+    await route.fulfill({ json: { ...BATS, enabled: true, state: "starting" } });
+  });
+  await page.goto("/station/modules");
+  await expect(page.getByTestId("modules-read-only")).toHaveCount(0);
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  const bats = page.locator('[data-module="bats"]');
+  await expect(bats.getByTestId("module-state")).toHaveText("Starting");
+  expect(requests).toEqual([
+    { method: "PATCH", type: "application/merge-patch+json", body: { enabled: true } },
+  ]);
+});
+
+test("a busy station database means try again, and the switch stays as it was", async ({
+  page,
+}) => {
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await page.route("**/api/v1/modules/bats", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "2" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "database_busy" }),
+    }),
+  );
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText(
+    "The station's database is busy; try again in a moment.",
+  );
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+/** Answers a switch of `id` with a 409 problem of `code`. */
+async function refuse(page: Page, id: string, code: string): Promise<void> {
+  await page.route(`**/api/v1/modules/${id}`, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: "application/problem+json",
+      body: JSON.stringify({ title: "Conflict", status: 409, code }),
+    }),
+  );
+}
+
+test("a refused switch is a calm notice: a module the station cannot run", async ({ page }) => {
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await refuse(page, "bats", "module_unavailable");
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText("This station cannot run the module.");
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("a refused switch is a calm notice: Upload without a target", async ({ page }) => {
+  const upload = { ...BATS, id: "cloud_sync", category: "sync" };
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [upload], next_cursor: null },
+  });
+  await refuse(page, "cloud_sync", "conflict");
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText(
+    "Upload needs a target before it can be switched on.",
+  );
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("a database of another schema version is told calmly, not as an alarm", async ({ page }) => {
+  await playBack(page);
+  await page.route("**/api/v1/modules", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        title: "Service Unavailable",
+        status: 503,
+        code: "database_schema_mismatch",
+      }),
+    }),
+  );
+  await page.goto("/station/modules");
+  await expect(page.getByTestId("query-calm")).toContainText(
+    "The station's database and its software differ in version.",
+  );
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("the current station tab is in view, on a phone too", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/modules");
+  const tabs = page.getByRole("navigation", { name: "Station" });
+  await expect(tabs.getByRole("link", { name: "Modules" })).toBeInViewport({ ratio: 1 });
+});
+
+test("the modules page says when the station does not list its modules", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/modules");
+  await expect(page.locator("main")).toContainText("The station does not list its modules yet");
+});

@@ -1,0 +1,211 @@
+{
+  "items": [
+    {
+      "id": "01a2474f-03b8-7af8-baed-86566642369b",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "started_at": "2026-12-05T17:44:45Z",
+      "duration_s": 5.303166666666667,
+      "clock_synced": true,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "raw": {
+        "available": true,
+        "size_bytes": 1018286,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474f-03b8-7af8-baed-86566642369b/audio?stream=raw"
+      },
+      "processed": null,
+      "analysis": {
+        "birdnet": {
+          "state": "pending",
+          "reason": null,
+          "finished_at": null,
+          "detection_count": null
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a2474f-03b2-71dd-8c1c-f1dcb80fa78f",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "started_at": "2026-12-05T17:44:38Z",
+      "duration_s": 10.001666666666667,
+      "clock_synced": true,
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "raw": {
+        "available": true,
+        "size_bytes": 7681638,
+        "sample_rate_hz": 384000,
+        "audio_url": "/api/v1/recordings/01a2474f-03b2-71dd-8c1c-f1dcb80fa78f/audio?stream=raw"
+      },
+      "processed": {
+        "available": true,
+        "size_bytes": 960238,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474f-03b2-71dd-8c1c-f1dcb80fa78f/audio?stream=processed"
+      },
+      "analysis": {
+        "birdnet": {
+          "state": "pending",
+          "reason": null,
+          "finished_at": null,
+          "detection_count": null
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a2474e-f3ff-78ba-8041-ea44e6bc9530",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "started_at": "2026-12-05T17:44:35Z",
+      "duration_s": 10.003166666666667,
+      "clock_synced": true,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "raw": {
+        "available": true,
+        "size_bytes": 1920686,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474e-f3ff-78ba-8041-ea44e6bc9530/audio?stream=raw"
+      },
+      "processed": null,
+      "analysis": {
+        "birdnet": {
+          "state": "done",
+          "reason": null,
+          "finished_at": "2026-12-05T17:44:47.605080Z",
+          "detection_count": 0
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a2474e-ccd6-7db5-ab61-7ccb31ee495a",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "started_at": "2026-12-05T17:44:25Z",
+      "duration_s": 9.997291666666667,
+      "clock_synced": true,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "raw": {
+        "available": true,
+        "size_bytes": 1919558,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474e-ccd6-7db5-ab61-7ccb31ee495a/audio?stream=raw"
+      },
+      "processed": null,
+      "analysis": {
+        "birdnet": {
+          "state": "done",
+          "reason": null,
+          "finished_at": "2026-12-05T17:44:37.353067Z",
+          "detection_count": 0
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a2474e-a5b1-7e54-a9d3-bbbef10236de",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "started_at": "2026-12-05T17:44:15Z",
+      "duration_s": 10.003166666666667,
+      "clock_synced": true,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "raw": {
+        "available": true,
+        "size_bytes": 1920686,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474e-a5b1-7e54-a9d3-bbbef10236de/audio?stream=raw"
+      },
+      "processed": null,
+      "analysis": {
+        "birdnet": {
+          "state": "done",
+          "reason": null,
+          "finished_at": "2026-12-05T17:44:27.104333Z",
+          "detection_count": 0
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a2474e-7e85-7745-932c-dd23c82c8adb",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "started_at": "2026-12-05T17:44:05Z",
+      "duration_s": 9.99925,
+      "clock_synced": true,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "raw": {
+        "available": true,
+        "size_bytes": 1919934,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a2474e-7e85-7745-932c-dd23c82c8adb/audio?stream=raw"
+      },
+      "processed": null,
+      "analysis": {
+        "birdnet": {
+          "state": "done",
+          "reason": null,
+          "finished_at": "2026-12-05T17:44:16.866215Z",
+          "detection_count": 0
+        }
+      },
+      "detection_count": 0,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    },
+    {
+      "id": "01a24749-990a-7177-9f28-40a4b03d1dd4",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "started_at": "2026-12-05T17:38:44Z",
+      "duration_s": 10.002,
+      "clock_synced": true,
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "raw": {
+        "available": true,
+        "size_bytes": 7681638,
+        "sample_rate_hz": 384000,
+        "audio_url": "/api/v1/recordings/01a24749-990a-7177-9f28-40a4b03d1dd4/audio?stream=raw"
+      },
+      "processed": {
+        "available": true,
+        "size_bytes": 960270,
+        "sample_rate_hz": 48000,
+        "audio_url": "/api/v1/recordings/01a24749-990a-7177-9f28-40a4b03d1dd4/audio?stream=processed"
+      },
+      "analysis": {
+        "birdnet": {
+          "state": "done",
+          "reason": null,
+          "finished_at": "2026-12-05T17:42:50.111096Z",
+          "detection_count": 1
+        }
+      },
+      "detection_count": 1,
+      "uploaded_at": null,
+      "deleted_at": null,
+      "deletion_reason": null
+    }
+  ],
+  "next_cursor": null
+}

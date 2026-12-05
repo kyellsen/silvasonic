@@ -1,0 +1,64 @@
+/* The app's one stylesheet: Tailwind 4 with the design tokens of the product
+   family (ADR-0036). Every colour, the type and the radii come from the
+   package `arbo-design` (vendor/arbo-design, a pinned release): tokens.css
+   defines them for light and dark, shadcn.css maps them onto shadcn-svelte's
+   names and Tailwind utilities. This file defines no colour of its own, and
+   no component holds a colour literal or a fixed Tailwind palette class. */
+@import "tailwindcss";
+@import "arbo-design/tokens.css";
+@import "arbo-design/shadcn.css";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+/* The fonts are published under the family names "Geist Variable" and
+   "Geist Mono Variable"; the tokens ask for "Geist" and "Geist Mono". */
+@theme inline {
+  --font-sans: "Geist Variable", var(--arbo-font-sans);
+  --font-mono: "Geist Mono Variable", var(--arbo-font-mono);
+}
+
+/* shadcn-svelte's `dark:` variants follow the tokens' rule: the system's
+   scheme unless `data-theme` fixes one (web_interface_shell.md §6). */
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme]) *) {
+      @slot;
+    }
+  }
+  &:where([data-theme$="dark"], [data-theme$="dark"] *) {
+    @slot;
+  }
+}
+
+:root {
+  /* The frame's measures (web_interface_shell.md §1), from the click prototype. */
+  --shell-header: 4rem;
+  --shell-menu: 14.75rem;
+  --shell-rail: 5.25rem;
+  --shell-inspector: 22rem;
+  --shell-player: 4rem;
+  --shell-tabs: 4rem;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    font-family: var(--font-sans);
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    /* The shell works at 360 px without scrolling sideways. */
+    overflow-x: hidden;
+  }
+  /* Every control shows a visible focus ring, whatever its own styles. */
+  :focus-visible {
+    outline: var(--arbo-focus-width) solid var(--ring);
+    outline-offset: 2px;
+  }
+  /* Digits line up in every number the station reports. */
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+}

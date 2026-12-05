@@ -1,0 +1,195 @@
+// The navigation of web_interface_shell.md §8: the entries of the menu, the
+// tabs of the phone shell, the area colour of each place, and whether a page
+// has a time axis. One list serves the menu, the tab bar, the command palette
+// and the phone's page titles.
+import Activity from "@lucide/svelte/icons/activity";
+import CloudSun from "@lucide/svelte/icons/cloud-sun";
+import Ellipsis from "@lucide/svelte/icons/ellipsis";
+import Eye from "@lucide/svelte/icons/eye";
+import House from "@lucide/svelte/icons/house";
+import Info from "@lucide/svelte/icons/info";
+import LayoutDashboard from "@lucide/svelte/icons/layout-dashboard";
+import Mic from "@lucide/svelte/icons/mic";
+import Radio from "@lucide/svelte/icons/radio";
+import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+import type { Component } from "svelte";
+import { m } from "#lib/paraglide/messages.js";
+
+/** The `data-area` names of the design tokens (arbo_design, Areas). */
+export type Area = "silvasonic" | "silvasonic-umwelt" | "silvasonic-station";
+
+export interface NavEntry {
+  id: string;
+  path: string;
+  label: () => string;
+  icon: Component;
+  area: Area;
+  /** The page follows the time range; otherwise it shows the present state (*Now*). */
+  timeAxis: boolean;
+  /** A planned feature of `GET /info` the entry belongs to; it appears only while the station offers it. */
+  capability?: string;
+}
+
+const overview: NavEntry = {
+  id: "overview",
+  path: "/",
+  label: () => m.nav_overview(),
+  icon: LayoutDashboard,
+  area: "silvasonic",
+  timeAxis: true,
+};
+const discover: NavEntry = {
+  id: "discover",
+  path: "/discover",
+  label: () => m.nav_discover(),
+  icon: Eye,
+  area: "silvasonic",
+  timeAxis: true,
+};
+const timeline: NavEntry = {
+  id: "timeline",
+  path: "/timeline",
+  label: () => m.nav_timeline(),
+  icon: Activity,
+  area: "silvasonic",
+  timeAxis: true,
+};
+const live: NavEntry = {
+  id: "live",
+  path: "/live",
+  label: () => m.nav_live(),
+  icon: Radio,
+  area: "silvasonic",
+  timeAxis: false,
+};
+const environment: NavEntry = {
+  id: "environment",
+  path: "/environment",
+  label: () => m.nav_environment(),
+  icon: CloudSun,
+  area: "silvasonic-umwelt",
+  timeAxis: false,
+  capability: "weather",
+};
+const stationEntry: NavEntry = {
+  id: "station",
+  path: "/station",
+  label: () => m.nav_station(),
+  icon: Mic,
+  area: "silvasonic-station",
+  timeAxis: false,
+};
+const settings: NavEntry = {
+  id: "settings",
+  path: "/settings",
+  label: () => m.nav_settings(),
+  icon: SlidersHorizontal,
+  area: "silvasonic-station",
+  timeAxis: false,
+};
+const info: NavEntry = {
+  id: "info",
+  path: "/info",
+  label: () => m.nav_info(),
+  icon: Info,
+  area: "silvasonic-station",
+  timeAxis: false,
+};
+const more: NavEntry = {
+  id: "more",
+  path: "/more",
+  label: () => m.nav_more(),
+  icon: Ellipsis,
+  area: "silvasonic-station",
+  timeAxis: false,
+};
+
+export interface NavGroup {
+  label: () => string;
+  entries: NavEntry[];
+}
+
+/** The menu of the wide shell. */
+export const NAV_GROUPS: NavGroup[] = [
+  {
+    label: () => m.nav_group_observe(),
+    entries: [overview, discover, timeline, live, environment],
+  },
+  { label: () => m.nav_group_operate(), entries: [stationEntry, settings, info] },
+];
+
+/** The tab bar of the phone shell (§7); the overview is *Today* there. */
+export const TABS: NavEntry[] = [
+  { ...overview, id: "today", label: () => m.nav_today(), icon: House },
+  discover,
+  live,
+  stationEntry,
+  more,
+];
+
+/** What *More* lists on a phone: every entry that is no tab. */
+export const MORE_ENTRIES: NavEntry[] = [environment, timeline, settings, info];
+
+const ALL: NavEntry[] = [
+  overview,
+  discover,
+  timeline,
+  live,
+  environment,
+  stationEntry,
+  settings,
+  info,
+  more,
+];
+
+/** Whether an entry's place holds a path. */
+export function holds(entry: NavEntry, pathname: string): boolean {
+  if (entry.path === "/") return pathname === "/";
+  return pathname === entry.path || pathname.startsWith(`${entry.path}/`);
+}
+
+/** The entry a path belongs to, or null for a path the app does not know. */
+export function entryOf(pathname: string): NavEntry | null {
+  return ALL.find((entry) => holds(entry, pathname)) ?? null;
+}
+
+/** The entries a station shows: one that belongs to a feature appears only while the station offers it. */
+export function visible(entries: NavEntry[], has: (capability: string) => boolean): NavEntry[] {
+  return entries.filter((entry) => entry.capability === undefined || has(entry.capability));
+}
+
+/** The sub-pages of Station, as tabs under its title. */
+export const STATION_TABS = [
+  { path: "/station", label: () => m.station_tab_microphones() },
+  { path: "/station/storage", label: () => m.station_tab_storage() },
+  { path: "/station/diagnostics", label: () => m.station_tab_diagnostics() },
+  { path: "/station/modules", label: () => m.station_tab_modules() },
+] as const;
+
+/** Where the page of a species is: a place inside Discover (§4). */
+export const SPECIES_PATH = "/discover/species";
+
+/** The address of a species' page, without the time range. */
+export function speciesPath(id: string): string {
+  return `${SPECIES_PATH}/${encodeURIComponent(id)}`;
+}
+
+/**
+ * What a page lets the user select, for the inspector with nothing selected
+ * (§4): it says so and never shows filler. An empty list means nothing.
+ */
+export function selectables(pathname: string): string[] {
+  if (pathname === "/") {
+    return [m.inspector_hint_detection(), m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
+  }
+  if (pathname === "/discover" || pathname.startsWith(`${SPECIES_PATH}/`)) {
+    return [m.inspector_hint_discover()];
+  }
+  if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
+  if (pathname === "/station") return [m.inspector_hint_microphone()];
+  if (pathname === "/station/storage") {
+    return [m.inspector_hint_upload(), m.inspector_hint_deleted()];
+  }
+  if (pathname === "/station/diagnostics") return [m.inspector_hint_component()];
+  return [];
+}

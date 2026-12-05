@@ -1,0 +1,74 @@
+<script lang="ts">
+// A microphone on the Station page: state only (web_interface_shell.md §4);
+// its details and, later, its settings are in the inspector. The whole card
+// selects it. The recording state is what the API answers: `unknown` until
+// the station reports live state from the heartbeats.
+import Mic from "@lucide/svelte/icons/mic";
+import type { Schemas } from "#lib/api/client.ts";
+import StateDot from "#lib/components/StateDot.svelte";
+import { formatSampleRate } from "#lib/format/duration.ts";
+import { formatRelative } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import {
+  connectionLabel,
+  enrollmentLabel,
+  recordingStateLabel,
+  recordingTone,
+} from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { selection } from "#lib/shell/selection.svelte.ts";
+
+let { microphone }: { microphone: Schemas["Microphone"] } = $props();
+
+let activity = $derived(microphone.recording);
+let selected = $derived(selection.key === `microphone:${microphone.id}`);
+let facts = $derived(
+  [
+    microphone.model,
+    microphone.capture ? formatSampleRate(microphone.capture.sample_rate_hz, i18n.locale) : null,
+    connectionLabel(microphone.connection_state),
+  ].filter(Boolean),
+);
+</script>
+
+<button
+  type="button"
+  class="flex w-full flex-col gap-3 rounded-xl bg-card p-4 text-left text-card-foreground ring-1 ring-foreground/10 hover:ring-foreground/25 aria-pressed:ring-2 aria-pressed:ring-primary"
+  aria-pressed={selected}
+  onclick={() => selection.select({ kind: "microphone", microphone })}
+  data-testid="microphone-card"
+>
+  <span class="flex items-start gap-3">
+    <span class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted">
+      <Mic class="size-5 text-muted-foreground" aria-hidden="true" />
+    </span>
+    <span class="min-w-0 flex-1">
+      <span class="block truncate text-base font-semibold">{microphone.name}</span>
+      <span class="num block truncate text-sm text-muted-foreground">{facts.join(" · ")}</span>
+    </span>
+    {#if microphone.enrollment_state !== "enrolled"}
+      <span class="shrink-0 rounded-full bg-info-soft px-2 py-0.5 text-xs text-info-text">
+        {enrollmentLabel(microphone.enrollment_state)}
+      </span>
+    {/if}
+  </span>
+  <span class="flex items-center gap-2 text-base">
+    <StateDot tone={activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
+    <span>{recordingStateLabel(activity.state)}</span>
+    <span class="ml-auto text-sm text-muted-foreground">
+      {microphone.enabled ? m.microphone_switched_on() : m.microphone_switched_off()}
+    </span>
+  </span>
+  {#if activity.state === "unknown"}
+    <span class="text-sm text-muted-foreground">{m.microphone_live_unavailable()}</span>
+  {:else if activity.last_segment_at}
+    <span class="text-sm text-muted-foreground">
+      {m.status_last_segment()}: {formatRelative(
+        new Date(activity.last_segment_at),
+        range.now,
+        i18n.locale,
+      )}
+    </span>
+  {/if}
+</button>

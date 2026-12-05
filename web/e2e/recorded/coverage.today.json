@@ -1,0 +1,48 @@
+{
+  "bucket": "hour",
+  "timezone": "Europe/Berlin",
+  "items": [
+    {
+      "start": "2026-12-05T17:00:00Z",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "recorded_s": 146.757,
+      "expected_s": 1327.381,
+      "gap_count": 2
+    },
+    {
+      "start": "2026-12-05T17:00:00Z",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "recorded_s": 275.303,
+      "expected_s": 1186.244,
+      "gap_count": 1
+    },
+    {
+      "start": "2026-12-05T18:00:00Z",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "recorded_s": 0,
+      "expected_s": 3600,
+      "gap_count": 1
+    },
+    {
+      "start": "2026-12-05T18:00:00Z",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "recorded_s": 0,
+      "expected_s": 3600,
+      "gap_count": 1
+    },
+    {
+      "start": "2026-12-05T19:00:00Z",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "recorded_s": 0,
+      "expected_s": 2825.785,
+      "gap_count": 1
+    },
+    {
+      "start": "2026-12-05T19:00:00Z",
+      "microphone_id": "01a2474a-cb47-73f8-abc8-1d8bec70f970",
+      "recorded_s": 0,
+      "expected_s": 2825.785,
+      "gap_count": 1
+    }
+  ]
+}

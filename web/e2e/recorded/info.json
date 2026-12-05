@@ -1,0 +1,10 @@
+{
+  "api_version": "1.0.0-draft.1",
+  "software_version": "0.8.0",
+  "setup_required": false,
+  "auth_methods": [],
+  "capabilities": [
+    "birdnet",
+    "cloud_sync"
+  ]
+}
