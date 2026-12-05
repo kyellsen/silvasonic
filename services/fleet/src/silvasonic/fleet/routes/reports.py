@@ -8,7 +8,8 @@ from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
 from silvasonic.api.problems import ApiError, field_errors
 from silvasonic.core.schemas.fleet import StationReport
-from silvasonic.fleet.deps import Now, Settings, WriteSession
+from silvasonic.fleet import models
+from silvasonic.fleet.deps import Now, Session, Settings, WriteSession
 from silvasonic.fleet.reports import MAX_REPORT_BYTES, accept_report
 from silvasonic.fleet.tokens import find_token
 
@@ -82,19 +83,25 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
 
 @router.post("/reports", status_code=204, response_class=Response)
 async def submit_report(
-    request: Request, session: WriteSession, settings: Settings, now: Now
+    request: Request, reader: Session, session: WriteSession, settings: Settings, now: Now
 ) -> Response:
     """Accept one report of the station the token speaks for.
 
-    The header is checked and the body read before the first statement, so
-    the write lock is never held while the server waits for a client.
+    The header is checked, the body read, the token looked up through the
+    reader and the report validated before the first statement of the
+    write session: the write lock is taken for a known token's valid report
+    only, never while the server waits for a client or for a stranger.
     """
     secret = bearer_secret(request)
     body = await read_capped(request, MAX_REPORT_BYTES)
-    token = await find_token(session, secret)
-    if token is None:
+    found = await find_token(reader, secret)
+    if found is None:
         raise unauthenticated()
     report, document = parse_report(body)
+    # The same token under the lock: it may have been revoked in between.
+    token = await session.get(models.Token, found.id)
+    if token is None:
+        raise unauthenticated()
     accepted = await accept_report(
         session, token, report, document, now=now, stalled_after=settings.stalled_after
     )
