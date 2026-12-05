@@ -401,11 +401,15 @@
         - silvasonic_database_file.stat.exists
       changed_when: true
 
+    # force: the station's checkout only ever mirrors what was pushed. The ref
+    # installed before need not be an ancestor of the new one, and without
+    # force the module refuses to leave it, after the stack has been stopped.
     - name: Check out the pushed ref
       ansible.builtin.git:
         repo: "{{ silvasonic_bare }}"
         dest: "{{ silvasonic_dir }}"
         version: deploy
+        force: true
       register: silvasonic_checkout
 
     # --- Configuration ------------------------------------------------------
