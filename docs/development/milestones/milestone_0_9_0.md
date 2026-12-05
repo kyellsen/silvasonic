@@ -34,8 +34,8 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [x] Accept or reject ADR-0037 (SQLite); on acceptance set ADR-0026 to *Superseded* and carry out the document changes ADR-0037 lists
 - [x] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Accepted on 2026-12-02; questions 4 and 8 of its §5 stay open
 - [x] ADR-0046: permissive analysis models, BirdNET+ V3.0 for birds, bats in the MVP (accepted on 2026-12-02)
-- [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on a measurement. Measurement device available since 2026-12-02: Raspberry Pi 5, 8 GB, 500 GB NVMe (not yet set up)
-- [ ] ADR-0040: storage classes and the hardware floor, superseding ADR-0015 (SD card allowed for 48 kHz stations, SSD required for ultrasonic recording)
+- [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on a measurement. Measurement device assembled on 2026-12-05, not yet set up: Raspberry Pi 5, 8 GB, 1 TB NVMe ([parts](../../hardware.md#measurement-device)). The measurement also answers how little is enough: the same board limited to 2 GB and 4 GB of RAM (`mem=` on the kernel command line), and booted from an endurance SD card without the NVMe
+- [ ] ADR-0040: storage classes and the hardware floor, superseding ADR-0015 (SD card allowed for 48 kHz stations, SSD required for ultrasonic recording; the smallest RAM a station runs on)
 
 ---
 
