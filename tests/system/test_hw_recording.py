@@ -22,6 +22,7 @@ Skip conditions:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import subprocess
 import time
@@ -844,11 +845,13 @@ class TestFullPipelineE2E:
         )
         client.connect()
 
+        cleanup = contextlib.ExitStack()
         try:
-            # Station database (SQLite): mounted into the Processor by podman_run
-            create_test_database(db_dir)
-            db_session = active_database(db_dir)
-            db_session.__enter__()
+            # Station database (SQLite): mounted into the Processor by podman_run.
+            # create_test_database() starts its own event loop, so it runs in a
+            # thread: this test already holds the running one.
+            await asyncio.to_thread(create_test_database, db_dir)
+            cleanup.enter_context(active_database(db_dir))
 
             # Seed device so FK constraints are satisfied
             seed_test_microphones(db_name, [primary_device.stable_device_id])
@@ -980,4 +983,4 @@ class TestFullPipelineE2E:
                 client.containers.get(test_name).remove(force=True)
             client.close()
             podman_stop_rm(processor_name)
-            db_session.__exit__(None, None, None)
+            cleanup.close()
