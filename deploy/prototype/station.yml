@@ -200,17 +200,30 @@
       register: silvasonic_compose
       changed_when: false
 
-    # Every service with a build section except the developer database
-    # viewer, which SILVASONIC_DB_VIEWER_RUN switches off. podman-compose
-    # names a service's image localhost/<project>_<service>, and the project
-    # is the checkout's directory name.
+    # Every service with a build section that this station starts: one without
+    # a profile, or one whose profile the station uses. The Controller starts
+    # the `managed` services (Recorder, analysis workers); the Fleet-Agent
+    # runs only with a fleet server's address in .env. That leaves out the
+    # developer database viewer and anything a later ref adds behind a profile
+    # of its own. podman-compose names a service's image
+    # localhost/<project>_<service>, and the project is the checkout's
+    # directory name.
     - name: List the images the ref needs
+      vars:
+        silvasonic_profiles: >-
+          {{ ['managed'] + (['fleet'] if 'SILVASONIC_FLEET_URL' in silvasonic_env else []) }}
       ansible.builtin.set_fact:
         silvasonic_images: >-
-          {{ (silvasonic_compose.stdout | from_yaml).services | dict2items
-             | selectattr('value.build', 'defined')
-             | rejectattr('key', 'equalto', 'db-viewer')
-             | items2dict }}
+          {%- set wanted = {} -%}
+          {%- for name, service in (silvasonic_compose.stdout | from_yaml).services.items() -%}
+          {%-   set profiles = service.profiles | default([]) -%}
+          {%-   if service.build is defined
+                   and (profiles | length == 0
+                        or profiles | intersect(silvasonic_profiles) | length > 0) -%}
+          {%-     set _ = wanted.update({name: service}) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ wanted }}
         silvasonic_project: "{{ silvasonic_dir | basename }}"
 
     - name: Check which images of the commit the station already has
