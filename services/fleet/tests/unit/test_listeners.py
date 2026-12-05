@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
-from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from silvasonic.fleet.app import FleetServer, admin_app, create_app, public_app
 from silvasonic.fleet.database import create_fleet_engine
@@ -22,12 +21,15 @@ PUBLIC = frozenset(
 
 
 def _routes(app: FastAPI) -> set[tuple[str, str]]:
-    """Every route of ``app``, the ones left out of the schema included."""
+    """Every operation of ``app``.
+
+    Read from the schema, not by walking ``app.routes``: FastAPI 0.165 keeps
+    included routers nested there (as ``services/api`` notes too).  The
+    schema leaves out ``/healthy``, the container's probe on the admin
+    listener; the integration tests request it.
+    """
     return {
-        (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        for method in route.methods
+        (method.upper(), path) for path, item in app.openapi()["paths"].items() for method in item
     }
 
 

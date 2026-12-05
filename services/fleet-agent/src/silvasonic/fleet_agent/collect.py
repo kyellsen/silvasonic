@@ -42,9 +42,17 @@ TIMELINE_DAYS = 7
 #: Pages of microphones followed at most; a station has a handful.
 MAX_PAGES = 10
 
+
 #: The parts of a report the agent reads, each with the shape the contract gives it.
+def _adapter(part: str) -> TypeAdapter[Any]:
+    annotation = StationReport.model_fields[part].annotation
+    if annotation is None:
+        raise TypeError(f"StationReport.{part} has no annotation")
+    return TypeAdapter(annotation)
+
+
 _SHAPES: dict[str, TypeAdapter[Any]] = {
-    name: TypeAdapter(StationReport.model_fields[name].annotation)
+    name: _adapter(name)
     for name in ("station", "status", "microphones", "storage", "detection_timeline")
 }
 

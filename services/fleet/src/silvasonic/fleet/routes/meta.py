@@ -19,7 +19,9 @@ async def get_info() -> v1.Info:
     """What this server speaks.
 
     People are authenticated by the reverse proxy in front of the server
-    until ADR-0034 is implemented, so ``auth_methods`` is empty.
+    until ADR-0034 is implemented, so ``auth_methods`` is empty.  Deleting
+    a station and the station tokens are always open on the listener for
+    reading and administration, so ``writes_enabled`` is ``true``.
     """
     return v1.Info(
         api_version=FLEET_API_VERSION,
@@ -27,6 +29,7 @@ async def get_info() -> v1.Info:
         setup_required=False,
         auth_methods=[],
         capabilities=[FLEET_CAPABILITY],
+        writes_enabled=True,
     )
 
 
