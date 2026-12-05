@@ -39,6 +39,9 @@ class StationSettings(BaseModel):
     name: str = "Silvasonic MVP"
     latitude: float | None = None
     longitude: float | None = None
+    #: IANA time zone name (e.g. ``Europe/Berlin``) for local days and hours;
+    #: ``None`` until set.  Every stored time stays UTC.
+    timezone: str | None = None
 
 
 class RecordingSettings(BaseModel):

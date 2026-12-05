@@ -80,11 +80,16 @@ class TestStation:
         assert body["id"] == str(station_id)
         assert body["name"] == "Garten Nord"
         assert body["location"] == {"latitude": 53.55, "longitude": 9.99, "elevation_m": None}
-        assert body["timezone"] == "UTC"
+        assert body["timezone"] is None
         assert body["language"] == "en"
         assert body["software"]["api_version"] == "1.0.0-draft.1"
         assert body["created_at"].endswith("Z")
         assert response.headers["etag"] == '"1"'
+
+    async def test_station_timezone(self, client: httpx.AsyncClient, station: Station) -> None:
+        """The time zone the station has set, as stored."""
+        await station.identity(timezone="Europe/Berlin")
+        assert (await client.get("/api/v1/station")).json()["timezone"] == "Europe/Berlin"
 
     async def test_station_without_location(
         self, client: httpx.AsyncClient, station: Station

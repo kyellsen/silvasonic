@@ -134,7 +134,8 @@ class Station(BaseModel):
     id: uuid.UUID
     name: str
     location: Location | None
-    timezone: str
+    #: IANA name; ``None`` until set.
+    timezone: str | None
     language: str
     software: StationSoftware
     hardware: StationHardware

@@ -40,7 +40,7 @@ from silvasonic.api.params import (
     split_list,
 )
 from silvasonic.api.problems import invalid_parameter
-from silvasonic.api.routes.station import STATION_TIMEZONE
+from silvasonic.api.routes.station import station_timezone
 from silvasonic.core.database.models import DetectionRollup, Recording, Species
 from silvasonic.core.database.rollups import HOUR_US
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
@@ -243,7 +243,7 @@ async def get_detection_timeline(
     """Detections and distinct species per hour, day, week or month (local time)."""
     check_range(from_, to)
     refuse_min_confidence(min_confidence)
-    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    zone = parse_timezone(timezone, await station_timezone(session))
     conditions = rollup_conditions(
         hour_aligned("from", from_),
         hour_aligned("to", to),
@@ -276,7 +276,7 @@ async def get_detection_heatmap(
     """Detections by local date and hour of day; cells without detections are left out."""
     check_range(from_, to)
     refuse_min_confidence(min_confidence)
-    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    zone = parse_timezone(timezone, await station_timezone(session))
     conditions = rollup_conditions(
         hour_aligned("from", from_),
         hour_aligned("to", to),
@@ -308,7 +308,7 @@ async def get_recording_coverage(
     expected or recorded; without ``to`` it ends now.
     """
     check_range(from_, to)
-    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    zone = parse_timezone(timezone, await station_timezone(session))
     items = await recording_coverage(
         session,
         bucket=bucket,

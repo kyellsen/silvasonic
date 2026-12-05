@@ -226,6 +226,22 @@ class TestHeatmap:
             ("2026-11-09", 8, 1),
         ]
 
+    @pytest.mark.parametrize(
+        ("stored", "used"), [("Europe/Berlin", "Europe/Berlin"), ("Mars/Olympus", "UTC")]
+    )
+    async def test_station_timezone_is_the_default(
+        self, client: httpx.AsyncClient, station: Station, stored: str, used: str
+    ) -> None:
+        """Without ``timezone`` the station's counts; one the database does not know, UTC."""
+        await station.identity(timezone=stored)
+        await _rollups(station)
+        body = await _get(client, HEATMAP, species_id="turdus-merula")
+        assert body["timezone"] == used
+        hours = [c["hour"] for c in body["items"]]
+        assert hours == ([7, 8] if used == "Europe/Berlin" else [6, 7])
+        explicit = await _get(client, HEATMAP, timezone="UTC", species_id="turdus-merula")
+        assert explicit["timezone"] == "UTC"
+
     async def test_min_confidence_is_refused(self, client: httpx.AsyncClient) -> None:
         """The rollups keep no confidence."""
         response = await client.get(HEATMAP, params={"min_confidence": 0.5})
