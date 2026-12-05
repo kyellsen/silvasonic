@@ -105,6 +105,30 @@ class TestRecordingQueries:
         assert result["bats"].state == "pending"
         assert result["weather"].state == "pending"
 
+    def test_activity(self) -> None:
+        """Only a finished analysis of an analyzer with a trigger says whether it fired."""
+        finished = "2026-11-10T06:30:00Z"
+        bats = {"state": "done", "finished_at": finished, "detection_count": 0}
+        stored = {
+            "birdnet": {"state": "done", "finished_at": finished, "ultrasonic_activity": True},
+            "bats": bats | {"ultrasonic_activity": True, "activity_db": 21.5},
+        }
+        result = recordings.analysis_of(stored, {"birdnet", "bats"}, deleted=False)
+        assert (result["bats"].activity, result["birdnet"].activity) == (True, None)
+        quiet = {"bats": bats | {"ultrasonic_activity": False}}
+        assert recordings.analysis_of(quiet, {"bats"}, False)["bats"].activity is False
+        odd = {"bats": bats | {"ultrasonic_activity": "yes"}}
+        assert recordings.analysis_of(odd, {"bats"}, False)["bats"].activity is None
+        failed = {"bats": {"state": "failed", "finished_at": finished, "ultrasonic_activity": True}}
+        assert recordings.analysis_of(failed, {"bats"}, False)["bats"].activity is None
+
+    def test_activity_filter_paths(self) -> None:
+        """Only analyzers with a trigger become JSON paths; none at all matches nothing."""
+        sql = _sql(recordings.activity_found(["bats", "$.x') OR 1=1 --"]))
+        assert "ultrasonic_activity" in sql
+        assert "OR 1=1" not in sql
+        assert _sql(recordings.activity_found(["birdnet"])) == "0"  # SQLite's false
+
     def test_analysis_of_a_deleted_recording_without_entry_is_skipped(self) -> None:
         """Audio that is gone is never analysed: skipped, file_missing."""
         result = recordings.analysis_of({}, {"birdnet"}, deleted=True)
