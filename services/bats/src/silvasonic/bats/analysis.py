@@ -38,6 +38,17 @@ class UnsupportedSampleRateError(ValueError):
     """
 
 
+class NonFiniteValuesError(ValueError):
+    """The spectrogram or the model output holds NaN or infinity.
+
+    Nothing after it may run on such values. A NaN level never reaches the
+    trigger's threshold, so the recording would be stored as silent, which is
+    what ``sync.archive.release_silent`` reads; a NaN probability is not below
+    the threshold, so it would count as a detection. The worker stores the
+    recording as ``failed`` instead.
+    """
+
+
 @dataclass(frozen=True)
 class RecordingAnalysis:
     """What the analysis of one recording found."""
@@ -91,8 +102,15 @@ def analyse_samples(
 
     Returns:
         The passes found and what the trigger made of the recording.
+
+    Raises:
+        NonFiniteValuesError: If the spectrogram or the model output holds
+            NaN or infinity.
     """
     mel = mel_power(samples)
+    if not np.isfinite(mel).all():
+        source = "the recording's samples" if not np.isfinite(samples).all() else "the arithmetic"
+        raise NonFiniteValuesError(f"the spectrogram is not finite; the cause is {source}")
     starts = window_starts(len(mel))
     levels = window_levels(frame_levels(mel, settings.trigger_min_frequency_hz), starts)
     active = active_windows(levels, settings.trigger_threshold_db)
@@ -108,6 +126,8 @@ def analyse_samples(
                 for i in range(0, len(analysed), CHUNK_WINDOWS)
             ]
         )
+        if not np.isfinite(probabilities).all():
+            raise NonFiniteValuesError("the model output is not finite")
         passes = merge_windows(analysed, probabilities, settings.min_confidence, len(mel))
 
     return RecordingAnalysis(
