@@ -9,7 +9,6 @@ import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { formatBytes } from "#lib/format/bytes.ts";
-import { formatDays } from "#lib/format/duration.ts";
 import { formatPercent } from "#lib/format/number.ts";
 import { formatDate } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -18,6 +17,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 import DeletedCard from "#lib/station/DeletedCard.svelte";
+import { cleanupForecast } from "#lib/station/forecast.ts";
 import SyncCard from "#lib/station/SyncCard.svelte";
 import UploadsCard from "#lib/station/UploadsCard.svelte";
 
@@ -124,10 +124,7 @@ function bytes(value: number | undefined): string | null {
             {#if data.retention_level !== "normal"}
               {m.storage_cleanup_running({ level: retentionLabel(data.retention_level) })}
             {:else if data.days_until_cleanup !== null && data.days_until_cleanup !== undefined}
-              {m.storage_cleanup_in({
-                percent: formatPercent(data.thresholds.warning_percent, i18n.locale),
-                days: formatDays(data.days_until_cleanup, i18n.locale),
-              })}
+              {cleanupForecast(data.days_until_cleanup, data.thresholds.warning_percent, i18n.locale)}
             {:else}
               {m.storage_forecast_unknown()}
             {/if}

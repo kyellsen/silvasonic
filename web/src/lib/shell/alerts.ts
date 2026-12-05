@@ -9,6 +9,22 @@ import { m } from "#lib/paraglide/messages.js";
 
 type Alert = Schemas["Alert"];
 
+/**
+ * What helps, where the code alone does not say: a stalled analyzer and a
+ * lagging one look alike from outside, but the one needs a restart and the
+ * other more resources.
+ */
+export function alertRemedy(code: string): string | null {
+  switch (code) {
+    case "analysis.stalled":
+      return m.alert_remedy_analysis_stalled();
+    case "analysis.lagging":
+      return m.alert_remedy_analysis_lagging();
+    default:
+      return null;
+  }
+}
+
 /** The page that shows the cause of an alert, or null where none does yet. */
 export function alertPath(code: string): string | null {
   switch (code) {
@@ -21,10 +37,11 @@ export function alertPath(code: string): string | null {
     case "sync.budget_exhausted":
       return "/station/storage";
     case "clock.unsynced":
+      return "/station/diagnostics";
     case "analysis.failing":
     case "analysis.stalled":
     case "analysis.lagging":
-      return "/station/diagnostics";
+      return "/station/modules";
     default:
       return null;
   }
@@ -71,8 +88,9 @@ export function alertDetail(
       const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
       return [analyzer, text].filter(Boolean).join(" · ") || null;
     }
-    case "analysis.stalled": {
-      const overdue = count(params.overdue_count, locale);
+    case "analysis.stalled":
+    case "analysis.lagging": {
+      const waiting = count(params.lagging_count, locale);
       const since =
         typeof params.oldest_waiting_at === "string"
           ? m.alert_detail_oldest_recorded({
@@ -81,7 +99,7 @@ export function alertDetail(
           : null;
       const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
       return (
-        [analyzer, overdue === null ? null : m.alert_detail_overdue({ count: overdue }), since]
+        [analyzer, waiting === null ? null : m.alert_detail_pending({ count: waiting }), since]
           .filter(Boolean)
           .join(" · ") || null
       );

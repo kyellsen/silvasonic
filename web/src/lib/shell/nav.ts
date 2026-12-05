@@ -163,6 +163,7 @@ export const STATION_TABS = [
   { path: "/station", label: () => m.station_tab_microphones() },
   { path: "/station/storage", label: () => m.station_tab_storage() },
   { path: "/station/diagnostics", label: () => m.station_tab_diagnostics() },
+  { path: "/station/modules", label: () => m.station_tab_modules() },
 ] as const;
 
 /** Where the page of a species is: a place inside Discover (§4). */

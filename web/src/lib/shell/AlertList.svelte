@@ -8,7 +8,7 @@ import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { alertTitle } from "#lib/labels.ts";
 import { range } from "#lib/range/range.svelte.ts";
-import { alertDetail, alertPath } from "./alerts.ts";
+import { alertDetail, alertPath, alertRemedy } from "./alerts.ts";
 import { station } from "./station.svelte.ts";
 
 let {
@@ -25,6 +25,7 @@ let {
   {#each alerts as alert (alert.id)}
     {@const path = alertPath(alert.code)}
     {@const detail = alertDetail(alert, (id) => station.microphoneName(id), i18n.locale, range.now)}
+    {@const remedy = alertRemedy(alert.code)}
     {#snippet body()}
       <StateDot tone={alert.severity === "critical" ? "danger" : "warning"} class="mt-1.5" />
       <span class="min-w-0">
@@ -36,6 +37,7 @@ let {
             i18n.locale,
           )}
         </span>
+        {#if remedy}<span class="block text-xs text-muted-foreground">{remedy}</span>{/if}
       </span>
     {/snippet}
     <li>
