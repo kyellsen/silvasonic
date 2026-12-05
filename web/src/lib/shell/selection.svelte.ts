@@ -11,6 +11,10 @@ export type Selection =
   | { kind: "detection"; detection: Schemas["Detection"] }
   | { kind: "microphone"; microphone: Schemas["Microphone"] }
   | { kind: "recording"; recording: Schemas["Recording"] }
+  /** One attempt to upload a recording. */
+  | { kind: "upload"; upload: Schemas["Upload"] }
+  /** A service of the station, as its status lists it. */
+  | { kind: "component"; component: Schemas["ComponentStatus"] }
   /** An hour or a day of one microphone in the coverage grid. */
   | { kind: "coverage"; cell: CoverageCell }
   /** A bar of the timeline or a cell of the heat map: a stretch of time with its counts. */
@@ -31,6 +35,10 @@ export function selectionKey(selection: Selection): string {
       return `microphone:${selection.microphone.id}`;
     case "recording":
       return `recording:${selection.recording.id}`;
+    case "upload":
+      return `upload:${selection.upload.id}`;
+    case "component":
+      return `component:${selection.component.id}`;
     case "coverage":
       return `coverage:${selection.cell.microphoneId}/${selection.cell.window.from.toISOString()}`;
     case "period":

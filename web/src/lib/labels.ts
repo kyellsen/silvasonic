@@ -88,6 +88,60 @@ export function componentStateLabel(state: string): string {
   return word(COMPONENT, state);
 }
 
+const COMPONENT_KIND: Words = {
+  capture: () => m.component_kind_capture(),
+  indexing: () => m.component_kind_indexing(),
+  retention: () => m.component_kind_retention(),
+  sync: () => m.component_kind_sync(),
+  analysis: () => m.component_kind_analysis(),
+  orchestration: () => m.component_kind_orchestration(),
+  database: () => m.component_kind_database(),
+  api: () => m.component_kind_api(),
+  weather: () => m.component_kind_weather(),
+  live_audio: () => m.component_kind_live_audio(),
+};
+
+export function componentKindLabel(kind: string): string {
+  return word(COMPONENT_KIND, kind);
+}
+
+const COMPONENT_MESSAGE: Words = {
+  no_heartbeat: () => m.component_message_no_heartbeat(),
+  no_location: () => m.component_message_no_location(),
+};
+
+/** What a service reports: the words for a code the app knows, else the service's own text. */
+export function componentMessage(message: string): string {
+  return word(COMPONENT_MESSAGE, message);
+}
+
+const STATION_STATE: Words = {
+  ok: () => m.station_state_ok(),
+  degraded: () => m.station_state_degraded(),
+  error: () => m.station_state_error(),
+};
+
+export function stationStateLabel(state: string): string {
+  return word(STATION_STATE, state);
+}
+
+const DELETION: Words = {
+  retention: () => m.deletion_retention(),
+  manual: () => m.deletion_manual(),
+};
+
+/** What deleted the audio of a recording. */
+export function deletionLabel(reason: string): string {
+  return word(DELETION, reason);
+}
+
+/** The kinds of upload target under the names of their protocols; they are not translated. */
+const SYNC_TARGETS: Record<string, string> = { webdav: "WebDAV", s3: "S3", sftp: "SFTP" };
+
+export function syncTargetLabel(type: string): string {
+  return SYNC_TARGETS[type] ?? type;
+}
+
 const COVERAGE: Words = {
   complete: () => m.coverage_state_complete(),
   gaps: () => m.coverage_state_gaps(),

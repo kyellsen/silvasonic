@@ -176,5 +176,9 @@ export function selectables(pathname: string): string[] {
   if (pathname === "/discover") return [m.inspector_hint_discover()];
   if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];
+  if (pathname === "/station/storage") {
+    return [m.inspector_hint_upload(), m.inspector_hint_deleted()];
+  }
+  if (pathname === "/station/diagnostics") return [m.inspector_hint_component()];
   return [];
 }

@@ -1,8 +1,27 @@
 // The Station pages: identity, microphones, storage with its forecast, from
 // the recorded answers of a real station.
-import { expect, test } from "@playwright/test";
-import { onPhone, playBack, recorded } from "./api.ts";
-import { reported } from "./reported.ts";
+import { expect, type Page, test } from "@playwright/test";
+import { asked, onPhone, playBack, recorded } from "./api.ts";
+import { deleted, reported, syncOff, uploads } from "./reported.ts";
+
+function details(page: Page, phone: boolean) {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector");
+}
+
+/** Answers `GET /sync/uploads` from the written attempts, with the filters of the request. */
+async function playUploads(page: Page): Promise<void> {
+  await page.route("**/api/v1/sync/uploads?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const success = params.get("success");
+    const recording = params.get("recording_id");
+    const items = uploads.filter(
+      (upload) =>
+        (success === null || String(upload.success) === success) &&
+        (recording === null || upload.recording_id === recording),
+    );
+    await route.fulfill({ json: { items, next_cursor: null } });
+  });
+}
 
 test("names the station and lists its microphones", async ({ page }) => {
   await playBack(page);
@@ -66,4 +85,111 @@ test("diagnostics hold the identity of the station", async ({ page }) => {
   await expect(identity).toContainText(recorded.station.id);
   await expect(identity).toContainText(recorded.station.timezone ?? "Not set");
   await expect(identity).toContainText(recorded.station.hardware?.architecture ?? "");
+});
+
+test("the upload shows its state, its queue and its target", async ({ page }) => {
+  await playBack(page, reported);
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const sync = page.getByTestId("sync");
+  await expect(sync).toHaveAttribute("data-target", "set");
+  await expect(sync).toContainText("Up to date");
+  await expect(sync).toContainText("WebDAV");
+  await expect(sync).toContainText("https://archive.example.org/remote.php/dav");
+  await expect(sync).toContainText("connection timed out");
+  // The last success is newer than the last attempt that did not reach the target.
+  await expect(sync).not.toContainText("Target not reached");
+});
+
+test("an upload that is switched off says so and shows no queue", async ({ page }) => {
+  await playBack(page, { ...reported, "/sync": syncOff });
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const sync = page.getByTestId("sync");
+  await expect(sync).toHaveAttribute("data-target", "off");
+  await expect(sync).toContainText("Upload is switched off");
+  await expect(sync).not.toContainText("In the queue");
+});
+
+test("upload attempts are listed and filtered, and one opens with the others for its recording", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const failed = uploads.filter((upload) => !upload.success);
+  const retried = uploads.filter((upload) => upload.recording_id === failed[0]?.recording_id);
+  const recording = recorded.recordings.season.items.find(
+    (item) => item.id === failed[0]?.recording_id,
+  );
+  if (!recording) throw new Error("the written attempts name no recorded recording");
+  await playBack(page, { ...reported, [`/recordings/${recording.id}`]: recording });
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const rows = page.getByTestId("uploads").getByRole("button");
+  await expect(rows).toHaveCount(uploads.length);
+
+  const request = asked(page, "/sync/uploads", { success: "false" });
+  await page.getByTestId("filter-uploads").selectOption("failed");
+  await request;
+  await expect(page).toHaveURL(/[?&]uploads=failed\b/);
+  await expect(rows).toHaveCount(failed.length);
+  await page.reload();
+  await expect(page.getByTestId("filter-uploads")).toHaveValue("failed");
+  await expect(rows).toHaveCount(failed.length);
+
+  await rows.first().click();
+  const shown = details(page, phone).getByTestId("upload-details");
+  await expect(shown).toContainText("connection timed out");
+  await expect(shown.getByTestId("upload-attempts").getByRole("listitem")).toHaveCount(
+    retried.length,
+  );
+  await shown.getByRole("button", { name: "Show the recording" }).click();
+  await expect(details(page, phone).getByTestId("recording-details")).toBeVisible();
+});
+
+test("deleted recordings are listed with when and by what, and open as recordings", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.route("**/api/v1/recordings?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("deleted") !== "only") return route.fallback();
+    expect(params.get("sort")).toBe("-deleted_at");
+    await route.fulfill({ json: { items: deleted, next_cursor: null } });
+  });
+  await page.goto("/station/storage");
+  const rows = page.getByTestId("deleted-recordings").getByRole("button");
+  await expect(rows).toHaveCount(deleted.length);
+  await expect(rows.first()).toContainText("Clean-up");
+  await rows.first().click();
+  const shown = details(page, phone).getByTestId("recording-details");
+  await expect(shown).toContainText("Audio deleted");
+  await expect(shown.getByRole("button", { name: "Listen" })).toHaveCount(0);
+});
+
+test("a station that has deleted nothing says so", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/storage");
+  await expect(page.getByTestId("deleted-none")).toHaveText(
+    "The station has deleted no recording yet.",
+  );
+});
+
+test("diagnostics name the services, and a service opens with what it reports", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [first] = recorded.microphones.items;
+  await playBack(page, reported);
+  await page.goto("/station/diagnostics");
+  const services = page.getByTestId("services").getByRole("button");
+  await expect(services).toHaveCount(4);
+  await expect(services.first()).toContainText(`Capture · ${first?.name ?? ""}`);
+  await expect(services.first()).toContainText("Running");
+  const birdnet = services.filter({ hasText: "BirdNET" });
+  await expect(birdnet).toContainText("The station has no location");
+  await birdnet.click();
+  const shown = details(page, phone).getByTestId("component-details");
+  await expect(shown).toContainText("Analysis");
+  await expect(shown).toContainText("birdnet");
 });

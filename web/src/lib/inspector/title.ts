@@ -10,6 +10,10 @@ export function inspectorTitle(selection: Selection | null): string {
       return m.inspector_title_microphone();
     case "recording":
       return m.inspector_title_recording();
+    case "upload":
+      return m.inspector_title_upload();
+    case "component":
+      return m.inspector_title_component();
     case "coverage":
     case "period":
       return m.inspector_title_period();

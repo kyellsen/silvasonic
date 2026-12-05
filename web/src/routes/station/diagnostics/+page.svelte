@@ -1,7 +1,7 @@
 <script lang="ts">
 // Station › Diagnostics: who the station is, and how it is doing. Identity
-// comes from `GET /station`; load, clock and services come from
-// `GET /station/status`, which the station does not offer yet.
+// comes from `GET /station`; load, clock and services from
+// `GET /station/status`. A service opens in the inspector.
 import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -11,11 +11,13 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDate, formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n, LANGUAGE_NAMES } from "#lib/i18n/locale.svelte.ts";
-import { componentStateLabel, type Tone } from "#lib/labels.ts";
+import { componentMessage, componentStateLabel, stationStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { isLocale } from "#lib/paraglide/runtime.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { componentName, componentTone } from "#lib/station/components.ts";
 
 const STATUS_UNAVAILABLE = {
   get title() {
@@ -24,15 +26,6 @@ const STATUS_UNAVAILABLE = {
   get text() {
     return m.status_unavailable_text();
   },
-};
-
-const COMPONENT_TONE: Record<string, Tone | "unknown"> = {
-  running: "success",
-  idle: "neutral",
-  starting: "warning",
-  stopped: "neutral",
-  failed: "danger",
-  unknown: "unknown",
 };
 </script>
 
@@ -77,6 +70,31 @@ const COMPONENT_TONE: Record<string, Tone | "unknown"> = {
       {#snippet children(data)}
         <Facts
           rows={[
+            { term: m.diagnostics_state(), value: stationStateLabel(data.state) },
+            {
+              term: m.status_microphones(),
+              value: m.status_recording_count({
+                recording: formatNumber(data.recording.recording_count, i18n.locale),
+                expected: formatNumber(data.recording.expected_count, i18n.locale),
+              }),
+            },
+            {
+              term: m.status_last_segment(),
+              value: data.recording.last_segment_at
+                ? formatDateTimeFull(
+                    new Date(data.recording.last_segment_at),
+                    i18n.locale,
+                    range.zone,
+                  )
+                : null,
+            },
+            {
+              term: m.diagnostics_alerts(),
+              value: m.diagnostics_alerts_counts({
+                critical: formatNumber(data.alerts.critical_count, i18n.locale),
+                warning: formatNumber(data.alerts.warning_count, i18n.locale),
+              }),
+            },
             {
               term: m.diagnostics_cpu(),
               value: formatPercent(data.resources.cpu_percent, i18n.locale),
@@ -125,12 +143,28 @@ const COMPONENT_TONE: Record<string, Tone | "unknown"> = {
         {#if data.components.length === 0}
           <p class="text-sm text-muted-foreground">{m.diagnostics_services_none()}</p>
         {:else}
-          <ul class="divide-y text-sm">
+          <ul class="-mx-2 divide-y" data-testid="services">
             {#each data.components as component (component.id)}
-              <li class="flex items-center gap-3 py-2">
-                <StateDot tone={COMPONENT_TONE[component.state] ?? "unknown"} />
-                <span class="min-w-0 flex-1 truncate font-mono text-xs">{component.id}</span>
-                <span>{componentStateLabel(component.state)}</span>
+              <li>
+                <button
+                  type="button"
+                  class="flex min-h-12 w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-muted aria-pressed:bg-primary-soft"
+                  aria-pressed={selection.key === `component:${component.id}`}
+                  onclick={() => selection.select({ kind: "component", component })}
+                >
+                  <StateDot tone={componentTone(component.state)} />
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate text-base">
+                      {componentName(component, (id) => station.microphoneName(id))}
+                    </span>
+                    {#if component.message}
+                      <span class="block truncate text-sm text-muted-foreground">
+                        {componentMessage(component.message)}
+                      </span>
+                    {/if}
+                  </span>
+                  <span class="shrink-0 text-sm">{componentStateLabel(component.state)}</span>
+                </button>
               </li>
             {/each}
           </ul>

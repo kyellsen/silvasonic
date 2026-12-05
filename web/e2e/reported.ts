@@ -47,6 +47,13 @@ const status: Schemas["StationStatus"] = {
       updated_at: "2026-12-05T18:49:50Z",
     },
     { id: "indexing", kind: "indexing", state: "running", updated_at: "2026-12-05T18:49:50Z" },
+    {
+      id: "birdnet",
+      kind: "analysis",
+      state: "running",
+      message: "no_location",
+      updated_at: "2026-12-05T18:49:50Z",
+    },
   ],
 };
 
@@ -58,9 +65,75 @@ const sync: Schemas["SyncStatus"] = {
   pending_count: 12,
   pending_bytes: 96_000_000,
   last_success_at: "2026-12-05T18:20:00Z",
+  last_connection_error_at: "2026-12-05T17:10:00Z",
+  last_error: { time: "2026-12-05T17:10:00Z", message: "connection timed out" },
+  target: {
+    type: "webdav",
+    url: "https://archive.example.org/remote.php/dav",
+    path: "stations/garden",
+    username: "station",
+    has_secret: true,
+  },
+};
+
+/** An upload that is switched off: no archive, so no queue. */
+export const syncOff: Schemas["SyncStatus"] = {
+  enabled: false,
+  configured: false,
+  target_state: "off",
+  state: "disabled",
+  pending_count: null,
+  pending_bytes: null,
+  last_success_at: null,
   last_error: null,
   target: null,
 };
+
+const [uploaded, retried] = recorded.recordings.season.items;
+const uploadedId = uploaded?.id ?? "";
+const retriedId = retried?.id ?? "";
+
+/** Upload attempts, newest first: one recording went through at once, one at the second try. */
+export const uploads: Schemas["Upload"][] = [
+  {
+    id: "00000000-0000-4000-8000-000000000003",
+    recording_id: retriedId,
+    attempted_at: "2026-12-05T18:20:00Z",
+    remote_path: "stations/garden/2026-12-05/retried.flac",
+    size_bytes: 7_681_638,
+    success: true,
+    error_message: null,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000002",
+    recording_id: uploadedId,
+    attempted_at: "2026-12-05T18:19:40Z",
+    remote_path: "stations/garden/2026-12-05/uploaded.flac",
+    size_bytes: 1_018_286,
+    success: true,
+    error_message: null,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000001",
+    recording_id: retriedId,
+    attempted_at: "2026-12-05T17:10:00Z",
+    remote_path: null,
+    size_bytes: 7_681_638,
+    success: false,
+    error_message: "connection timed out",
+  },
+];
+
+/** Recordings whose audio clean-up deleted, the latest deletion first. */
+export const deleted: Schemas["Recording"][] = recorded.recordings.season.items
+  .slice(-2)
+  .map((recording, index) => ({
+    ...recording,
+    raw: { ...recording.raw, available: false, audio_url: null },
+    processed: null,
+    deleted_at: index === 0 ? "2026-12-04T03:10:00Z" : "2026-12-04T03:00:00Z",
+    deletion_reason: "retention" as const,
+  }));
 
 const coverage: Schemas["RecordingCoverage"] = {
   bucket: "hour",

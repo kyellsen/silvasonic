@@ -15,7 +15,7 @@ import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { formatDateTime, formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { analysisStateLabel, analyzerLabel } from "#lib/labels.ts";
+import { analysisStateLabel, analyzerLabel, deletionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { recordingCaption } from "#lib/shell/held.ts";
@@ -103,6 +103,10 @@ let analysis = $derived(
         value: recording.deleted_at
           ? formatDateTime(new Date(recording.deleted_at), i18n.locale, range.zone)
           : null,
+      },
+      {
+        term: m.recording_deletion_reason(),
+        value: recording.deletion_reason ? deletionLabel(recording.deletion_reason) : null,
       },
     ]}
   />
