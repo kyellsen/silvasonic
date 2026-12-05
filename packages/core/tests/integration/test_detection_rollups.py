@@ -93,6 +93,7 @@ def _detection(
     started_at: datetime,
     species_id: str | None = BLACKBIRD,
     model_id: str = TEST_MODEL_ID,
+    confidence: float = 0.9,
 ) -> Detection:
     return Detection(
         recording_id=recording_id,
@@ -102,7 +103,7 @@ def _detection(
         ended_at=started_at + timedelta(seconds=3),
         label="as reported",
         species_id=species_id,
-        confidence=0.9,
+        confidence=confidence,
         details={},
     )
 
@@ -232,6 +233,44 @@ class TestDetectionRollups:
             counts = {model_id: count for model_id, count in rows}
         assert counts == {TEST_MODEL_ID: 2, second.id: 1}
 
+    async def test_clock_states_and_bands_are_counted_apart(
+        self, session_factory: SessionFactory
+    ) -> None:
+        """The recording's clock state and each tenth of the confidence keep a row."""
+        synced = await _seed_recording(session_factory, "a")
+        unsynced = await _seed_recording(session_factory, "b")
+        async with session_factory() as session:
+            recording = await session.get(Recording, unsynced.id)
+            assert recording is not None
+            recording.clock_synced = False
+            await session.commit()
+
+        await _store(
+            session_factory,
+            [
+                _detection(synced.id, NOON, confidence=0.71),
+                _detection(synced.id, NOON + timedelta(seconds=3), confidence=0.79),
+                _detection(synced.id, NOON + timedelta(seconds=6), confidence=1.0),
+                _detection(unsynced.id, NOON, confidence=0.7),
+            ],
+        )
+
+        async with session_factory() as session:
+            rows = await session.execute(
+                select(
+                    DetectionRollup.microphone_id,
+                    DetectionRollup.clock_synced,
+                    DetectionRollup.confidence_band,
+                    DetectionRollup.detection_count,
+                )
+            )
+            counts = {(m, c, b): n for m, c, b, n in rows}
+        assert counts == {
+            (synced.microphone_id, True, 7): 2,
+            (synced.microphone_id, True, 9): 1,
+            (unsynced.microphone_id, False, 7): 1,
+        }
+
     async def test_unregistered_model_is_refused(self, session_factory: SessionFactory) -> None:
         """A detection must name a model the station has a row for.
 
@@ -258,9 +297,9 @@ class TestDetectionRollups:
             async with session_factory() as session:
                 connection = await session.connection()
                 await connection.exec_driver_sql(
-                    "INSERT INTO detection_rollups "
-                    "(hour_started_at, microphone_id, species_id, model_id, detection_count) "
-                    "VALUES (?, ?, ?, 'never-registered', 1)",
+                    "INSERT INTO detection_rollups (hour_started_at, microphone_id, "
+                    "species_id, model_id, clock_synced, confidence_band, detection_count) "
+                    "VALUES (?, ?, ?, 'never-registered', 1, 9, 1)",
                     (1_777_636_800_000_000, recording.microphone_id.hex, BLACKBIRD),
                 )
                 await session.commit()
@@ -332,8 +371,8 @@ class TestDetectionRollups:
         monkeypatch.setattr(
             rollups,
             "count_detections",
-            lambda detections, microphone_ids: {
-                (NOON, recording.microphone_id, BLACKBIRD, TEST_MODEL_ID): 0
+            lambda detections, recordings: {
+                (NOON, recording.microphone_id, BLACKBIRD, TEST_MODEL_ID, True, 9): 0
             },
         )
 
@@ -401,8 +440,8 @@ class TestDetectionRollupsTable:
             async with session_factory() as session:
                 connection = await session.connection()
                 await connection.exec_driver_sql(
-                    "INSERT INTO detection_rollups "
-                    "(hour_started_at, microphone_id, species_id, model_id, detection_count) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO detection_rollups (hour_started_at, microphone_id, "
+                    "species_id, model_id, clock_synced, confidence_band, detection_count) "
+                    "VALUES (?, ?, ?, ?, 1, 9, ?)",
                     (hour_us, recording.microphone_id.hex, BLACKBIRD, TEST_MODEL_ID, count),
                 )

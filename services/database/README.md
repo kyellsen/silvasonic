@@ -142,20 +142,24 @@ Every table is `STRICT`, so SQLite rejects a value of the wrong type. The ORM ge
 
 ### Hourly Detection Rollups
 
-**AS-IS:** `detection_rollups` holds the station's long-term statistics (ADR-0037): one row per hour, Microphone and Species, with the number of detections.
+**AS-IS:** `detection_rollups` holds the station's long-term statistics (ADR-0037): one row per hour, Microphone, Species, model, clock state and confidence band, with the number of detections.
 
 | Column            | Type      | Meaning                                                                                                  |
 | :---------------- | :-------- | :------------------------------------------------------------------------------------------------------- |
 | `hour_started_at` | `INTEGER` | Start of the UTC hour that holds the detections' `started_at`. A `CHECK` refuses anything but a full hour |
 | `microphone_id`   | `TEXT`    | The Microphone of the recording the detections belong to                                                 |
 | `species_id`      | `TEXT`    | The Species of the detections (`detections.species_id`)                                                  |
+| `model_id`        | `TEXT`    | The analysis model that reported them (`analysis_models.id`, ADR-0046)                                   |
+| `clock_synced`    | `INTEGER` | The recording's clock state (`recordings.clock_synced`), 0 or 1                                          |
+| `confidence_band` | `INTEGER` | The tenths the confidence reaches, 0 to 9: band *b* holds `b/10 <= confidence < (b+1)/10`, 1.0 is band 9 |
 | `detection_count` | `INTEGER` | Detections counted under this key; at least 1                                                            |
 
-The first three columns are the primary key. The table is `WITHOUT ROWID`, so the key is the table: a time range is read in order, with no second index beside it.
+The first six columns are the primary key. The table is `WITHOUT ROWID`, so the key is the table: a time range is read in order, with no second index beside it.
 
 *   **Written with the detections.** `silvasonic.core.database.rollups.store_detections()` inserts the detections and raises their counters (`INSERT … ON CONFLICT … DO UPDATE`) in the caller's transaction. A rollback takes both, so a counter and the rows it counted cannot disagree. Every analyzer writes its detections through this function; an `INSERT` into `detections` anywhere else is not counted.
 *   **The hour is the detection's own.** It comes from `detections.started_at` in UTC, not from the recording's start or the time of analysis: a detection in BirdNET's seam window can lie in the hour before its recording. A local hour or day is the reader's arithmetic.
 *   **Counted as the analyzer reported it.** A detection without `species_id` is stored but has no species to be counted under.
+*   **Thresholds in whole tenths.** Summing the bands from *b* upward gives exactly the detections that `confidence >= b/10` finds; the band is computed by that comparison, not by `floor(confidence × 10)`, which differs at values such as 0.8999999999999999. A threshold between two tenths cannot be answered from here and is refused (ADR-0037).
 *   **Independent of what it counted.** No row refers to a detection or a recording, so the counts stay when those rows are deleted.
 
 **TO-BE:** The Janitor's batched retention of old detections (v0.9.0) keeps these rows. The API and the interface read their timelines and heat maps from here instead of scanning `detections` (v0.10.0, v0.11.0). Nothing reviews detections yet; whether a rejected or corrected detection changes a counter is decided with the code that writes the review.

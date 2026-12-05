@@ -115,10 +115,11 @@ INSERT INTO detections (
 );
 
 INSERT INTO detection_rollups (
-    hour_started_at, microphone_id, species_id, model_id, detection_count
+    hour_started_at, microphone_id, species_id, model_id, clock_synced, confidence_band,
+    detection_count
 ) VALUES (
     1764590400000000, '019ad5c0000070008000000000000001', 'turdus-merula',
-    'fixture-model-1-0-89abcdef', 3
+    'fixture-model-1-0-89abcdef', 0, 7, 3
 );
 
 INSERT INTO uploads (

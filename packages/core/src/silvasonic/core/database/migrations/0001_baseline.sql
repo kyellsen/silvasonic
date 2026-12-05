@@ -247,13 +247,15 @@ CREATE INDEX ix_detections_recording_id ON detections (recording_id);
 CREATE INDEX ix_detections_analyzer ON detections (analyzer);
 
 CREATE TABLE detection_rollups (
-    -- Detections per hour, microphone, species and model: the station's
-    -- long-term statistics (ADR-0037). Whoever inserts detections adds them
-    -- here in the same transaction (silvasonic.core.database.rollups). No row
-    -- refers to a detection or a recording, so the counts stay when old
-    -- detections go. The model is part of the key: counts of two models are
-    -- never added up unasked, and the model names the label set the species
-    -- comes from. The primary key is the table (WITHOUT ROWID): a time range
+    -- Detections per hour, microphone, species, model, clock state and
+    -- confidence band: the station's long-term statistics (ADR-0037). Whoever
+    -- inserts detections adds them here in the same transaction
+    -- (silvasonic.core.database.rollups). No row refers to a detection or a
+    -- recording, so the counts stay when old detections go. The model is
+    -- part of the key: counts of two models are never added up unasked, and
+    -- the model names the label set the species comes from. Clock state and
+    -- confidence band keep what the counts cannot regain once the detections
+    -- are gone. The primary key is the table (WITHOUT ROWID): a time range
     -- reads it in order.
     --
     -- Start of the UTC hour that holds the detections' started_at
@@ -263,9 +265,18 @@ CREATE TABLE detection_rollups (
     microphone_id TEXT NOT NULL REFERENCES microphones (id),
     species_id TEXT NOT NULL REFERENCES species (id),
     model_id TEXT NOT NULL REFERENCES analysis_models (id),
+    -- The recording's clock state (recordings.clock_synced)
+    clock_synced INTEGER NOT NULL
+        CONSTRAINT detection_rollups_clock_synced_bool CHECK (clock_synced IN (0, 1)),
+    -- The tenth of the confidence: band b holds b/10 <= confidence < (b+1)/10,
+    -- band 9 holds 1.0 as well
+    confidence_band INTEGER NOT NULL
+        CONSTRAINT detection_rollups_confidence_band_tenth CHECK (confidence_band BETWEEN 0 AND 9),
     detection_count INTEGER NOT NULL
         CONSTRAINT detection_rollups_detection_count_positive CHECK (detection_count > 0),
-    PRIMARY KEY (hour_started_at, microphone_id, species_id, model_id)
+    PRIMARY KEY (
+        hour_started_at, microphone_id, species_id, model_id, clock_synced, confidence_band
+    )
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE uploads (
