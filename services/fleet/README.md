@@ -1,6 +1,6 @@
 # silvasonic-fleet
 
-> **Status:** Partial (fleet stage 1; the roadmap assigns the version) · **Tier:** none: it runs on a server, not on a station · **Instances:** Single · **Port:** 8000
+> **Status:** Partial (fleet stage 1; the roadmap assigns the version) · **Tier:** none: it runs on a server, not on a station · **Instances:** Single · **Ports:** 8000 (public), 8001 (reading and administration, loopback)
 >
 > 📋 **User Stories:** n/a
 
@@ -8,7 +8,7 @@
 **Target:** The container image with the Console's static build in it, and the example to run it behind a reverse proxy. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 > [!WARNING]
-> **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. Every other route, the ones that delete a station and create station tokens included, answers whoever reaches the port. A reverse proxy or a private network in front of it has to keep people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
+> **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. That route, `GET /api/v1/info` and `GET /api/v1/health` are all the public listener serves. Reading the fleet, deleting a station and the station tokens are on a second listener that answers whoever reaches its port; it binds to loopback unless `SILVASONIC_FLEET_SERVER_ADMIN_HOST` says otherwise. A login at the proxy in front of it, or a private network, keeps people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
 
 ---
 
@@ -28,8 +28,8 @@
 
 ### Inputs
 
-*   `POST /api/v1/reports` from stations, each with its station token.
-*   Requests of people, scripts and (later) the Console under `/api/v1`.
+*   `POST /api/v1/reports` from stations, each with its station token, on the public listener.
+*   Requests of people, scripts and (later) the Console under `/api/v1`, on the listener for reading and administration.
 *   Its own database file.
 
 ### Processing
@@ -65,7 +65,10 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 
 | Variable / Mount                          | Description                                                                 | Default / Example           |
 | ----------------------------------------- | --------------------------------------------------------------------------- | --------------------------- |
-| `SILVASONIC_FLEET_SERVER_PORT`            | Listen port                                                                 | `8000`                      |
+| `SILVASONIC_FLEET_SERVER_HOST`            | Address of the public listener: `POST /api/v1/reports`, `GET /api/v1/info`, `GET /api/v1/health`, nothing else | `0.0.0.0`  |
+| `SILVASONIC_FLEET_SERVER_PORT`            | Port of the public listener                                                 | `8000`                      |
+| `SILVASONIC_FLEET_SERVER_ADMIN_HOST`      | Address of the listener for reading and administration. Loopback unless set; a private address such as the tailnet's at most, never a public one | `127.0.0.1` |
+| `SILVASONIC_FLEET_SERVER_ADMIN_PORT`      | Port of the listener for reading and administration                         | `8001`                      |
 | `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
 | `SILVASONIC_FLEET_SERVER_SILENT_AFTER_S`  | Seconds without a report until a station is silent                          | `900`                       |
 | `SILVASONIC_FLEET_SERVER_STALLED_AFTER_S` | Seconds without a segment, by the station's clock, until a microphone is stalled | `900`                  |
@@ -101,7 +104,7 @@ None. The server has no settings table; everything is in the variables above.
 
 ## 8. Implementation Details (Domain Specific)
 
-*   **Running it.** `python -m silvasonic.fleet` serves the API. `python -m silvasonic.fleet token create --name <station>` prints a station token once; `token list` and `token revoke <id>` manage them. The token commands open the database file directly, so they work beside a running server and before its first start.
+*   **Running it.** `python -m silvasonic.fleet` serves the API on both listeners, two Uvicorn servers in one event loop over one database and one watch; when one ends, so does the other. `create_app()` is the whole API as one application, for tests and for trying the server on a workstation. `python -m silvasonic.fleet token create --name <station>` prints a station token once; `token list` and `token revoke <id>` manage them. The token commands open the database file directly, so they work beside a running server and before its first start.
 *   **Which operations exist** is pinned by `tests/unit/test_contract_coverage.py`, as in the `api` service.
 *   **Two connections to one file.** Reports are written through a writer that takes the write lock at `BEGIN`; everything else reads through a `query_only` reader. A report never waits for a reader.
 *   **The last report is served as it arrived.** Fields a newer station sends and this server does not know pass through to the reader unchanged.

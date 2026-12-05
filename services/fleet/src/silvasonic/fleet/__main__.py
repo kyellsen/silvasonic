@@ -1,6 +1,9 @@
 """Entry point of the fleet server.
 
-``python -m silvasonic.fleet`` serves the Fleet API with Uvicorn.
+``python -m silvasonic.fleet`` serves the Fleet API on its two listeners:
+the public one for stations (``SILVASONIC_FLEET_SERVER_HOST``/``_PORT``) and
+the one for reading and administration, on loopback unless set otherwise
+(``SILVASONIC_FLEET_SERVER_ADMIN_HOST``/``_ADMIN_PORT``).
 ``python -m silvasonic.fleet token create --name <station>`` creates a station
 token and prints its secret, once; ``token list`` and ``token revoke <id>``
 manage the tokens.  The token commands open the database file directly, so
@@ -9,15 +12,16 @@ they work beside a running server and before its first start.
 
 import argparse
 import asyncio
+import signal
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-import uvicorn
 from silvasonic.core.logging import configure_logging
 from silvasonic.fleet import models
-from silvasonic.fleet.app import SERVICE_NAME, create_app
+from silvasonic.fleet.app import SERVICE_NAME, FleetServer
 from silvasonic.fleet.database import create_fleet_engine
+from silvasonic.fleet.listeners import Listeners
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
 from sqlalchemy import select
@@ -39,17 +43,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def serve_until_signalled(settings: FleetServerSettings) -> None:
+    """Serve both listeners until SIGTERM or SIGINT."""
+    listeners = Listeners(FleetServer(settings))
+    loop = asyncio.get_running_loop()
+    for received in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(received, listeners.stop)
+    await listeners.serve()
+
+
 def serve(settings: FleetServerSettings) -> None:
-    """Serve the API on ``SILVASONIC_FLEET_SERVER_PORT`` until SIGTERM."""
+    """Serve the API on its two listeners until SIGTERM."""
     configure_logging(SERVICE_NAME)
-    uvicorn.run(
-        create_app(settings),
-        host="0.0.0.0",  # inside the container; the reverse proxy is the way in
-        port=settings.PORT,
-        log_level="info",
-        proxy_headers=True,
-        forwarded_allow_ips="*",
-    )
+    asyncio.run(serve_until_signalled(settings))
 
 
 async def run_token_command(args: argparse.Namespace, settings: FleetServerSettings) -> int:

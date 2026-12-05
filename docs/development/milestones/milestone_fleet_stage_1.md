@@ -76,12 +76,14 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 - [x] `GET /alerts`
 - [x] `GET` / `POST /station-tokens`, `DELETE /station-tokens/{token_id}`
 - [x] The coverage test of the `api` service, for this contract: which operations exist is pinned
+- [x] Two listeners: the public one serves `POST /reports`, `GET /info` and `GET /health` only; reading and administration are on a second one, bound to loopback unless configured (ADR-0047 §2.3)
 
 ### Test
 
 - [x] Integration and contract for each operation, with no station, one and several
 - [x] Integration: counts per day reported twice are stored once, and a later report corrects an earlier day
 - [x] Integration: deleting a station leaves no row of it and revokes its tokens
+- [x] Integration: no reading or administering operation exists on the public listener, for stations and tokens that exist; with both listeners on real sockets the second binds to loopback without a setting, and when one ends the other ends too
 
 ---
 

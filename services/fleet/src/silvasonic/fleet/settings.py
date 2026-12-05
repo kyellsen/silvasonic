@@ -8,8 +8,11 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: Addresses that bind a listener to every interface of the machine.
+EVERY_ADDRESS = frozenset({"0.0.0.0", "::", ""})
 
 
 class FleetServerSettings(BaseSettings):
@@ -17,8 +20,22 @@ class FleetServerSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="SILVASONIC_FLEET_SERVER_")
 
-    #: Listen port inside the container; a reverse proxy stands in front of it.
-    PORT: int = 8000
+    #: Address of the public listener: ``POST /reports``, ``GET /info`` and
+    #: ``GET /health``, nothing else.  A reverse proxy stands in front of it.
+    HOST: str = "0.0.0.0"
+
+    #: Port of the public listener.
+    PORT: int = Field(default=8000, ge=0, le=65535)
+
+    #: Address of the listener for reading and administration: the station
+    #: list, deleting a station, station tokens.  Loopback unless set, so it
+    #: is reached through a proxy on the same machine or not at all.  Set it
+    #: to a private address, such as the machine's tailnet address, to reach
+    #: it from there.  It asks nobody for a password.
+    ADMIN_HOST: str = "127.0.0.1"
+
+    #: Port of the listener for reading and administration.
+    ADMIN_PORT: int = Field(default=8001, ge=0, le=65535)
 
     #: The server's own database file. Its directory must exist.
     DB_PATH: Path = Path("/data/fleet/fleet.db")
@@ -42,6 +59,17 @@ class FleetServerSettings(BaseSettings):
 
     #: Language of the messages.
     LANGUAGE: Literal["en", "de"] = "en"
+
+    @model_validator(mode="after")
+    def _two_ports(self) -> FleetServerSettings:
+        if self.PORT == self.ADMIN_PORT != 0:
+            raise ValueError("PORT and ADMIN_PORT must differ: they are two listeners")
+        return self
+
+    @property
+    def admin_on_every_address(self) -> bool:
+        """Whether reading and administration listen on every interface."""
+        return self.ADMIN_HOST.strip() in EVERY_ADDRESS
 
     @property
     def silent_after(self) -> timedelta:
