@@ -10,7 +10,7 @@ import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
 from silvasonic.processor.modules.rclone_client import RcloneResult
-from silvasonic.processor.modules.work_poller import PendingUpload
+from silvasonic.processor.modules.work_poller import PendingRecording
 from silvasonic.processor.upload_worker import UploadWorker, _is_within_window
 
 
@@ -50,6 +50,19 @@ def test_null_window_always_active() -> None:
     assert _is_within_window(None) is True
 
 
+def _pending(number: int, raw_path: Path) -> PendingRecording:
+    """A pending 48 kHz recording: its raw file is its only stream."""
+    return PendingRecording(
+        recording_id=uuid.UUID(int=number),
+        raw_path=raw_path,
+        processed_path=None,
+        sample_rate_hz=48_000,
+        started_at=datetime.now(UTC),
+        hardware_id="mic1",
+        profile_slug="prof1",
+    )
+
+
 @pytest.fixture
 def worker(tmp_path: Path) -> UploadWorker:
     session = AsyncMock()
@@ -60,7 +73,7 @@ def worker(tmp_path: Path) -> UploadWorker:
 
     health = MagicMock()
     recordings_dir = tmp_path / "recorder"
-    worker = UploadWorker(session_factory, health, recordings_dir)
+    worker = UploadWorker(session_factory, health, recordings_dir, temp_dir=tmp_path / "upload")
     return worker
 
 
@@ -88,14 +101,7 @@ async def test_poll_loop_processes_pending(
     dummy_wav = tmp_path / "test.wav"
     dummy_wav.write_bytes(b"data")
 
-    pending = PendingUpload(
-        recording_id=uuid.UUID(int=1),
-        raw_path=dummy_wav,
-        hardware_id="mic1",
-        station_name="",
-        started_at=datetime.now(UTC),
-        profile_slug="prof1",
-    )
+    pending = _pending(1, dummy_wav)
     mock_find.return_value = [pending]
 
     dummy_flac = tmp_path / "test.flac"
@@ -147,8 +153,8 @@ async def test_connection_error_aborts_batch(
     dummy_wav = tmp_path / "test.wav"
     dummy_wav.touch()
 
-    p1 = PendingUpload(uuid.UUID(int=1), dummy_wav, "mic1", "", datetime.now(UTC), "prof1")
-    p2 = PendingUpload(uuid.UUID(int=2), dummy_wav, "mic1", "", datetime.now(UTC), "prof1")
+    p1 = _pending(1, dummy_wav)
+    p2 = _pending(2, dummy_wav)
     mock_find.return_value = [p1, p2]
 
     dummy_flac = tmp_path / "test.flac"
@@ -182,6 +188,104 @@ async def test_connection_error_aborts_batch(
     assert mock_log.call_args.kwargs["connection_error"] is True
 
 
+S3_SETTINGS = SyncSettings(
+    remote_type="s3",
+    remote_config={
+        "access_key_id": "d",
+        "secret_access_key": "d",
+        "region": "d",
+        "endpoint": "d",
+        "acl": "private",
+    },
+)
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_full_target_aborts_batch(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_encode: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """A target without room ends the batch and is audited as ``target_full`` (ADR-0040)."""
+    dummy_wav = tmp_path / "test.wav"
+    dummy_wav.touch()
+    mock_find.return_value = [_pending(1, dummy_wav), _pending(2, dummy_wav)]
+    dummy_flac = tmp_path / "test.flac"
+    dummy_flac.touch()
+    mock_encode.return_value = dummy_flac
+    mock_rclone = AsyncMock()
+    mock_rclone.upload_file.return_value = RcloneResult(
+        success=False,
+        bytes_transferred=0,
+        error_message="507 Insufficient Storage",
+        duration_s=1.0,
+        is_connection_error=False,
+        is_target_full=True,
+    )
+    mock_rclone_cls.return_value = mock_rclone
+
+    success = await worker._process_batch("my-station", S3_SETTINGS, b"dummy-key")
+
+    assert success is False
+    assert worker.abort_reason == "target_full"
+    assert mock_rclone.upload_file.call_count == 1
+    assert mock_log.call_args.kwargs["target_full"] is True
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_refusal_streak_aborts_batch(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_encode: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """A target that refuses recording after recording, unnamed, ends the batch.
+
+    OpenSSH's SFTP server reports a full disk only as "Failure": five
+    recordings refused in a row stop the batch instead of fifty.
+    """
+    from silvasonic.processor.upload_worker import TARGET_FAILURE_STREAK
+
+    dummy_wav = tmp_path / "test.wav"
+    dummy_wav.touch()
+    mock_find.return_value = [_pending(n, dummy_wav) for n in range(1, 21)]
+
+    async def encode(*_args: Any, **_kwargs: Any) -> Path:
+        flac = tmp_path / "test.flac"  # the worker deletes it after each attempt
+        flac.touch()
+        return flac
+
+    mock_encode.side_effect = encode
+    mock_rclone = AsyncMock()
+    mock_rclone.upload_file.return_value = RcloneResult(
+        success=False,
+        bytes_transferred=0,
+        error_message="Failure",
+        duration_s=1.0,
+        is_connection_error=False,
+    )
+    mock_rclone_cls.return_value = mock_rclone
+
+    success = await worker._process_batch("my-station", S3_SETTINGS, b"dummy-key")
+
+    assert success is False
+    assert worker.abort_reason == "target_failing"
+    assert mock_rclone.upload_file.call_count == TARGET_FAILURE_STREAK
+
+
 @pytest.mark.unit
 @patch("silvasonic.processor.upload_worker.find_pending_uploads")
 @patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
@@ -195,7 +299,7 @@ async def test_missing_file_skipped(
 ) -> None:
     """Test that missing WAV files are skipped gracefully."""
     missing_wav = tmp_path / "missing.wav"
-    p1 = PendingUpload(uuid.UUID(int=1), missing_wav, "mic1", "", datetime.now(UTC), "prof1")
+    p1 = _pending(1, missing_wav)
     mock_find.return_value = [p1]
 
     conf = {
@@ -274,14 +378,7 @@ async def test_process_batch_handles_encoding_oserror_gracefully(
     dummy_wav = tmp_path / "test.wav"
     dummy_wav.write_bytes(b"data")
 
-    pending = PendingUpload(
-        recording_id=uuid.UUID(int=1),
-        raw_path=dummy_wav,
-        hardware_id="mic1",
-        station_name="",
-        started_at=datetime.now(UTC),
-        profile_slug="prof1",
-    )
+    pending = _pending(1, dummy_wav)
     mock_find.return_value = [pending]
 
     # Simulate ffmpeg binary not found
@@ -544,8 +641,8 @@ async def test_file_vanishing_before_encoding_skips_only_that_file(
     kept = tmp_path / "kept.wav"
     kept.touch()
     mock_find.return_value = [
-        PendingUpload(uuid.UUID(int=1), gone, "mic1", "", datetime.now(UTC), "prof1"),
-        PendingUpload(uuid.UUID(int=2), kept, "mic1", "", datetime.now(UTC), "prof1"),
+        _pending(1, gone),
+        _pending(2, kept),
     ]
     flac = tmp_path / "kept.flac"
     flac.touch()

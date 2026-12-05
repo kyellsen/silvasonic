@@ -106,6 +106,8 @@ jobs:
           # MinIO's own image is gone; the reference is test_rclone_minio.py's
           # MINIO_IMAGE, Chainguard's build pinned by digest.
           podman pull cgr.dev/chainguard/minio@sha256:053a21cc9dcf3db9f997b5f77f5b5b2973a754631e5369d27aea6341e151d790 &
+          # The SFTP server of test_rclone_sftp.py (SFTP_IMAGE).
+          podman pull docker.io/atmoz/sftp@sha256:c5fb9e4beb8b7054a4c0b65c5e11df47cc20da95ad6002e88aecff62bab06372 &
           wait
 
       - name: Initialize Project

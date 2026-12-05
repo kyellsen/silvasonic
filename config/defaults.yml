@@ -81,6 +81,20 @@ sync:
   # Default: null = upload continuously 24/7.
   # Example: {start: "22:00", end: "06:00"} uploads only between 22:00 and 06:00.
   window: null
+  # What goes to the target, and its budget (ADR-0040).
+  archive:
+    # Every stream of every microphone goes up. Opt-in: hardware IDs of
+    # microphones whose silent raw ultrasonic files (no bat trigger, no
+    # detection) stay out of the archive.
+    release_silent: []
+    # Hours a raw ultrasonic file of such a microphone waits for the bat
+    # analysis; without a result by then it goes up.
+    analysis_wait_h: 24.0
+    # Bytes the station expects to write between budget_start and budget_end
+    # (dates, UTC, inclusive); only warns, never holds back; null = none.
+    budget_bytes: null
+    budget_start: null
+    budget_end: null
   # Rclone backend type: "webdav", "s3", "sftp", "drive" (null = not configured)
   remote_type: null
   # Rclone remote name used in generated rclone.conf

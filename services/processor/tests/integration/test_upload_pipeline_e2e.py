@@ -98,7 +98,7 @@ async def test_full_pipeline_mock_rclone(
             sample_rate_hz=48000,
             raw_size_bytes=5000,
             raw_path=str(rel_path),
-            processed_path=str(rel_path).replace("raw", "processed"),
+            processed_path=None,  # a 48 kHz profile records no processed stream
             uploaded_at=None,
         )
         session.add(rec)
@@ -176,7 +176,7 @@ async def test_pipeline_skips_already_uploaded(
             sample_rate_hz=48000,
             raw_size_bytes=5000,
             raw_path=str(rel_path),
-            processed_path=str(rel_path).replace("raw", "processed"),
+            processed_path=None,  # a 48 kHz profile records no processed stream
             uploaded_at=datetime.now(UTC),
         )
         session.add(rec)
@@ -232,7 +232,7 @@ async def test_pipeline_handles_missing_file(
             sample_rate_hz=48000,
             raw_size_bytes=5000,
             raw_path=str(rel_path),
-            processed_path=str(rel_path).replace("raw", "processed"),
+            processed_path=None,  # a 48 kHz profile records no processed stream
             uploaded_at=None,
         )
         session.add(rec)

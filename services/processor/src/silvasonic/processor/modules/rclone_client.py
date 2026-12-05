@@ -42,6 +42,8 @@ class RcloneResult:
     error_message: str | None
     duration_s: float
     is_connection_error: bool
+    #: The target refused the file for lack of space (quota, full disk).
+    is_target_full: bool = False
 
 
 #: Phrases of rclone's stderr that say the remote was never reached.
@@ -54,6 +56,20 @@ _CONNECTION_ERROR_MARKERS = (
     "no route to host",
     "no such host",
     "temporary failure in name resolution",
+)
+
+#: Phrases of rclone's stderr that say the target has no room left: a full
+#: disk (``ENOSPC``), a quota (DSM, Nextcloud, S3), WebDAV's 507, MinIO's
+#: ``XMinioStorageFull``.
+_TARGET_FULL_MARKERS = (
+    "no space left on device",
+    "quota exceeded",
+    "quotaexceeded",
+    "insufficient storage",
+    "insufficient_storage",
+    "507 ",
+    "not enough space",
+    "storagefull",
 )
 
 
@@ -162,13 +178,16 @@ class RcloneClient:
             err_output = stderr.decode("utf-8", errors="replace")
 
             if proc.returncode != 0:
-                is_conn_error = any(x in err_output.lower() for x in _CONNECTION_ERROR_MARKERS)
+                lowered = err_output.lower()
+                is_conn_error = any(x in lowered for x in _CONNECTION_ERROR_MARKERS)
+                is_full = not is_conn_error and any(x in lowered for x in _TARGET_FULL_MARKERS)
 
                 log.error(
                     "rclone.upload.failed",
                     source=local_path.name,
                     code=proc.returncode,
                     is_conn_error=is_conn_error,
+                    is_target_full=is_full,
                     error=err_output[:500],
                 )
                 return RcloneResult(
@@ -177,6 +196,7 @@ class RcloneClient:
                     error_message=err_output.strip() or f"rclone exit {proc.returncode}",
                     duration_s=duration,
                     is_connection_error=is_conn_error,
+                    is_target_full=is_full,
                 )
 
             # Success

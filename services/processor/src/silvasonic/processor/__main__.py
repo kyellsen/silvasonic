@@ -320,7 +320,11 @@ class ProcessorService(SilvaService):
             summary_interval_s=self._env_config.PROCESSOR_LOG_SUMMARY_INTERVAL_S,
         )
         self._upload_worker = UploadWorker(
-            get_session, self.health, self._recordings_dir, stats=upload_stats
+            get_session,
+            self.health,
+            self._recordings_dir,
+            stats=upload_stats,
+            temp_dir=Path(self._env_config.PROCESSOR_DIR) / "upload",
         )
 
         # --- Phase 1: Reconciliation Audit (once on startup) ---

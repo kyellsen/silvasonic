@@ -1,13 +1,15 @@
 """Audit logger for Cloud Sync uploads.
 
-Records upload attempts to the immutable `uploads` table and signals the Janitor
-by setting `recordings.uploaded_at` upon success.
+Records upload attempts to the immutable `uploads` table.  A recording is
+settled (`recordings.uploaded_at`) by :func:`settle_recording` once the archive
+owes nothing more for it (ADR-0040), not by a single upload.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from silvasonic.core.database.models.recordings import Recording, Upload
@@ -17,6 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: ``kind`` in an upload's ``error_message`` of an attempt that never reached
 #: the remote (network down, DNS, timeout).
 CONNECTION_ERROR_KIND = "connection"
+
+#: ``kind`` of an attempt the target refused for lack of space (quota, full
+#: disk).  Like a connection error it says nothing about the recording.
+TARGET_FULL_KIND = "target_full"
 
 
 async def log_upload_attempt(
@@ -29,8 +35,11 @@ async def log_upload_attempt(
     error_message: str | None,
     duration_s: float,
     connection_error: bool = False,
+    *,
+    target_full: bool = False,
+    stream: str | None = None,
 ) -> None:
-    """Log an upload attempt to the DB and update recording status on success.
+    """Log an upload attempt to the DB.
 
     Args:
         session: Active DB session (will be flushed but NOT committed here).
@@ -44,6 +53,9 @@ async def log_upload_attempt(
         connection_error: The remote could not be reached.  Recorded as
             ``"kind": "connection"``; such an attempt does not count towards
             the failures that hold a recording back from upload.
+        target_full: The target refused the file for lack of space.
+            Recorded as ``"kind": "target_full"``; it does not count either.
+        stream: ``raw`` or ``processed``: which file of the recording.
     """
     # Create the immutable audit log entry
     # We stuff duration into a structured error_message/metadata field since
@@ -53,6 +65,8 @@ async def log_upload_attempt(
         meta["error"] = error_message
     if connection_error:
         meta["kind"] = CONNECTION_ERROR_KIND
+    elif target_full:
+        meta["kind"] = TARGET_FULL_KIND
 
     upload_record = Upload(
         recording_id=recording_id,
@@ -61,16 +75,19 @@ async def log_upload_attempt(
         size_bytes=size_bytes,
         success=success,
         error_message=json.dumps(meta),
+        stream=stream,
     )
     session.add(upload_record)
 
-    # If successful, mark the recording as uploaded so Janitor can delete it later
-    if success:
-        from datetime import UTC, datetime
 
-        stmt = (
-            update(Recording)
-            .where(Recording.id == recording_id)
-            .values(uploaded_at=datetime.now(UTC))
-        )
-        await session.execute(stmt)
+async def settle_recording(session: AsyncSession, recording_id: uuid.UUID) -> None:
+    """Mark a recording settled: the archive owes nothing more for it.
+
+    Every file the selection wanted is uploaded, or it wanted none.  The
+    Janitor may then delete it in Housekeeping and Defensive (ADR-0040 §2.1).
+    The session is flushed, not committed.
+    """
+    stmt = (
+        update(Recording).where(Recording.id == recording_id).values(uploaded_at=datetime.now(UTC))
+    )
+    await session.execute(stmt)
