@@ -17,6 +17,8 @@ It was checked against the original on reference calls
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 import numpy.typing as npt
 
@@ -95,30 +97,69 @@ def frame_count(n_samples: int) -> int:
     return 1 + n_samples // HOP
 
 
-def mel_power(samples: FloatArray, block_frames: int = 512) -> FloatArray:
+#: Frames transformed at once; a group's samples are read at once as well.
+GROUP_FRAMES = 512
+#: Samples between the starts of two groups of frames: 1.024 s.
+GROUP_SAMPLES = GROUP_FRAMES * HOP
+
+
+def mel_power(samples: FloatArray) -> FloatArray:
     """Compute the mel power spectrogram of 384 kHz mono audio.
 
     Frame ``i`` is centred on sample ``i * HOP``; the signal is zero-padded by
     half a window at both ends (librosa's ``center=True``, ``pad_mode="constant"``).
-    The FFT runs in double precision, as in librosa, on blocks of
-    ``block_frames`` frames, so its memory does not grow with the recording.
+    The FFT runs in double precision, as in librosa. See :func:`mel_power_stream`.
 
     Args:
         samples: Mono audio at ``SAMPLE_RATE``.
-        block_frames: Frames transformed at once.
 
     Returns:
         Mel power, shape ``(frame_count(len(samples)), N_MELS)``.
     """
-    pad = np.zeros(N_FFT // 2, dtype=np.float32)
-    padded = np.concatenate([pad, np.asarray(samples, dtype=np.float32), pad])
-    frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP]
-    out = np.empty((len(frames), N_MELS), dtype=np.float32)
-    for start in range(0, len(frames), block_frames):
-        block = frames[start : start + block_frames]
-        spectrum = np.fft.rfft(block * _WINDOW, axis=1).astype(np.complex64)
-        out[start : start + len(block)] = (np.abs(spectrum) ** 2) @ _FILTERBANK.T
-    return out
+    mel, _ = mel_power_stream([np.asarray(samples, dtype=np.float32)])
+    return mel
+
+
+def mel_power_stream(blocks: Iterable[FloatArray]) -> tuple[FloatArray, int]:
+    """Compute the mel power spectrogram of audio that arrives in blocks.
+
+    Frames are transformed in groups of ``GROUP_FRAMES`` that start at frame
+    0, whatever the sizes of the blocks, so the result is the same however
+    the audio is cut. Only the unfinished group's samples are held, so the
+    memory needed beside the result does not grow with the recording.
+
+    Args:
+        blocks: Consecutive pieces of mono audio at ``SAMPLE_RATE``.
+
+    Returns:
+        Mel power, shape ``(frame_count(n), N_MELS)``, and the number ``n``
+        of samples the blocks held.
+    """
+    half = N_FFT // 2
+    # Samples a full group of frames spans, counted in the padded signal
+    group_span = (GROUP_FRAMES - 1) * HOP + N_FFT
+    pending = np.zeros(half, dtype=np.float32)
+    parts: list[FloatArray] = []
+    n_samples = 0
+    for block in blocks:
+        n_samples += len(block)
+        pending = np.concatenate([pending, block])
+        start = 0
+        while len(pending) - start >= group_span:
+            parts.append(_mel_frames(pending[start : start + group_span], GROUP_FRAMES))
+            start += GROUP_SAMPLES
+        pending = pending[start:]
+    rest = frame_count(n_samples) - len(parts) * GROUP_FRAMES
+    parts.append(_mel_frames(np.concatenate([pending, np.zeros(half, np.float32)]), rest))
+    return np.concatenate(parts), n_samples
+
+
+def _mel_frames(padded: FloatArray, count: int) -> FloatArray:
+    """Mel power of the first ``count`` frames of a piece of the padded signal."""
+    frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP][:count]
+    spectrum = np.fft.rfft(frames * _WINDOW, axis=1).astype(np.complex64)
+    mel: FloatArray = (np.abs(spectrum) ** 2) @ _FILTERBANK.T
+    return mel
 
 
 def normalize(log_mel: FloatArray) -> FloatArray:

@@ -6,6 +6,7 @@ thread and the tests run them directly.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,9 +15,11 @@ import soundfile as sf
 from silvasonic.bats.model import Classifier
 from silvasonic.bats.passes import BatPass, merge_windows
 from silvasonic.bats.spectrogram import (
+    GROUP_SAMPLES,
     SAMPLE_RATE,
     FloatArray,
     mel_power,
+    mel_power_stream,
     segment,
     window_starts,
 )
@@ -68,6 +71,53 @@ class RecordingAnalysis:
     trigger_min_frequency_hz: float
 
 
+@dataclass(frozen=True)
+class Spectrogram:
+    """The mel power of a recording, and what is known of its samples."""
+
+    mel: FloatArray
+    n_samples: int
+    #: Every sample was a finite number.
+    samples_finite: bool
+
+
+def _mono(block: FloatArray) -> FloatArray:
+    """Mix the channels of a block of shape ``(n, channels)`` down to one."""
+    if block.shape[1] == 1:
+        return block[:, 0]
+    return block.mean(axis=1)
+
+
+def read_spectrogram(path: Path) -> Spectrogram:
+    """Read a 384 kHz recording block by block into its spectrogram.
+
+    The samples are never held whole, only one block of about a second and
+    the spectrogram, which takes 0.26 MB per second of audio: a 60 s
+    recording needs about 15 MB, where the whole file in float32 took 92 MB,
+    and the padded copy the spectrogram was computed from as much again.
+
+    Raises:
+        UnsupportedSampleRateError: If the file is at another sample rate.
+    """
+    finite = True
+    with sf.SoundFile(str(path)) as audio:
+        if audio.samplerate != SAMPLE_RATE:
+            raise UnsupportedSampleRateError(
+                f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
+            )
+
+        def blocks() -> Iterator[FloatArray]:
+            nonlocal finite
+            for block in audio.blocks(GROUP_SAMPLES, dtype="float32", always_2d=True):
+                # The type stubs do not tie the array's type to ``dtype``; no copy is made
+                mono = _mono(np.asarray(block, dtype=np.float32))
+                finite = finite and bool(np.isfinite(mono).all())
+                yield mono
+
+        mel, n_samples = mel_power_stream(blocks())
+    return Spectrogram(mel=mel, n_samples=n_samples, samples_finite=finite)
+
+
 def read_mono(path: Path) -> FloatArray:
     """Read a 384 kHz recording as mono float32.
 
@@ -81,21 +131,31 @@ def read_mono(path: Path) -> FloatArray:
             )
         # The type stubs do not tie the array's type to ``dtype``; no copy is made
         samples = np.asarray(audio.read(dtype="float32", always_2d=True), dtype=np.float32)
-    if samples.shape[1] == 1:
-        return samples[:, 0]
-    return samples.mean(axis=1)
+    return _mono(samples)
 
 
 def analyse_samples(
     samples: FloatArray, model: Classifier, settings: BatsSettings
 ) -> RecordingAnalysis:
-    """Analyse 384 kHz mono audio.
+    """Analyse 384 kHz mono audio held in memory; see :func:`analyse_spectrogram`."""
+    spectrogram = Spectrogram(
+        mel=mel_power(samples),
+        n_samples=len(samples),
+        samples_finite=bool(np.isfinite(samples).all()),
+    )
+    return analyse_spectrogram(spectrogram, model, settings)
+
+
+def analyse_spectrogram(
+    spectrogram: Spectrogram, model: Classifier, settings: BatsSettings
+) -> RecordingAnalysis:
+    """Analyse the spectrogram of a 384 kHz recording.
 
     The activity trigger decides first which windows reach the model; without
     one, the model is not run at all.
 
     Args:
-        samples: Mono audio at 384 kHz.
+        spectrogram: The recording's mel power.
         model: The classifier.
         settings: The trigger's band and threshold, and the probability a
             species must reach in a window.
@@ -107,9 +167,9 @@ def analyse_samples(
         NonFiniteValuesError: If the spectrogram or the model output holds
             NaN or infinity.
     """
-    mel = mel_power(samples)
+    mel = spectrogram.mel
     if not np.isfinite(mel).all():
-        source = "the recording's samples" if not np.isfinite(samples).all() else "the arithmetic"
+        source = "the arithmetic" if spectrogram.samples_finite else "the recording's samples"
         raise NonFiniteValuesError(f"the spectrogram is not finite; the cause is {source}")
     starts = window_starts(len(mel))
     levels = window_levels(frame_levels(mel, settings.trigger_min_frequency_hz), starts)
@@ -132,7 +192,7 @@ def analyse_samples(
 
     return RecordingAnalysis(
         passes=passes,
-        duration_s=len(samples) / SAMPLE_RATE,
+        duration_s=spectrogram.n_samples / SAMPLE_RATE,
         n_frames=len(mel),
         windows=len(starts),
         windows_active=len(analysed),
@@ -142,5 +202,5 @@ def analyse_samples(
 
 
 def analyse_file(path: Path, model: Classifier, settings: BatsSettings) -> RecordingAnalysis:
-    """Read a recording and analyse it; see :func:`analyse_samples`."""
-    return analyse_samples(read_mono(path), model, settings)
+    """Read a recording block by block and analyse it; see :func:`analyse_spectrogram`."""
+    return analyse_spectrogram(read_spectrogram(path), model, settings)

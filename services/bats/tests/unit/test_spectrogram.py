@@ -10,6 +10,7 @@ from silvasonic.bats.spectrogram import (
     F_MAX,
     F_MIN,
     FRAME_S,
+    GROUP_SAMPLES,
     HOP,
     N_FFT,
     N_MELS,
@@ -21,6 +22,7 @@ from silvasonic.bats.spectrogram import (
     mel_filterbank,
     mel_frequencies,
     mel_power,
+    mel_power_stream,
     mel_to_hz,
     normalize,
     segment,
@@ -141,12 +143,44 @@ class TestMelPower:
         inner = slice(20, -20)
         assert mel_power(low)[inner].max() < 1e-6 * mel_power(high)[inner].max()
 
-    def test_blocks_do_not_change_the_result(self, synth: Any) -> None:
-        """The block size bounds memory; it changes the last float bit at most."""
-        samples = synth.with_calls(1.2, [0.3, 0.8])
-        assert mel_power(samples, block_frames=64) == pytest.approx(
-            mel_power(samples), rel=1e-5, abs=0
+    def test_grouping_changes_the_last_float_bit_at_most(self, synth: Any) -> None:
+        """Groups of frames bound memory; one product over all frames is the reference."""
+        samples = synth.with_calls(2.5, [0.3, 0.8, 2.1])
+        padded = np.concatenate(
+            [np.zeros(N_FFT // 2, np.float32), samples, np.zeros(N_FFT // 2, np.float32)]
         )
+        frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP]
+        window = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(N_FFT) / N_FFT)
+        power = np.abs(np.fft.rfft(frames * window, axis=1).astype(np.complex64)) ** 2
+        assert mel_power(samples) == pytest.approx(power @ mel_filterbank().T, rel=1e-5, abs=0)
+
+
+@pytest.mark.unit
+class TestMelPowerStream:
+    """A recording read block by block gives the spectrogram of the whole."""
+
+    @pytest.mark.parametrize(
+        "block", [1000, HOP, GROUP_SAMPLES, GROUP_SAMPLES + 1, 3 * GROUP_SAMPLES]
+    )
+    def test_the_cut_into_blocks_changes_nothing(self, synth: Any, block: int) -> None:
+        samples = synth.with_calls(3.3, [0.3, 1.5, 2.9])
+        blocks = [samples[i : i + block] for i in range(0, len(samples), block)]
+        mel, n_samples = mel_power_stream(blocks)
+        assert n_samples == len(samples)
+        np.testing.assert_array_equal(mel, mel_power(samples))
+
+    def test_no_audio_is_one_empty_frame(self) -> None:
+        mel, n_samples = mel_power_stream([])
+        assert n_samples == 0
+        assert mel.shape == (1, N_MELS)
+        assert not mel.any()
+
+    def test_short_blocks_are_collected_until_a_group_is_full(self, synth: Any) -> None:
+        samples = synth.noise(GROUP_SAMPLES * 2.5 / SAMPLE_RATE)
+        head = 7 * 3000
+        blocks = [samples[i : i + 7] for i in range(0, head, 7)] + [samples[head:]]
+        mel, _ = mel_power_stream(blocks)
+        np.testing.assert_array_equal(mel, mel_power(samples))
 
     def test_click_is_centred_on_its_frame(self) -> None:
         """Frame ``i`` is centred on sample ``i * HOP`` (librosa's ``center=True``)."""
