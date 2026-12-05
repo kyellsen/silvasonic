@@ -366,7 +366,10 @@ CREATE TABLE uploads (
     remote_path TEXT,
     size_bytes INTEGER NOT NULL,
     success INTEGER NOT NULL CONSTRAINT uploads_success_bool CHECK (success IN (0, 1)),
-    error_message TEXT
+    error_message TEXT,
+    -- Which file of the recording (ADR-0011): its raw or its processed stream
+    -- (ADR-0040); NULL for an attempt that names neither
+    stream TEXT CONSTRAINT uploads_stream_known CHECK (stream IN ('raw', 'processed'))
 ) STRICT;
 
 CREATE INDEX ix_uploads_recording_id ON uploads (recording_id);

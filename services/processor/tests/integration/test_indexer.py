@@ -445,6 +445,26 @@ class TestOneRowPerSegment:
         assert (later.new, later.completed) == (0, 1)
         assert await self._rows(factory) == [(self.RAW, self.PROCESSED, 384000, 1, True, True)]
 
+    async def test_late_file_reopens_a_settled_row(self, factory: Any, tmp_path: Path) -> None:
+        """A row settled with its raw file alone owes the late processed file (ADR-0040)."""
+        state = indexer.IndexerState(pair_grace_s=0)
+        _create_wav(tmp_path / "ultra-01/data/raw" / self.NAME, sample_rate_hz=384000)
+        await self._cycle(factory, tmp_path, state)
+        async with factory() as session:
+            await session.execute(
+                text("UPDATE recordings SET uploaded_at = 1 WHERE raw_path = :p"), {"p": self.RAW}
+            )
+            await session.commit()
+
+        _create_wav(tmp_path / "ultra-01/data/processed" / self.NAME)
+        await self._cycle(factory, tmp_path, indexer.IndexerState(pair_grace_s=0))
+
+        async with factory() as session:
+            row = await session.execute(
+                text("SELECT uploaded_at FROM recordings WHERE raw_path = :p"), {"p": self.RAW}
+            )
+            assert row.scalar_one() is None
+
     async def test_late_raw_file_corrects_the_native_rate(
         self, factory: Any, tmp_path: Path
     ) -> None:

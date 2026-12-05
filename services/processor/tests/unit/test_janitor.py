@@ -575,7 +575,7 @@ class TestSoftDeleteAndModuleSwitch:
     async def test_cloud_sync_switch_from_modules(
         self, row: tuple[bool] | None, expected: bool
     ) -> None:
-        """Absent or disabled cloud_sync module → fallback; enabled → no fallback."""
+        """Absent, disabled or targetless cloud_sync → fallback; enabled with a target → none."""
         from silvasonic.processor.janitor import is_cloud_sync_enabled
 
         result = MagicMock()
@@ -584,7 +584,9 @@ class TestSoftDeleteAndModuleSwitch:
         session.execute = AsyncMock(return_value=result)
 
         assert await is_cloud_sync_enabled(session) is expected
-        assert "FROM modules" in str(session.execute.await_args_list[-1].args[0])
+        query = str(session.execute.await_args_list[-1].args[0])
+        assert "FROM modules" in query
+        assert "remote_type" in query
 
 
 # ---------------------------------------------------------------------------
@@ -592,12 +594,12 @@ class TestSoftDeleteAndModuleSwitch:
 # ---------------------------------------------------------------------------
 
 
-def _housekeeping_session(analyzer_row: tuple[int] | None) -> AsyncMock:
-    """A session for one Housekeeping cycle: cloud_sync on, analyzer per *analyzer_row*."""
+def _housekeeping_session(analyzers: list[str]) -> AsyncMock:
+    """A session for one Housekeeping cycle: cloud_sync on, *analyzers* switched on."""
     cloud_sync_result = MagicMock()
     cloud_sync_result.fetchone.return_value = (True,)
     analysis_result = MagicMock()
-    analysis_result.fetchone.return_value = analyzer_row
+    analysis_result.fetchall.return_value = [(a,) for a in analyzers]
     find_result = MagicMock()
     find_result.fetchall.return_value = []
     session = AsyncMock()
@@ -614,29 +616,29 @@ class TestAnalysisFallback:
 
         monkeypatch.setattr(janitor, "_logged_fallback", {})
 
-    @pytest.mark.parametrize(("row", "expected"), [(None, False), ((1,), True)])
+    @pytest.mark.parametrize(("rows", "expected"), [([], []), ([("birdnet",)], ["birdnet"])])
     async def test_analysis_switch_from_modules(
-        self, row: tuple[int] | None, expected: bool
+        self, rows: list[tuple[str]], expected: list[str]
     ) -> None:
-        """No enabled analyzer module → fallback; any enabled → no fallback."""
+        """The enabled analyzer modules, empty when none is on (→ fallback)."""
         from silvasonic.core.schemas.analysis import ANALYZER_MODULES
-        from silvasonic.processor.janitor import is_analysis_enabled
+        from silvasonic.processor.janitor import enabled_analyzers
 
         result = MagicMock()
-        result.fetchone.return_value = row
+        result.fetchall.return_value = rows
         session = AsyncMock()
         session.execute = AsyncMock(return_value=result)
 
-        assert await is_analysis_enabled(session) is expected
+        assert await enabled_analyzers(session) == expected
         args = session.execute.await_args_list[-1].args
         assert "FROM modules" in str(args[0])
         assert args[1] == {"ids": list(ANALYZER_MODULES)}
         assert "birdnet" in ANALYZER_MODULES
 
     @pytest.mark.parametrize("cloud_sync_active", [True, False])
-    @pytest.mark.parametrize("analysis_active", [True, False])
+    @pytest.mark.parametrize("analyzers", [["birdnet"], []])
     async def test_housekeeping_query_drops_analysed_condition(
-        self, cloud_sync_active: bool, analysis_active: bool
+        self, cloud_sync_active: bool, analyzers: list[str]
     ) -> None:
         """The analysed condition is in the Housekeeping query only while an analyzer is on."""
         from silvasonic.processor.janitor import find_deletable
@@ -646,20 +648,18 @@ class TestAnalysisFallback:
         session = AsyncMock()
         session.execute = AsyncMock(return_value=result)
 
-        await find_deletable(
-            session, RetentionMode.HOUSEKEEPING, 10, cloud_sync_active, analysis_active
-        )
+        await find_deletable(session, RetentionMode.HOUSEKEEPING, 10, cloud_sync_active, analyzers)
 
         sql = str(session.execute.await_args_list[-1].args[0])
-        assert ("json_each(analysis_state)" in sql) is analysis_active
+        assert ("json_extract(analysis_state" in sql) is bool(analyzers)
         assert ("uploaded_at IS NOT NULL" in sql) is cloud_sync_active
 
     async def test_fallback_logged_once_per_change(self) -> None:
         """The fallback warning comes once when it starts, not every cycle."""
         from silvasonic.processor.janitor import run_cleanup
 
-        sessions = [_housekeeping_session(None), _housekeeping_session(None)]
-        sessions.append(_housekeeping_session((1,)))
+        sessions = [_housekeeping_session([]), _housekeeping_session([])]
+        sessions.append(_housekeeping_session(["birdnet"]))
         with patch("silvasonic.processor.janitor.log") as mock_log:
             results = [
                 await run_cleanup(
@@ -679,7 +679,7 @@ class TestAnalysisFallback:
         assert infos.count("janitor.analysis_fallback_cleared") == 1
         # Fallback cycle: the find query carries no analysed condition
         fallback_sql = str(sessions[0].execute.await_args_list[2].args[0])
-        assert "json_each(analysis_state)" not in fallback_sql
+        assert "json_extract(analysis_state" not in fallback_sql
         assert "uploaded_at IS NOT NULL" in fallback_sql
 
     async def test_defensive_does_not_read_analyzer_modules(self) -> None:
