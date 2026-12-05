@@ -206,18 +206,69 @@ def get_workspace_path() -> Path:
     return path.resolve()
 
 
+def _git_rev_parse(*args: str) -> list[str] | None:
+    """Return the lines ``git rev-parse <args>`` prints for this checkout.
+
+    ``None`` when Git is missing or the project root is not in a repository.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", *args],
+            cwd=_PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.splitlines()
+
+
+def git_hooks_dir() -> Path | None:
+    """Return the directory Git runs this checkout's hooks from.
+
+    Git is asked rather than ``.git/hooks`` assumed: in a linked worktree
+    ``.git`` is a file, and the hooks are those of the main checkout.
+    """
+    lines = _git_rev_parse("--git-path", "hooks")
+    if not lines:
+        return None
+    return _PROJECT_ROOT / lines[0]
+
+
+def is_linked_worktree() -> bool:
+    """Return whether this checkout is a linked worktree of another checkout.
+
+    A linked worktree has a Git directory of its own but shares the hooks,
+    so installing hooks from it rewrites them for every checkout.
+    """
+    lines = _git_rev_parse("--git-dir", "--git-common-dir")
+    if not lines or len(lines) != 2:
+        return False
+    git_dir, common_dir = ((_PROJECT_ROOT / line).resolve() for line in lines)
+    return git_dir != common_dir
+
+
 def ensure_initialized() -> None:
     """Auto-run init.py if the project is not fully initialized.
 
     Checks for two markers:
       1. .venv/ directory exists (dependency sync done)
-      2. .git/hooks/pre-commit exists (git hooks installed)
+      2. the pre-commit hook exists where Git looks for it (git hooks installed)
+
+    A linked worktree never counts as missing its hooks: they belong to the
+    main checkout, and setup does not install them from a worktree.
 
     If either is missing, init.py is executed transparently.
     Safe to call repeatedly — skips instantly when everything is in place.
     """
     venv_ok = (_PROJECT_ROOT / ".venv").is_dir()
-    hooks_ok = (_PROJECT_ROOT / ".git" / "hooks" / "pre-commit").is_file()
+    hooks_dir = git_hooks_dir()
+    hooks_ok = (
+        hooks_dir is not None and (hooks_dir / "pre-commit").is_file()
+    ) or is_linked_worktree()
 
     if venv_ok and hooks_ok:
         return
