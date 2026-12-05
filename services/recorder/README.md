@@ -39,7 +39,7 @@
     1.  **Raw:** Preserves original sample rate and bit depth (direct write via FFmpeg).
     2.  **Processed:** Resampled to 48 kHz / S16LE by FFmpeg for consistent ML input.
 *   **Segment Writing:** Files are written in configurable segments (default: 10 seconds, configurable via Microphone Profile).
-*   **Buffer → Data Workflow:** While a segment is being actively written by FFmpeg, it is stored in `.buffer/{stream}/`. A background promotion routine detects completed segments and atomically moves them to `data/{stream}/`. This ensures the Processor only picks up complete, valid files.
+*   **Buffer → Data Workflow:** While a segment is being actively written by FFmpeg, it is stored in `.buffer/{stream}/`. A background promotion routine detects completed segments and atomically moves them to `data/{stream}/`. This ensures the Processor only picks up complete, valid files. Segments left in `.buffer/` by a hard stop (power loss, OOM kill) are moved to `data/` when the Recorder starts, under the name the promotion routine would have given them (start = file mtime minus the audio the file holds), so the Processor indexes them too.
 *   **Triple Stream Architecture** 🔮 Future (v1.1.0):
     3.  **Live (Opus):** Encodes to Ogg/Opus (64 kbps) and pushes to Icecast mount point. Best-effort — never compromises Data Capture Integrity (ADR-0011).
 

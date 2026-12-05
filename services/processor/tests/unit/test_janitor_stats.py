@@ -35,14 +35,15 @@ class TestJanitorStatsStartupPhase:
         stats = JanitorStats(startup_duration_s=9999.0)
 
         with patch("silvasonic.processor.modules.janitor_stats.log") as mock_log:
-            stats.record_error(REC_C, "proc.wav")
+            stats.record_error(REC_C, "proc.wav", error="PermissionError()")
 
         error_calls = [
-            c for c in mock_log.exception.call_args_list if c[0][0] == "janitor.delete_error"
+            c for c in mock_log.error.call_args_list if c[0][0] == "janitor.delete_error"
         ]
         assert len(error_calls) == 1
         assert error_calls[0].kwargs["recording_id"] == str(REC_C)
         assert error_calls[0].kwargs["processed_path"] == "proc.wav"
+        assert error_calls[0].kwargs["error"] == "PermissionError()"
         assert stats.total_errors == 1
 
 

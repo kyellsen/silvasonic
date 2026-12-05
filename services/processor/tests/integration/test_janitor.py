@@ -605,7 +605,8 @@ class TestJanitorIntegration:
         )
 
         settings = StorageSettings(cleanup_batch_files=1)
-        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+        # After the first batch the disk is below every threshold
+        with patch("silvasonic.processor.janitor.get_disk_usage", side_effect=[95.0, 50.0]):
             async with factory() as session:
                 result = await run_cleanup(session, tmp_path, settings)
 
@@ -627,8 +628,8 @@ class TestJanitorIntegration:
 
         await engine.dispose()
 
-    async def test_batch_size_limits_deletions(self, station_db: Path, tmp_path: Path) -> None:
-        """Panic mode with batch_size=2 only deletes 2 of 5 files."""
+    async def test_panic_deletes_batch_after_batch(self, station_db: Path, tmp_path: Path) -> None:
+        """Panic with batch_size=2 deletes all 5 recordings in 3 short transactions."""
         engine = create_station_engine(station_db)
         factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -653,9 +654,9 @@ class TestJanitorIntegration:
                 result = await run_cleanup(session, tmp_path, settings)
 
         assert result.mode == RetentionMode.PANIC
-        assert result.recordings_deleted == 2
+        assert (result.recordings_deleted, result.batches) == (5, 3)
 
-        # Verify exactly 2 rows soft-deleted, 3 remaining
+        # Verify all 5 rows soft-deleted, none remaining
         async with factory() as session:
             deleted_count = await session.execute(
                 text("""
@@ -664,7 +665,7 @@ class TestJanitorIntegration:
                         (SELECT id FROM microphones WHERE hardware_id = 'batch-mic')
                 """)
             )
-            assert deleted_count.scalar() == 2
+            assert deleted_count.scalar() == 5
             remaining_count = await session.execute(
                 text("""
                     SELECT COUNT(*) FROM recordings
@@ -672,7 +673,7 @@ class TestJanitorIntegration:
                         (SELECT id FROM microphones WHERE hardware_id = 'batch-mic')
                 """)
             )
-            assert remaining_count.scalar() == 3
+            assert remaining_count.scalar() == 0
 
         await engine.dispose()
 
@@ -808,4 +809,152 @@ class TestJanitorIntegration:
             )
             assert bool(row_rec.scalar()) is True
 
+        await engine.dispose()
+
+
+class TestJanitorBookkeeping:
+    """Files go with no transaction open; one failure spoils nothing else (P-08)."""
+
+    async def test_no_transaction_is_open_while_recordings_are_unlinked(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """At every unlink of audio or clip another connection can take the write lock."""
+        import sqlite3
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "tx-mic")
+        recordings_dir = tmp_path / "recorder"
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "tx-mic" / "data" / stream / name)
+            rec_id = await _seed_recording(
+                factory,
+                hardware_id="tx-mic",
+                raw_path=f"tx-mic/data/raw/{name}",
+                processed_path=f"tx-mic/data/processed/{name}",
+                started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+            )
+            _create_wav(tmp_path / "birdnet" / "clips" / f"clip_{i}.wav")
+            await _seed_detection(factory, recording_id=rec_id, clip_path=f"clips/clip_{i}.wav")
+
+        lock_free: list[bool] = []
+        original_unlink = Path.unlink
+
+        def _probing_unlink(path: Path, missing_ok: bool = False) -> None:
+            probe = sqlite3.connect(str(station_db), timeout=0, isolation_level=None)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("ROLLBACK")
+                lock_free.append(True)
+            except sqlite3.OperationalError:
+                lock_free.append(False)
+            finally:
+                probe.close()
+            original_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _probing_unlink)
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            async with factory() as session:
+                result = await run_cleanup(session, recordings_dir, StorageSettings())
+        monkeypatch.undo()
+
+        assert result.recordings_deleted == 3
+        assert result.errors == 0
+        # Two audio files and one clip per recording
+        assert lock_free == [True] * 9
+        async with factory() as session:
+            rows = await session.execute(
+                text("SELECT COUNT(*) FROM detections WHERE clip_path IS NOT NULL")
+            )
+            assert rows.scalar() == 0
+        await engine.dispose()
+
+    async def test_failing_recording_spoils_nothing_else(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A recording whose file cannot be removed stays live and counts; the rest is booked."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "fail-mic")
+        recordings_dir = tmp_path / "recorder"
+        ids: list[uuid.UUID] = []
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "fail-mic" / "data" / stream / name)
+            ids.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="fail-mic",
+                    raw_path=f"fail-mic/data/raw/{name}",
+                    processed_path=f"fail-mic/data/processed/{name}",
+                    started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+                )
+            )
+        original_unlink = Path.unlink
+
+        def _failing_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name == "seg_1.wav":
+                raise PermissionError("read-only file")
+            original_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _failing_unlink)
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            async with factory() as session:
+                result = await run_cleanup(session, recordings_dir, StorageSettings())
+        monkeypatch.undo()
+
+        assert (result.recordings_deleted, result.errors, result.error) == (2, 1, None)
+        assert [await _deletion(factory, rec_id) for rec_id in ids] == [
+            "retention",
+            None,
+            "retention",
+        ]
+        await engine.dispose()
+
+    async def test_failed_booking_is_healed_by_the_next_cycle(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Files gone, booking failed: the next cycle books them as retention, none is lost."""
+        import sqlite3
+
+        from silvasonic.processor import janitor
+        from sqlalchemy.exc import OperationalError
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "heal-mic")
+        recordings_dir = tmp_path / "recorder"
+        ids: list[uuid.UUID] = []
+        for i in range(3):
+            name = f"seg_{i}.wav"
+            for stream in ("raw", "processed"):
+                _create_wav(recordings_dir / "heal-mic" / "data" / stream / name)
+            ids.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="heal-mic",
+                    raw_path=f"heal-mic/data/raw/{name}",
+                    processed_path=f"heal-mic/data/processed/{name}",
+                    started_at=datetime(2026, 1, 1 + i, tzinfo=UTC),
+                )
+            )
+
+        async def failing_booking(*_: Any) -> None:
+            raise OperationalError("UPDATE", {}, sqlite3.OperationalError("disk I/O error"))
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            monkeypatch.setattr(janitor, "_book_deletions", failing_booking)
+            async with factory() as session:
+                failed = await run_cleanup(session, recordings_dir, StorageSettings())
+            monkeypatch.undo()
+            async with factory() as session:
+                healed = await run_cleanup(session, recordings_dir, StorageSettings())
+
+        assert (failed.recordings_deleted, failed.error) == (0, "OperationalError")
+        assert not list(recordings_dir.rglob("*.wav"))
+        assert (healed.recordings_deleted, healed.errors) == (3, 0)
+        assert [await _deletion(factory, rec_id) for rec_id in ids] == ["retention"] * 3
         await engine.dispose()

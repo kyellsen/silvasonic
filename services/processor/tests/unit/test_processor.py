@@ -11,6 +11,7 @@ Covers the ProcessorService (SilvaService subclass) including:
 """
 
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -18,13 +19,14 @@ import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.__main__ import ProcessorService
-from silvasonic.processor.janitor import RetentionMode
+from silvasonic.processor.indexer import IndexerState, IndexResult
+from silvasonic.processor.janitor import JanitorResult, RetentionMode
 
 
 def _make_bare_service() -> Any:
@@ -46,12 +48,15 @@ def _make_bare_service() -> Any:
     svc._total_indexed = 0
     svc._last_indexed_at = None
     svc._reconciled_count = 0
+    svc._indexer_state = IndexerState()
     # Phase 4: Janitor attributes
     svc._disk_usage_percent = 0.0
     svc._janitor_mode = RetentionMode.IDLE.value
     svc._files_deleted_total = 0
-    svc._janitor_counter = 0
-    svc._janitor_every_n = 1
+    svc._cloud_sync_fallback = False
+    svc._last_cleanup_at = None
+    svc._maintenance_task = None
+    svc._janitor_stats = MagicMock()
     # Database maintenance: a checkpoint just ran, so none is due in a test
     # that does not ask for one
     svc._last_wal_checkpoint_at = time.monotonic()
@@ -222,55 +227,69 @@ class TestProcessorCycles:
     async def test_indexer_cycle_new(self) -> None:
         """_run_indexer_cycle updates metrics when new files are indexed."""
         svc = _make_bare_service()
-        errored_files: set[str] = set()
         with (
             patch("silvasonic.processor.__main__.get_session") as mock_session,
             patch(
                 "silvasonic.processor.__main__.indexer.index_recordings",
                 new_callable=AsyncMock,
-                return_value=MagicMock(new=3, errors=0, error_details=[]),
+                return_value=IndexResult(new=3),
             ),
         ):
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            await svc._run_indexer_cycle(errored_files, MagicMock())
+            await svc._run_indexer_cycle(MagicMock())
 
         assert svc._total_indexed == 3
         status = svc.health.get_status()
         assert status["components"]["indexer"]["healthy"] is True
 
     async def test_indexer_cycle_errors(self) -> None:
-        """_run_indexer_cycle updates errored_files and sets unhealthy on DB errors."""
+        """_run_indexer_cycle passes its state on and sets unhealthy on errors."""
         svc = _make_bare_service()
-        errored_files: set[str] = set()
         with (
             patch("silvasonic.processor.__main__.get_session") as mock_session,
             patch(
                 "silvasonic.processor.__main__.indexer.index_recordings",
                 new_callable=AsyncMock,
-                return_value=MagicMock(new=0, errors=2, error_details=["err1"]),
-            ),
+                return_value=IndexResult(errors=2, error_details=["err1"]),
+            ) as index_recordings,
         ):
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            await svc._run_indexer_cycle(errored_files, MagicMock())
+            await svc._run_indexer_cycle(MagicMock())
 
-        assert "err1" in errored_files
+        index_recordings.assert_awaited_once_with(
+            mock_ctx, svc._recordings_dir, state=svc._indexer_state, stats=ANY
+        )
         status = svc.health.get_status()
         assert status["components"]["indexer"]["healthy"] is False
+
+    async def test_indexer_database_error_turns_health_red(self) -> None:
+        """A database error while indexing is named in the Indexer's health (P-05)."""
+        svc = _make_bare_service()
+        with (
+            patch("silvasonic.processor.__main__.get_session"),
+            patch(
+                "silvasonic.processor.__main__.indexer.index_recordings",
+                new_callable=AsyncMock,
+                return_value=IndexResult(new=2, errors=1, database_error="OperationalError"),
+            ),
+        ):
+            await svc._run_indexer_cycle(MagicMock())
+
+        indexer_status = svc.health.get_status()["components"]["indexer"]
+        assert indexer_status["healthy"] is False
+        assert "OperationalError" in indexer_status["details"]
+        assert svc._total_indexed == 2
 
     async def test_janitor_cycle_success(self) -> None:
         """_run_janitor_cycle updates metrics when running successfully."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 1  # ensure it fires
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
-            return_value=MagicMock(
-                disk_usage_percent=45.5,
-                mode=RetentionMode.IDLE,
-                recordings_deleted=2,
-                errors=0,
+            return_value=JanitorResult(
+                mode=RetentionMode.IDLE, disk_usage_percent=45.5, recordings_deleted=2
             ),
         ):
             await svc._run_janitor_cycle(MagicMock())
@@ -280,10 +299,28 @@ class TestProcessorCycles:
         status = svc.health.get_status()
         assert status["components"]["janitor"]["healthy"] is True
 
+    async def test_janitor_cycle_error_turns_health_red(self) -> None:
+        """A cycle that ended on an error is unhealthy and names the error (X-10)."""
+        svc = _make_bare_service()
+        with patch(
+            "silvasonic.processor.__main__.janitor.run_cleanup_safe",
+            new_callable=AsyncMock,
+            return_value=JanitorResult(
+                mode=RetentionMode.DEFENSIVE,
+                disk_usage_percent=85.0,
+                errors=1,
+                error="IntegrityError",
+            ),
+        ):
+            await svc._run_janitor_cycle(MagicMock())
+
+        janitor_status = svc.health.get_status()["components"]["janitor"]
+        assert janitor_status["healthy"] is False
+        assert "IntegrityError" in janitor_status["details"]
+
     async def test_janitor_cycle_exception(self) -> None:
         """Exception during janitor cycle sets health to false."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 1
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
             new_callable=AsyncMock,
@@ -302,11 +339,10 @@ class TestProcessorCycles:
 class TestProcessorDatabaseMaintenance:
     """Detection retention and WAL checkpoint, driven by the Janitor cycle."""
 
-    async def test_janitor_cycle_runs_maintenance_after_cleanup(self) -> None:
-        """A firing Janitor cycle also runs the retention and the checkpoint."""
+    async def test_janitor_cycle_runs_retention_after_cleanup(self) -> None:
+        """A Janitor cycle also runs the detection retention, even after a failure."""
         svc = _make_bare_service()
         svc._run_detection_retention = AsyncMock()
-        svc._run_wal_checkpoint = AsyncMock()
         stats = MagicMock()
         with patch(
             "silvasonic.processor.__main__.janitor.run_cleanup_safe",
@@ -316,19 +352,72 @@ class TestProcessorDatabaseMaintenance:
             await svc._run_janitor_cycle(stats)
 
         svc._run_detection_retention.assert_awaited_once_with(stats)
-        svc._run_wal_checkpoint.assert_awaited_once_with()
 
-    async def test_janitor_cycle_skipped_runs_no_maintenance(self) -> None:
-        """Between two Janitor cycles nothing touches the database."""
+    async def test_janitor_follows_the_clock(self) -> None:
+        """The cycle runs every cleanup_interval_s; the checkpoint decides on every tick."""
         svc = _make_bare_service()
-        svc._janitor_every_n = 30
-        svc._run_detection_retention = AsyncMock()
+        svc._settings = StorageSettings(cleanup_interval_s=60)
+        svc._run_janitor_cycle = AsyncMock()
         svc._run_wal_checkpoint = AsyncMock()
 
-        await svc._run_janitor_cycle(MagicMock())
+        for now in (1000.0, 1030.0, 1059.9, 1060.0, 1100.0, 1120.0):
+            await svc._run_maintenance_once(now)
 
-        svc._run_detection_retention.assert_not_awaited()
-        svc._run_wal_checkpoint.assert_not_awaited()
+        assert svc._run_janitor_cycle.await_count == 3  # at 1000, 1060 and 1120
+        assert svc._run_wal_checkpoint.await_count == 6
+
+    async def test_janitor_runs_while_an_indexer_cycle_hangs(self) -> None:
+        """The Janitor has its own loop: a slow Indexer cycle does not delay it (P-01)."""
+        svc = _make_bare_service()
+        svc._env_config = MagicMock(PROCESSOR_LOG_STARTUP_S=0, PROCESSOR_LOG_SUMMARY_INTERVAL_S=300)
+        svc._settings = StorageSettings(cleanup_interval_s=1)
+        svc._refresh_config = AsyncMock()
+        svc._run_reconciliation_audit_once = AsyncMock()
+        svc._run_detection_retention = AsyncMock()
+        svc._run_wal_checkpoint = AsyncMock()
+        never = asyncio.Event()
+
+        async def hanging_index(*_: object, **__: object) -> None:
+            await never.wait()
+
+        cleanup = AsyncMock(
+            return_value=JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=10.0)
+        )
+        with (
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.05),
+            patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
+            patch("silvasonic.processor.__main__.get_session"),
+            patch("silvasonic.processor.__main__.indexer.index_recordings", hanging_index),
+            patch("silvasonic.processor.__main__.janitor.run_cleanup_safe", cleanup),
+        ):
+            worker.return_value.run = AsyncMock()
+            task = asyncio.create_task(svc.run())
+            await asyncio.sleep(2.5)
+            svc._shutdown_event.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert cleanup.await_count >= 2
+        assert svc._maintenance_task is not None
+        assert svc._maintenance_task.done()
+
+    async def test_maintenance_task_is_restarted_if_it_died(self) -> None:
+        """A Janitor loop that ended unexpectedly is started again by the main loop."""
+        svc = _make_bare_service()
+
+        async def dies() -> None:
+            raise SystemError("boom")
+
+        svc._maintenance_task = asyncio.create_task(dies())
+        with contextlib.suppress(SystemError):
+            await svc._maintenance_task
+        svc._run_maintenance = AsyncMock()
+
+        svc._ensure_maintenance_task()
+        await svc._maintenance_task
+
+        svc._run_maintenance.assert_awaited_once()
 
     async def test_retention_is_off_by_default(self) -> None:
         """Without detection_max_age_days no detection is ever deleted."""

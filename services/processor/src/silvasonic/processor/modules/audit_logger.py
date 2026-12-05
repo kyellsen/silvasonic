@@ -14,6 +14,10 @@ from silvasonic.core.database.models.recordings import Recording, Upload
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+#: ``kind`` in an upload's ``error_message`` of an attempt that never reached
+#: the remote (network down, DNS, timeout).
+CONNECTION_ERROR_KIND = "connection"
+
 
 async def log_upload_attempt(
     session: AsyncSession,
@@ -24,6 +28,7 @@ async def log_upload_attempt(
     success: bool,
     error_message: str | None,
     duration_s: float,
+    connection_error: bool = False,
 ) -> None:
     """Log an upload attempt to the DB and update recording status on success.
 
@@ -36,6 +41,9 @@ async def log_upload_attempt(
         success: Whether the upload succeeded.
         error_message: Error text if failed.
         duration_s: Time taken for the upload attempt.
+        connection_error: The remote could not be reached.  Recorded as
+            ``"kind": "connection"``; such an attempt does not count towards
+            the failures that hold a recording back from upload.
     """
     # Create the immutable audit log entry
     # We stuff duration into a structured error_message/metadata field since
@@ -43,6 +51,8 @@ async def log_upload_attempt(
     meta: dict[str, Any] = {"duration_s": round(duration_s, 2)}
     if error_message:
         meta["error"] = error_message
+    if connection_error:
+        meta["kind"] = CONNECTION_ERROR_KIND
 
     upload_record = Upload(
         recording_id=recording_id,

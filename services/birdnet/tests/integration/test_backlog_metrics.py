@@ -181,8 +181,9 @@ class TestBacklogMetrics:
             r2 = Recording(
                 started_at=datetime(2024, 1, 1, 12, 1, tzinfo=UTC),
                 microphone_id=dev.id,
-                raw_path="/tmp/f.wav",
-                processed_path="/tmp/f.wav",
+                # A second segment: one row per raw path (schema version 3)
+                raw_path="/tmp/g.wav",
+                processed_path="/tmp/g.wav",
                 duration_s=10.0,
                 sample_rate_hz=48000,
                 raw_size_bytes=100,

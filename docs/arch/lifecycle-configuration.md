@@ -85,8 +85,8 @@ Every configuration field is classified into exactly one of three categories:
 | `warning_percent` | Snapshot | Float comparison in `evaluate_mode()` |
 | `critical_percent` | Snapshot | Float comparison |
 | `emergency_percent` | Snapshot | Float comparison |
-| `cleanup_batch_files` | Snapshot | SQL `LIMIT` clause |
-| `cleanup_interval_s` | Snapshot | Sleep timing + `_janitor_every_n` recompute |
+| `cleanup_batch_files` | Snapshot | SQL `LIMIT` clause of one deletion batch |
+| `cleanup_interval_s` | Snapshot | Compared with the time since the last Janitor cycle began |
 | `index_interval_s` | Snapshot | Sleep duration |
 | `detection_max_age_days` | Snapshot | Cutoff of the detection retention; `null` is off |
 | `detection_cleanup_batch_rows` | Snapshot | SQL `LIMIT` clause of one retention batch |
