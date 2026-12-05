@@ -24,9 +24,37 @@ from silvasonic.recorder.ffmpeg_pipeline import (
     SegmentPromoter,
     SegmentStamp,
     TimestampRegistry,
+    probe_alsa_channel_option,
     segment_start_time,
     wav_duration_s,
 )
+
+# What ``ffmpeg -hide_banner -h demuxer=alsa`` prints, by FFmpeg version:
+# 5.1.9 (Debian bookworm), 7.1.6 (Debian trixie), 9.0.2 (Fedora 45).
+_ALSA_HELP_FFMPEG_5 = (
+    "Demuxer alsa [ALSA audio input]:\n"
+    "ALSA indev AVOptions:\n"
+    "  -sample_rate       <int>        .D.........  (from 1 to INT_MAX) (default 48000)\n"
+    "  -channels          <int>        .D.........  (from 1 to INT_MAX) (default 2)\n"
+)
+_ALSA_HELP_FFMPEG_7 = (
+    "Demuxer alsa [ALSA audio input]:\n"
+    "ALSA indev AVOptions:\n"
+    "  -sample_rate       <int>        .D.........  (from 1 to INT_MAX) (default 48000)\n"
+    "  -channels          <int>        .D.........  (from 1 to INT_MAX) (default 2)\n"
+    "\n"
+)
+_ALSA_HELP_FFMPEG_9 = (
+    "Demuxer alsa [ALSA audio input]:\n"
+    "ALSA indev AVOptions:\n"
+    "  -sample_rate       <int>        .D.........  (from 1 to INT_MAX) (default 48000)\n"
+    '  -ch_layout         <channel_layout> .D.........  (default "2C")\n'
+)
+
+
+def _probe_result(stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    """Build the result of an ALSA option probe."""
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
 
 
 def _write_wav(path: Path, duration_s: float, sample_rate: int = 8000) -> None:
@@ -135,6 +163,40 @@ class TestFFmpegConfig:
         assert "alsa" in args
         assert "hw:2,0" in args
         assert "384000" in args
+
+    def test_build_ffmpeg_args_alsa_channels_default(self) -> None:
+        """Without a probed option the channel count goes in as ``-channels``."""
+        cfg = FFmpegConfig(sample_rate_hz=384000, channels=1)
+        args = cfg.build_ffmpeg_args("hw:2,0", Path("/app/ws"), run_id="123")
+
+        assert args[args.index("-channels") + 1] == "1"
+        assert "-ch_layout" not in args
+        assert args.index("-channels") < args.index("-i")
+
+    def test_build_ffmpeg_args_alsa_ch_layout(self) -> None:
+        """An FFmpeg that only knows ``-ch_layout`` gets the count as ``<n>C``."""
+        cfg = FFmpegConfig(sample_rate_hz=48000, channels=2)
+        args = cfg.build_ffmpeg_args(
+            "hw:2,0", Path("/app/ws"), run_id="123", alsa_channel_option="-ch_layout"
+        )
+
+        assert args[args.index("-ch_layout") + 1] == "2C"
+        assert "-channels" not in args
+        assert args.index("-ch_layout") < args.index("-i")
+
+    def test_build_ffmpeg_args_mock_source_has_no_alsa_channel_option(self) -> None:
+        """The mock source is not an ALSA input and takes neither option."""
+        cfg = FFmpegConfig()
+        args = cfg.build_ffmpeg_args(
+            "hw:1,0",
+            Path("/ws"),
+            run_id="123",
+            mock_source=True,
+            alsa_channel_option="-ch_layout",
+        )
+
+        assert "-ch_layout" not in args
+        assert "-channels" not in args
 
     def test_build_ffmpeg_args_dual_stream(self) -> None:
         """Dual stream produces two -map 0:a outputs."""
@@ -247,6 +309,62 @@ class TestFFmpegConfig:
             ffmpeg_binary="/usr/local/bin/ffmpeg",
         )
         assert args[0] == "/usr/local/bin/ffmpeg"
+
+
+# ===================================================================
+# probe_alsa_channel_option
+# ===================================================================
+
+
+@pytest.mark.unit
+class TestProbeAlsaChannelOption:
+    """Tests for probe_alsa_channel_option — the option name by FFmpeg version."""
+
+    _RUN = "silvasonic.recorder.ffmpeg_pipeline.subprocess.run"
+
+    @pytest.mark.parametrize(
+        "help_text",
+        [_ALSA_HELP_FFMPEG_5, _ALSA_HELP_FFMPEG_7],
+        ids=["ffmpeg-5.1.9", "ffmpeg-7.1.6"],
+    )
+    def test_ffmpeg_5_and_7_offer_channels(self, help_text: str) -> None:
+        """FFmpeg 5.1 and 7.1 take ``-channels``.
+
+        7.1 accepts ``-ch_layout`` on the command line too, but its ALSA
+        demuxer does not list it and the capture then fails to open.
+        """
+        with patch(self._RUN, return_value=_probe_result(help_text)) as run:
+            assert probe_alsa_channel_option("/opt/ffmpeg") == "-channels"
+
+        assert run.call_args.args[0] == ["/opt/ffmpeg", "-hide_banner", "-h", "demuxer=alsa"]
+
+    def test_ffmpeg_9_offers_ch_layout(self) -> None:
+        """FFmpeg 9 takes ``-ch_layout``."""
+        with patch(self._RUN, return_value=_probe_result(_ALSA_HELP_FFMPEG_9)):
+            assert probe_alsa_channel_option() == "-ch_layout"
+
+    def test_both_offered_prefers_ch_layout(self) -> None:
+        """Where both exist, ``-channels`` is the deprecated one."""
+        both = _ALSA_HELP_FFMPEG_5 + "  -ch_layout         <channel_layout> .D.........\n"
+        with patch(self._RUN, return_value=_probe_result(both)):
+            assert probe_alsa_channel_option() == "-ch_layout"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            FileNotFoundError("ffmpeg"),
+            subprocess.TimeoutExpired(cmd="ffmpeg", timeout=5),
+        ],
+    )
+    def test_probe_failure_falls_back_to_channels(self, error: Exception) -> None:
+        """A probe that cannot run leaves the shipped option in place."""
+        with patch(self._RUN, side_effect=error):
+            assert probe_alsa_channel_option() == "-channels"
+
+    def test_unreadable_help_falls_back_to_channels(self) -> None:
+        """Help without either option leaves the shipped option in place."""
+        with patch(self._RUN, return_value=_probe_result("Unknown format 'alsa'.\n", 1)):
+            assert probe_alsa_channel_option() == "-channels"
 
 
 @pytest.fixture(autouse=True)
@@ -874,6 +992,67 @@ class TestFFmpegPipeline:
         # After stop, _proc is None, but _last_returncode persists
         assert pipeline._proc is None
         assert pipeline.returncode == 42
+
+    @patch("silvasonic.recorder.ffmpeg_pipeline.SegmentPromoter")
+    def test_alsa_start_probes_channel_option_once(
+        self, mock_promoter: MagicMock, tmp_path: Path
+    ) -> None:
+        """An ALSA start uses the probed option; a restart does not probe again."""
+        ws = self._make_workspace(tmp_path)
+        config = FFmpegConfig(sample_rate_hz=384000, channels=1)
+
+        def _proc() -> MagicMock:
+            proc = MagicMock()
+            proc.pid = 7
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            proc.stderr = iter([])
+            return proc
+
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.probe_alsa_channel_option",
+                return_value="-ch_layout",
+            ) as probe,
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.subprocess.Popen",
+                side_effect=lambda *_a, **_kw: _proc(),
+            ) as popen,
+        ):
+            pipeline = FFmpegPipeline(config, ws, device="hw:2,0", ffmpeg_binary="/opt/ffmpeg")
+            pipeline.start()
+            pipeline.stop()
+            pipeline.start()
+            pipeline.stop()
+
+        probe.assert_called_once_with("/opt/ffmpeg")
+        assert popen.call_count == 2
+        for call in popen.call_args_list:
+            cmd = call.args[0]
+            assert cmd[cmd.index("-ch_layout") + 1] == "1C"
+            assert "-channels" not in cmd
+
+    @patch("silvasonic.recorder.ffmpeg_pipeline.SegmentPromoter")
+    def test_mock_source_start_does_not_probe(
+        self, mock_promoter: MagicMock, tmp_path: Path
+    ) -> None:
+        """The mock source has no ALSA input, so nothing is probed."""
+        ws = self._make_workspace(tmp_path)
+        mock_proc = MagicMock()
+        mock_proc.pid = 7
+        mock_proc.poll.return_value = 0
+        mock_proc.returncode = 0
+        mock_proc.stderr = iter([])
+
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.probe_alsa_channel_option") as probe,
+            patch("silvasonic.recorder.ffmpeg_pipeline.subprocess.Popen", return_value=mock_proc),
+        ):
+            pipeline = FFmpegPipeline(FFmpegConfig(), ws, mock_source=True)
+            pipeline.start()
+            pipeline.stop()
+
+        probe.assert_not_called()
 
     def test_returncode_initial_none(self, tmp_path: Path) -> None:
         """Returncode is None before any process has started."""

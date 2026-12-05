@@ -40,7 +40,12 @@ from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
-from silvasonic.recorder.ffmpeg_pipeline import PROCESSED_SAMPLE_RATE, FFmpegConfig, FFmpegPipeline
+from silvasonic.recorder.ffmpeg_pipeline import (
+    PROCESSED_SAMPLE_RATE,
+    FFmpegConfig,
+    FFmpegPipeline,
+    probe_alsa_channel_option,
+)
 from silvasonic.recorder.workspace import ensure_workspace
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -165,10 +170,15 @@ class TestDeviceValidation:
         log.info("test.alsa_queryable", device=alsa_device, card_info=card_line)
 
     def test_ffmpeg_accepts_device(self, primary_device: DeviceInfo) -> None:
-        """FFmpeg can open the ALSA device for a brief capture."""
+        """FFmpeg can open the ALSA device for a brief capture.
+
+        This is the host's FFmpeg, not the Recorder image's, so the channel
+        option is the one the Recorder would pick for it.
+        """
         mic = require_primary_mic()
         alsa_device = primary_device.alsa_device
         sample_rate = mic.sample_rate_hz
+        channel_args = FFmpegConfig(channels=1).alsa_channel_args(probe_alsa_channel_option())
 
         result = subprocess.run(
             [
@@ -179,8 +189,7 @@ class TestDeviceValidation:
                 "alsa",
                 "-sample_rate",
                 str(sample_rate),
-                "-channels",
-                "1",
+                *channel_args,
                 "-i",
                 alsa_device,
                 "-t",
