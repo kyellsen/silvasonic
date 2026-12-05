@@ -213,6 +213,7 @@ class _FakeDisk:
 
 
 async def _set_cloud_sync(engine: AsyncEngine, *, enabled: bool) -> None:
+    """Switch the upload on (with a target, as the Janitor requires) or off."""
     async with engine.begin() as connection:
         await connection.execute(
             text(
@@ -220,6 +221,14 @@ async def _set_cloud_sync(engine: AsyncEngine, *, enabled: bool) -> None:
                 "ON CONFLICT (id) DO UPDATE SET enabled = :on"
             ),
             {"on": enabled},
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO settings (section, value) "
+                "VALUES ('sync', json_object('remote_type', 'sftp')) "
+                "ON CONFLICT (section) "
+                "DO UPDATE SET value = json_set(value, '$.remote_type', 'sftp')"
+            )
         )
 
 
