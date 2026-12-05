@@ -1,0 +1,35 @@
+FROM python:3.14-slim-bookworm
+
+WORKDIR /app
+
+# 1. System dependencies (curl for healthcheck)
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. UV installer (pinned version — must match all other Containerfiles)
+COPY --from=ghcr.io/astral-sh/uv:0.10.3 /uv /uvx /bin/
+
+# 3. Copy workspace files (the server uses the HTTP plumbing of the api package)
+COPY pyproject.toml uv.lock ./
+COPY packages/ packages/
+COPY services/api/ services/api/
+COPY services/fleet/ services/fleet/
+
+# 4. Install with uv
+RUN uv sync --frozen --no-dev --no-editable --package silvasonic-fleet
+
+# 5. Environment
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# The database lives here, on a volume or a bind mount (deploy/fleet/).
+RUN mkdir -p /data/fleet
+
+# 8000: reports, info, health (public). 8001: reading and administration.
+EXPOSE 8000 8001
+
+ENTRYPOINT ["python", "-m"]
+CMD ["silvasonic.fleet"]

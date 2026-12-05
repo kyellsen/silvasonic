@@ -46,7 +46,8 @@ class FleetAgentSettings(BaseSettings):
     #: Seconds between two reports, before the jitter of ±10 %.
     REPORT_INTERVAL_S: float = Field(default=60.0, ge=60.0)
 
-    #: Accept ``http://`` for a server in the station's own network (desk test).
+    #: Accept ``http://`` for a server in the station's own network: a home
+    #: machine in the LAN, or a desk test.
     ALLOW_HTTP: bool = False
 
     #: The Station API as this container reaches it.
