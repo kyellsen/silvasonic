@@ -5,7 +5,8 @@ and against an empty one.  The response body is validated with the JSON
 Schema of the operation's response for that status, or of its ``default``
 (the problem document) where the contract names no schema for the status.
 Formats are checked too: ``date-time`` must be RFC 3339 in UTC (``Z``),
-``uuid`` a UUID, ``date`` a date.
+``uuid`` a UUID, ``date`` a date.  A media response (audio, a picture) is
+checked for its declared media type, ``image/*`` included, and its headers.
 """
 
 from collections.abc import Iterator
@@ -17,8 +18,22 @@ import httpx
 import pytest
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
+from silvasonic.core.database.models import SettingsSection
 
-from ._factories import T0, Station, detection, microphone, profile, recording, species
+from ._factories import (
+    T0,
+    StaticStatus,
+    Station,
+    detection,
+    heartbeat,
+    microphone,
+    profile,
+    recorder_heartbeat,
+    recording,
+    species,
+    upload,
+    write_wav,
+)
 
 CONTRACT_FILE = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 PREFIX = "/api/v1"
@@ -65,6 +80,14 @@ def _match_path(contract: dict[str, Any], path: str) -> str:
     raise AssertionError(f"{path} is not a path of the contract")
 
 
+def _declared_media_type(content: dict[str, Any], media_type: str) -> str | None:
+    """The key of ``content`` that ``media_type`` matches, wildcards (``image/*``) included."""
+    if media_type in content:
+        return media_type
+    family = media_type.split("/")[0]
+    return f"{family}/*" if f"{family}/*" in content else None
+
+
 def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
     """Validate ``response`` against the contract's response for its operation and status."""
     path = response.request.url.path.removeprefix(PREFIX)
@@ -72,14 +95,29 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
     responses = operation["responses"]
     declared = _resolve(contract, responses.get(str(response.status_code), responses["default"]))
     media_type = response.headers["content-type"].split(";")[0]
-    assert media_type in declared["content"], (
+    key = _declared_media_type(declared["content"], media_type)
+    assert key is not None, (
         f"{response.request.url}: {response.status_code} as {media_type}, "
         f"contract has {list(declared['content'])}"
     )
+    assert response.headers.get("x-request-id")
+    for header, spec in declared.get("headers", {}).items():
+        if header == "Content-Range" and response.status_code != 206:
+            continue  # only a partial response names its range
+        assert header.lower() in response.headers, f"{response.request.url}: no {header} header"
+        const = _resolve(contract, spec).get("schema", {}).get("const")
+        if const is not None:
+            assert response.headers[header] == const, f"{response.request.url}: {header}"
+
+    schema = declared["content"][key]["schema"]
+    if schema.get("format") == "binary":
+        assert response.content, f"{response.request.url}: empty {media_type}"
+        assert response.headers["content-length"] == str(len(response.content))
+        return
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "components": contract["components"],
-        **declared["content"][media_type]["schema"],
+        **schema,
     }
     errors = sorted(
         Draft202012Validator(schema, format_checker=FORMATS).iter_errors(response.json()),
@@ -89,15 +127,21 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
         f"{response.request.url} at {list(error.absolute_path)}: {error.message}"
         for error in errors
     )
-    assert response.headers.get("x-request-id")
-    for header in declared.get("headers", {}):
-        assert header.lower() in response.headers, f"{response.request.url}: no {header} header"
 
 
-async def _populate(station: Station) -> dict[str, str]:
-    """Rows of every kind the implemented operations read; returns ids to request."""
+async def _populate(station: Station, workspace: Path, status: StaticStatus) -> dict[str, str]:
+    """Rows, files and heartbeats of every kind the operations read; returns ids to request."""
     station_id = await station.identity(latitude=53.55, longitude=9.99)
-    await station.modules(birdnet=True, cloud_sync=False)
+    await station.modules(birdnet=True, cloud_sync=True)
+    await station.add(
+        SettingsSection(
+            section="sync",
+            value={
+                "remote_type": "webdav",
+                "remote_config": {"url": "https://cloud.example.org/dav", "pass": "enc:x"},
+            },
+        )
+    )
     await station.add(profile())
     mic = microphone(profile_slug="ultramic_384_evo")
     blackbird = species(
@@ -138,6 +182,31 @@ async def _populate(station: Station) -> dict[str, str]:
     await station.add(done, running, deleted)
     found = detection(done, blackbird, 1.5, 0.91, clip_path="clips/a.wav")
     await station.detect(found, detection(running, blackbird, 4.0, 0.7))
+    await station.add(
+        upload(done, T0 + timedelta(hours=1)),
+        upload(running, T0 + timedelta(hours=2), success=False),
+    )
+
+    recorder = workspace / "recorder"
+    write_wav(recorder / done.raw_path, rate=384_000)
+    write_wav(recorder / str(done.processed_path))
+    write_wav(workspace / "birdnet" / "clips" / "a.wav")
+    picture = workspace / "birdnet" / "wiki_images" / "turdus-merula.jpg"
+    picture.parent.mkdir(parents=True)
+    picture.write_bytes(b"\xff\xd8\xff\xe0JFIF")
+
+    status.beats = [
+        recorder_heartbeat(mic),
+        heartbeat(
+            "processor",
+            components={
+                name: {"healthy": True, "details": "ok", "required": True}
+                for name in ("indexer", "janitor", "upload_worker")
+            },
+        ),
+        heartbeat("birdnet", components={"birdnet": {"healthy": True, "details": "ok"}}),
+        heartbeat("controller"),
+    ]
     return {
         "station": str(station_id),
         "microphone": str(mic.id),
@@ -157,6 +226,7 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/info", {}, none
     yield "/health", {}, none
     yield "/station", {}, none
+    yield "/station/status", {}, none
     yield "/microphones", {}, none
     yield "/microphones", {"enrollment_state": "pending"}, none
     yield f"/microphones/{ids.get('microphone', UNKNOWN)}", {}, none
@@ -168,14 +238,24 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield f"/recordings/{ids.get('recording', UNKNOWN)}", {}, none
     yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}", {}, none
     yield "/recordings", {"limit": 0}, none
+    recording_id = ids.get("recording", UNKNOWN)
+    yield f"/recordings/{recording_id}/audio", {}, none
+    yield f"/recordings/{recording_id}/audio", {"stream": "raw"}, {"Range": "bytes=0-99"}
+    yield f"/recordings/{recording_id}/audio", {}, {"Range": "bytes=99999999-"}
+    yield f"/recordings/{ids.get('deleted_recording', UNKNOWN)}/audio", {}, none
+    yield f"/recordings/{recording_id}/audio", {"stream": "flac"}, none
     yield "/detections", {}, de
     yield "/detections", {"sort": "-confidence", "limit": 1}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}", {}, de
     yield "/detections", {"review_state": "maybe"}, none
+    yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, none
+    yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, {"Range": "bytes=-10"}
     yield "/species", {}, de
     yield "/species", {"detected": "false", "sort": "name", "limit": 1}, none
     yield "/species/turdus-merula", {}, none
     yield "/species/no-such-bird", {}, none
+    yield "/species/turdus-merula/image", {}, none
+    yield "/species/no-such-bird/image", {}, none
     yield "/species", {"sort": "size"}, none
     yield "/stats/summary", {}, none
     yield "/stats/summary", {"from": "2026-11-09T00:00:00Z", "to": "2026-11-10T00:00:00Z"}, none
@@ -185,7 +265,13 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/stats/detections/timeline", {}, none
     yield "/stats/detections/heatmap", {}, none
     yield "/stats/detections/heatmap", {"from": "2026-11-09T06:30:00Z"}, none
+    yield "/stats/recordings/coverage", {"bucket": "hour", "from": "2026-11-09T05:00:00Z"}, none
+    yield "/stats/recordings/coverage", {"bucket": "day", "timezone": "Europe/Berlin"}, none
+    yield "/stats/recordings/coverage", {"bucket": "minute"}, none
     yield "/storage", {}, none
+    yield "/sync", {}, none
+    yield "/sync/uploads", {}, none
+    yield "/sync/uploads", {"success": "false", "limit": 1}, none
 
 
 @pytest.mark.integration
@@ -193,17 +279,22 @@ class TestContract:
     """The responses of the service are instances of the contract's schemas."""
 
     async def test_populated_station(
-        self, client: httpx.AsyncClient, station: Station, contract: dict[str, Any]
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        workspace: Path,
+        status: StaticStatus,
+        contract: dict[str, Any],
     ) -> None:
-        """With rows of every kind, every response conforms."""
-        ids = await _populate(station)
+        """With rows, files and heartbeats of every kind, every response conforms."""
+        ids = await _populate(station, workspace, status)
         statuses: set[int] = set()
         for path, params, headers in _requests(ids):
             response = await client.get(PREFIX + path, params=params, headers=headers)
             assert response.status_code < 500, response.text
             assert_conforms(contract, response)
             statuses.add(response.status_code)
-        assert statuses == {200, 404, 422}
+        assert statuses == {200, 206, 404, 410, 416, 422}
 
     async def test_empty_station(self, client: httpx.AsyncClient, contract: dict[str, Any]) -> None:
         """On a fresh database every response conforms too, the 503 of /station included."""

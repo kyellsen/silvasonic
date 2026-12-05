@@ -11,8 +11,19 @@ from silvasonic.api.routes import (
     station,
     stats,
     storage,
+    sync,
 )
 
 router = APIRouter(prefix=API_PREFIX)
-for _module in (meta, station, microphones, recordings, detections, species, stats, storage):
+for _module in (
+    meta,
+    station,
+    microphones,
+    recordings,
+    detections,
+    species,
+    stats,
+    storage,
+    sync,
+):
     router.include_router(_module.router)

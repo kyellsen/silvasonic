@@ -282,8 +282,12 @@ services:
       # keeps its WAL and lock index beside the file. The API opens the file
       # read-only (query_only) but needs the directory writable for them.
       - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
-      # Recorder workspace: read-only (Consumer Principle); measured for /storage.
+      # Recorder workspace: read-only (Consumer Principle); measured for
+      # /storage, recordings' audio served from it.
       - ${SILVASONIC_WORKSPACE_PATH}/recorder:/data/recorder:ro,z
+      # Analysis Worker workspaces: read-only; detection clips and species
+      # pictures served from them.
+      - ${SILVASONIC_WORKSPACE_PATH}/birdnet:/data/birdnet:ro,z
     depends_on:
       database-migrate:
         condition: service_completed_successfully

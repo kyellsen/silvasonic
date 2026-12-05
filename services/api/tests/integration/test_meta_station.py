@@ -39,7 +39,7 @@ class TestInfoAndHealth:
 
     async def test_unknown_path_under_the_api(self, client: httpx.AsyncClient) -> None:
         """An operation the contract reserves but this step lacks is a 404 problem."""
-        response = await client.get("/api/v1/station/status")
+        response = await client.get("/api/v1/events")
         assert response.status_code == 404
         assert response.headers["content-type"] == PROBLEM
 

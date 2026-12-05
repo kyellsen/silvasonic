@@ -1,0 +1,335 @@
+"""Integration tests: GET /station/status, /sync and /sync/uploads."""
+
+from datetime import timedelta
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.core.database.models import SettingsSection
+
+from ._factories import (
+    T0,
+    StaticStatus,
+    Station,
+    heartbeat,
+    microphone,
+    profile,
+    recorder_heartbeat,
+    recording,
+    upload,
+)
+
+#: Thresholds no test machine's disk reaches, so the storage level stays normal.
+CALM_STORAGE = {"warning_percent": 97.0, "critical_percent": 98.0, "emergency_percent": 99.0}
+
+
+def _components(body: dict[str, Any]) -> dict[str, tuple[str, str | None]]:
+    return {item["id"]: (item["state"], item.get("message")) for item in body["components"]}
+
+
+def processor_heartbeat(**components: tuple[bool, str]) -> Any:
+    """The Processor's heartbeat with health components ``name=(healthy, details)``."""
+    return heartbeat(
+        "processor",
+        components={
+            name: {"healthy": ok, "details": details, "required": True}
+            for name, (ok, details) in components.items()
+        },
+        status="ok" if all(ok for ok, _ in components.values()) else "error",
+    )
+
+
+async def _sync_settings(station: Station, **values: Any) -> None:
+    await station.add(SettingsSection(section="sync", value=values))
+
+
+@pytest.mark.integration
+class TestStationStatus:
+    """One snapshot: recording, analysis, upload, storage, computer, components."""
+
+    async def test_everything_running(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """A recording microphone and reporting services make the station ``ok``."""
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=True, cloud_sync=False)
+        await station.add(profile())
+        mic = microphone(profile_slug="ultramic_384_evo")
+        await station.add(mic)
+        analysed = {"birdnet": {"state": "done", "detection_count": 0}}
+        claimed = {"birdnet": {"state": "running", "claimed_at": "2026-11-09T06:02:00Z"}}
+        await station.add(
+            recording(mic, T0, analysis_state=analysed),
+            recording(mic, T0 + timedelta(seconds=10), analysis_state=claimed),
+            recording(mic, T0 + timedelta(seconds=20)),
+            recording(mic, T0 - timedelta(days=1), deleted_at=T0, deletion_reason="retention"),
+        )
+        status.beats += [
+            recorder_heartbeat(mic),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "housekeeping")),
+            heartbeat(
+                "birdnet",
+                components={"birdnet": {"healthy": True, "details": "polling"}},
+            ),
+            heartbeat("controller"),
+        ]
+
+        response = await client.get("/api/v1/station/status")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["state"] == "ok"
+        assert body["clock"] == {"synced": True}
+        assert body["recording"] == {
+            "recording_count": 1,
+            "expected_count": 1,
+            "last_segment_at": "2026-11-09T06:00:20Z",
+        }
+        assert body["analysis"] == {"pending_count": 2}
+        assert body["sync"] == {"state": "disabled", "pending_count": 3}
+        assert body["alerts"] == {"critical_count": 0, "warning_count": 0}
+        assert body["storage"]["retention_level"] == "normal"
+        assert body["resources"]["cpu_count"] >= 1
+        assert body["resources"]["memory_total_bytes"] > 0
+        assert body["uptime_s"] >= 0
+        assert _components(body) == {
+            f"capture:{mic.id}": ("running", None),
+            "indexing": ("idle", "idle"),
+            "retention": ("running", "housekeeping"),
+            "sync": ("stopped", None),
+            "birdnet": ("idle", "polling"),
+            "controller": ("running", None),
+            "database": ("running", None),
+            "api": ("running", None),
+        }
+        capture = next(item for item in body["components"] if item["kind"] == "capture")
+        assert capture["microphone_id"] == str(mic.id)
+
+    async def test_expected_microphone_without_recorder_is_an_error(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """Microphones are expected and none records: ``error``."""
+        await station.add(profile())
+        mic = microphone(profile_slug="ultramic_384_evo")
+        await station.add(mic)
+        status.beats.append(heartbeat("controller"))
+
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "error"
+        assert body["recording"]["recording_count"] == 0
+        assert body["recording"]["expected_count"] == 1
+        components = _components(body)
+        assert components[f"capture:{mic.id}"] == ("failed", "no_heartbeat")
+        assert components["indexing"] == ("failed", "no_heartbeat")
+        assert components["birdnet"] == ("stopped", None)
+
+    async def test_without_microphones_or_status(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """No microphone to record with is ``degraded``; unreadable status is too."""
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "degraded"
+        assert body["clock"] == {"synced": None}
+        assert body["recording"] == {
+            "recording_count": 0,
+            "expected_count": 0,
+            "last_segment_at": None,
+        }
+
+        await station.add(profile())
+        await station.add(microphone(profile_slug="ultramic_384_evo"))
+        status.available = False
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "degraded"
+        assert {state for state, _ in _components(body).values()} >= {"unknown"}
+        assert _components(body)["controller"] == ("unknown", None)
+
+    async def test_unsynchronised_clock_degrades(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """A Recorder that reports an unsynchronised clock makes the station ``degraded``."""
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.add(profile())
+        mic = microphone(profile_slug="ultramic_384_evo")
+        await station.add(mic)
+        status.beats += [
+            recorder_heartbeat(mic, clock_synchronized=False),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "idle")),
+            heartbeat("controller"),
+        ]
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["clock"] == {"synced": False}
+        assert body["state"] == "degraded"
+
+    async def test_storage_unmeasurable_is_a_503(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without the recordings' filesystem the status cannot be told."""
+        from silvasonic.api.routes import storage
+
+        def broken(path: object) -> None:
+            raise OSError("no such mount")
+
+        monkeypatch.setattr(storage.shutil, "disk_usage", broken)
+        response = await client.get("/api/v1/station/status")
+        assert response.status_code == 503
+        assert response.json()["code"] == "storage_unavailable"
+
+
+@pytest.mark.integration
+class TestSync:
+    """Upload state, queue, target and the attempts."""
+
+    async def test_disabled_by_default(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Without a cloud_sync module the upload is off; the queue is still counted."""
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0), recording(mic, T0 + timedelta(seconds=10)))
+        response = await client.get("/api/v1/sync")
+        assert response.status_code == 200
+        assert response.json() == {
+            "enabled": False,
+            "configured": False,
+            "state": "disabled",
+            "pending_count": 2,
+            "pending_bytes": 2 * 7_680_044,
+            "last_success_at": None,
+            "last_error": None,
+            "target": None,
+        }
+
+    async def test_target_without_secrets(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Encrypted values stay hidden; the URL and plain options are shown."""
+        await station.modules(cloud_sync=True)
+        await _sync_settings(
+            station,
+            remote_type="webdav",
+            remote_config={
+                "url": "https://cloud.example.org/remote.php/dav",
+                "vendor": "nextcloud",
+                "user": "enc:gAAAAAB",
+                "pass": "enc:gAAAAAC",
+                "bearer_token_command": "cat /secret",
+            },
+        )
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["enabled"] is True
+        assert body["configured"] is True
+        assert body["state"] == "idle"
+        assert body["target"] == {
+            "type": "webdav",
+            "url": "https://cloud.example.org/remote.php/dav",
+            "path": None,
+            "username": None,
+            "has_secret": True,
+            "options": {"vendor": "nextcloud"},
+        }
+
+    async def test_states(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """Unconfigured, uploading, waiting for the window and failing."""
+        await station.modules(cloud_sync=True)
+        mic = microphone()
+        old, new = recording(mic, T0, uploaded_at=T0), recording(mic, T0 + timedelta(seconds=10))
+        await station.add(mic)
+        await station.add(old, new)
+        assert (await client.get("/api/v1/sync")).json()["state"] == "unconfigured"
+
+        await _sync_settings(station, remote_type="s3", remote_config={"region": "eu"})
+        await station.add(upload(old, T0 + timedelta(minutes=1)))
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["state"] == "uploading"
+        assert body["last_success_at"] == "2026-11-09T06:01:00Z"
+        assert body["target"]["has_secret"] is False
+
+        status.beats.append(
+            processor_heartbeat(upload_worker=(False, "fatal: Missing encryption key"))
+        )
+        assert (await client.get("/api/v1/sync")).json()["state"] == "failing"
+        status.beats.clear()
+
+        await station.add(upload(new, T0 + timedelta(minutes=2), success=False))
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["state"] == "failing"
+        assert body["last_error"] == {
+            "time": "2026-11-09T06:02:00Z",
+            "message": "connection refused",
+        }
+
+    async def test_waiting_for_the_window(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Recordings wait while now is outside the daily window (an empty one here)."""
+        await station.modules(cloud_sync=True)
+        await _sync_settings(
+            station,
+            remote_type="sftp",
+            remote_config={"host": "backup.example.org", "user": "station", "key_file": "/k"},
+            window={"start": "03:00", "end": "03:00"},
+        )
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0))
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["state"] == "waiting_for_window"
+        assert body["target"]["url"] == "backup.example.org"
+        assert body["target"]["username"] == "station"
+        assert body["target"]["has_secret"] is True
+
+    async def test_uploads_newest_first_with_filters_and_paging(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Every attempt, newest first; success, recording and time filter it."""
+        mic = microphone()
+        first, second = recording(mic, T0), recording(mic, T0 + timedelta(seconds=10))
+        await station.add(mic)
+        await station.add(first, second)
+        attempts = [
+            upload(first, T0 + timedelta(minutes=1), success=False),
+            upload(first, T0 + timedelta(minutes=2)),
+            upload(second, T0 + timedelta(minutes=3)),
+        ]
+        await station.add(*attempts)
+
+        body = (await client.get("/api/v1/sync/uploads")).json()
+        assert [item["id"] for item in body["items"]] == [
+            str(attempt.id) for attempt in reversed(attempts)
+        ]
+        assert body["items"][-1] == {
+            "id": str(attempts[0].id),
+            "recording_id": str(first.id),
+            "attempted_at": "2026-11-09T06:01:00Z",
+            "remote_path": f"silvasonic/garten/{first.id}.flac",
+            "size_bytes": 3_000_000,
+            "success": False,
+            "error_message": "connection refused",
+        }
+
+        page = (await client.get("/api/v1/sync/uploads", params={"limit": 2})).json()
+        assert len(page["items"]) == 2
+        rest = (
+            await client.get(
+                "/api/v1/sync/uploads", params={"limit": 2, "cursor": page["next_cursor"]}
+            )
+        ).json()
+        assert [item["id"] for item in rest["items"]] == [str(attempts[0].id)]
+        assert rest["next_cursor"] is None
+
+        failed = (await client.get("/api/v1/sync/uploads", params={"success": "false"})).json()
+        assert [item["id"] for item in failed["items"]] == [str(attempts[0].id)]
+        of_second = (
+            await client.get("/api/v1/sync/uploads", params={"recording_id": str(second.id)})
+        ).json()
+        assert [item["id"] for item in of_second["items"]] == [str(attempts[2].id)]
+        window = {"from": "2026-11-09T06:02:00Z", "to": "2026-11-09T06:03:00Z"}
+        within = (await client.get("/api/v1/sync/uploads", params=window)).json()
+        assert [item["id"] for item in within["items"]] == [str(attempts[1].id)]
+
+    async def test_invalid_range(self, client: httpx.AsyncClient) -> None:
+        """``to`` before ``from`` is a 422."""
+        params = {"from": "2026-11-09T07:00:00Z", "to": "2026-11-09T06:00:00Z"}
+        response = await client.get("/api/v1/sync/uploads", params=params)
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["code"] == "invalid_range"

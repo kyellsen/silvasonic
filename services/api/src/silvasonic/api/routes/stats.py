@@ -1,4 +1,8 @@
-"""Statistics: summary, detection timeline and heatmap.
+"""Statistics: summary, detection timeline and heatmap, recording coverage.
+
+Recording coverage is computed from the recordings themselves
+(``silvasonic.api.coverage``), in any time zone; the rest of this module is
+about detections.
 
 The detection counts come from ``detection_rollups`` (ADR-0037): detections
 per UTC hour, microphone and species, kept when detection retention deletes
@@ -23,6 +27,7 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query
+from silvasonic.api.coverage import MAX_BUCKETS, recording_coverage
 from silvasonic.api.deps import Session
 from silvasonic.api.params import (
     From,
@@ -45,6 +50,7 @@ from sqlalchemy import ColumnElement, Integer, func, select, type_coerce
 router = APIRouter(tags=["Statistics"])
 
 Bucket = Literal["hour", "day", "week", "month"]
+CoverageBucket = Literal["hour", "day"]
 
 _hour_us = type_coerce(DetectionRollup.hour_started_at, Integer)
 _UNANSWERABLE = "not_supported"
@@ -285,3 +291,38 @@ async def get_detection_heatmap(
     )
     rows: list[Any] = list(result)
     return v1.DetectionHeatmap(timezone=zone.key, items=heatmap(rows, zone))
+
+
+@router.get("/stats/recordings/coverage", response_model=v1.RecordingCoverage)
+async def get_recording_coverage(
+    session: Session,
+    bucket: Annotated[CoverageBucket, Query()],
+    from_: From = None,
+    to: To = None,
+    timezone: Annotated[str | None, Query()] = None,
+    microphone_id: ListParam = None,
+) -> v1.RecordingCoverage:
+    """Recorded and expected seconds and gaps per microphone and local hour or day.
+
+    Without ``from`` the window starts when the first microphone became
+    expected or recorded; without ``to`` it ends now.
+    """
+    check_range(from_, to)
+    zone = parse_timezone(timezone, STATION_TIMEZONE)
+    items = await recording_coverage(
+        session,
+        bucket=bucket,
+        start=from_,
+        end=to,
+        zone=zone,
+        microphone_ids=parse_uuids("microphone_id", microphone_id),
+        now=datetime.now(UTC),
+    )
+    if items is None:
+        raise invalid_parameter(
+            "from",
+            "range_too_large",
+            f"At most {MAX_BUCKETS} buckets per request; narrow 'from' and 'to' "
+            "or choose a larger bucket.",
+        )
+    return v1.RecordingCoverage(bucket=bucket, timezone=zone.key, items=items)
