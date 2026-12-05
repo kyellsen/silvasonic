@@ -345,11 +345,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
-    # Resource Limits & QoS (ADR-0020): the most expendable Tier 1 service.
+    # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
     # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
     mem_limit: 128m
     cpus: 0.1
-    oom_score_adj: 500
+    oom_score_adj: 300
 
   # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
   # Minimal read-only database viewer for development.

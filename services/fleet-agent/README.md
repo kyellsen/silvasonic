@@ -49,7 +49,7 @@
 | **State**        | In memory only: the last `station` document, the count of dropped reports     |
 | **Privileges**   | Rootless; no Podman socket, no device, no volume                              |
 | **Resources**    | Low: `128m`, `0.1` CPU                                                        |
-| **QoS Priority** | `oom_score_adj=500` — expendable (ADR-0020). **AS-IS:** podman-compose ignores the key and `scripts/compose.py` passes `300` to every Tier 1 container |
+| **QoS Priority** | `oom_score_adj=300`, as every container compose starts (ADR-0020): above the Recorder, below the analysis workers (`500`) the Controller starts |
 
 ## 5. Configuration & Environment
 

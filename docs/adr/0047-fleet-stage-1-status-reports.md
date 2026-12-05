@@ -69,7 +69,7 @@ The envelope adds three fields of its own: `id` (a UUIDv7, so a repeated deliver
 
 A new Tier 1 service, optional, started only on a station that has a fleet server (compose profile `fleet`). It is a client of the Station API like any other: it reads `http://api:8000/api/v1` and posts to the fleet server. Specified in [`docs/services/fleet_agent.md`](../services/fleet_agent.md).
 
-*   **It can fail in every way without touching recording.** It has no database access, no recordings mount, no Podman socket and no writable volume. It runs under its own limits (`128m`, `0.1` CPU, `oom_score_adj=500`): the kernel takes it before any service the station needs.
+*   **It can fail in every way without touching recording.** It has no database access, no recordings mount, no Podman socket and no writable volume. It runs under its own limits (`128m`, `0.1` CPU, `oom_score_adj=300` like every container compose starts, ADR-0020): the kernel takes it before the Recorder.
 *   **The component that talks to the internet knows the least.** It holds one secret, the station token, and sees only what the API shows.
 *   **It proves the contract.** It is the first client of `/api/v1` that is not a browser, and it survives every change behind that contract.
 *   **A station without a fleet runs nothing extra.**
