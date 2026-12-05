@@ -32,14 +32,14 @@ The app asks for these operations of the [contract](../docs/api/openapi.yaml) on
 | `GET /station/status` | *Recording* tile, station dot in the header, *System* and *Services* under Station → Diagnostics |
 | `GET /sync` | *Upload* tile, *Upload* under Station → Storage and Sync |
 | `GET /stats/recordings/coverage` | *Recording coverage* under the timeline |
-| `GET /alerts` | The bell in the header, which is not shown until the operation answers |
+| `GET /alerts` | The bell in the header, which is not shown until the operation answers. Once it does, an alert is worded by its code and leads to the page of its cause |
 | Media (`clip_url` of a detection) | *Play clip* in the details of a detection |
 
 An animal group is a species category (`bird`, `bat`). `GET /detections` has no filter for it, so Discover reads the species of the group that were detected in the range (`GET /species?category=…`, at most 500) and asks for the detections of those species.
 
 A microphone's recording state is `unknown` from the API until the station reports live state; the card says so and does not guess.
 
-Times are shown and bucketed in the browser's time zone: the station's own zone is a placeholder (`UTC`) until it becomes a setting (`src/lib/range/range.svelte.ts`, `displayZone`). A note under the heat map and in the range panel says so while the two zones differ.
+Times are shown and bucketed in the station's time zone (`timezone` of `GET /station`). While the station has none set, the browser's zone is used, and a note under the heat map and in the range panel says so; the same note names the station's zone where the browser is in another one (`src/lib/range/range.svelte.ts`, `zone`).
 
 ## 2. Working on it
 

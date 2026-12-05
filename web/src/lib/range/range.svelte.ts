@@ -1,6 +1,8 @@
 // The time range bound to the router (web_interface_shell.md §5): the address
 // holds it, so it survives a change of page and a link reproduces the view.
 // Pages read `range.window`; the header sets it with `range.set`.
+
+import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 import {
@@ -17,14 +19,18 @@ import {
   withRange,
 } from "./range.ts";
 
-/**
- * The zone times are shown and days are cut in: the browser's. The station's
- * own zone is `UTC` until it is a setting (services/api README); once
- * `PATCH /station` exists this returns the station's zone instead, so that a
- * day is the station's day wherever it is read.
- */
-export function displayZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+/** The zone of the device the page is read on. */
+export const DEVICE_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/** A zone the browser can reckon in, or null. */
+function known(zone: string | null | undefined): string | null {
+  if (!zone) return null;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return null;
+  }
 }
 
 class RangeState {
@@ -33,7 +39,13 @@ class RangeState {
   /** The preset a range of its own returns to. */
   lastPreset = $state<Preset>(DEFAULT_PRESET);
 
-  readonly zone = displayZone();
+  /**
+   * The zone times are shown and days are cut in: the station's own, so that
+   * a day is the station's day wherever it is read. While the station has
+   * none (`timezone` is null until it is set) or is not read yet, the
+   * device's; `ZoneNote` says which one it is.
+   */
+  readonly zone: string = $derived(known(station.identity.data?.timezone) ?? DEVICE_ZONE);
   readonly choice: RangeChoice = $derived(parseRange(page.url.searchParams));
   readonly window: TimeWindow = $derived(resolveRange(this.choice, this.now, this.zone));
   readonly bucket: Bucket = $derived(bucketOf(this.window));

@@ -53,6 +53,7 @@ const status: Schemas["StationStatus"] = {
 const sync: Schemas["SyncStatus"] = {
   enabled: true,
   configured: true,
+  target_state: "set",
   state: "idle",
   pending_count: 12,
   pending_bytes: 96_000_000,

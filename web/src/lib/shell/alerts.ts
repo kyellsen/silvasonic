@@ -1,0 +1,63 @@
+// An alert of `GET /alerts` as the bell shows it: the contract sends a code,
+// a subject and parameters; the detail under the title and the page of the
+// cause are the app's.
+import type { Schemas } from "#lib/api/client.ts";
+import { formatNumber, formatPercent } from "#lib/format/number.ts";
+import { analyzerLabel } from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+
+type Alert = Schemas["Alert"];
+
+/** The page that shows the cause of an alert, or null where none does yet. */
+export function alertPath(code: string): string | null {
+  switch (code) {
+    case "recording.stalled":
+      return "/station";
+    case "storage.warning":
+    case "storage.critical":
+    case "sync.failing":
+      return "/station/storage";
+    case "clock.unsynced":
+    case "analysis.failing":
+      return "/station/diagnostics";
+    default:
+      return null;
+  }
+}
+
+function count(value: unknown, locale: string): string | null {
+  return typeof value === "number" ? formatNumber(value, locale) : null;
+}
+
+/**
+ * The line under an alert's title: which microphone, how full, how many. Null
+ * where the alert carries nothing to say, or has a code the app does not know.
+ */
+export function alertDetail(
+  alert: Alert,
+  microphoneName: (id: string) => string | null,
+  locale: string,
+): string | null {
+  const { params, subject } = alert;
+  switch (alert.code) {
+    case "recording.stalled":
+      return subject?.type === "microphone" ? microphoneName(subject.id) : null;
+    case "storage.warning":
+    case "storage.critical":
+      return typeof params.used_percent === "number"
+        ? m.alert_detail_used({ percent: formatPercent(params.used_percent, locale) })
+        : null;
+    case "sync.failing": {
+      const pending = count(params.pending_count, locale);
+      return pending === null ? null : m.alert_detail_pending({ count: pending });
+    }
+    case "analysis.failing": {
+      const failed = count(params.failed_count, locale);
+      const text = failed === null ? null : m.alert_detail_failed({ count: failed });
+      const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
+      return [analyzer, text].filter(Boolean).join(" · ") || null;
+    }
+    default:
+      return null;
+  }
+}
