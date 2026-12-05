@@ -4,6 +4,9 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+#: The contract in a checkout of the repository; the image sets its own path.
+_REPOSITORY_CONTRACT = Path(__file__).resolve().parents[5] / "docs" / "api" / "openapi.yaml"
+
 
 class ApiSettings(BaseSettings):
     """What the API needs before it starts.
@@ -37,3 +40,7 @@ class ApiSettings(BaseSettings):
 
     #: Seconds a read of the services' heartbeats may take.
     API_STATUS_TIMEOUT_S: float = 1.0
+
+    #: The Station API contract: its ``planned`` operations answer
+    #: ``module_unavailable``.
+    API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT

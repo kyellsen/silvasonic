@@ -86,6 +86,11 @@ class ApiError(Exception):
         self.headers = dict(headers or {})
 
 
+def module_unavailable() -> ApiError:
+    """The contract names the operation, but this station lacks the feature (404)."""
+    return ApiError(404, "module_unavailable", "This station does not offer this operation (yet).")
+
+
 def not_found(resource: str, identifier: object) -> ApiError:
     """The resource ``resource`` with ``identifier`` does not exist (404)."""
     return ApiError(404, "not_found", f"No {resource} with id {identifier}.")
@@ -171,6 +176,14 @@ async def _validation_failed(request: Request, exc: RequestValidationError) -> J
 
 
 async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    reserved = getattr(request.app.state, "reserved", None)
+    if (
+        exc.status_code in (404, 405)
+        and reserved is not None
+        and reserved.reserves(request.method, request.url.path)
+    ):
+        # Named by the contract, but a feature this station lacks.
+        return problem_response(request, module_unavailable())
     code = _STATUS_CODES.get(exc.status_code, "http_error")
     detail = exc.detail if isinstance(exc.detail, str) else None
     return problem_response(request, ApiError(exc.status_code, code, detail, headers=exc.headers))

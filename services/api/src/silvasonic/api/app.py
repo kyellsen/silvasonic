@@ -16,6 +16,8 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI
+from silvasonic.api.contract import load_reserved
+from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.problems import register_problem_handlers
@@ -96,6 +98,7 @@ def create_app(
     app.state.status_source = status_source
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
+    app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
     app.state.sessions = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
     )
