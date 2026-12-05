@@ -23,6 +23,18 @@
     silvasonic_dir: "{{ silvasonic_home }}/silvasonic"
     # Recordings and service state. Keep it on the medium under test.
     silvasonic_workspace: "{{ silvasonic_home }}/silvasonic-data"
+    silvasonic_database: "{{ silvasonic_workspace }}/database/silvasonic.db"
+    # Never set by the play itself. With true, the database is set aside under
+    # a dated name and the stack starts with an empty one; without it no
+    # database file is ever moved.
+    silvasonic_fresh_database: false
+    # What the exit codes of silvasonic.core.database.migrate mean.
+    silvasonic_migrate_exits:
+      1: the migration failed and the database is at its previous version
+      2: wrong arguments
+      3: the database stayed locked, run the play again
+      4: the database is not one this code can migrate, it is newer or from before the schema baseline
+      5: not enough free space for the backup and a table rebuild
     silvasonic_control_checkout: "{{ playbook_dir }}/../.."
     # Same address and user as Ansible's own connection; key and port come
     # from the control machine's SSH configuration, as for the git push.
@@ -170,63 +182,15 @@
       register: silvasonic_push
       changed_when: "'up-to-date' not in silvasonic_push.stderr"
 
-    - name: Check whether a stack from an earlier ref is installed
-      ansible.builtin.stat:
-        path: "{{ silvasonic_dir }}/.venv"
-      register: silvasonic_installed
-
-    # The old ref's own scripts know how to stop what they started.
-    - name: Stop the running stack before the code under it changes
-      ansible.builtin.command:
-        cmd: just stop
-        chdir: "{{ silvasonic_dir }}"
-      when: silvasonic_installed.stat.exists and silvasonic_push is changed
-      changed_when: true
-      failed_when: false
-
-    - name: Check out the pushed ref
-      ansible.builtin.git:
-        repo: "{{ silvasonic_bare }}"
-        dest: "{{ silvasonic_dir }}"
-        version: deploy
-      register: silvasonic_checkout
-
-    # --- Configuration ------------------------------------------------------
-
-    - name: Create .env from the example of the checked-out ref
-      ansible.builtin.copy:
-        remote_src: true
-        src: "{{ silvasonic_dir }}/.env.example"
-        dest: "{{ silvasonic_dir }}/.env"
-        force: false
-        mode: "0600"
-
-    - name: Point the station at its own paths
-      ansible.builtin.lineinfile:
-        path: "{{ silvasonic_dir }}/.env"
-        regexp: "^{{ item.key }}="
-        line: "{{ item.key }}={{ item.value }}"
-      loop: "{{ silvasonic_env | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-
-    # --- Stack --------------------------------------------------------------
-
-    # `just setup` prints the Gateway password once. The log keeps it, readable
-    # by the station user only.
-    - name: Run the repository's setup
-      ansible.builtin.shell:
-        cmd: umask 077 && just setup >> {{ silvasonic_home }}/silvasonic-setup.log 2>&1
-        chdir: "{{ silvasonic_dir }}"
-      when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
-      changed_when: true
-
     # --- Images -------------------------------------------------------------
 
     # Built here under emulation instead of on the device: a few minutes on
     # the control machine, no swapping on a 4 GB station, and no build writes
     # on the card under test. Each image is tagged with its commit, so a second run of the same
     # ref finds it on the station and transfers nothing.
+    #
+    # They arrive while the stack of the earlier ref still records: an image
+    # tagged with a commit is used by nothing until `latest` points at it.
     - name: Read which services the ref builds
       delegate_to: localhost
       ansible.builtin.command:
@@ -310,6 +274,149 @@
               | ssh -o BatchMode=yes {{ silvasonic_ssh_target }} podman load
             executable: /bin/bash
           changed_when: true
+
+    # --- Database -----------------------------------------------------------
+
+    # The migration step of the new ref runs against the database while the
+    # stack of the earlier ref still runs, and the stack is stopped only once
+    # the step has succeeded. A database the new code refuses therefore costs
+    # no recording: the play fails here and the station keeps running as it
+    # was. The step takes the write lock and writes its own backup beside the
+    # database before it changes anything (ADR-0039).
+    - name: Check whether the station has a database
+      ansible.builtin.stat:
+        path: "{{ silvasonic_database }}"
+      register: silvasonic_database_file
+
+    # A ref from before ADR-0039 has no migration step to run.
+    - name: Check whether the ref has a migration step
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - cat-file
+          - -e
+          - "{{ silvasonic_commit }}:packages/core/src/silvasonic/core/database/migrate.py"
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_has_migrate
+      changed_when: false
+      failed_when: false
+
+    - name: Migrate the database with the new images while the old stack runs
+      ansible.builtin.command:
+        argv:
+          - podman
+          - run
+          - --rm
+          - --name
+          - silvasonic-database-migrate-preflight
+          - --network
+          - none
+          - --memory
+          - 256m
+          - --volume
+          - "{{ silvasonic_database | dirname }}:/data/database:z"
+          - "localhost/{{ silvasonic_project }}_database-migrate:{{ silvasonic_commit }}"
+          - silvasonic.core.database.migrate
+      register: silvasonic_migrate
+      when:
+        - silvasonic_database_file.stat.exists
+        - silvasonic_has_migrate.rc == 0
+        - not silvasonic_fresh_database | bool
+      changed_when: silvasonic_migrate.rc == 0
+      failed_when: false
+
+    - name: Stop here if the migration step did not succeed
+      ansible.builtin.fail:
+        msg: >-
+          The migration step of {{ silvasonic_commit[:12] }} ended with exit code
+          {{ silvasonic_migrate.rc }}
+          ({{ silvasonic_migrate_exits[silvasonic_migrate.rc] | default('not a code the step documents') }}).
+          The running stack was not touched and `latest` still points at the
+          earlier images. To start this ref with an empty database instead,
+          run again with -e silvasonic_fresh_database=true.
+          Output of the step:
+          {{ (silvasonic_migrate.stdout_lines + silvasonic_migrate.stderr_lines) | join(' | ') }}
+      when:
+        - silvasonic_migrate is not skipped
+        - silvasonic_migrate.rc != 0
+
+    - name: Check whether a stack from an earlier ref is installed
+      ansible.builtin.stat:
+        path: "{{ silvasonic_dir }}/.venv"
+      register: silvasonic_installed
+
+    # The old ref's own scripts know how to stop what they started.
+    - name: Stop the running stack before the code under it changes
+      ansible.builtin.command:
+        cmd: just stop
+        chdir: "{{ silvasonic_dir }}"
+      when: >-
+        silvasonic_installed.stat.exists
+        and (silvasonic_push is changed or silvasonic_fresh_database | bool)
+      changed_when: true
+      failed_when: false
+
+    # Only on the explicit switch, never by itself: the database and its
+    # write-ahead files get a dated name in the same directory, and the stack
+    # creates an empty database when it starts. Recordings are not touched;
+    # the new database does not know them.
+    - name: Set the database aside for a fresh one
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          for suffix in "" -wal -shm; do
+            if [ -e "{{ silvasonic_database }}$suffix" ]; then
+              mv "{{ silvasonic_database }}$suffix" \
+                "{{ silvasonic_database | splitext | first }}-replaced-$stamp.db$suffix"
+            fi
+          done
+          echo "$stamp"
+      register: silvasonic_set_aside
+      when:
+        - silvasonic_fresh_database | bool
+        - silvasonic_database_file.stat.exists
+      changed_when: true
+
+    - name: Check out the pushed ref
+      ansible.builtin.git:
+        repo: "{{ silvasonic_bare }}"
+        dest: "{{ silvasonic_dir }}"
+        version: deploy
+      register: silvasonic_checkout
+
+    # --- Configuration ------------------------------------------------------
+
+    - name: Create .env from the example of the checked-out ref
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ silvasonic_dir }}/.env.example"
+        dest: "{{ silvasonic_dir }}/.env"
+        force: false
+        mode: "0600"
+
+    - name: Point the station at its own paths
+      ansible.builtin.lineinfile:
+        path: "{{ silvasonic_dir }}/.env"
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop: "{{ silvasonic_env | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # --- Stack --------------------------------------------------------------
+
+    # `just setup` prints the Gateway password once. The log keeps it, readable
+    # by the station user only.
+    - name: Run the repository's setup
+      ansible.builtin.shell:
+        cmd: umask 077 && just setup >> {{ silvasonic_home }}/silvasonic-setup.log 2>&1
+        chdir: "{{ silvasonic_dir }}"
+      when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
+      changed_when: true
+
+    # --- Start --------------------------------------------------------------
 
     # The compose file and the Controller ask for :latest.
     - name: Point latest at the commit's images
