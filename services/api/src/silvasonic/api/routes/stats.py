@@ -95,6 +95,8 @@ def rollup_conditions(
     species: Sequence[str],
     analyzers: Sequence[str],
     microphones: Sequence[uuid.UUID],
+    *,
+    categories: Sequence[str] = (),
 ) -> list[ColumnElement[bool]]:
     """The ``WHERE`` of a query on ``detection_rollups`` for the given filters."""
     conditions: list[ColumnElement[bool]] = []
@@ -113,7 +115,16 @@ def rollup_conditions(
         )
     if microphones:
         conditions.append(DetectionRollup.microphone_id.in_(microphones))
+    if categories:
+        conditions.append(of_categories(categories))
     return conditions
+
+
+def of_categories(categories: Sequence[str]) -> ColumnElement[bool]:
+    """Rollups of species in ``categories``; an open enum, so an unknown one matches nothing."""
+    return DetectionRollup.species_id.in_(
+        select(Species.id).where(Species.category.in_(categories))
+    )
 
 
 def local_hour(hour_us: int, zone: ZoneInfo) -> datetime:
@@ -184,9 +195,16 @@ async def get_stats_summary(
     from_: From = None,
     to: To = None,
     min_confidence: MinConfidence = None,
+    category: ListParam = None,
 ) -> v1.StatsSummary:
-    """Headline numbers for a window: recordings, detections, species, new species."""
+    """Headline numbers for a window: recordings, detections, species, new species.
+
+    ``category`` narrows the detection and species figures to species of
+    those categories (e.g. the animals, without noise classes); the
+    recording figures do not depend on a species and stay as they are.
+    """
     check_range(from_, to)
+    categories = split_list(category)
     refuse_min_confidence(min_confidence)
     start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
 
@@ -197,7 +215,7 @@ async def get_stats_summary(
         recordings = recordings.where(Recording.started_at < to)
     recording_count, recorded_s = (await session.execute(recordings)).one()
 
-    conditions = rollup_conditions(start_us, end_us, (), (), ())
+    conditions = rollup_conditions(start_us, end_us, (), (), (), categories=categories)
     detection_count, species_count = (
         await session.execute(
             select(
@@ -207,9 +225,10 @@ async def get_stats_summary(
         )
     ).one()
 
-    first_hours = (
-        select(func.min(_hour_us).label("first_us")).group_by(DetectionRollup.species_id).subquery()
-    )
+    first = select(func.min(_hour_us).label("first_us")).group_by(DetectionRollup.species_id)
+    if categories:
+        first = first.where(of_categories(categories))
+    first_hours = first.subquery()
     new_species = select(func.count()).select_from(first_hours)
     if start_us is not None:
         new_species = new_species.where(first_hours.c.first_us >= start_us)

@@ -90,6 +90,30 @@ class TestSummary:
         earlier = await _get(client, SUMMARY, to="2026-11-10T00:00:00Z")
         assert (earlier["detection_count"], earlier["species_count"]) == (3, 1)
 
+    async def test_category(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Detection and species figures of the given categories; recordings stay."""
+        await _rollups(station)
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        bat = species("Pipistrellus pipistrellus", {"en": "Common Pipistrelle"}, category="bat")
+        await station.add(engine, bat)
+        mic = microphone()
+        await station.add(mic)
+        late = recording(mic, T0 + timedelta(days=2))
+        await station.add(late)
+        await station.detect(detection(late, engine, 1.0), detection(late, engine, 3.0))
+        await station.detect(detection(late, bat, 2.0))
+
+        everything = await _get(client, SUMMARY)
+        assert (everything["detection_count"], everything["species_count"]) == (7, 4)
+        animals = await _get(client, SUMMARY, category="bird,bat,mammal,amphibian,insect")
+        assert animals["recording_count"] == everything["recording_count"]
+        assert (animals["detection_count"], animals["species_count"]) == (5, 3)
+        assert animals["new_species_count"] == 3
+        noise = await _get(client, SUMMARY, category="environment")
+        assert (noise["detection_count"], noise["species_count"]) == (2, 1)
+        unknown = await _get(client, SUMMARY, category="dragon")
+        assert (unknown["detection_count"], unknown["species_count"]) == (0, 0)
+
     @pytest.mark.parametrize(
         ("params", "pointer", "code"),
         [
