@@ -341,3 +341,41 @@ async def test_stale_claim_is_taken_over_fresh_one_is_not(
     assert stale.analysis_state["bats"] == other
     assert stale.analysis_state["birdnet"]["state"] == "done"
     assert alive.analysis_state["birdnet"]["state"] == "running"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_each_takeover_counts_as_an_attempt(station_db: Path, seeded_db: None) -> None:
+    """A claim that ran out is the next attempt; the worker gives up after the last one."""
+    from datetime import UTC, datetime, timedelta
+
+    from silvasonic.core.database.pull import MAX_ATTEMPTS, claim_attempt
+    from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    async def expire(recording_id: Any) -> None:
+        """Age the claim past the lease, as if its worker had died."""
+        async with get_session() as session:
+            rec = await session.get(Recording, recording_id)
+            assert rec is not None
+            stale = AnalysisClaim.at(datetime.now(UTC) - CLAIM_LEASE - timedelta(minutes=1))
+            entry = {**rec.analysis_state["birdnet"], **stale.to_json()}
+            rec.analysis_state = {**rec.analysis_state, "birdnet": entry}
+            await session.commit()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    attempts = [claim_attempt(first.analysis_state, "birdnet")]
+    for _ in range(MAX_ATTEMPTS):
+        await expire(first.id)
+        again = await svc._claim_next_recording()
+        assert again is not None
+        assert again.id == first.id, "the oldest recording is taken over first"
+        attempts.append(claim_attempt(again.analysis_state, "birdnet"))
+
+    assert attempts == list(range(1, MAX_ATTEMPTS + 2))

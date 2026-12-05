@@ -1,13 +1,18 @@
 """Unit tests for BirdNET worker loops."""
 
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.birdnet.models import ModelFileError
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+from silvasonic.core.database.pull import MAX_ATTEMPTS
+from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
 from silvasonic.core.schemas.settings import BirdnetSettings
 
 
@@ -30,44 +35,44 @@ class TestBirdNETServiceUnit:
     async def test_graceful_shutdown(
         self, mock_service: BirdNETService, model_runtime: SimpleNamespace
     ) -> None:
-        """Service exits gracefully when shutdown event is set without pulling further."""
+        """Service ends when the shutdown event is set, without pulling further."""
         # Trick the service into skipping DB init and jumping to loops
         mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
 
-        # No model loads: the worker takes the fast way out, and the shutdown
-        # is already set
+        # No model loads: the worker holds, and the shutdown is already set
         mock_service._shutdown_event.set()
         model_runtime.load_engine.side_effect = FileNotFoundError
 
-        with patch("asyncio.sleep"):
-            await mock_service.run()
+        await mock_service.run()
 
-        # Test won't hang if shutdown logic is respected
-        assert True
+        assert mock_service.health._components["birdnet"]["healthy"] is False
 
     @pytest.mark.asyncio
-    async def test_unpinned_model_file_stops_the_worker(
+    async def test_unpinned_model_file_holds_the_worker(
         self,
         mock_service: BirdNETService,
         model_files: MagicMock,
         model_registration: AsyncMock,
         model_runtime: SimpleNamespace,
+        stop_soon: Callable[[BirdNETService], None],
     ) -> None:
         """A model file that is not the pinned one is never loaded (ADR-0046).
 
-        The worker reports itself unhealthy and returns before it loads the
-        model, registers it or claims a recording.
+        The worker reports itself unhealthy and holds, before it loads the
+        model, registers it or claims a recording, until it is stopped: a
+        return would end the container, and the Controller would create it
+        again within seconds.
         """
         mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
         model_files.side_effect = ModelFileError("model.tflite has SHA-256 00, pinned is 55")
+        stop_soon(mock_service)
 
-        with (
-            patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
-            patch("asyncio.sleep"),
-        ):
+        with patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim:
             await mock_service.run()
+
+        assert mock_service._shutdown_event.is_set(), "run() returned before it was stopped"
 
         model_files.assert_called_once()
         model_runtime.load_engine.assert_not_called()
@@ -77,19 +82,22 @@ class TestBirdNETServiceUnit:
         assert "SHA-256" in mock_service.health._components["birdnet"]["details"]
 
     @pytest.mark.asyncio
-    async def test_model_conflict_stops_the_worker(
-        self, mock_service: BirdNETService, model_registration: AsyncMock
+    async def test_model_conflict_holds_the_worker(
+        self,
+        mock_service: BirdNETService,
+        model_registration: AsyncMock,
+        stop_soon: Callable[[BirdNETService], None],
     ) -> None:
         """A database that describes the model differently gets no results from it."""
         mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
         model_registration.side_effect = AnalysisModelConflictError("different license")
+        stop_soon(mock_service)
 
-        with (
-            patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
-            patch("asyncio.sleep"),
-        ):
+        with patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim:
             await mock_service.run()
+
+        assert mock_service._shutdown_event.is_set(), "run() returned before it was stopped"
 
         model_registration.assert_awaited_once_with(mock_service.model)
         claim.assert_not_awaited()
@@ -97,7 +105,10 @@ class TestBirdNETServiceUnit:
 
     @pytest.mark.asyncio
     async def test_models_are_registered_before_the_first_claim(
-        self, mock_service: BirdNETService, model_registration: AsyncMock
+        self,
+        mock_service: BirdNETService,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
     ) -> None:
         """No detection can be stored before its model has a row."""
         mock_service.birdnet_config = BirdnetSettings()
@@ -113,8 +124,8 @@ class TestBirdNETServiceUnit:
             patch("silvasonic.birdnet.service.get_session", side_effect=RuntimeError("no db")),
             patch.object(mock_service, "_refresh_config", new=AsyncMock()),
             patch.object(mock_service, "_claim_next_recording", side_effect=claim),
-            patch("asyncio.sleep"),
         ):
+            loop_sleep(mock_service)
             await mock_service.run()
 
         assert order == ["register", "claim"]
@@ -193,8 +204,6 @@ class TestBirdNETResilience:
     @pytest.mark.asyncio
     async def test_loop_survives_db_failure(self, mock_service: BirdNETService) -> None:
         """Database connection drop during get_session() doesn't crash the loop."""
-        from typing import Any
-
         call_count = 0
 
         async def dummy_sleep(*args: Any, **kwargs: Any) -> None:
@@ -214,7 +223,6 @@ class TestBirdNETResilience:
     @pytest.mark.asyncio
     async def test_health_transient_degradation(self, mock_service: BirdNETService) -> None:
         """Health degrades cleanly to database_unavailable."""
-        from typing import Any
 
         async def dummy_sleep(*args: Any, **kwargs: Any) -> None:
             mock_service._shutdown_event.set()
@@ -231,8 +239,6 @@ class TestBirdNETResilience:
     @pytest.mark.asyncio
     async def test_post_rollback_failure_caught(self, mock_service: BirdNETService) -> None:
         """If writing the failed state fails (e.g. DB commit drop), it soft-fails."""
-        from typing import Any
-
         call_count = 0
 
         async def dummy_sleep(*args: Any, **kwargs: Any) -> None:
@@ -280,3 +286,124 @@ class TestBirdNETResilience:
         mock_sleep.assert_called_with(expected_sleep)
         assert mock_service.health._components["birdnet"]["healthy"] is False
         assert mock_service.health._components["birdnet"]["details"] == "database_unavailable"
+
+
+def _claimed(attempt: int | None) -> MagicMock:
+    """A claimed recording whose claim is the ``attempt``-th (``None``: not counted)."""
+    claim: dict[str, Any] = {"state": "running", "claimed_at": "2026-06-15T06:00:11.000000Z"}
+    if attempt is not None:
+        claim["attempt"] = attempt
+    recording = MagicMock()
+    recording.id = "rec"
+    recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+    recording.processed_path = "mic/data/processed/seg.wav"
+    recording.analysis_state = {"birdnet": claim}
+    return recording
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestLoopPacing:
+    """The loop never goes round without either analysing or waiting a real interval."""
+
+    @pytest.fixture
+    def service(self, tmp_path: Path) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {"SILVASONIC_INSTANCE_ID": "test-bnet", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def test_an_empty_queue_waits_the_polling_interval(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """Nothing to claim, three times: three waits of the polling interval."""
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(return_value=None)):
+            sleep = loop_sleep(service, shutdown_after=3)
+            await service.run()
+
+        interval = service.env_settings.POLLING_INTERVAL_S
+        assert interval > 0
+        assert [c.args[0] for c in sleep.await_args_list] == [interval] * 3
+
+    async def test_a_database_error_waits_the_retry_interval(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """Every failed cycle waits the retry interval before the next."""
+        with patch.object(
+            service, "_claim_next_recording", new=AsyncMock(side_effect=RuntimeError("locked"))
+        ):
+            sleep = loop_sleep(service, shutdown_after=3)
+            await service.run()
+
+        interval = service.env_settings.DB_RETRY_INTERVAL_S
+        assert interval > 0
+        assert [c.args[0] for c in sleep.await_args_list] == [interval] * 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestAttempts:
+    """A recording that never finishes is given up after MAX_ATTEMPTS claims."""
+
+    @pytest.fixture
+    def service(self, tmp_path: Path) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {"SILVASONIC_INSTANCE_ID": "test-bnet", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def _run(
+        self, service: BirdNETService, recording: MagicMock, loop_sleep: Callable[..., AsyncMock]
+    ) -> tuple[AsyncMock, AsyncMock]:
+        """Claim ``recording`` once, then find the queue empty; return process and finish."""
+        process = AsyncMock(return_value=[])
+        finish = AsyncMock()
+        with (
+            patch.object(
+                service, "_claim_next_recording", new=AsyncMock(side_effect=[recording, None])
+            ),
+            patch.object(service, "_process_recording", new=process),
+            patch.object(service, "_finish_recording", new=finish),
+            patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
+            patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
+            patch("silvasonic.birdnet.service.Path.exists", return_value=True),
+        ):
+            loop_sleep(service)
+            await service.run()
+        return process, finish
+
+    async def test_the_claim_after_the_last_attempt_gives_up(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """Not analysed again: ``failed`` with ``attempts_exhausted``, counted as an error."""
+        process, finish = await self._run(service, _claimed(MAX_ATTEMPTS + 1), loop_sleep)
+
+        process.assert_not_awaited()
+        [call] = finish.await_args_list
+        assert call.args[1].state == "failed"
+        assert call.args[1].reason == REASON_ATTEMPTS_EXHAUSTED
+        assert service.stats.total_errors == 1
+
+    @pytest.mark.parametrize("attempt", [None, 1, MAX_ATTEMPTS])
+    async def test_a_claim_within_the_attempts_is_analysed(
+        self,
+        service: BirdNETService,
+        loop_sleep: Callable[..., AsyncMock],
+        attempt: int | None,
+    ) -> None:
+        """Up to the last attempt, a taken-over claim is analysed like a new one."""
+        process, finish = await self._run(service, _claimed(attempt), loop_sleep)
+
+        process.assert_awaited_once()
+        [call] = finish.await_args_list
+        assert call.args[1].state == "done"
