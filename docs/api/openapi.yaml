@@ -1846,9 +1846,12 @@ components:
             `station.location_missing` (BirdNET is on and the station has no location),
             `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer
             finished at least 20 recordings as failed in the last 30 minutes and none as done;
-            subject: the module; `params.failed_count`, `params.last_reason`). Raised by the
-            fleet server: `station.silent`.
-          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, analysis.failing, microphone.disconnected, analysis.backlog, module.failed, update.available]
+            subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled`
+            (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30
+            minutes while a recording made in the last day, older than that, waits for it; subject: the module;
+            `params.oldest_waiting_at`, `params.last_finished_at`). Raised by the fleet server:
+            `station.silent`.
+          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, analysis.failing, analysis.stalled, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}
         subject: {anyOf: [{$ref: '#/components/schemas/ResourceRef'}, {type: 'null'}]}
@@ -1860,7 +1863,9 @@ components:
             start of the microphone's newest segment (or when it was first seen), for
             `station.location_missing` the later of the last change to the location and to
             BirdNET's switch, for `sync.failing` the first upload that failed after the last
-            success, for `analysis.failing` the oldest failure in the window. Where the station knows no such time, when the API first saw the
+            success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled`
+            the latest of the analyzer's last finished analysis, its switching on and the station's
+            boot. Where the station knows no such time, when the API first saw the
             condition; that resets when the API restarts.
         acknowledged_at: {$ref: '#/components/schemas/NullableTimestamp'}
         acknowledged_by: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
