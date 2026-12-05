@@ -156,6 +156,39 @@ class TestAnalysisFailing:
 
 
 @pytest.mark.unit
+class TestOutcomeCache:
+    """The analyzers' outcomes are read again only once the reading is stale."""
+
+    async def test_reuse_and_refresh(self) -> None:
+        """Fresh: reused. Stale, or other analyzers switched on: read again."""
+        reads: list[int] = []
+
+        async def read() -> list[alerts.AnalyzerOutcomes]:
+            reads.append(len(reads))
+            return [alerts.AnalyzerOutcomes("bats", len(reads), 0, None, None)]
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        first = await cache.get({"bats"}, NOW, read)
+        assert await cache.get({"bats"}, NOW + timedelta(seconds=59), read) is first
+        assert await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=59), read) != first
+        await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=120), read)
+        assert len(reads) == 3
+
+    async def test_zero_never_reuses(self) -> None:
+        """``refresh_s=0`` reads on every request."""
+        reads: list[None] = []
+
+        async def read() -> list[alerts.AnalyzerOutcomes]:
+            reads.append(None)
+            return []
+
+        cache = alerts.OutcomeCache(refresh_s=0)
+        await cache.get(set(), NOW, read)
+        await cache.get(set(), NOW, read)
+        assert len(reads) == 2
+
+
+@pytest.mark.unit
 class TestAlerts:
     """Ids, times, counts and order."""
 

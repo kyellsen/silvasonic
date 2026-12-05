@@ -41,7 +41,7 @@ saw the condition; that resets when the API restarts.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -174,6 +174,35 @@ def conditions(facts: StationFacts) -> list[Condition]:
                 )
             )
     return found
+
+
+class OutcomeCache:
+    """The analyzers' outcomes, read from the database at most every ``refresh_s``.
+
+    Counting them reads a JSON document per recording of the last day; the
+    status is polled every few seconds, and the alert's window is 30 minutes.
+    """
+
+    def __init__(self, refresh_s: float) -> None:
+        """Reuse a reading for ``refresh_s`` seconds."""
+        self._refresh = timedelta(seconds=refresh_s)
+        self._read: tuple[datetime, frozenset[str], list[AnalyzerOutcomes]] | None = None
+
+    async def get(
+        self,
+        enabled: Iterable[str],
+        now: datetime,
+        read: Callable[[], Awaitable[list[AnalyzerOutcomes]]],
+    ) -> list[AnalyzerOutcomes]:
+        """The outcomes of ``enabled``: the last reading if fresh, else ``read()``."""
+        key = frozenset(enabled)
+        if self._read is not None:
+            at, analyzers, outcomes = self._read
+            if analyzers == key and now - at < self._refresh:
+                return outcomes
+        outcomes = await read()
+        self._read = (now, key, outcomes)
+        return outcomes
 
 
 class FirstSeen:

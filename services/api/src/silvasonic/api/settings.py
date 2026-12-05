@@ -41,6 +41,10 @@ class ApiSettings(BaseSettings):
     #: Seconds a read of the services' heartbeats may take.
     API_STATUS_TIMEOUT_S: float = 1.0
 
+    #: Seconds the analyzers' outcomes (alert ``analysis.failing``) are reused
+    #: before the database is read again; the alert's window is 30 minutes.
+    API_ANALYSIS_REFRESH_S: float = 60.0
+
     #: The Station API contract: its ``planned`` operations answer
     #: ``module_unavailable``.
     API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT

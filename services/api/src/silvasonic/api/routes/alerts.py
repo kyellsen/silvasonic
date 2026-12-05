@@ -17,7 +17,7 @@ from silvasonic.api.alerts import (
     conditions,
     sort_key,
 )
-from silvasonic.api.deps import AlertsSeen, LiveStatus, Session, Settings
+from silvasonic.api.deps import AlertsSeen, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.pagination import page_of_sorted
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, Limit, ListParam, parse_choices
 from silvasonic.api.routes.station import read_station
@@ -32,6 +32,7 @@ async def list_alerts(
     settings: Settings,
     heartbeats: LiveStatus,
     seen: AlertsSeen,
+    outcomes: Outcomes,
     state: ListParam = None,
     min_severity: Annotated[str | None, Query()] = None,
     limit: Limit = DEFAULT_LIMIT,
@@ -41,7 +42,7 @@ async def list_alerts(
     states = parse_choices("state", state, get_args(v1.AlertState))
     floor = parse_choices("min_severity", [min_severity] if min_severity else None, SEVERITY_RANK)
     now = datetime.now(UTC)
-    reading = await read_station(session, settings, heartbeats)
+    reading = await read_station(session, settings, heartbeats, outcomes)
     # Every condition passes through ``alerts_of``, filtered or not, so the
     # first-seen times stay those of the conditions, not of the requests.
     alerts = alerts_of(conditions(reading.facts), reading.station.id, seen, now)
