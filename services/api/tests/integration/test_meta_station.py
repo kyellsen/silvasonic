@@ -1,6 +1,8 @@
 """Integration tests: GET /info, /health, /station and the request ID."""
 
+import sqlite3
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -113,6 +115,21 @@ class TestStation:
         assert status.status_code == 200, status.text
         codes = [item["code"] for item in (await client.get("/api/v1/alerts")).json()["items"]]
         assert "station.location_missing" in codes
+
+    async def test_database_at_another_schema_version(
+        self, client: httpx.AsyncClient, station: Station, tmp_path: Path
+    ) -> None:
+        """A file the API's code does not read is 503 with a code; the API stays up."""
+        await station.identity()
+        assert (await client.get("/api/v1/station")).status_code == 200
+        with sqlite3.connect(tmp_path / "silvasonic.db") as connection:
+            connection.execute("PRAGMA user_version = 99")
+        response = await client.get("/api/v1/station")
+        assert response.status_code == 503
+        assert response.headers["content-type"] == PROBLEM
+        assert response.json()["code"] == "database_schema_mismatch"
+        assert "99" in response.json()["detail"]
+        assert (await client.get("/api/v1/health")).status_code == 200
 
     async def test_station_before_the_controller_seeded_it(self, client: httpx.AsyncClient) -> None:
         """No identity yet: 503 with a code and Retry-After, not a made-up station."""

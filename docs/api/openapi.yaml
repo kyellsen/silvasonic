@@ -1539,7 +1539,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
