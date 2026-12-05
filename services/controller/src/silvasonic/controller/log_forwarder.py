@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
@@ -88,9 +90,16 @@ class LogForwarder:
     """Forward Tier 2 container logs to Redis Pub/Sub (ADR-0022).
 
     Tracks managed containers by periodically polling the Podman client.
-    For each running container, an asyncio task follows its logs via
-    ``container.logs(stream=True, follow=True)`` and publishes each
-    line to the ``silvasonic:logs`` Redis channel.
+    For each running container, an asyncio task opens one
+    ``container.logs(stream=True, follow=True)`` stream, keeps it open and
+    publishes each line to the ``silvasonic:logs`` Redis channel as it
+    arrives.
+
+    A stream is opened once per follow task.  ``logs()`` without ``since``
+    starts at the first line the container ever wrote, so opening it again
+    for every few lines reads the same lines forever and keeps the Podman
+    service busy.  When a stream ends while its container keeps running,
+    the next follow task resumes at the second the last one stopped.
 
     The forwarder is resilient to:
     - Container restarts (follow task ends, next poll spawns a new one)
@@ -117,6 +126,9 @@ class LogForwarder:
         self._poll_interval = poll_interval
         # container_name → asyncio.Task following that container's logs
         self._follow_tasks: dict[str, asyncio.Task[None]] = {}
+        # container ID → Unix second at which its last log stream ended.
+        # A recreated container has a new ID and is read from its first line.
+        self._resume_at: dict[str, int] = {}
 
     async def run(self) -> NoReturn:
         """Main loop: track managed containers and forward their logs.
@@ -166,6 +178,11 @@ class LogForwarder:
 
         # Build a lookup for container info (labels etc.)
         container_info = {str(c.get("name", "")): c for c in containers}
+
+        # Forget where to resume for containers that no longer exist
+        current_ids = {str(c.get("id", "")) for c in containers}
+        for container_id in set(self._resume_at) - current_ids:
+            del self._resume_at[container_id]
 
         # Clean up finished/cancelled tasks
         finished = [name for name, task in self._follow_tasks.items() if task.done()]
@@ -225,15 +242,24 @@ class LogForwarder:
                 self._podman.containers.get,
                 name,
             )
+            container_id = str(container.id)
+            stream = await asyncio.to_thread(
+                self._open_log_stream,
+                container,
+                self._resume_at.get(container_id),
+            )
 
-            while True:
-                lines = await asyncio.to_thread(self._read_log_batch, container)
-                if not lines:
-                    # Container may have stopped — exit follow loop
-                    log.debug("log_forwarder.container_stopped", name=name)
-                    return
+            try:
+                while True:
+                    raw_line = await asyncio.to_thread(self._next_log_line, stream)
+                    if raw_line is None:
+                        # The stream ended: the container stopped or the
+                        # Podman service closed the connection.
+                        log.debug("log_forwarder.stream_ended", name=name)
+                        return
+                    if not raw_line:
+                        continue
 
-                for raw_line in lines:
                     payload = _parse_log_line(
                         raw_line,
                         service=service,
@@ -250,48 +276,67 @@ class LogForwarder:
                             "log_forwarder.publish_failed",
                             name=name,
                         )
+            finally:
+                # Whoever follows this container next continues from here
+                # instead of the container's first line.  ``since`` counts in
+                # whole seconds, so lines of this second may arrive twice.
+                self._resume_at[container_id] = int(time.time())
 
         except asyncio.CancelledError:
             log.debug("log_forwarder.follow_cancelled", name=name)
             raise
         except Exception:
-            log.debug("log_forwarder.follow_error", name=name)
+            log.debug("log_forwarder.follow_error", name=name, exc_info=True)
 
     @staticmethod
-    def _read_log_batch(container: Any, *, batch_size: int = 10) -> list[str]:
-        """Read a batch of log lines from a container (blocking).
-
-        Called via ``asyncio.to_thread()`` to avoid blocking the event loop.
+    def _open_log_stream(container: Any, since: int | None = None) -> Iterator[Any]:
+        """Open the one log stream a follow task reads (blocking).
 
         Args:
             container: Podman container object.
-            batch_size: Max lines per batch before yielding control.
+            since: Unix second to start at; ``None`` starts at the
+                container's first line.
 
         Returns:
-            List of stripped log lines (may be empty if stream ended).
+            Iterator over the container's log lines, blocking while the
+            container is silent and ending when it stops.
         """
-        lines: list[str] = []
+        kwargs: dict[str, Any] = {
+            "stream": True,
+            "follow": True,
+            "stdout": True,
+            "stderr": True,
+            "timestamps": False,
+        }
+        if since is not None:
+            kwargs["since"] = since
+        return iter(container.logs(**kwargs))
+
+    @staticmethod
+    def _next_log_line(stream: Iterator[Any]) -> str | None:
+        """Read the next line from an open log stream (blocking).
+
+        Called via ``asyncio.to_thread()`` to avoid blocking the event loop.
+        One line per call, so a line reaches Redis when it is written and
+        not when nine more have followed it.
+
+        Args:
+            stream: Iterator from :meth:`_open_log_stream`.
+
+        Returns:
+            The line without its line ending (empty for a blank line), or
+            ``None`` when the stream has ended or failed.
+        """
         try:
-            for line in container.logs(
-                stream=True,
-                follow=True,
-                stdout=True,
-                stderr=True,
-                timestamps=False,
-            ):
-                if isinstance(line, bytes):
-                    line = line.decode("utf-8", errors="replace")
-                stripped = line.rstrip("\n\r")
-                if stripped:
-                    lines.append(stripped)
-                # Yield control periodically to allow cancellation
-                if len(lines) >= batch_size:
-                    return lines
-        except StopIteration:  # pragma: no cover — defensive
-            pass
+            line = next(stream, None)
         except Exception:
-            log.debug("log_forwarder.read_batch_error", exc_info=True)
-        return lines
+            log.debug("log_forwarder.read_error", exc_info=True)
+            return None
+        if line is None:
+            return None
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", errors="replace")
+        return str(line).rstrip("\n\r")
 
     async def _cancel_all_tasks(self) -> None:
         """Cancel all active follow tasks."""
