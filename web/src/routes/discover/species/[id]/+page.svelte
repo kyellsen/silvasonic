@@ -1,0 +1,226 @@
+<script lang="ts">
+// The page of a species (web_interface_shell.md §4: a species is a place):
+// its portrait, what the station has heard of it since it listens, and, for
+// the time range, its detections over time, by hour of day, and as a list.
+// A detection opens in the inspector. The names and the description come from
+// the API in the language of the interface.
+import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+import ExternalLink from "@lucide/svelte/icons/external-link";
+import { untrack } from "svelte";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Listing } from "#lib/api/listing.svelte.ts";
+import { Query } from "#lib/api/query.svelte.ts";
+import DetectionRow from "#lib/components/DetectionRow.svelte";
+import Facts from "#lib/components/Facts.svelte";
+import ListFooter from "#lib/components/ListFooter.svelte";
+import PageHead from "#lib/components/PageHead.svelte";
+import Panel from "#lib/components/Panel.svelte";
+import QueryView from "#lib/components/QueryView.svelte";
+import { Button } from "#lib/components/ui/button/index.ts";
+import { NO_FILTERS, withFilters } from "#lib/discover/filters.ts";
+import { formatConfidence, formatNumber } from "#lib/format/number.ts";
+import { formatDateTime } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { analyzerLabel, speciesCategoryLabel } from "#lib/labels.ts";
+import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
+import TimelineCard from "#lib/overview/TimelineCard.svelte";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { page } from "$app/state";
+
+/** Detections per request; *Show more* reads the next ones. */
+const PAGE_SIZE = 50;
+
+const species = new Query<Schemas["Species"]>();
+const timeline = new Query<Schemas["DetectionTimeline"]>();
+const heatmap = new Query<Schemas["DetectionHeatmap"]>();
+const listing = new Listing<Schemas["Detection"]>();
+
+let id = $derived(page.params.id ?? "");
+
+$effect(() => {
+  const species_id = id;
+  untrack(
+    () =>
+      void species.load(() =>
+        call(api.GET("/species/{species_id}", { params: { path: { species_id } } })),
+      ),
+  );
+});
+
+function loadRange(): void {
+  const from = range.window.from.toISOString();
+  const to = range.window.to.toISOString();
+  const timezone = range.zone;
+  const species_id = [id];
+  void timeline.load(() =>
+    call(
+      api.GET("/stats/detections/timeline", {
+        params: { query: { bucket: range.bucket, from, to, timezone, species_id } },
+      }),
+    ),
+  );
+  void heatmap.load(() =>
+    call(
+      api.GET("/stats/detections/heatmap", {
+        params: { query: { from, to, timezone, species_id } },
+      }),
+    ),
+  );
+  void listing.load((cursor) =>
+    call(
+      api.GET("/detections", {
+        params: { query: { from, to, species_id, sort: "-started_at", limit: PAGE_SIZE, cursor } },
+      }),
+    ),
+  );
+}
+
+// Reads again when the species or the range changes; the clock alone does
+// not, so that the list does not move under the reader.
+$effect(() => {
+  void id;
+  void range.key;
+  untrack(loadRange);
+});
+
+/** Discover with this species as its filter, in the same range. */
+let inDiscover = $derived.by(() => {
+  const search = withFilters(page.url.searchParams, { ...NO_FILTERS, species: id }).toString();
+  return `/discover?${search}`;
+});
+
+function when(time: string | null | undefined): string | null {
+  return time ? formatDateTime(new Date(time), i18n.locale, range.zone) : null;
+}
+</script>
+
+<a
+  href={range.href("/discover")}
+  class="mb-2 inline-flex min-h-9 items-center gap-1.5 rounded-md text-sm text-muted-foreground hover:text-foreground"
+>
+  <ArrowLeft class="size-4" aria-hidden="true" />{m.species_back()}
+</a>
+
+<QueryView
+  state={species.state}
+  lines={6}
+  unavailable={{ title: m.species_unknown_title(), text: m.species_unknown_text() }}
+>
+  {#snippet children(data)}
+    <PageHead title={data.common_name}>
+      <!-- A sound class that is no species (an engine, speech) has one name for both. -->
+      {#if data.scientific_name !== data.common_name}
+        <p class="text-lg text-muted-foreground italic" data-testid="species-scientific">
+          {data.scientific_name}
+        </p>
+      {/if}
+    </PageHead>
+
+    <div class="grid gap-3.5 lg:grid-cols-2">
+      <Panel title={m.species_portrait()}>
+        <div class="space-y-3" data-testid="species-portrait">
+          {#if data.image_url}
+            <figure>
+              <img
+                src={data.image_url}
+                alt={data.common_name}
+                class="max-h-72 w-full rounded-lg object-cover"
+                loading="lazy"
+              />
+              {#if data.image_attribution}
+                <figcaption class="mt-1 text-xs text-muted-foreground">
+                  {m.species_image_by({ attribution: data.image_attribution })}
+                </figcaption>
+              {/if}
+            </figure>
+          {/if}
+          {#if data.description}
+            <p class="text-base">{data.description}</p>
+            {#if data.description_attribution}
+              <p class="text-xs text-muted-foreground">
+                {m.species_source({ source: data.description_attribution })}
+              </p>
+            {/if}
+          {:else}
+            <p class="text-sm text-muted-foreground">{m.species_no_description()}</p>
+          {/if}
+          {#if data.reference_url}
+            <a
+              href={data.reference_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex min-h-9 items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+            >
+              {m.species_read_more()}<ExternalLink class="size-4" aria-hidden="true" />
+            </a>
+          {/if}
+        </div>
+      </Panel>
+
+      <Panel title={m.species_all_time()}>
+        <div data-testid="species-stats">
+          {#if !data.stats || data.stats.detection_count === 0}
+            <p class="mb-2 text-sm text-muted-foreground">{m.species_never()}</p>
+          {:else}
+            <p class="num text-[1.75rem] leading-none font-semibold">
+              {formatNumber(data.stats.detection_count, i18n.locale)}
+            </p>
+            <p class="mt-1 mb-2 text-sm text-muted-foreground">{m.overview_detections()}</p>
+          {/if}
+          <Facts
+            rows={[
+              {
+                term: m.species_first_ever(),
+                value: when(data.stats?.first_ever_detected_at ?? data.stats?.first_detected_at),
+              },
+              { term: m.species_last(), value: when(data.stats?.last_detected_at) },
+              {
+                term: m.species_max_confidence(),
+                value:
+                  data.stats?.max_confidence === null || data.stats?.max_confidence === undefined
+                    ? null
+                    : formatConfidence(data.stats.max_confidence, i18n.locale),
+              },
+              { term: m.species_category(), value: speciesCategoryLabel(data.category) },
+              {
+                term: m.species_analyzers(),
+                value: (data.analyzers ?? []).map(analyzerLabel).join(", "),
+              },
+              { term: m.species_conservation(), value: data.conservation_status },
+            ]}
+          />
+        </div>
+      </Panel>
+
+      <TimelineCard timeline={timeline.state} />
+      <HeatmapCard heatmap={heatmap.state} />
+
+      <Panel title={m.discover_detections()} follows="range" class="lg:col-span-2">
+        {#snippet action()}
+          <Button variant="outline" size="sm" href={inDiscover}>{m.species_in_discover()}</Button>
+        {/snippet}
+        <QueryView state={listing.state} lines={6}>
+          {#snippet children(shown)}
+            {#if shown.items.length === 0}
+              <p class="text-sm text-muted-foreground" data-testid="species-detections-none">
+                {m.species_detections_none()}
+              </p>
+            {:else}
+              <ul
+                class="-mx-2 divide-y transition-opacity aria-busy:opacity-60"
+                aria-busy={listing.busy}
+                data-testid="species-detections"
+              >
+                {#each shown.items as detection (detection.id)}
+                  <li><DetectionRow {detection} /></li>
+                {/each}
+              </ul>
+              <ListFooter {listing} {shown} failed={m.discover_more_failed()} />
+            {/if}
+          {/snippet}
+        </QueryView>
+      </Panel>
+    </div>
+  {/snippet}
+</QueryView>

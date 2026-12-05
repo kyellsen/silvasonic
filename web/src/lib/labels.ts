@@ -142,6 +142,22 @@ export function syncTargetLabel(type: string): string {
   return SYNC_TARGETS[type] ?? type;
 }
 
+const SPECIES_CATEGORY: Words = {
+  bird: () => m.species_category_bird(),
+  bat: () => m.species_category_bat(),
+  mammal: () => m.species_category_mammal(),
+  amphibian: () => m.species_category_amphibian(),
+  insect: () => m.species_category_insect(),
+  human: () => m.species_category_human(),
+  environment: () => m.species_category_environment(),
+  other: () => m.species_category_other(),
+};
+
+/** The group a species belongs to; `human` and `environment` are sound classes, not species. */
+export function speciesCategoryLabel(category: string): string {
+  return word(SPECIES_CATEGORY, category);
+}
+
 const COVERAGE: Words = {
   complete: () => m.coverage_state_complete(),
   gaps: () => m.coverage_state_gaps(),

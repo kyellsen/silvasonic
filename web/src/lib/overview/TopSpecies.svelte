@@ -1,7 +1,7 @@
 <script lang="ts">
 // The species heard most in the range, as a bar list. The names come from the
-// API in the interface language (AGENTS.md §2). A species is a place: it gets
-// a page of its own with Discover, and the rows link there then.
+// API in the interface language (AGENTS.md §2). A species is a place: a row
+// links to its page.
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
@@ -9,6 +9,8 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { speciesPath } from "#lib/shell/nav.ts";
 
 let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
 
@@ -28,10 +30,15 @@ function count(entry: Schemas["Species"]): number {
           {#each page.items as entry (entry.id)}
             <li>
               <div class="flex items-baseline justify-between gap-3">
-                <span class="min-w-0 truncate text-base">
+                <a
+                  href={range.href(speciesPath(entry.id))}
+                  class="min-w-0 truncate rounded-sm text-base hover:underline"
+                >
                   {entry.common_name}
-                  <span class="text-sm text-muted-foreground italic">{entry.scientific_name}</span>
-                </span>
+                  {#if entry.scientific_name !== entry.common_name}
+                    <span class="text-sm text-muted-foreground italic">{entry.scientific_name}</span>
+                  {/if}
+                </a>
                 <span class="num shrink-0 text-sm font-medium">
                   {formatNumber(count(entry), i18n.locale)}
                 </span>

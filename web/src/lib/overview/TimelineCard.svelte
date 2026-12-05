@@ -1,9 +1,9 @@
 <script lang="ts">
 // Detections over the range, one bar per hour, day or week, from the rollups
 // (`GET /stats/detections/timeline`). A bar is a thing: it opens in the
-// inspector with its counts and *set as range*. Under the chart: how much of
-// the range was recorded and how many gaps it has, once the station reports
-// recording coverage.
+// inspector with its counts and *set as range*. Under the chart, where the
+// coverage is passed: how much of the range was recorded and how many gaps it
+// has.
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import Chart from "#lib/charts/Chart.svelte";
@@ -23,7 +23,8 @@ let {
   coverage,
 }: {
   timeline: QueryState<Schemas["DetectionTimeline"]>;
-  coverage: QueryState<Schemas["RecordingCoverage"]>;
+  /** Left out where the card shows one species: the coverage is the station's. */
+  coverage?: QueryState<Schemas["RecordingCoverage"]>;
 } = $props();
 
 let bars = $derived<TimelineBar[]>(
@@ -96,6 +97,7 @@ let total = $derived(bars.reduce((sum, bar) => sum + bar.detectionCount, 0));
       {/if}
     {/snippet}
   </QueryView>
+  {#if coverage}
   <div class="mt-4 border-t pt-3" data-testid="coverage">
     <h3 class="mb-2 text-sm font-medium">{m.coverage_title()}</h3>
     <QueryView
@@ -118,4 +120,5 @@ let total = $derived(bars.reduce((sum, bar) => sum + bar.detectionCount, 0));
       {/snippet}
     </QueryView>
   </div>
+  {/if}
 </Panel>
