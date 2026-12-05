@@ -392,6 +392,65 @@ class TestRefusingReports:
         assert await _count(sessions, models.Station) == 1
         assert await _count(sessions, models.Sample) == 2
 
+    @pytest.mark.parametrize(
+        ("path", "raw"),
+        [
+            (("storage", "used_percent"), "NaN"),
+            (("storage", "used_percent"), "Infinity"),
+            (("storage", "used_percent"), "-Infinity"),
+            (("storage", "used_percent"), "1e400"),
+            (("dropped_count",), str(2**63)),
+            (("dropped_count",), "1e30"),
+            (("status", "uptime_s"), str(2**64)),
+            (("status", "uptime_s"), str(-(2**63) - 1)),
+        ],
+    )
+    async def test_a_number_the_server_cannot_store_is_refused(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        path: tuple[str, ...],
+        raw: str,
+    ) -> None:
+        """Before review finding 8 each of these was a 500, every minute."""
+        report = build_report(example, clock())
+        target = report
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = "__NUMBER__"
+        body = json.dumps(report).replace('"__NUMBER__"', raw)
+
+        response = await client.post(
+            REPORTS,
+            content=body,
+            headers={**bearer(secret), "content-type": "application/json"},
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "validation_failed"
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Sample) == 0
+
+    async def test_the_largest_integer_that_fits_is_accepted(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        report = build_report(example, clock(), dropped_count=2**63 - 1)
+        report["status"]["uptime_s"] = 2**63 - 1
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        assert await _count(sessions, models.Sample) == 1
+
     async def test_a_body_that_is_too_large_is_refused(
         self,
         client: httpx.AsyncClient,
