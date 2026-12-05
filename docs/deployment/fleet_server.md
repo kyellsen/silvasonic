@@ -1,6 +1,6 @@
 # Fleet Server Deployment
 
-> **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). **AS-IS:** the server exists as a Python package with the token command of §1 and the two listeners of §2 ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)). The image, `deploy/fleet/`, the Fleet-Agent and the Console are not built, so nothing in §3 and §4 can be run yet.
+> **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). **AS-IS:** the server exists as a Python package with the token command of §1 and the two listeners of §2 ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)). The Fleet-Agent and the compose profile `fleet` exist ([`services/fleet-agent`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md)). The fleet server's image, `deploy/fleet/` and the Console are not built, so nothing in §3 and §4 can be run yet.
 
 The [fleet server](../services/fleet.md) runs on a machine with a public address, not on a station. This repository delivers the image and an example of how to run it. The machine, its name and its certificate belong to whoever operates it and are set up from the operator's own infrastructure, which fetches the image and the example from here.
 

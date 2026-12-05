@@ -1,0 +1,31 @@
+FROM python:3.14-slim-bookworm
+
+WORKDIR /app
+
+# 1. System dependencies (curl for healthcheck)
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. UV installer (pinned version — must match all other Containerfiles)
+COPY --from=ghcr.io/astral-sh/uv:0.10.3 /uv /uvx /bin/
+
+# 3. Copy workspace files
+COPY pyproject.toml uv.lock ./
+COPY packages/ packages/
+COPY services/fleet-agent/ services/fleet-agent/
+
+# 4. Install with uv
+RUN uv sync --frozen --no-dev --no-editable --package silvasonic-fleet-agent
+
+# 5. Environment
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Health only: the agent serves nothing else and makes outgoing requests.
+EXPOSE 9300
+
+ENTRYPOINT ["python", "-m"]
+CMD ["silvasonic.fleet_agent"]

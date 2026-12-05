@@ -19,7 +19,7 @@ from common import (
     print_success,
     print_warning,
 )
-from compose import compose
+from compose import compose, fleet_agent_runs
 
 # Default services. database-migrate is the Controller's image under a second
 # name (ADR-0039): built from the cache, right after it.
@@ -75,6 +75,8 @@ def main() -> None:
         )
         if db_viewer_run:
             build_services.append("db-viewer")
+        if fleet_agent_runs():
+            build_services.append("fleet-agent")
 
         # Add managed services to the list
         build_services.extend(MANAGED_SERVICES)

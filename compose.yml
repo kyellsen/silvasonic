@@ -317,6 +317,40 @@ services:
     cpus: 0.5
     oom_score_adj: 300
 
+  # --- Fleet-Agent (status reports to a fleet server — ADR-0047) ---
+  # Tier 1, optional: the profile ``fleet`` runs it, and scripts/compose.py
+  # turns the profile on when SILVASONIC_FLEET_URL is set. It reads the Station
+  # API and sends one report a minute; nothing reaches it from outside, so it
+  # has no host port. Recording never depends on it.
+  fleet-agent:
+    container_name: silvasonic-fleet-agent
+    profiles: ["fleet"]
+    build:
+      context: .
+      dockerfile: services/fleet-agent/Containerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_FLEET_STATION_API_URL: http://api:8000
+      SILVASONIC_FLEET_AGENT_PORT: "9300"  # Container port of the health endpoint
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - silvasonic-net
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9300/healthy" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    # Resource Limits & QoS (ADR-0020): the most expendable Tier 1 service.
+    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    mem_limit: 128m
+    cpus: 0.1
+    oom_score_adj: 500
+
   # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
   # Minimal read-only database viewer for development.
   db-viewer:
