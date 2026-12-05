@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ApiResult, isTransient, retryAfter } from "./client.ts";
+import { type ApiResult, isCalm, isTransient, retryAfter } from "./client.ts";
 import type { Problem } from "./problem.ts";
 import { BUSY_RETRIES, busyRetry, Query } from "./query.svelte.ts";
 
@@ -19,9 +19,18 @@ function ok(data: number): ApiResult<number> {
 describe("a busy station", () => {
   it("is a passing state, not a fault", () => {
     expect(isTransient(problem("database_busy"))).toBe(true);
+    expect(isTransient(problem("database_unavailable"))).toBe(true);
     expect(isTransient(problem("not_ready"))).toBe(true);
     expect(isTransient(problem("internal_error", 500))).toBe(false);
     expect(isTransient(problem("writes_disabled", 403))).toBe(false);
+  });
+
+  it("with a database of another schema version is calm, but not asked again", () => {
+    const mismatch = problem("database_schema_mismatch");
+    expect(isCalm(mismatch)).toBe(true);
+    expect(isTransient(mismatch)).toBe(false);
+    expect(isCalm(problem("database_busy"))).toBe(true);
+    expect(isCalm(problem("internal_error", 500))).toBe(false);
   });
 
   it("is asked again after the wait it names, within 1 to 30 seconds", () => {

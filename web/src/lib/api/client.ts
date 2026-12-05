@@ -102,11 +102,27 @@ export function isUnavailable(problem: Problem): boolean {
 }
 
 /** Problems that mean "ask again in a moment", not that something is broken. */
-const TRANSIENT_CODES = new Set(["database_busy", "busy", "rate_limited", "not_ready"]);
+const TRANSIENT_CODES = new Set([
+  "database_busy",
+  "database_unavailable",
+  "busy",
+  "rate_limited",
+  "not_ready",
+]);
 
 /** Whether a problem passes by itself: the database locked for a moment, the station starting. */
 export function isTransient(problem: Problem): boolean {
   return TRANSIENT_CODES.has(problem.code);
+}
+
+/**
+ * Whether a problem is a state of the station to tell calmly rather than a
+ * fault: one that passes by itself, or a database of another schema version,
+ * which only a migration or a matching software ends (no use asking again).
+ * Recording does not depend on either: the Recorder has no database access.
+ */
+export function isCalm(problem: Problem): boolean {
+  return isTransient(problem) || problem.code === "database_schema_mismatch";
 }
 
 /** The seconds an answer asks a client to wait (`Retry-After`), 1 to 30; 2 without the header. */

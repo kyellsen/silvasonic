@@ -68,11 +68,16 @@ async function toggle(module: Schemas["Module"], enabled: boolean): Promise<void
   } else if (result.kind === "unreachable") {
     notice[module.id] = m.state_unreachable();
   } else {
+    const { code } = result.problem;
     // A station that stopped taking changes says so in `GET /info` too.
-    if (result.problem.code === "writes_disabled") {
-      void station.info.load(() => call(api.GET("/info")));
-    }
-    notice[module.id] = problemText(result.problem);
+    if (code === "writes_disabled") void station.info.load(() => call(api.GET("/info")));
+    // A module the station cannot run: the list says so once read again.
+    if (code === "module_unavailable") load();
+    // A refusal is a notice beside the switch (role=status), never an alert.
+    notice[module.id] =
+      code === "conflict" && module.id === "cloud_sync"
+        ? m.module_conflict_upload()
+        : problemText(result.problem);
   }
 }
 

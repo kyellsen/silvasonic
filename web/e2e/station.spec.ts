@@ -400,6 +400,68 @@ test("a busy station database means try again, and the switch stays as it was", 
   await expect(page.locator('main [role="alert"]')).toHaveCount(0);
 });
 
+/** Answers a switch of `id` with a 409 problem of `code`. */
+async function refuse(page: Page, id: string, code: string): Promise<void> {
+  await page.route(`**/api/v1/modules/${id}`, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: "application/problem+json",
+      body: JSON.stringify({ title: "Conflict", status: 409, code }),
+    }),
+  );
+}
+
+test("a refused switch is a calm notice: a module the station cannot run", async ({ page }) => {
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [BATS], next_cursor: null },
+  });
+  await refuse(page, "bats", "module_unavailable");
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText("This station cannot run the module.");
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("a refused switch is a calm notice: Upload without a target", async ({ page }) => {
+  const upload = { ...BATS, id: "cloud_sync", category: "sync" };
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/modules": { items: [upload], next_cursor: null },
+  });
+  await refuse(page, "cloud_sync", "conflict");
+  await page.goto("/station/modules");
+  const toggle = page.getByRole("switch", { name: "Run this module" });
+  await toggle.click();
+  await expect(page.getByTestId("module-notice")).toHaveText(
+    "Upload needs a target before it can be switched on.",
+  );
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("a database of another schema version is told calmly, not as an alarm", async ({ page }) => {
+  await playBack(page);
+  await page.route("**/api/v1/modules", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        title: "Service Unavailable",
+        status: 503,
+        code: "database_schema_mismatch",
+      }),
+    }),
+  );
+  await page.goto("/station/modules");
+  await expect(page.getByTestId("query-calm")).toContainText(
+    "The station's database and its software differ in version.",
+  );
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
 test("the current station tab is in view, on a phone too", async ({ page }) => {
   await playBack(page);
   await page.goto("/station/modules");
