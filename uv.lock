@@ -2145,6 +2145,7 @@ name = "silvasonic-api"
 source = { editable = "services/api" }
 dependencies = [
     { name = "fastapi" },
+    { name = "numpy" },
     { name = "silvasonic-core" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -2152,6 +2153,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]

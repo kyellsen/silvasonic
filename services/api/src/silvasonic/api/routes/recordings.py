@@ -1,6 +1,7 @@
-"""Recordings: ``GET /recordings``, ``GET /recordings/{recording_id}`` and its audio."""
+"""Recordings: list, one recording, its audio and its spectrogram."""
 
 import uuid
+import wave
 from collections.abc import Collection, Mapping
 from typing import Annotated, Any, Literal
 
@@ -8,11 +9,12 @@ import structlog
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
-from silvasonic.api.deps import Session, Settings, recording_audio_url
-from silvasonic.api.media import file_response, media_unavailable, resolve
+from silvasonic.api.deps import Renderer, Session, Settings, recording_audio_url
+from silvasonic.api.media import IMMUTABLE, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
-from silvasonic.api.problems import ApiError, not_found
+from silvasonic.api.problems import ApiError, invalid_parameter, not_found
+from silvasonic.api.spectrogram import etag
 from silvasonic.core.database.models import Detection, Module, Recording
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -34,6 +36,9 @@ StreamKind = Literal["processed", "raw"]
 
 #: Media type of every recording and clip (the contract's ``Audio`` response).
 AUDIO_WAV = "audio/wav"
+
+#: Media type of a spectrogram.
+IMAGE_PNG = "image/png"
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())
 # A recording still on disk sorts after every deleted one under -deleted_at.
@@ -249,3 +254,61 @@ async def get_recording_audio(
     )
     response.headers["Content-Disposition"] = f'inline; filename="{recording_id}_{stream}.wav"'
     return response
+
+
+@router.get("/recordings/{recording_id}/spectrogram", response_class=Response)
+async def get_recording_spectrogram(
+    request: Request,
+    session: Session,
+    settings: Settings,
+    renderer: Renderer,
+    recording_id: uuid.UUID,
+    stream: Annotated[StreamKind, Query()] = "raw",
+    width: Annotated[int, Query(ge=100, le=4000)] = 1200,
+    height: Annotated[int, Query(ge=50, le=2000)] = 400,
+    min_frequency_hz: Annotated[int, Query(ge=0)] = 0,
+    max_frequency_hz: Annotated[int | None, Query(ge=1)] = None,
+) -> Response:
+    """An 8-bit greyscale spectrogram (PNG); the contract defines its mapping.
+
+    ``raw`` by default: the processed stream is one the browser draws itself.
+    Rendered on request and never stored; the client keeps it (``ETag``).
+    """
+    recording = await session.get(Recording, recording_id)
+    if recording is None:
+        raise not_found("recording", recording_id)
+    if recording.deleted_at is not None:
+        raise media_unavailable("audio of this recording")
+    if stream == "processed":
+        relative, rate = recording.processed_path, ANALYSIS_SAMPLE_RATE
+    else:
+        relative, rate = recording.raw_path, recording.sample_rate_hz
+    if relative is None:
+        raise ApiError(
+            404, "not_found", f"Recording {recording_id} has no {stream} stream; ask for raw."
+        )
+    top = max_frequency_hz if max_frequency_hz is not None else rate // 2
+    if min_frequency_hz >= top:
+        raise invalid_parameter(
+            "min_frequency_hz",
+            "invalid_range",
+            f"'min_frequency_hz' must be below the top edge of the image ({top} Hz).",
+        )
+
+    tag = etag(recording_id, stream, width, height, (min_frequency_hz, max_frequency_hz))
+    headers = {"ETag": tag, "Cache-Control": IMMUTABLE, "X-Content-Type-Options": "nosniff"}
+    if tag in request.headers.get("if-none-match", ""):
+        return Response(status_code=304, headers=headers)
+    path = resolve(settings.API_RECORDINGS_PATH, relative)
+    if path is None:
+        raise media_unavailable("audio of this recording")
+    try:
+        png = await renderer.png(path, width, height, min_frequency_hz, max_frequency_hz)
+    except FileNotFoundError, IsADirectoryError:
+        raise media_unavailable("audio of this recording") from None
+    except (wave.Error, EOFError) as exc:
+        logger.warning("api.audio_unreadable", recording_id=str(recording_id), error=str(exc))
+        raise ApiError(
+            500, "audio_unreadable", "The audio of this recording cannot be decoded."
+        ) from None
+    return Response(content=png, media_type=IMAGE_PNG, headers=headers)
