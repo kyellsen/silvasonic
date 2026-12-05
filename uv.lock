@@ -10,6 +10,7 @@ members = [
     "silvasonic-controller",
     "silvasonic-core",
     "silvasonic-db-viewer",
+    "silvasonic-fleet",
     "silvasonic-processor",
     "silvasonic-recorder",
     "silvasonic-test-utils",
@@ -2049,6 +2050,7 @@ dependencies = [
     { name = "silvasonic-controller" },
     { name = "silvasonic-core" },
     { name = "silvasonic-db-viewer" },
+    { name = "silvasonic-fleet" },
     { name = "silvasonic-processor" },
     { name = "silvasonic-recorder" },
     { name = "silvasonic-web-mock" },
@@ -2098,6 +2100,7 @@ requires-dist = [
     { name = "silvasonic-controller", editable = "services/controller" },
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "silvasonic-db-viewer", editable = "services/db-viewer" },
+    { name = "silvasonic-fleet", editable = "services/fleet" },
     { name = "silvasonic-processor", editable = "services/processor" },
     { name = "silvasonic-recorder", editable = "services/recorder" },
     { name = "silvasonic-web-mock", editable = "services/web-mock" },
@@ -2257,6 +2260,24 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "sse-starlette", specifier = ">=2.1.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
+]
+
+[[package]]
+name = "silvasonic-fleet"
+source = { editable = "services/fleet" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "silvasonic-api" },
+    { name = "silvasonic-core" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "silvasonic-api", editable = "services/api" },
+    { name = "silvasonic-core", editable = "packages/core" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]
 

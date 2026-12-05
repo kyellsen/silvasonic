@@ -1,0 +1,40 @@
+"""Meta: ``GET /info`` and ``GET /health``."""
+
+from fastapi import APIRouter
+from silvasonic.core import __version__
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.fleet import FLEET_API_VERSION
+from silvasonic.fleet.deps import Session
+from sqlalchemy import text
+
+router = APIRouter(tags=["Meta"])
+
+#: The capability by which the Console knows it faces a fleet server.
+FLEET_CAPABILITY = "fleet"
+
+
+@router.get("/info", response_model=v1.Info)
+async def get_info() -> v1.Info:
+    """What this server speaks.
+
+    People are authenticated by the reverse proxy in front of the server
+    until ADR-0034 is implemented, so ``auth_methods`` is empty.
+    """
+    return v1.Info(
+        api_version=FLEET_API_VERSION,
+        software_version=__version__,
+        setup_required=False,
+        auth_methods=[],
+        capabilities=[FLEET_CAPABILITY],
+    )
+
+
+@router.get("/health", response_model=v1.Health)
+async def get_health(session: Session) -> v1.Health:
+    """``200`` while the server can reach its database, and so accept reports.
+
+    A database that cannot be read answers ``503`` through the problem
+    handler, which is what an outside monitor waits for.
+    """
+    await session.execute(text("SELECT 1"))
+    return v1.Health()

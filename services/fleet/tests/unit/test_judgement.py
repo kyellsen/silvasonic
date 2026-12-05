@@ -1,0 +1,164 @@
+"""The state rule of ``FleetStationState``, one test per cause (ADR-0047 §2.6)."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.fleet.judgement import (
+    CLOCK_OFFSET_LIMIT_S,
+    is_silent,
+    report_state,
+    stalled_microphones,
+)
+
+STALLED_AFTER = timedelta(minutes=15)
+T0 = datetime(2027, 1, 1, 6, 30, tzinfo=UTC)
+
+
+def _state(document: dict[str, Any], *, clock_offset_s: float = 0.5) -> str:
+    report = StationReport.model_validate(document)
+    return report_state(report, clock_offset_s=clock_offset_s, stalled_after=STALLED_AFTER)
+
+
+def _stall(microphone: dict[str, Any], sent_at: str, minutes: float) -> None:
+    last = datetime.fromisoformat(sent_at) - timedelta(minutes=minutes)
+    microphone["recording"]["last_segment_at"] = last.isoformat()
+
+
+@pytest.mark.unit
+class TestReportState:
+    def test_the_contract_example_is_ok(self, example: dict[str, Any]) -> None:
+        assert _state(example) == "ok"
+
+    def test_error_when_the_station_says_so(self, example: dict[str, Any]) -> None:
+        example["status"]["state"] = "error"
+        assert _state(example) == "error"
+
+    @pytest.mark.parametrize("recording_state", ["stopped", "failed"])
+    def test_error_when_an_expected_microphone_does_not_record(
+        self, example: dict[str, Any], recording_state: str
+    ) -> None:
+        example["microphones"][1]["recording"]["state"] = recording_state
+        assert _state(example) == "error"
+
+    def test_error_when_an_expected_microphone_is_stalled(self, example: dict[str, Any]) -> None:
+        _stall(example["microphones"][0], example["sent_at"], minutes=15)
+        assert _state(example) == "error"
+
+    @pytest.mark.parametrize(
+        "change",
+        [{"enabled": False}, {"enrollment_state": "pending"}, {"enrollment_state": "ignored"}],
+    )
+    def test_a_microphone_that_shall_not_record_is_no_error(
+        self, example: dict[str, Any], change: dict[str, Any]
+    ) -> None:
+        microphone = example["microphones"][1]
+        microphone.update(change)
+        microphone["recording"]["state"] = "stopped"
+        _stall(microphone, example["sent_at"], minutes=600)
+        assert _state(example) == "ok"
+
+    @pytest.mark.parametrize("recording_state", ["unknown", "starting"])
+    def test_a_state_that_says_nothing_is_no_error(
+        self, example: dict[str, Any], recording_state: str
+    ) -> None:
+        example["microphones"][0]["recording"]["state"] = recording_state
+        assert _state(example) == "ok"
+
+    def test_degraded_when_the_station_says_so(self, example: dict[str, Any]) -> None:
+        example["status"]["state"] = "degraded"
+        assert _state(example) == "degraded"
+
+    @pytest.mark.parametrize("part", ["status", "microphones", "storage", "detection_timeline"])
+    def test_degraded_when_a_part_is_missing(self, example: dict[str, Any], part: str) -> None:
+        example[part] = None
+        assert _state(example) == "degraded"
+
+    def test_degraded_when_the_clock_is_not_synchronised(self, example: dict[str, Any]) -> None:
+        example["status"]["clock"]["synced"] = False
+        assert _state(example) == "degraded"
+
+    def test_an_unknown_clock_state_is_not_degraded(self, example: dict[str, Any]) -> None:
+        example["status"]["clock"]["synced"] = None
+        assert _state(example) == "ok"
+
+    @pytest.mark.parametrize("offset", [CLOCK_OFFSET_LIMIT_S + 0.1, -3600.0])
+    def test_degraded_when_the_clock_is_off(self, example: dict[str, Any], offset: float) -> None:
+        assert _state(example, clock_offset_s=offset) == "degraded"
+
+    def test_an_offset_at_the_limit_is_ok(self, example: dict[str, Any]) -> None:
+        assert _state(example, clock_offset_s=-CLOCK_OFFSET_LIMIT_S) == "ok"
+
+    @pytest.mark.parametrize(
+        ("level", "expected"),
+        [("normal", "ok"), ("warning", "ok"), ("critical", "degraded"), ("emergency", "degraded")],
+    )
+    def test_disk_pressure_degrades_from_critical(
+        self, example: dict[str, Any], level: str, expected: str
+    ) -> None:
+        example["storage"]["retention_level"] = level
+        assert _state(example) == expected
+
+    def test_error_outranks_degraded(self, example: dict[str, Any]) -> None:
+        example["storage"] = None
+        example["microphones"][0]["recording"]["state"] = "failed"
+        assert _state(example) == "error"
+
+
+@pytest.mark.unit
+class TestStalledMicrophones:
+    def test_not_stalled_one_second_before_the_period(self, example: dict[str, Any]) -> None:
+        _stall(example["microphones"][0], example["sent_at"], minutes=15 - 1 / 60)
+        assert stalled_microphones(StationReport.model_validate(example), STALLED_AFTER) == []
+
+    def test_stalled_at_the_period(self, example: dict[str, Any]) -> None:
+        _stall(example["microphones"][0], example["sent_at"], minutes=15)
+        stalled = stalled_microphones(StationReport.model_validate(example), STALLED_AFTER)
+        assert [str(microphone.id) for microphone in stalled] == [example["microphones"][0]["id"]]
+
+    def test_two_microphones_stall_separately(self, example: dict[str, Any]) -> None:
+        for microphone in example["microphones"]:
+            _stall(microphone, example["sent_at"], minutes=20)
+        report = StationReport.model_validate(example)
+        assert len(stalled_microphones(report, STALLED_AFTER)) == 2
+
+    def test_a_microphone_that_never_recorded_is_not_judged(self, example: dict[str, Any]) -> None:
+        example["microphones"][0]["recording"]["last_segment_at"] = None
+        assert stalled_microphones(StationReport.model_validate(example), STALLED_AFTER) == []
+
+    def test_nothing_is_judged_without_the_microphones(self, example: dict[str, Any]) -> None:
+        example["microphones"] = None
+        assert stalled_microphones(StationReport.model_validate(example), STALLED_AFTER) == []
+
+    def test_the_stations_clock_decides_not_the_servers(self, example: dict[str, Any]) -> None:
+        """A station whose clock is a day off has not stalled for it."""
+        shift = timedelta(days=1)
+        for key in ("sent_at",):
+            example[key] = (datetime.fromisoformat(example[key]) + shift).isoformat()
+        for microphone in example["microphones"]:
+            _stall(microphone, example["sent_at"], minutes=1)
+        assert stalled_microphones(StationReport.model_validate(example), STALLED_AFTER) == []
+
+
+@pytest.mark.unit
+class TestSilence:
+    PERIOD = timedelta(minutes=15)
+    STARTED = T0 - timedelta(days=1)
+
+    def test_not_silent_one_second_before_the_period(self) -> None:
+        now = T0 + self.PERIOD - timedelta(seconds=1)
+        assert not is_silent(T0, now=now, started_at=self.STARTED, silent_after=self.PERIOD)
+
+    def test_silent_at_the_period(self) -> None:
+        now = T0 + self.PERIOD
+        assert is_silent(T0, now=now, started_at=self.STARTED, silent_after=self.PERIOD)
+
+    def test_the_servers_own_outage_is_not_a_stations_silence(self) -> None:
+        """After a start the server waits one period before it judges anyone."""
+        started = T0 + timedelta(hours=3)
+        early = started + self.PERIOD - timedelta(seconds=1)
+        assert not is_silent(T0, now=early, started_at=started, silent_after=self.PERIOD)
+        assert is_silent(
+            T0, now=started + self.PERIOD, started_at=started, silent_after=self.PERIOD
+        )
