@@ -339,3 +339,46 @@ def gateway_container(
             container.stop()
     finally:
         backend.stop()
+
+
+# ── API ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(scope="session")
+def api_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Recorder and BirdNET workspaces the API reads; the test writes files into them."""
+    path = tmp_path_factory.mktemp("workspace")
+    for name in ("recorder", "birdnet"):
+        (path / name).mkdir()
+        (path / name).chmod(0o777)
+    return path
+
+
+@pytest.fixture(scope="session")
+def api_container(
+    smoke_network: Network,
+    database_dir: Path,
+    api_workspace: Path,
+    controller_container: DockerContainer,
+) -> Generator[DockerContainer]:
+    """Start an isolated Station API on the shared database, Redis and workspaces.
+
+    Session-scoped. The Controller creates the database first; the workspaces
+    are mounted read-only, as in ``compose.yml``.
+    """
+    _require_image("silvasonic_api")
+    _ = controller_container
+
+    container = (
+        DockerContainer("silvasonic_api")
+        .with_exposed_ports(8000)
+        .with_volume_mapping(str(database_dir), "/data/database", "z")
+        .with_volume_mapping(str(api_workspace / "recorder"), "/data/recorder", "ro,z")
+        .with_volume_mapping(str(api_workspace / "birdnet"), "/data/birdnet", "ro,z")
+        .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
+        .with_network(smoke_network)
+    )
+    container.start()
+    wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(8000)))
+    yield container
+    container.stop()
