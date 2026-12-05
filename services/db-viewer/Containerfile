@@ -24,7 +24,7 @@ COPY packages/ packages/
 COPY services/db-viewer/ services/db-viewer/
 
 # 5. Install Python dependencies with uv
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-db-viewer
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-db-viewer
 
 # 6. Build Tailwind CSS → static output.css (no CDN at runtime)
 WORKDIR /app/services/db-viewer

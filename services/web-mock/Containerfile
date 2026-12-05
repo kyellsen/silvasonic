@@ -24,7 +24,7 @@ COPY packages/ packages/
 COPY services/web-mock/ services/web-mock/
 
 # 5. Install Python dependencies with uv
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-web-mock
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-web-mock
 
 # 6. Build Tailwind CSS → static output.css (no CDN at runtime)
 WORKDIR /app/services/web-mock

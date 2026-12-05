@@ -20,7 +20,7 @@ COPY packages/ packages/
 COPY services/recorder/ services/recorder/
 
 # 4. Install dependencies and code in one go
-RUN uv sync --frozen --no-dev --no-editable --package silvasonic-recorder
+RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-recorder
 
 # 5. Add virtual environment to PATH
 ENV PATH="/app/.venv/bin:$PATH" \
