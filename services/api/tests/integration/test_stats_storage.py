@@ -393,6 +393,7 @@ class TestStorage:
         assert body["growth_bytes_per_day"] is None
         assert body["days_until_cleanup"] is None
         assert body["oldest_recording_at"] is None
+        assert body["held_for_archive_bytes"] == 0
         assert body["used_bytes"] + body["free_bytes"] <= body["total_bytes"]
         assert body["retention_level"] in {"normal", "warning", "critical", "emergency"}
 
@@ -423,6 +424,23 @@ class TestStorage:
             assert body["days_until_cleanup"] > 0
         else:
             assert body["days_until_cleanup"] is None
+
+    async def test_held_for_archive(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Both streams of what the archive still owes; nothing without a target."""
+        mic = microphone()
+        await station.add(mic)
+        await station.add(
+            recording(mic, T0, raw_size_bytes=100, processed_size_bytes=10),
+            recording(mic, T0 + timedelta(seconds=10), raw_size_bytes=7, uploaded_at=T0),
+            recording(mic, T0 + timedelta(seconds=20), raw_size_bytes=5, deleted_at=T0),
+        )
+        assert (await _get(client, "/api/v1/storage"))["held_for_archive_bytes"] == 0
+        await station.modules(cloud_sync=True)
+        assert (await _get(client, "/api/v1/storage"))["held_for_archive_bytes"] == 0
+        await station.add(
+            SettingsSection(section="sync", value={"remote_type": "sftp", "remote_config": {}})
+        )
+        assert (await _get(client, "/api/v1/storage"))["held_for_archive_bytes"] == 110
 
     async def test_unmeasurable_filesystem(self, station: Station, tmp_path: Path) -> None:
         """A missing mount is a 503 problem, not a crash."""

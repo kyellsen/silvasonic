@@ -17,7 +17,7 @@ from pathlib import Path
 
 from silvasonic.core.archive import AUDIBLE_MAX_RATE_HZ, BAT_ANALYZER
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
-from silvasonic.processor.modules.audit_logger import NEUTRAL_KINDS
+from silvasonic.core.schemas.cloud_sync import NEUTRAL_KINDS
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -184,15 +184,3 @@ async def find_pending_uploads(
             )
         )
     return pending
-
-
-async def archived_bytes(session: AsyncSession, start: datetime, end: datetime) -> int:
-    """FLAC bytes uploaded successfully from ``start`` up to ``end`` (ADR-0040 §2.4)."""
-    result = await session.execute(
-        text(
-            "SELECT coalesce(sum(size_bytes), 0) FROM uploads "
-            "WHERE success = 1 AND attempted_at >= :start AND attempted_at < :end"
-        ),
-        {"start": to_epoch_us(start), "end": to_epoch_us(end)},
-    )
-    return int(result.scalar_one())

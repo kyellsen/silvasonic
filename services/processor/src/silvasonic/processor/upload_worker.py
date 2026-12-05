@@ -21,6 +21,7 @@ from silvasonic.core.archive import (
     WARNING_PHASES,
     BudgetPhase,
     BudgetState,
+    archived_bytes,
     budget_state,
     period_bounds,
 )
@@ -40,7 +41,6 @@ from silvasonic.processor.modules.rclone_client import RcloneClient
 from silvasonic.processor.modules.upload_stats import UploadStats
 from silvasonic.processor.modules.work_poller import (
     PendingRecording,
-    archived_bytes,
     find_pending_uploads,
 )
 from sqlalchemy.ext.asyncio import AsyncSession

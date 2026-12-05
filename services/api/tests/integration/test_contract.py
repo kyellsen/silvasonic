@@ -11,7 +11,7 @@ checked for its declared media type, ``image/*`` included, and its headers.
 
 import re
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +140,11 @@ async def _populate(station: Station, workspace: Path, status: StaticStatus) -> 
             value={
                 "remote_type": "webdav",
                 "remote_config": {"url": "https://cloud.example.org/dav", "pass": "enc:x"},
+                "archive": {
+                    "budget_bytes": 10**12,
+                    "budget_start": str(datetime.now(UTC).date() - timedelta(days=10)),
+                    "budget_end": str(datetime.now(UTC).date() + timedelta(days=79)),
+                },
             },
         )
     )

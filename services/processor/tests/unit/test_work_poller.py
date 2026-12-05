@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from silvasonic.core.database.types import to_epoch_us
-from silvasonic.processor.modules.work_poller import archived_bytes, find_pending_uploads
+from silvasonic.processor.modules.work_poller import find_pending_uploads
 
 STARTED = datetime(2026, 4, 3, 18, 5, 21, tzinfo=UTC)
 
@@ -134,13 +134,3 @@ async def test_parameters_reach_the_query(mock_session: AsyncMock, recordings_di
     assert params["wait_for_bats"] is True
     assert params["release_silent"] == '["u1", "u2"]'
     assert params["wait_cutoff"] == to_epoch_us(datetime(2026, 12, 4, 12, tzinfo=UTC))
-
-
-@pytest.mark.unit
-async def test_archived_bytes_reads_the_sum(mock_session: AsyncMock) -> None:
-    """The period's bytes come back as an int."""
-    result = MagicMock()
-    result.scalar_one.return_value = 1234
-    mock_session.execute.return_value = result
-
-    assert await archived_bytes(mock_session, STARTED, STARTED) == 1234

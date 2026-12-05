@@ -555,6 +555,7 @@ components:
           growth_bytes_per_day: 43000000000.0
           days_until_cleanup: 9.07
           oldest_recording_at: '2026-12-24T00:00:00Z'
+          held_for_archive_bytes: 0
         detection_timeline:
           bucket: day
           timezone: UTC
