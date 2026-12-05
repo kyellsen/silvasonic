@@ -100,3 +100,18 @@ export async function call<T>(request: Promise<FetchOutcome<T>>): Promise<ApiRes
 export function isUnavailable(problem: Problem): boolean {
   return problem.status === 404 || problem.status === 501 || problem.code === "module_unavailable";
 }
+
+/** Problems that mean "ask again in a moment", not that something is broken. */
+const TRANSIENT_CODES = new Set(["database_busy", "busy", "rate_limited", "not_ready"]);
+
+/** Whether a problem passes by itself: the database locked for a moment, the station starting. */
+export function isTransient(problem: Problem): boolean {
+  return TRANSIENT_CODES.has(problem.code);
+}
+
+/** The seconds an answer asks a client to wait (`Retry-After`), 1 to 30; 2 without the header. */
+export function retryAfter(response: Response): number {
+  const seconds = Number(response.headers.get("Retry-After"));
+  if (!Number.isFinite(seconds) || seconds <= 0) return 2;
+  return Math.min(Math.max(seconds, 1), 30);
+}

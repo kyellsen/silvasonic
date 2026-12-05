@@ -254,7 +254,7 @@ test("diagnostics say when the station lists no alert", async ({ page }) => {
   await expect(page.getByTestId("alerts-none")).toBeVisible();
 });
 
-test("a busy station is told in the app's words, not the server's", async ({ page }) => {
+test("a busy station is told calmly in the app's words, not the server's", async ({ page }) => {
   await playBack(page);
   await page.route("**/api/v1/alerts?**", (route) =>
     route.fulfill({
@@ -265,9 +265,11 @@ test("a busy station is told in the app's words, not the server's", async ({ pag
     }),
   );
   await page.goto("/station/diagnostics");
-  const card = page.locator("main").getByRole("alert").first();
-  await expect(card).toContainText("The station is busy right now.");
+  const card = page.locator("main").getByTestId("query-busy").first();
+  await expect(card).toHaveText("The station is busy for a moment. The page asks again by itself.");
   await expect(card).not.toContainText("Service Unavailable");
+  // Busy for a moment is not a fault: no alert and no danger colour.
+  await expect(page.locator('main [role="alert"]')).toHaveCount(0);
 });
 
 const MODULE = {
@@ -362,7 +364,7 @@ test("a module is switched where the station takes changes, and shows what the A
   });
   await page.goto("/station/modules");
   await expect(page.getByTestId("modules-read-only")).toHaveCount(0);
-  const toggle = page.getByRole("switch", { name: "Switched on" });
+  const toggle = page.getByRole("switch", { name: "Run this module" });
   await expect(toggle).not.toBeChecked();
   await toggle.click();
   await expect(toggle).toBeChecked();
@@ -389,13 +391,20 @@ test("a busy station database means try again, and the switch stays as it was", 
     }),
   );
   await page.goto("/station/modules");
-  const toggle = page.getByRole("switch", { name: "Switched on" });
+  const toggle = page.getByRole("switch", { name: "Run this module" });
   await toggle.click();
   await expect(page.getByTestId("module-notice")).toHaveText(
     "The station's database is busy; try again in a moment.",
   );
   await expect(toggle).not.toBeChecked();
   await expect(page.locator('main [role="alert"]')).toHaveCount(0);
+});
+
+test("the current station tab is in view, on a phone too", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/station/modules");
+  const tabs = page.getByRole("navigation", { name: "Station" });
+  await expect(tabs.getByRole("link", { name: "Modules" })).toBeInViewport({ ratio: 1 });
 });
 
 test("the modules page says when the station does not list its modules", async ({ page }) => {

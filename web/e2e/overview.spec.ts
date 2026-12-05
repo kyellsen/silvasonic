@@ -71,6 +71,29 @@ test("the season shows its detections, species in order and both charts", async 
   await expect(charts.nth(1).locator("svg path").first()).toBeAttached();
 });
 
+test("a busy database is a calm notice, and the numbers follow by themselves", async ({ page }) => {
+  await playBack(page);
+  let busy = true;
+  await page.route("**/api/v1/stats/summary?*", (route) => {
+    if (!busy) return route.fallback();
+    return route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "1" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "database_busy" }),
+    });
+  });
+  await page.goto("/");
+  const tile = page.getByTestId("tile-detections");
+  await expect(tile.getByTestId("query-busy")).toHaveText(
+    "The station is busy for a moment. The page asks again by itself.",
+  );
+  await expect(tile.getByRole("alert")).toHaveCount(0);
+  busy = false;
+  await expect(tile).toContainText(number.format(recorded.summary.today.detection_count));
+  await expect(tile.getByTestId("query-busy")).toHaveCount(0);
+});
+
 test("what the API does not serve yet is an empty state, not an error", async ({ page }) => {
   await playBack(page);
   await page.goto("/");

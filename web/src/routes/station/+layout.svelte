@@ -12,6 +12,25 @@ import { page } from "$app/state";
 let { children }: { children: Snippet } = $props();
 
 let identity = $derived(station.identity.data);
+let tabs = $state<HTMLElement>();
+
+// On a phone the tabs are wider than the screen: scroll the row, and only
+// the row, so the current tab is in view (Modules is the last one). Again
+// once the web fonts are in: they widen the tabs.
+function reveal(): void {
+  const current = tabs?.querySelector<HTMLElement>('[aria-current="page"]');
+  if (!tabs || !current) return;
+  const left = current.offsetLeft - tabs.offsetLeft;
+  const right = left + current.offsetWidth;
+  if (left < tabs.scrollLeft) tabs.scrollLeft = left;
+  else if (right > tabs.scrollLeft + tabs.clientWidth) tabs.scrollLeft = right - tabs.clientWidth;
+}
+
+$effect(() => {
+  void page.url.pathname;
+  reveal();
+  void document.fonts?.ready.then(reveal);
+});
 </script>
 
 <PageHead title={m.nav_station()}>
@@ -23,7 +42,7 @@ let identity = $derived(station.identity.data);
   {/if}
 </PageHead>
 
-<nav aria-label={m.nav_station()} class="mb-5 flex gap-1 overflow-x-auto overflow-y-hidden shadow-[inset_0_-1px_0_var(--border)] [scrollbar-width:none]">
+<nav bind:this={tabs} aria-label={m.nav_station()} class="mb-5 flex gap-1 overflow-x-auto overflow-y-hidden shadow-[inset_0_-1px_0_var(--border)] [scrollbar-width:none]">
   {#each STATION_TABS as tab (tab.path)}
     <a
       href={range.href(tab.path)}

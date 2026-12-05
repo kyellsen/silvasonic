@@ -174,7 +174,7 @@ function facts(module: Schemas["Module"]) {
                 <p class="mt-1 text-sm text-muted-foreground">{m.module_not_available()}</p>
               {:else if writable}
                 <div class="mt-3 flex min-h-11 items-center justify-between gap-3">
-                  <span class="text-sm" id="switch-{module.id}">{m.module_wanted()}</span>
+                  <span class="text-sm" id="switch-{module.id}">{m.module_switch()}</span>
                   <span class="flex items-center gap-2">
                     {#if switching[module.id]}
                       <span class="text-sm text-muted-foreground">{m.module_switching()}</span>
