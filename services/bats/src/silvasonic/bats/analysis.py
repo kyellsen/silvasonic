@@ -68,7 +68,8 @@ def read_mono(path: Path) -> FloatArray:
             raise UnsupportedSampleRateError(
                 f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
             )
-        samples = audio.read(dtype="float32", always_2d=True)
+        # The type stubs do not tie the array's type to ``dtype``; no copy is made
+        samples = np.asarray(audio.read(dtype="float32", always_2d=True), dtype=np.float32)
     if samples.shape[1] == 1:
         return samples[:, 0]
     return samples.mean(axis=1)
