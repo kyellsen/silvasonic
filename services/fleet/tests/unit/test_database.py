@@ -1,17 +1,15 @@
-"""The numbered SQL files and the loop that applies them (ADR-0039 format)."""
+"""The fleet's numbered SQL files, applied by the runner of ADR-0039.
+
+How files are read and split is the core runner's and tested there; these
+tests hold what the fleet server relies on.
+"""
 
 import sqlite3
 from pathlib import Path
 
 import pytest
-from silvasonic.fleet.database import (
-    MigrationError,
-    SchemaVersionError,
-    ensure_schema,
-    load_migrations,
-    migrations,
-    split_statements,
-)
+from silvasonic.core.database.schema import Migration, MigrationError, SchemaVersionError
+from silvasonic.fleet.database import ensure_schema, migrations
 
 
 def _connection() -> sqlite3.Connection:
@@ -29,50 +27,16 @@ def _tables(connection: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
-@pytest.mark.unit
-class TestSplitStatements:
-    def test_statements_are_split_where_sqlite_ends_them(self) -> None:
-        sql = "CREATE TABLE a (x TEXT);\n-- a comment\nINSERT INTO a VALUES ('1;2 -- no');\n"
-        assert split_statements(sql) == (
-            "CREATE TABLE a (x TEXT);",
-            "-- a comment\nINSERT INTO a VALUES ('1;2 -- no');",
-        )
-
-    def test_a_trailing_comment_is_no_statement(self) -> None:
-        assert split_statements("CREATE TABLE a (x TEXT);\n-- the end\n") == (
-            "CREATE TABLE a (x TEXT);",
-        )
-
-    def test_text_that_ends_inside_a_statement_is_refused(self) -> None:
-        with pytest.raises(MigrationError, match="ends inside a statement"):
-            split_statements("CREATE TABLE a (x TEXT", source="0002_broken.sql")
+def _file(number: int, sql: str) -> Migration:
+    return Migration(number=number, name=f"step{number}", sql=sql)
 
 
 @pytest.mark.unit
-class TestLoadMigrations:
+class TestShippedFiles:
     def test_the_shipped_files_are_numbered_without_a_gap(self) -> None:
         shipped = migrations()
-        assert len(shipped) >= 1
-        assert all(statements for statements in shipped)
-
-    def test_a_gap_is_refused(self, tmp_path: Path) -> None:
-        (tmp_path / "0001_first.sql").write_text("CREATE TABLE a (x TEXT);\n")
-        (tmp_path / "0003_third.sql").write_text("CREATE TABLE c (x TEXT);\n")
-        with pytest.raises(MigrationError, match="numbered 1 to 2"):
-            load_migrations(tmp_path)
-
-    @pytest.mark.parametrize(
-        "name", ["first.sql", "1_first.sql", "0001_First.sql", "0001-first.sql"]
-    )
-    def test_a_file_named_otherwise_is_refused(self, tmp_path: Path, name: str) -> None:
-        (tmp_path / name).write_text("CREATE TABLE a (x TEXT);\n")
-        with pytest.raises(MigrationError, match=r"NNNN_<name>\.sql"):
-            load_migrations(tmp_path)
-
-    def test_other_files_are_ignored(self, tmp_path: Path) -> None:
-        (tmp_path / "0001_first.sql").write_text("CREATE TABLE a (x TEXT);\n")
-        (tmp_path / "README.md").write_text("notes")
-        assert load_migrations(tmp_path) == (("CREATE TABLE a (x TEXT);",),)
+        assert [migration.number for migration in shipped] == list(range(1, len(shipped) + 1))
+        assert all(migration.statements for migration in shipped)
 
 
 @pytest.mark.unit
@@ -106,8 +70,8 @@ class TestEnsureSchema:
 
     def test_only_the_pending_files_are_applied(self) -> None:
         connection = _connection()
-        first = ("CREATE TABLE a (x TEXT);",)
-        second = ("CREATE TABLE b (x TEXT);", "INSERT INTO a VALUES ('kept');")
+        first = _file(1, "CREATE TABLE a (x TEXT);\n")
+        second = _file(2, "CREATE TABLE b (x TEXT);\nINSERT INTO a VALUES ('kept');\n")
         ensure_schema(connection, (first,))
         ensure_schema(connection, (first, second))
         assert _version(connection) == 2
@@ -115,11 +79,11 @@ class TestEnsureSchema:
 
     def test_a_failing_file_leaves_version_and_schema_untouched(self) -> None:
         connection = _connection()
-        first = ("CREATE TABLE a (x TEXT);",)
+        first = _file(1, "CREATE TABLE a (x TEXT);\n")
         ensure_schema(connection, (first,))
-        broken = ("CREATE TABLE b (x TEXT);", "INSERT INTO missing VALUES (1);")
-        third = ("CREATE TABLE c (x TEXT);",)
-        with pytest.raises(sqlite3.OperationalError):
+        broken = _file(2, "CREATE TABLE b (x TEXT);\nINSERT INTO missing VALUES (1);\n")
+        third = _file(3, "CREATE TABLE c (x TEXT);\n")
+        with pytest.raises(MigrationError, match=r"0002_step2\.sql"):
             ensure_schema(connection, (first, broken, third))
         assert _version(connection) == 1
         assert _tables(connection) == {"a"}
@@ -127,5 +91,19 @@ class TestEnsureSchema:
     def test_a_database_of_a_newer_server_is_refused(self) -> None:
         connection = _connection()
         connection.execute(f"PRAGMA user_version = {len(migrations()) + 1}")
-        with pytest.raises(SchemaVersionError, match="newer than this server"):
+        with pytest.raises(SchemaVersionError, match="newer than this server") as refused:
             ensure_schema(connection)
+        assert refused.value.found == len(migrations()) + 1
+
+    def test_a_current_database_takes_no_lock(self, tmp_path: Path) -> None:
+        path = tmp_path / "fleet.db"
+        writer = sqlite3.connect(path, isolation_level=None)
+        ensure_schema(writer)
+        writer.execute("BEGIN IMMEDIATE")
+        reader = sqlite3.connect(path, isolation_level=None, timeout=0)
+        try:
+            ensure_schema(reader)  # would raise "database is locked" if it took the lock
+        finally:
+            writer.execute("ROLLBACK")
+            reader.close()
+            writer.close()
