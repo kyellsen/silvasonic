@@ -25,8 +25,9 @@ jobs:
     # tier fails in teardown. The last green run was on ubuntu-24.04. Move on
     # once a run on the newer image passes.
     runs-on: ubuntu-24.04
-    # Green runs took about 9 min with five images; the merged state builds
-    # four more (gateway with the Station app, bats, fleet, fleet-agent).
+    # Green runs took about 9 min. `just build` now also builds gateway (with
+    # the Station app) and bats; fleet-agent only when SILVASONIC_FLEET_URL is
+    # set, which CI does not, and the fleet server image not at all.
     timeout-minutes: 40
 
     steps:
