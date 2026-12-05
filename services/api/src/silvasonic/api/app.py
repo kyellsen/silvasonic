@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI
+from silvasonic.api.alerts import FirstSeen
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
@@ -98,6 +99,7 @@ def create_app(
     app.state.status_source = status_source
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
+    app.state.first_seen = FirstSeen()
     app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
     app.state.sessions = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False

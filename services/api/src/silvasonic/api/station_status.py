@@ -20,7 +20,7 @@
     ``critical`` or worse, or an unsynchronised clock is ``degraded``.  It is
     ``error`` when microphones are expected and none records.
 
-The station raises no alerts yet; their counts are zero.
+The alert counts come from ``silvasonic.api.alerts``, as ``GET /alerts`` does.
 """
 
 from __future__ import annotations

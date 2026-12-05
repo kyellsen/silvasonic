@@ -471,6 +471,11 @@ paths:
       tags: [Events]
       operationId: listAlerts
       summary: Conditions that need attention
+      description: >-
+        Most urgent first, then newest. Until the station keeps an alert history, every alert
+        is a condition derived at the moment of the request: only `active` alerts exist, a
+        condition that clears disappears, and asking for `acknowledged` or `resolved` ones
+        gives an empty page.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -486,8 +491,10 @@ paths:
       tags: [Events]
       operationId: acknowledgeAlert
       summary: Mark an alert as seen
-      description: The alert stays until its condition clears; acknowledging stops notifications for it.
-      x-maturity: core
+      description: >-
+        The alert stays until its condition clears; acknowledging stops notifications for it.
+        Needs the station's alert history, which comes with sign-in and roles.
+      x-maturity: planned
       x-required-role: operator
       parameters: [{$ref: '#/components/parameters/AlertId'}]
       responses:
@@ -1817,16 +1824,35 @@ components:
       type: object
       required: [id, code, severity, state, params, raised_at]
       properties:
-        id: {$ref: '#/components/schemas/Uuid'}
+        id:
+          $ref: '#/components/schemas/Uuid'
+          description: >-
+            UUIDv5 of the station, the code and the subject: the same while the condition
+            holds, and the same again when it returns.
         code:
           type: string
-          description: What is wrong; open enum. The client owns the wording.
-          examples: [recording.stalled, microphone.disconnected, clock.unsynced, storage.warning, storage.critical, analysis.backlog, sync.failing, module.failed, update.available]
+          description: >-
+            What is wrong; open enum. The client owns the wording. Raised by the station:
+            `recording.stalled` (a microphone that should record has failed; subject: the
+            microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention
+            level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
+            `station.location_missing` (BirdNET is on and the station has no location),
+            `sync.failing` (`params.pending_count`). Raised by the fleet server:
+            `station.silent`.
+          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}
         subject: {anyOf: [{$ref: '#/components/schemas/ResourceRef'}, {type: 'null'}]}
         params: {type: object, additionalProperties: true, description: Values for the message, examples: [{used_percent: 82.4}]}
-        raised_at: {$ref: '#/components/schemas/Timestamp'}
+        raised_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: >-
+            The earliest time the station knows the condition held: for `recording.stalled` the
+            start of the microphone's newest segment (or when it was first seen), for
+            `station.location_missing` the later of the last change to the location and to
+            BirdNET's switch, for `sync.failing` the first upload that failed after the last
+            success. Where the station knows no such time, when the API first saw the
+            condition; that resets when the API restarts.
         acknowledged_at: {$ref: '#/components/schemas/NullableTimestamp'}
         acknowledged_by: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         resolved_at: {$ref: '#/components/schemas/NullableTimestamp'}

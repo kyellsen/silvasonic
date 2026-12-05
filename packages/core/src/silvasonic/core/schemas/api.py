@@ -24,6 +24,7 @@ import uuid
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from silvasonic.core.schemas.alerts import Severity
 
 #: ``info.version`` of the contract these shapes implement.
 API_VERSION = "1.0.0-draft.1"
@@ -41,6 +42,7 @@ ComponentState = Literal["running", "idle", "starting", "stopped", "failed", "un
 SyncState = Literal[
     "disabled", "unconfigured", "idle", "uploading", "waiting_for_window", "failing"
 ]
+AlertState = Literal["active", "acknowledged", "resolved"]
 
 
 def _is_none(value: object) -> bool:
@@ -519,3 +521,30 @@ class Upload(BaseModel):
     size_bytes: int
     success: bool
     error_message: str | None
+
+
+# --- Events and alerts ----------------------------------------------------------
+
+
+class ResourceRef(BaseModel):
+    """The resource an alert or event is about (``ResourceRef``)."""
+
+    #: Open enum, e.g. ``microphone``.
+    type: str
+    id: str
+
+
+class Alert(BaseModel):
+    """A condition that needs attention (``Alert``)."""
+
+    id: uuid.UUID
+    #: Open enum; the station's codes are ``AlertCode`` (``schemas.alerts``).
+    code: str
+    severity: Severity
+    state: AlertState
+    subject: ResourceRef | None
+    params: dict[str, Any]
+    raised_at: AwareDatetime
+    acknowledged_at: AwareDatetime | None
+    acknowledged_by: uuid.UUID | None
+    resolved_at: AwareDatetime | None
