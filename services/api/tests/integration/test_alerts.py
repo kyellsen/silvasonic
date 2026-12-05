@@ -161,3 +161,39 @@ class TestAlerts:
         assert status_body["alerts"] == {"critical_count": 0, "warning_count": 1}
         (again,) = (await client.get(ALERTS)).json()["items"]
         assert (again["id"], again["raised_at"]) == (first["id"], first["raised_at"])
+
+    async def test_failing_analyzer(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """Twenty failures and no success in the last half hour; skipped ones count neither way."""
+        made = await _troubled(station, status)
+        mic = made["microphone"]
+        now = datetime.now(UTC)
+
+        def entry(state: str, minutes_ago: float, reason: str | None = None) -> dict[str, Any]:
+            finished = (now - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+            return {"birdnet": {"state": state, "reason": reason, "finished_at": finished}}
+
+        failures = [
+            recording(mic, now - timedelta(minutes=50, seconds=10 * n), analysis_state=state)
+            for n, state in enumerate(
+                [entry("failed", 28 - n, "file_missing" if n else "error") for n in range(20)]
+                + [entry("skipped", 1, "sample_rate_unsupported")] * 5
+                + [entry("failed", 45)]  # outside the window
+            )
+        ]
+        await station.add(*failures)
+
+        codes = {item["code"]: item for item in (await client.get(ALERTS)).json()["items"]}
+        failing = codes["analysis.failing"]
+        assert failing["subject"] == {"type": "module", "id": "birdnet"}
+        assert failing["params"] == {"failed_count": 20, "last_reason": "file_missing"}
+        assert failing["severity"] == "warning"
+        oldest = now - timedelta(minutes=28)
+        assert abs((_when(failing["raised_at"]) - oldest).total_seconds()) < 1
+
+        await station.add(
+            recording(mic, now - timedelta(minutes=5), analysis_state=entry("done", 0.5))
+        )
+        codes = {item["code"] for item in (await client.get(ALERTS)).json()["items"]}
+        assert "analysis.failing" not in codes

@@ -132,6 +132,30 @@ class TestConditions:
 
 
 @pytest.mark.unit
+class TestAnalysisFailing:
+    """An analyzer that fails on everything it finishes."""
+
+    def outcome(self, failed: int, done: int = 0) -> alerts.AnalyzerOutcomes:
+        return alerts.AnalyzerOutcomes(
+            analyzer="bats",
+            failed_count=failed,
+            done_count=done,
+            first_failed_at=NOW - timedelta(minutes=25) if failed else None,
+            last_reason="error" if failed else None,
+        )
+
+    def test_threshold_and_success(self) -> None:
+        """Twenty failures and no success raise it; one success or fewer failures do not."""
+        (found,) = conditions(facts(analysis=[self.outcome(alerts.ANALYSIS_FAILURES)]))
+        assert found.code == AlertCode.ANALYSIS_FAILING
+        assert found.subject == v1.ResourceRef(type="module", id="bats")
+        assert found.params == {"failed_count": 20, "last_reason": "error"}
+        assert found.since == NOW - timedelta(minutes=25)
+        assert conditions(facts(analysis=[self.outcome(19)])) == []
+        assert conditions(facts(analysis=[self.outcome(50, done=1)])) == []
+
+
+@pytest.mark.unit
 class TestAlerts:
     """Ids, times, counts and order."""
 

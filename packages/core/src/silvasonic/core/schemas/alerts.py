@@ -39,6 +39,8 @@ class AlertCode(StrEnum):
     STATION_LOCATION_MISSING = "station.location_missing"
     #: Uploads fail, or the Upload Worker reports a problem.
     SYNC_FAILING = "sync.failing"
+    #: An analyzer fails on every recording it finishes (subject: the module).
+    ANALYSIS_FAILING = "analysis.failing"
 
 
 #: The severity of every code.
@@ -51,6 +53,7 @@ ALERT_SEVERITY: Mapping[AlertCode, Severity] = MappingProxyType(
         AlertCode.CLOCK_UNSYNCED: "warning",
         AlertCode.STATION_LOCATION_MISSING: "warning",
         AlertCode.SYNC_FAILING: "warning",
+        AlertCode.ANALYSIS_FAILING: "warning",
     }
 )
 
