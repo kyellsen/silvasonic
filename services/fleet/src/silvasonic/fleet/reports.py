@@ -139,7 +139,13 @@ async def accept_report(
     )
     if replay.first() is not None:
         return False
-    if token.last_used_at is not None and now - token.last_used_at < MIN_REPORT_INTERVAL:
+    # A negative age is a wall clock stepped back since the last report, not a
+    # station that reports too fast: refusing it would refuse every report
+    # for as long as the step.
+    if (
+        token.last_used_at is not None
+        and timedelta(0) <= now - token.last_used_at < MIN_REPORT_INTERVAL
+    ):
         wait_s = (MIN_REPORT_INTERVAL - (now - token.last_used_at)).total_seconds()
         raise ApiError(
             429,

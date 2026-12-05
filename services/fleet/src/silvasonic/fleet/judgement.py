@@ -57,10 +57,16 @@ class SilenceRule:
     listened: bool
 
     @classmethod
-    def at(cls, now: datetime, *, started_at: datetime, silent_after: timedelta) -> SilenceRule:
-        """The rule at ``now`` for a server that started at ``started_at``."""
+    def at(
+        cls, now: datetime, *, listening_since: datetime, silent_after: timedelta
+    ) -> SilenceRule:
+        """The rule at ``now`` for a server that has listened since ``listening_since``.
+
+        That is its start, or the last step of its wall clock
+        (:class:`~silvasonic.fleet.listening.Listening`).
+        """
         cutoff = now - silent_after
-        return cls(cutoff=cutoff, listened=started_at <= cutoff)
+        return cls(cutoff=cutoff, listened=listening_since <= cutoff)
 
     def judge(self, last_report_at: datetime) -> bool | None:
         """Whether a station is silent; ``None`` while the server cannot tell."""

@@ -462,6 +462,25 @@ class TestRefusingReports:
         contract.assert_conforms(response)
         assert await _count(sessions, models.Sample) == 1
 
+    async def test_a_clock_set_back_refuses_no_report(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """A report after the server's clock was stepped back an hour is not too fast."""
+        await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
+        clock.advance(minutes=1)
+        clock.step(hours=-1)
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert response.status_code == 204, response.text
+        assert await _count(sessions, models.Sample) == 2
+
     async def test_a_refused_report_does_not_extend_the_wait(
         self,
         client: httpx.AsyncClient,
