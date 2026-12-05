@@ -30,7 +30,7 @@ AnalysisStateValue = Literal["done", "failed", "skipped"]
 CLAIM_LEASE = timedelta(minutes=10)
 
 #: ``modules`` ids of the analyzers that write ``analysis_state`` entries.
-ANALYZER_MODULES: tuple[str, ...] = ("birdnet",)
+ANALYZER_MODULES: tuple[str, ...] = ("birdnet", "bats")
 
 
 class AnalysisClaim(BaseModel):
@@ -62,6 +62,9 @@ class AnalysisClaim(BaseModel):
 REASON_FILE_MISSING = "file_missing"
 #: The audio is not at the sample rate the analyzer needs.
 REASON_SAMPLE_RATE_UNSUPPORTED = "sample_rate_unsupported"
+#: Workers died on the recording again and again (killed for memory, a crash
+#: in native code); it was given up instead of claimed once more.
+REASON_ATTEMPTS_EXHAUSTED = "attempts_exhausted"
 #: Any other failure; details are in the analyzer's log.
 REASON_ERROR = "error"
 

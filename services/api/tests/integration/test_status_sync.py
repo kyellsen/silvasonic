@@ -98,6 +98,8 @@ class TestStationStatus:
             "retention": ("running", "housekeeping"),
             "sync": ("stopped", None),
             "birdnet": ("idle", "polling"),
+            # Switched off, as a new station has it: no heartbeat expected
+            "bats": ("stopped", None),
             "controller": ("running", None),
             "database": ("running", None),
             "api": ("running", None),

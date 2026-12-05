@@ -1,6 +1,6 @@
-# User Stories — BatDetect Service
+# User Stories — Bats Service
 
-> **Service:** BatDetect · **Tier:** 2 (Immutable)
+> **Service:** Bats · **Tier:** 2 (Immutable)
 
 ---
 
@@ -21,7 +21,7 @@
 
 ### References
 
-- [BatDetect Service Docs](../services/batdetect.md)
+- [Bats Service Docs](../services/bats.md)
 - [ADR-0018: Worker Pull Orchestration](../adr/0018-worker-pull-orchestration.md)
 - [Recorder User Stories — US-R03: Original format and standard format simultaneously](./recorder.md)
 
@@ -36,14 +36,14 @@
 
 ### Acceptance Criteria
 
-- [ ] BatDetect only processes recordings with a sample rate ≥ 192 kHz (configurable).
+- [ ] The Bats service only processes recordings with a sample rate ≥ 192 kHz (configurable).
 - [ ] Recordings from standard microphones (e.g. 48 kHz) are automatically skipped.
 - [ ] The filter is based on the sample rate of the recorded file — no manual assignment necessary.
 - [ ] In the dashboard, it is visible which microphones are qualified for bat analysis.
 
 ### References
 
-- [BatDetect Service Docs §Inputs](../services/batdetect.md)
+- [Bats Service Docs §Inputs](../services/bats.md)
 - [Microphone Profiles](../arch/microphone_profiles.md)
 
 ---
@@ -64,7 +64,7 @@
 
 ### References
 
-- [BatDetect Service Docs §Dynamic Configuration](../services/batdetect.md)
+- [Bats Service Docs §Dynamic Configuration](../services/bats.md)
 - [ADR-0023: Configuration Management](../adr/0023-configuration-management.md)
 
 ---
@@ -85,7 +85,7 @@
 
 ### References
 
-- [BatDetect Service Docs §Dynamic Configuration](../services/batdetect.md)
+- [Bats Service Docs §Dynamic Configuration](../services/bats.md)
 - [ADR-0023: Configuration Management](../adr/0023-configuration-management.md)
 
 ---
@@ -106,7 +106,7 @@
 
 ### References
 
-- [BatDetect Service Docs §Outputs](../services/batdetect.md)
+- [Bats Service Docs §Outputs](../services/bats.md)
 
 ---
 
@@ -119,25 +119,25 @@
 ## US-BD06: Analysis status in dashboard 📊
 
 > **As a user**
-> **I want to** see in the dashboard how many recordings are still waiting for bat analysis and whether BatDetect is currently active,
+> **I want to** see in the dashboard how many recordings are still waiting for bat analysis and whether the Bats service is currently active,
 > **so that** I can assess the state of the analysis pipeline at any time.
 
 ### Acceptance Criteria
 
 - [ ] The dashboard shows: number of pending recordings, last analyzed file, and current activity (active/waiting/offline).
-- [ ] In case of problems (e.g., BatDetect stopped or lagging), a warning is displayed.
-- [ ] BatDetect reports its status periodically to the web interface.
-- [ ] Resource consumption (RAM, CPU) is visible in the dashboard — to help decide whether BatDetect should remain activated.
+- [ ] In case of problems (e.g., the Bats service stopped or lagging), a warning is displayed.
+- [ ] The Bats service reports its status periodically to the web interface.
+- [ ] Resource consumption (RAM, CPU) is visible in the dashboard — to help decide whether the Bats service should remain activated.
 
 ### References
 
 - [ADR-0019: Unified Service Infrastructure §Heartbeat](../adr/0019-unified-service-infrastructure.md)
-- [BatDetect Service Docs](../services/batdetect.md)
+- [Bats Service Docs](../services/bats.md)
 
 ---
 
 <a id="us-bd07"></a>
-## US-BD07: Enable and disable BatDetect 🔌
+## US-BD07: Enable and disable Bats 🔌
 
 > **As a user**
 > **I want to** be able to enable or disable bat detection via the web interface,
@@ -145,10 +145,10 @@
 
 ### Acceptance Criteria
 
-- [ ] BatDetect is **disabled by default** — the user must consciously turn on the analysis.
+- [ ] The Bats service is **disabled by default** — the user must consciously turn on the analysis.
 - [ ] When enabled, the system checks if an ultrasound-capable microphone is connected and warns if not.
 - [ ] When disabled, the service is cleanly terminated — no ongoing analysis is aborted.
-- [ ] Upon reactivation, BatDetect autonomously processes the accumulated backlog.
+- [ ] Upon reactivation, the Bats service autonomously processes the accumulated backlog.
 - [ ] The current state (active/disabled) is visible in the dashboard.
 
 ### References

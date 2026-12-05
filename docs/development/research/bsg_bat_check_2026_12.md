@@ -1,0 +1,274 @@
+# BSG-BAT Model Check 2026-12
+
+> **Status:** Checked on the workstation, 2026-12-05. The results are AS-IS; what still needs the Raspberry Pi is marked **Open**. Every proposal for Silvasonic is TO-BE until an ADR or a milestone document takes it up.
+
+*Milestone [v0.15.0](../milestones/milestone_0_15_0.md), Phase 1. Scripts and raw results: [`prototypes/bat-model-check/`](https://github.com/kyellsen/silvasonic/blob/main/prototypes/bat-model-check/README.md). Worker: [`services/bats/`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/README.md).*
+
+## Summary
+
+| Question | Answer |
+| --- | --- |
+| Files, SHA-256, licence | The downloaded bytes are the ones the publishers list; CC BY 4.0. [The model and its files](#the-model-and-its-files) |
+| ONNX against PyTorch | **Equal.** Largest logit difference 5.0 · 10⁻⁶ over 223 segments and six checkpoints; no decision differs |
+| NumPy front end against the original | **Equal.** Largest difference 3.6 · 10⁻⁶ on a value range of 0 to 6, over 16 recordings and 3 synthetic signals |
+| The worker against the authors' own output | Equal to the two decimals the authors published; no decision differs |
+| One checkpoint or the ensemble | **One, `r1`.** Both name 8 of 11 known species; the ensemble reports fewer extra species, at six times the time and 2.3 times the memory |
+| Cost, workstation, one thread | 24 ms per window; a 10 s recording with every window active takes 0.46 s (real-time factor 0.05); the worker's whole path peaks at about 370 MB |
+| Cost on the Raspberry Pi | **Open** |
+| Activity trigger on real recordings | Every bat recording triggers at the defaults (16 dB, 9 kHz) but one, which most likely holds no bat. A grasshopper triggers every window and gets no detection; the defaults stay |
+| Golden fixtures | Front end and trigger in every test run; the model when its file is present |
+| Which profiles record at 384 kHz | `ultramic_384_evo`, `pettersson_m500`, `audiomoth_usb`; `ultramic_192k` does not |
+| Rust kernel (ADR-0045) | None: NumPy runs the loop natively |
+| Service name | `bats`, decided 2026-12-05 |
+| Species the model does not know | It names one of its own: *Myotis nattereri* became *M. daubentonii* (0.91). Proposal: the interface says which species the model knows |
+
+## The model and its files
+
+BSG-BAT v0.21 classifies 21 European bat species and a `Background` class from 384 kHz recordings. Its authors are the bsg-bat team of the Bird Sounds Global group at the University of Helsinki; code and weights are on Zenodo ([doi:10.5281/zenodo.15495676](https://doi.org/10.5281/zenodo.15495676), CC BY 4.0), the method in Meramo et al. (2025, *Methods in Ecology and Evolution*, [doi:10.1111/2041-210x.70220](https://doi.org/10.1111/2041-210x.70220)).
+
+The network has six convolutional and three fully connected layers. Its input is a log-mel spectrogram of 512 frames by 128 mel bins (1.024 s), its output one logit per class; the classes are scored independently (sigmoid), and the authors report a class at a logit above 0, a probability above 0.5. They trained six checkpoints (`r1` to `r6`) independently and combine their logits for an ensemble.
+
+Both sources are entries of the dataset catalogue (`~/code/infra/datasets`), fetched on 2026-12-05 and verified against their recorded SHA-256 lists:
+
+- **The original**, `ZENODO/BSGBAT` (record 15495676): `bsgbat.zip`, 469,183,094 bytes, MD5 `2c61c47394941d6429600fd7089058b7` as the record states, SHA-256 `a7d7acf26dcefd6a32d44f7b261dfc3b460ac4e1ab3b1a58294c9440f5a7ec7d`. It holds the PyTorch checkpoints, the code (`data384.py`, `supervised.py`, `classify.py`) and three example recordings with the logits `classify.py` wrote for them.
+- **The ONNX conversion**, `HUGGINGFACE/BSGBAT_ONNX` ([`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT), CC BY 4.0, revision `1be47684af77f1d3e65d14e70bfb3377a93641bd`): six files of 83,101,506 bytes, input `spectrogram` `[batch, 1, 512, 128]`, output `logits` `[batch, 22]`. Each file's SHA-256 is the one in the repository's `SHA256SUMS` and its LFS pointer.
+
+| Checkpoint | PyTorch `.pt` (Zenodo), SHA-256 | ONNX (Hugging Face), SHA-256 |
+| --- | --- | --- |
+| r1 | `c8d1813631d88a74f96a5e892de5891c01bcc3622e75b395413abe4e135bb91b` | `42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6` |
+| r2 | `1d40ffcfb5bd3a70a1aa4f336d6225461eafe0fd8053bef91de122cce4ba9d9b` | `fd7f49af80a4f8cc929afb9fa03e791f730d1dc9912a008a17805b592124450c` |
+| r3 | `5deab8d7a980f062611f698e6f3ffffb54d3a7c1a2cff44749f6aacf365f7a14` | `6f03a2a52f8ada8b01e5232ca8b8550d71fd85441955a7183f5a0fec2cd90249` |
+| r4 | `cd810f20accb92cc5657a179b8e186f362bdc2e905c056f246310a7a0b7ac305` | `01d1ab49a85ae3e727fae2a0b0df55597648efeb0cce6cebb39c3b04483f22b6` |
+| r5 | `662f5dcd733b1faaf0fa310a8d11f4999fca3a19e6ddba050cb1b20c7899cbb0` | `9c551100e64d1a5c6d0458a1f5b12ad3f2bc8cf4c2c9ed497dab71f411ad12af` |
+| r6 | `cfba700160921243acb6c8bfc8da52fdf94344b047e6d2152d6fe604e6042b68` | `4b7972c181311ecbd7e4f34646d6a0f3e3361009ecc5476c4603b436eaf1120b` |
+
+The Hugging Face repository also carries the authors' code unchanged; the check loads `data384.py` (SHA-256 `a1c810dd3990cbf79d167c1a805cea0e6ff9aeabf4adb715f7ad4f39168462e5`) and `supervised.py` (`2a3c21abb8f1303ac2813c584ebc631d70bd4a9c14e69b81ffbfe575be3cad27`) only when their hashes are these. The checkpoints are loaded with `weights_only=True`.
+
+## The input: NumPy against the original
+
+The original computes the spectrogram with librosa:
+
+```python
+S = librosa.feature.melspectrogram(
+    y=y, sr=384000, n_fft=1024, hop_length=768, n_mels=128, fmin=9000, fmax=150000
+).T
+segment = normalize(np.log10(S[start : start + 512] + 1e-6))
+```
+
+`normalize` standardises the segment (mean and standard deviation over all of it), subtracts each mel bin's median over time and clips to 0…6.
+
+The worker computes the same without librosa and so without numba and scipy ([`spectrogram.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/spectrogram.py)): a centred STFT with zero padding and a periodic Hann window, the FFT in double precision as librosa runs it, power, a Slaney mel filter bank with Slaney normalisation.
+
+**Checked** (`check_frontend.py`, librosa 1.0.1, NumPy 2.5.5; the three examples of the authors, the 13 reference recordings and three synthetic signals; the two recordings at 256 kHz resampled by librosa for both sides, as the original does):
+
+| Quantity | Largest difference |
+| --- | --- |
+| Mel filter bank | 4.7 · 10⁻¹⁰ |
+| Mel frequencies against the authors' table `mel128_freq9k_150k.txt` | 0.05 Hz (the table is rounded to 0.1 Hz) |
+| Mel power, relative to its peak | 1.5 · 10⁻⁷ |
+| Normalised segment (values 0 to 6), 227 segments | 3.6 · 10⁻⁶ |
+
+**The worker against the authors' own output** (`check_examples.py`): the worker's own path, from reading the file to the model's probability, gives the logits `classify.py` wrote for the three examples to within 0.005, which is the rounding of the published two decimals. No decision differs.
+
+Three things the comparison brought up:
+
+- **The original does not analyse the end of a recording.** It takes `max(ceil((frames - 512) / 250), 1)` windows, which leaves up to 250 frames (0.5 s) at the end unseen; the branch that would add the last window cannot be reached. The worker adds one window aligned to the recording's end, so a 10 s segment has 19 windows instead of 18, and each example 9 instead of 8.
+- **Digital silence is NaN in the original** (a standard deviation of 0). The worker yields zeros.
+- **The level of a recording matters near the floor of the logarithm.** The original adds 10⁻⁶ to the mel power. Background noise below that loses its texture, so a scene recorded 40 dB quieter is a different input. The worker keeps this as it is and does not rescale; how the station's microphones sit relative to that floor is **open** until recordings from them are analysed.
+
+## ONNX against PyTorch
+
+**Checked** (`check_onnx.py`, PyTorch 2.15.0, ONNX Runtime 1.32.0): each checkpoint in the authors' network and its ONNX file on the same 223 segments (the authors' examples, the reference recordings, random input).
+
+| | |
+| --- | --- |
+| Largest logit difference, any checkpoint | 5.0 · 10⁻⁶ (logits range from −7.9 to 8.0) |
+| Mean logit difference | 4.9 · 10⁻⁷ |
+| Decisions (logit > 0) that differ | 0 of 29,436 |
+| Top class that differs | 0 |
+| Smallest logit magnitude seen | 0.002: no decision lay closer to the threshold than 400 times the largest difference |
+
+The conversion is faithful. The worker runs the ONNX file.
+
+## One checkpoint or the ensemble
+
+**Checked** (`evaluate.py`): each checkpoint and the ensemble (mean logit) on the 13 reference recordings, threshold 0.5. The species are the recordists' identifications; 13 recordings show what the worker does and are no measure of the model's accuracy, which Meramo et al. report.
+
+| Recording | r1 | Ensemble |
+| --- | --- | --- |
+| *P. pipistrellus* XC1195920 | ✓ 0.99 | ✓ 0.99 |
+| *Barbastella barbastellus* XC1197924 | ✓ 0.94 | ✓ 0.95 |
+| *Rhinolophus ferrumequinum* XC1195934 | ✓ 0.98 | ✓ 0.98 |
+| *P. pygmaeus* 1635355 | ✓ 1.00 | ✓ 1.00 |
+| *P. nathusii* 536286 | ✗ *P. pygmaeus*, *P. kuhlii* | ✗ the same |
+| *Nyctalus noctula* 1457964 | ✓ 0.95, + *Tadarida teniotis* | ✓ 0.99, + *T. teniotis* |
+| *Eptesicus serotinus* 1804852 | ✓ 0.99, + *T. teniotis* | ✓ 0.99 |
+| *E. serotinus* 1804853 | ✗ *T. teniotis* 0.99 (see [below](#the-activity-trigger-on-real-recordings)) | ✗ the same |
+| *Plecotus auritus* 1457952 | ✗ *T. teniotis* 0.58 | ✗ nothing |
+| *N. leisleri* 1181344, 256 kHz | ✓ 1.00, + *Vespertilio murinus* | ✓ 0.98 |
+| *Myotis daubentonii* 1210428, 256 kHz | ✓ 1.00, + three more species | ✓ 1.00, + *R. ferrumequinum* |
+| *M. nattereri* 511173, not in the model | *M. daubentonii* 0.91 | nothing (top 0.43) |
+| A grasshopper by day XC1156336 | nothing | nothing |
+
+The two 256 kHz recordings were resampled for the evaluation; the worker skips them.
+
+| | r1 | r2 to r6 | Ensemble |
+| --- | --- | --- | --- |
+| Known species named (of 11) | 8 | 8 or 9 | 8 |
+| Recordings with an extra species (of 11) | 7 | 5 to 9 | 4 |
+| The species it does not know named as another | yes | yes | no |
+| Time per window | 24 ms | — | 145 ms |
+| Peak memory, batch of 1 | 293 MB | — | 768 MB |
+
+Every checkpoint finds the same species; the ensemble reports fewer that are not there. It pays for that with six inferences per window and 2.3 times the memory, on the Raspberry Pi that runs the Recorder, BirdNET and, later, BirdNET+ V3.0. **Decision: the worker runs `r1`.** The extra species are the price: a detection is a candidate a person confirms, and the recording is kept either way. Running the ensemble later is a change to the model wrapper and a higher memory limit; the provenance of a detection then names six files.
+
+## Cost
+
+**Checked** on the workstation (Intel Core Ultra 9 285H), one thread, `measure.py` for a 10 s recording with all 19 windows active:
+
+| Configuration | Time per window | Per 10 s recording | Real-time factor | Peak memory |
+| --- | --- | --- | --- | --- |
+| Front end alone | — | 42 ms | — | 108 MB |
+| r1, one window at a time | 24 ms | 0.46 s | 0.05 | 293 MB |
+| r1, four windows at a time | 22 ms | 0.42 s | 0.046 | 332 MB |
+| r1, nineteen windows at a time | 23 ms | — | — | 572 MB |
+| Ensemble, one window at a time | 145 ms | 2.76 s | 0.28 | 768 MB |
+| Ensemble, four windows at a time | 143 ms | 2.71 s | 0.28 | 1272 MB |
+
+Batching hardly speeds the model up and costs memory, so the worker sends **four windows at a time** (`CHUNK_WINDOWS`); 32, as it first had, would have exceeded the 512 MB limit. The worker's whole path (reading the file, front end, trigger, model, the service's imports) peaks at about 370 MB for a 20.9 s recording with 41 active windows, which it analyses in 1.10 s. A recording without activity costs the front end and the trigger, about 25 ms per 10 s.
+
+**Open:** everything on the Raspberry Pi 5 beside a running Recorder: real-time factor, peak memory, CPU. The worker's limits follow from that measurement (ADR-0020); 512 MB and one CPU are estimates until then.
+
+## The activity trigger
+
+The first stage of the worker, never of the Recorder ([`trigger.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py)). It reads the mel power the model would get anyway:
+
+- The noise floor of a mel bin is the lower quartile of its power over the recording. Calls are short, so a low quantile is the background, a steady carrier included. The lower quartile rather than the median, because a horseshoe bat calls more than half of the time.
+- The level of a frame is the excess over the floor, in decibels, that at least two of its cells reach; the level of a window is the level that at least two of its frames reach.
+- A window is active when its level reaches the threshold. The threshold is a comparison at the end: the level does not depend on it.
+
+### What rests on it
+
+The trigger started as a cost saver. Since 2026-12-05 it also decides what a station keeps (ADR-0040, proposed): the archive on the NAS holds 2 to 3 TB for three months and two stations, continuous ultrasound is 64 GB a day and microphone, so a 384 kHz recording is kept when the trigger fired, whether or not the model names a species in it. A later model can then analyse what today's misses. What the trigger drops is gone, so it errs towards letting through, and its result is recorded apart from the model's.
+
+- **Per recording**, in the worker's `analysis_state` entry (`silvasonic.core.schemas.bats.BatsAnalysisState`): `ultrasonic_activity` (the trigger fired), `activity_db` (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), `windows`, `windows_active` and `trigger_min_frequency_hz` (the band edge the recording was analysed with). The storage rule reads `ultrasonic_activity`. No column is needed; the keys sit in the JSON the entry already is.
+- **Two settings**, section `bats`: `trigger_threshold_db` (default 16) and `trigger_min_frequency_hz` (default 9000, the lower edge of the model's band).
+- **Countable per night.** A recording keeps its row after its audio is deleted. The trigger rate of a night is a `GROUP BY` over those rows, and `activity_db` tells how many recordings another threshold would have kept, without the audio. That is the number a cap on bush-cricket nights has to be argued from; the service README has the query.
+
+### Checked on synthetic audio
+
+| Signal | Result |
+| --- | --- |
+| White noise, 2000 recordings of 10 s | Level of the strongest window: median 14.7 dB, 99th percentile 15.7 dB, maximum 16.5 dB. 5 recordings (0.25 %) reach 16 dB, none 17 dB |
+| 1/f noise, 50 recordings of 10 s | Median 14.7 dB, maximum 15.4 dB |
+| A steady 60 kHz carrier in noise | Not active: it is its own floor |
+| Sweeps of 5 ms at 5 and at 2 times the noise amplitude | Active |
+| Tone bursts at 12 kHz with the band starting at 20 kHz | Not active; active with the band at 9 kHz |
+
+At 16 dB, pure noise alone triggers about 22 of the 8640 recordings of a day: 0.17 GB a day and microphone before compression. At 17 dB none of the 2000 recordings triggered.
+
+### The activity trigger on real recordings
+
+**Checked** (`evaluate.py`, 204 windows of the 13 reference recordings). A window counts as positive when any checkpoint or the ensemble names a species in it; a positive window the trigger drops is one the model would never have seen.
+
+| Threshold | Windows triggered | Positive windows dropped (of 146) |
+| --- | --- | --- |
+| 10 dB | 204 | 0 |
+| 12 dB | 204 | 0 |
+| 14 dB | 200 | 4 |
+| **16 dB** | **177** | **24** |
+| 18 dB | 174 | 25 |
+| 20 dB | 172 | 25 |
+| 25 dB | 162 | 32 |
+| 30 dB | 139 | 46 |
+
+All with the band from 9 kHz. Every recording triggers at 16 dB except sound 1804853; in the others the weakest positive window lies between 15 and 49 dB.
+
+- **23 of the 24 dropped windows are one recording**, iNaturalist sound 1804853, the second sound of a serotine observation. The model names *Tadarida teniotis* in it with 0.99 and the serotine not at all. Its spectrum holds no call: a steady band between 13 and 18 kHz and no energy at 25 to 30 kHz, where a serotine calls. The trigger, which looks for energy above the recording's own floor, finds nothing (strongest window 15.9 dB). This is most likely no bat; it is not verified by ear. If so, the trigger kept the model from a false detection.
+- **The 24th** is one window of the greater horseshoe bat XC1195934 at 15.4 dB; the recording itself triggers and is detected.
+- **The grasshopper** XC1156336 triggers all 41 windows (strongest 46.9 dB) and no checkpoint names a species. The trigger alone will keep bush-cricket nights; the model rejects them.
+- **The band edge.** From 17 kHz the trigger loses positive windows even at 10 dB, from 20 kHz it loses 24 at any threshold. An edge at 17 kHz, as WURB-2026 has it, would shut out the low-frequency end of the model's band (*Tadarida teniotis* calls at 10 to 14 kHz) and buy little against bush-crickets, which sing up to 40 kHz.
+
+**The defaults stay: 16 dB from 9 kHz.** 12 dB would drop nothing here and would let most recordings of pure noise through (their median is 14.7 dB); 16 dB loses one horseshoe-bat window of a recording that is kept anyway. One season of station recordings decides more than 13 reference recordings can.
+
+Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on an FFT peak above 17 kHz and −50 dBFS and writes files of 5 s with 1 s of lead; AudioMoth applies an amplitude threshold or a Goertzel frequency trigger behind a band filter. Both thresholds are absolute levels; this trigger is relative to the recording's own noise floor, so it needs no calibration per microphone and gain, and a loud, steady background raises the floor with it.
+
+- **A cap.** If bush-cricket nights exceed the archive's budget, the recorded levels and window counts of those nights say what a higher threshold or a share of active windows would have kept. That decision needs a season of numbers and is not taken here.
+- **Level and band.** `activity_db` answers for another threshold only. A recording analysed with another band edge has a level for that band; the entry names the edge it was analysed with, so levels are compared within one band only.
+
+## Golden fixtures
+
+The worker's tests hold a piece of a real recording and what the original code makes of it ([`services/bats/tests/fixtures/`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/tests/fixtures/README.md), written by `make_golden.py`): the first 1.1 s of XC1195920 (*P. pipistrellus*, CC0), the segment of `data384.py`, the logits of checkpoint r1 in PyTorch. The expected values never come from the code under test, except the trigger levels, which the original does not have.
+
+- **Every test run** compares the worker's front end with the original's segment (to 10⁻⁵) and the trigger levels with their recorded values.
+- **With the model file** (`SILVASONIC_BATS_TEST_MODEL_DIR`) an integration test compares the worker's logits with PyTorch's (to 10⁻³) and runs the whole analysis of the excerpt: both windows active, one species, *P. pipistrellus*. Without the file it is skipped; the 83 MB file is not in the repository, so CI does not run it.
+
+## Which microphones the worker analyses
+
+The spectrogram is defined for 384 kHz; the worker does not resample. Of the profiles in `config/profiles/`, `ultramic_384_evo`, `pettersson_m500` and `audiomoth_usb` record at 384 kHz. `ultramic_192k` records at 192 kHz, which holds frequencies up to 96 kHz and not the model's band up to 150 kHz: its recordings are skipped with the reason `sample_rate_unsupported`, like those of every bird microphone.
+
+## Rust kernel
+
+None (ADR-0045). The spectrogram and the trigger are array operations NumPy runs natively; there is no loop in Python over samples or frames, and the model takes 90 % of a recording with activity. The second condition of the rule, a budget missed on the reference station, can only come from the Raspberry Pi measurement.
+
+## The service is called `bats`
+
+`batdetect` named BatDetect2, which ADR-0046 made an option the operator fetches. The service is `bats`: service and module id `bats`, package `silvasonic-bats`, import `silvasonic.bats`, container `silvasonic-bats`, settings section `bats`, analyzer key `bats` in `analysis_state` and `detections.analyzer`, workspace `bats/`. The name says what the service is about and survives a change of model, as `birdnet` does not; the model is named where it belongs, in the provenance of each detection. Proposed here and decided on 2026-12-05; the documents follow it.
+
+Where the old name still stands:
+
+| Where | Why |
+| --- | --- |
+| Accepted ADRs | Records of their date. The glossary says that "BatDetect" there is this service |
+| `docs/services/batdetect.md` | A forwarding page to `bats.md`: ADR-0046 links to it |
+| `docs/development/milestones/`, `ROADMAP.md` | Rewritten with the roadmap |
+| `docs/api/openapi.yaml`, `services/api/tests` | Renamed with the Station API contract, on its branch |
+| `services/web-mock`, `prototypes/` | Development tools on their way out |
+| `docs/development/research/prior_art_2026_11.md` | A dated survey |
+
+The worker's settings (`silvasonic.core.schemas.bats.BatsSettings`) are `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db` and `trigger_min_frequency_hz`; the contract's section follows them. The analysis time window the contract once had is not built: the trigger makes a recording without bats cheap, and the BirdNET worker implements none either.
+
+## Proposal: saying what the model does not know
+
+The model reports 21 species. A bat of another species is either missed or reported as one of the 21. Among the species that occur in Germany it does not know *Myotis myotis*, *M. nattereri*, *M. mystacinus*, *M. brandtii*, *M. bechsteinii*, *M. emarginatus* and *M. dasycneme*.
+
+The check shows the second case: r1 names the Natterer's bat of iNaturalist sound 511173 a Daubenton's bat with 0.91. The ensemble names nothing (its best guess 0.43), which is one more argument for it once the Raspberry Pi can carry it.
+
+- **The API serves each analyzer's model card:** name, version, SHA-256, licence, the label set, and the known gaps as a list of species. The worker already publishes the first four in its heartbeat.
+- **The Bats page states it once, where the results are:** which species the model can report, and that no detection of a species is no finding of its absence. A species list or a statistic without that sentence invites the wrong conclusion.
+- **Per detection:** the species name with the model's name beside it, not a bare species name.
+
+## Reference recordings
+
+Thirteen recordings with a free licence, chosen on 2026-12-05 and fetched through two catalogue entries, `XENOCANTO/BAT_REFERENCES` and `INATURALIST/BAT_REFERENCES`; `refs.json` lists them for `evaluate.py`. The species are the recordists' identifications, not verified by a second method.
+
+| Species | Source | Licence |
+| --- | --- | --- |
+| *Pipistrellus pipistrellus* | xeno-canto XC1195920 (Philippe Grange) | CC0 |
+| *P. pygmaeus* | iNaturalist sound 1635355 (Tom August) | CC0 |
+| *P. nathusii* | iNaturalist sound 536286 (Tom August) | CC0 |
+| *Nyctalus noctula* | iNaturalist sound 1457964 (Tom August) | CC0 |
+| *Eptesicus serotinus* | iNaturalist sounds 1804852 and 1804853, one observation (Gilles San Martin) | CC BY 4.0 |
+| *Plecotus auritus* | iNaturalist sound 1457952 (Tom August) | CC0 |
+| *Barbastella barbastellus* | xeno-canto XC1197924 (Philippe Grange) | CC0 |
+| *Rhinolophus ferrumequinum* | xeno-canto XC1195934 (Philippe Grange) | CC0 |
+| *Myotis nattereri* (not in the model) | iNaturalist sound 511173 (Tom August) | CC0 |
+| No bat: a grasshopper by day | xeno-canto XC1156336 (Gilles San Martin) | CC BY 4.0 |
+| *Nyctalus leisleri*, 256 kHz | iNaturalist sound 1181344 (Somerset Bat Group) | CC BY 4.0 |
+| *Myotis daubentonii*, 256 kHz | iNaturalist sound 1210428 (Somerset Bat Group) | CC BY 4.0 |
+
+*Vespertilio murinus* has no candidate.
+
+## Found on the way
+
+- **Janitor and `skipped`.** The Janitor's Housekeeping mode deletes a recording when every entry in `analysis_state` is `done`. An entry `skipped` (every bird recording gets one from the bat worker) keeps a recording out of that mode until Defensive mode. And a recording BirdNET has finished counts as fully analysed before the bat worker has seen it. The condition should be: every enabled analyzer has an entry that is `done` or `skipped`.
+- **Worker Pull reads the whole table.** No index covers "no entry of this analyzer", so the claim and the backlog count of each worker walk every recording when nothing is waiting. The bat worker runs its two extra statements every 30 s instead of every poll; a partial index per analyzer would make all of them cheap.
+- **The API contract named the analyzer `batdetect`**; it is renamed on the Station API's branch (see above).
+- **The Station API does not show the trigger's result.** Its `AnalysisState` has `state`, `reason` and the detection count. A recordings list that says "ultrasonic activity, no species named" needs `ultrasonic_activity` there.
+
+## Not checked
+
+- Nothing is measured on the Raspberry Pi; the worker's limits are estimates.
+- No recording from a station microphone: how their noise floor sits against the model's logarithm floor is open.
+- The species of the reference recordings are the recordists' identifications; sound 1804853 was not listened to.
+- Thirteen recordings measure no accuracy.

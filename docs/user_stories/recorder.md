@@ -43,7 +43,7 @@
 - [x] On errors in the recording pipeline, an automatic restart occurs.
 
 #### Isolation from other services
-- [x] No other service (BirdNET, BatDetect) may impact the recording (Enforced by Controller cgroups).
+- [x] No other service (BirdNET, Bats) may impact the recording (Enforced by Controller cgroups).
 - [x] All non-recording services receive CPU and memory limits (Enforced by Controller).
 - [x] Analysis and upload services access recording files **read-only** (Enforced by Zero-Trust mounts).
 - [x] The crash of any analysis or upload service has no impact.
@@ -67,7 +67,7 @@
 
 > **As a researcher**
 > **I want to** simultaneously obtain an unmodified original recording (full hardware quality) and a standardized version (48 kHz, 16-bit),
-> **so that** I have the full spectrum for scientific analysis and ML services (BirdNET, BatDetect) receive a uniform format.
+> **so that** I have the full spectrum for scientific analysis and ML services (BirdNET, Bats) receive a uniform format.
 
 ### Acceptance Criteria
 

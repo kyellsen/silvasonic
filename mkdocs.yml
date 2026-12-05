@@ -39,7 +39,7 @@ nav:
       - Icecast Service: services/icecast.md
       - BirdNET Service: services/birdnet.md
       - Weather Service: services/weather.md
-      - BatDetect Service: services/batdetect.md
+      - Bats Service: services/bats.md
       - Tailscale Service: services/tailscale.md
       - Fleet-Agent Service: services/fleet_agent.md
       - Fleet Server: services/fleet.md
@@ -110,11 +110,12 @@ nav:
       - Testing Guide: development/testing.md
       - Release Checklist: development/release_checklist.md
       - "Prior-Art Survey 2026-11": development/research/prior_art_2026_11.md
+      - "BSG-BAT Model Check 2026-12": development/research/bsg_bat_check_2026_12.md
   - User Stories:
       - Controller: user_stories/controller.md
       - Recorder: user_stories/recorder.md
       - BirdNET: user_stories/birdnet.md
-      - BatDetect: user_stories/batdetect.md
+      - Bats: user_stories/bats.md
       - Processor: user_stories/processor.md
       - Gateway: user_stories/gateway.md
       - Icecast: user_stories/icecast.md

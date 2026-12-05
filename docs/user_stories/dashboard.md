@@ -14,7 +14,7 @@
 - Nothing a user does in the dashboard interrupts recording, unless the action says so before it is confirmed.
 - All interface text exists in English and German; times are shown in the station's time zone.
 
-Signing in, live updates and hiding disabled modules are cross-cutting behaviour, described in [Web-Interface stories](web_interface.md) (US-WI01 to US-WI03). The module stories for [live listening](icecast.md), [bats](batdetect.md) and weather build on the stories here.
+Signing in, live updates and hiding disabled modules are cross-cutting behaviour, described in [Web-Interface stories](web_interface.md) (US-WI01 to US-WI03). The module stories for [live listening](icecast.md), [bats](bats.md) and weather build on the stories here.
 
 ---
 

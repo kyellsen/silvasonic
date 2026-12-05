@@ -6,6 +6,7 @@ which previously had 0% unit test coverage.
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -15,7 +16,7 @@ from silvasonic.controller.worker_registry import BackgroundWorker
 
 def _make_worker(**overrides: object) -> BackgroundWorker:
     """Create a test BackgroundWorker with sensible defaults."""
-    defaults = {
+    defaults: dict[str, Any] = {
         "name": "birdnet",
         "image": "localhost/silvasonic_birdnet:latest",
         "memory_limit": "512m",

@@ -12,7 +12,7 @@
 
 ## 1. Description
 
-When the Janitor deletes old recordings from `data/processed/` (based on retention thresholds), the corresponding audio clips extracted by analysis workers (BirdNET, BatDetect) remain orphaned on disk in their respective workspace directories (`birdnet/clips/`, `batdetect/clips/`).
+When the Janitor deletes old recordings from `data/processed/` (based on retention thresholds), the corresponding audio clips extracted by analysis workers (BirdNET, Bats) remain orphaned on disk in their respective workspace directories (`birdnet/clips/`, `bats/clips/`).
 
 These orphaned clips will accumulate indefinitely and waste NVMe storage.
 
@@ -53,7 +53,7 @@ Extend the Janitor's deletion logic:
 2. **Delete each clip file** from the corresponding workspace directory.
 3. **Optionally** null out the `clip_path` column to reflect the deletion.
 
-The Janitor already has read-write access to the workspace. It would need an additional `:z` mount for `birdnet/` and `batdetect/` (or a shared parent mount).
+The Janitor already has read-write access to the workspace. It would need an additional `:z` mount for `birdnet/` and `bats/` (or a shared parent mount).
 
 **Alternative:** A separate cleanup cron job that finds clips with no matching `recording_id` (orphan detection). Simpler but less immediate.
 

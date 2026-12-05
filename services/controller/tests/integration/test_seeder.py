@@ -297,7 +297,7 @@ class TestRunAllSeedersIntegration:
         assert settings_count >= 1, "settings should have at least 1 row"
         assert profile_count >= 1, "microphone_profiles should have at least 1 row"
         assert user_count >= 1, "users should have at least 1 row"
-        assert modules == {"birdnet": True, "cloud_sync": False}
+        assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
 
 
 @pytest.mark.integration

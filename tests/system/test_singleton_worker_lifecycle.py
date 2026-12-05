@@ -1,4 +1,4 @@
-"""System lifecycle tests for Singleton Tier-2 Workers (BirdNET).
+"""System lifecycle tests for Singleton Tier-2 Workers (BirdNET, bats).
 
 Tests the Controller's ability to start and stop background worker containers
 like BirdNET based on the `enabled` state in the `modules` database table,
@@ -6,7 +6,7 @@ using a real Podman socket and testcontainers PostgreSQL.
 
 Skip conditions:
 - Podman socket not available → all tests skipped
-- BirdNET image not built → container tests skipped
+- A worker's image not built → its test skipped
 """
 
 from __future__ import annotations
@@ -40,14 +40,14 @@ pytestmark = [
 ]
 
 
-def require_birdnet_image() -> None:
-    """Skip the test if the BirdNET image is not built."""
+def require_image(image: str) -> None:
+    """Skip the test if the worker's image is not built."""
     result = subprocess.run(
-        ["podman", "image", "exists", "localhost/silvasonic_birdnet:latest"],
+        ["podman", "image", "exists", image],
         capture_output=True,
     )
     if result.returncode != 0:
-        pytest.skip("BirdNET image not built (run 'just build' first)")
+        pytest.skip(f"{image} not built (run 'just build' first)")
 
 
 class MockMicrophoneStateEvaluator(MicrophoneStateEvaluator):
@@ -62,29 +62,31 @@ class MockMicrophoneStateEvaluator(MicrophoneStateEvaluator):
     reason=f"Podman socket not found at {PODMAN_SOCKET}",
 )
 class TestSingletonWorkerLifecycle:
-    """Verify Controller can start/stop BirdNET containers via DB state."""
+    """Verify Controller can start/stop background worker containers via DB state."""
 
-    async def test_reconcile_starts_and_stops_birdnet(
+    @pytest.mark.parametrize("worker_name", ["birdnet", "bats"])
+    async def test_reconcile_starts_and_stops_worker(
         self,
+        worker_name: str,
         tmp_path: Path,
         system_network: str,
         session_factory: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Integration from DB to Podman for Tier 2 Background Worker."""
-        require_birdnet_image()
+        worker = next(w for w in SYSTEM_WORKERS if w.name == worker_name)
+        require_image(worker.image)
 
         # Isolate singleton worker name for parallel execution
-        isolated_worker_name = f"birdnet-{TEST_RUN_ID}"
+        isolated_worker_name = f"{worker_name}-{TEST_RUN_ID}"
         container_name = f"silvasonic-{isolated_worker_name}"
 
-        # Worker 0 is always birdnet in SYSTEM_WORKERS registry.
         # BackgroundWorker is a frozen dataclass, so we must replace the instance in the list.
         import dataclasses
 
         monkeypatch.setattr(
             "silvasonic.controller.worker_evaluator.SYSTEM_WORKERS",
-            [dataclasses.replace(SYSTEM_WORKERS[0], name=isolated_worker_name)],
+            [dataclasses.replace(worker, name=isolated_worker_name)],
         )
 
         # Phase 1: Setup test environment
@@ -129,8 +131,8 @@ class TestSingletonWorkerLifecycle:
                 interval=1.0,
             )
 
-            # Phase 2: Start BirdNET via DB state
-            # Insert the BirdNET module row with enabled=True
+            # Phase 2: Start the worker via DB state
+            # Insert its module row with enabled=True
             async with session_factory() as session:
                 session.add(Module(id=isolated_worker_name, enabled=True))
                 await session.commit()
@@ -148,7 +150,7 @@ class TestSingletonWorkerLifecycle:
                 # Run loop
                 await loop._reconcile_once()
 
-            # Assert: BirdNET container should now be running
+            # Assert: the worker container should now be running
             running_info = mgr.get(container_name)
 
             assert running_info is not None, (
@@ -164,12 +166,12 @@ class TestSingletonWorkerLifecycle:
             assert labels.get("io.silvasonic.tier") == "2"
             assert labels.get("io.silvasonic.service") == isolated_worker_name
 
-            # Phase 3: Stop BirdNET via DB state
+            # Phase 3: Stop the worker via DB state
             # Switch the module row to enabled=False
             async with session_factory() as session:
-                birdnet_svc = await session.get(Module, isolated_worker_name)
-                assert birdnet_svc is not None
-                birdnet_svc.enabled = False
+                module = await session.get(Module, isolated_worker_name)
+                assert module is not None
+                module.enabled = False
                 await session.commit()
 
             # Execute another reconciliation cycle
@@ -178,7 +180,7 @@ class TestSingletonWorkerLifecycle:
             ):
                 await loop._reconcile_once()
 
-            # Assert: BirdNET container should be stopped and removed
+            # Assert: the worker container should be stopped and removed
             # Podman can be slow to update the API state after a force remove
             import time
 

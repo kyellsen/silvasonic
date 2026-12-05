@@ -86,3 +86,39 @@ async def test_evaluator_ignores_cloud_sync_module() -> None:
         specs = await evaluator.evaluate(session)
 
     assert [spec.name for spec in specs] == ["silvasonic-birdnet"]
+
+
+async def test_evaluator_builds_spec_for_the_bats_worker() -> None:
+    """The bat worker runs with limits, an expendable OOM score and its mounts (ADR-0020)."""
+    async with get_session() as session:
+        session.add(Module(id="bats", enabled=True))
+        await session.commit()
+
+        specs = await SystemWorkerEvaluator().evaluate(session)
+
+    (spec,) = specs
+    assert spec.name == "silvasonic-bats"
+    assert spec.image == "localhost/silvasonic_bats:latest"
+    assert spec.memory_limit == "512m"
+    assert spec.cpu_limit == 1.0
+    assert spec.oom_score_adj == 500
+    assert spec.environment["SILVASONIC_INSTANCE_ID"] == "bats"
+
+    # Recordings read-only, its own workspace and the database read-write
+    assert {m.target: m.read_only for m in spec.mounts} == {
+        "/data/database": False,
+        "/data/recorder": True,
+        "/data/bats": False,
+    }
+
+
+async def test_evaluator_starts_both_analysis_workers() -> None:
+    """Both analyzers switched on: one container each, in registry order."""
+    async with get_session() as session:
+        session.add(Module(id="bats", enabled=True))
+        session.add(Module(id="birdnet", enabled=True))
+        await session.commit()
+
+        specs = await SystemWorkerEvaluator().evaluate(session)
+
+    assert [spec.name for spec in specs] == ["silvasonic-birdnet", "silvasonic-bats"]

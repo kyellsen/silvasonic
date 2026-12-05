@@ -1,0 +1,123 @@
+{
+  "torch": "2.15.0+cpu",
+  "onnxruntime": "1.32.0",
+  "segments_per_file": {
+    "random": 8,
+    "example1.wav": 8,
+    "example2.wav": 8,
+    "example3.wav": 8,
+    "XC1156336.wav": 40,
+    "XC1195920.wav": 8,
+    "XC1195934.wav": 7,
+    "XC1197924.wav": 8,
+    "sound_1181344.wav": 28,
+    "sound_1210428.wav": 25,
+    "sound_1457952.wav": 8,
+    "sound_1457964.wav": 8,
+    "sound_1635355.wav": 8,
+    "sound_1804852.wav": 13,
+    "sound_1804853.wav": 22,
+    "sound_511173.wav": 8,
+    "sound_536286.wav": 8
+  },
+  "checkpoints": [
+    {
+      "checkpoint": "model_v0.21_r1.pt",
+      "checkpoint_sha256": "c8d1813631d88a74f96a5e892de5891c01bcc3622e75b395413abe4e135bb91b",
+      "onnx": "bsgbat_v0.21_r1.onnx",
+      "onnx_sha256": "42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6",
+      "segments": 223,
+      "max_abs_logit_diff": 3.814697265625e-06,
+      "mean_abs_logit_diff": 4.756085445478675e-07,
+      "logit_range": [
+        -7.736465930938721,
+        7.357865333557129
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.019344493746757507
+    },
+    {
+      "checkpoint": "model_v0.21_r2.pt",
+      "checkpoint_sha256": "1d40ffcfb5bd3a70a1aa4f336d6225461eafe0fd8053bef91de122cce4ba9d9b",
+      "onnx": "bsgbat_v0.21_r2.onnx",
+      "onnx_sha256": "fd7f49af80a4f8cc929afb9fa03e791f730d1dc9912a008a17805b592124450c",
+      "segments": 223,
+      "max_abs_logit_diff": 5.0067901611328125e-06,
+      "mean_abs_logit_diff": 4.914133455713454e-07,
+      "logit_range": [
+        -7.8639960289001465,
+        6.974393844604492
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.009280294179916382
+    },
+    {
+      "checkpoint": "model_v0.21_r3.pt",
+      "checkpoint_sha256": "5deab8d7a980f062611f698e6f3ffffb54d3a7c1a2cff44749f6aacf365f7a14",
+      "onnx": "bsgbat_v0.21_r3.onnx",
+      "onnx_sha256": "6f03a2a52f8ada8b01e5232ca8b8550d71fd85441955a7183f5a0fec2cd90249",
+      "segments": 223,
+      "max_abs_logit_diff": 4.291534423828125e-06,
+      "mean_abs_logit_diff": 4.462572746888327e-07,
+      "logit_range": [
+        -7.183953762054443,
+        8.013376235961914
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.0022492483258247375
+    },
+    {
+      "checkpoint": "model_v0.21_r4.pt",
+      "checkpoint_sha256": "cd810f20accb92cc5657a179b8e186f362bdc2e905c056f246310a7a0b7ac305",
+      "onnx": "bsgbat_v0.21_r4.onnx",
+      "onnx_sha256": "01d1ab49a85ae3e727fae2a0b0df55597648efeb0cce6cebb39c3b04483f22b6",
+      "segments": 223,
+      "max_abs_logit_diff": 4.112720489501953e-06,
+      "mean_abs_logit_diff": 4.720017159343115e-07,
+      "logit_range": [
+        -7.625716686248779,
+        8.512848854064941
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.023453012108802795
+    },
+    {
+      "checkpoint": "model_v0.21_r5.pt",
+      "checkpoint_sha256": "662f5dcd733b1faaf0fa310a8d11f4999fca3a19e6ddba050cb1b20c7899cbb0",
+      "onnx": "bsgbat_v0.21_r5.onnx",
+      "onnx_sha256": "9c551100e64d1a5c6d0458a1f5b12ad3f2bc8cf4c2c9ed497dab71f411ad12af",
+      "segments": 223,
+      "max_abs_logit_diff": 3.5762786865234375e-06,
+      "mean_abs_logit_diff": 4.854996404901613e-07,
+      "logit_range": [
+        -8.244824409484863,
+        7.70688009262085
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.010002955794334412
+    },
+    {
+      "checkpoint": "model_v0.21_r6.pt",
+      "checkpoint_sha256": "cfba700160921243acb6c8bfc8da52fdf94344b047e6d2152d6fe604e6042b68",
+      "onnx": "bsgbat_v0.21_r6.onnx",
+      "onnx_sha256": "4b7972c181311ecbd7e4f34646d6a0f3e3361009ecc5476c4603b436eaf1120b",
+      "segments": 223,
+      "max_abs_logit_diff": 3.814697265625e-06,
+      "mean_abs_logit_diff": 6.310638696049864e-07,
+      "logit_range": [
+        -9.307724952697754,
+        11.488720893859863
+      ],
+      "decisions_differ": 0,
+      "top_class_differs": 0,
+      "smallest_abs_logit": 0.02383291721343994
+    }
+  ],
+  "max_abs_logit_diff_overall": 5.0067901611328125e-06,
+  "decisions_differ_overall": 0
+}

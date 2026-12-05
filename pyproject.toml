@@ -12,6 +12,7 @@ dependencies = [
     "silvasonic-web-mock",
     "silvasonic-db-viewer",
     "silvasonic-birdnet",
+    "silvasonic-bats",
     "silvasonic-api",
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
@@ -27,7 +28,6 @@ exclude = [
 
     "services/web-interface",
     "services/icecast",
-    "services/batdetect",
     "services/weather",
     "services/tailscale",
 ]
@@ -41,6 +41,7 @@ silvasonic-recorder = { workspace = true }
 silvasonic-web-mock = { workspace = true }
 silvasonic-db-viewer = { workspace = true }
 silvasonic-birdnet = { workspace = true }
+silvasonic-bats = { workspace = true }
 silvasonic-api = { workspace = true }
 silvasonic-fleet = { workspace = true }
 silvasonic-fleet-agent = { workspace = true }

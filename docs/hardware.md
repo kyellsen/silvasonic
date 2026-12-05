@@ -22,7 +22,7 @@ Capable of running the core recording stack, though some analysis features may r
 
 *   **SBC:** Raspberry Pi 5
 *   **RAM:** 4 GB
-    *   *Note:* Running concurrent heavy inference models (e.g., BirdNET + BatDetect) may be memory-constrained.
+    *   *Note:* Running concurrent heavy inference models (e.g., BirdNET + BSG-BAT) may be memory-constrained.
 *   **Storage:** 128 GB M.2 NVMe SSD
 *   **Constraint:** **NVMe is mandatory.** SD Cards are strictly prohibited for production data storage due to low write endurance and throughput limits. See [ADR-0015](adr/0015-nvme-only-storage.md).
 
