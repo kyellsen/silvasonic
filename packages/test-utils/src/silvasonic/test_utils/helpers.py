@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 
 import httpx
+from testcontainers.community.redis import RedisContainer
 from testcontainers.core.container import DockerContainer
-from testcontainers.redis import RedisContainer
 
 
 def build_redis_url(container: RedisContainer, db: int = 0) -> str:

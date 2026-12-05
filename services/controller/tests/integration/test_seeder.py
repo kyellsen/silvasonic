@@ -290,9 +290,7 @@ class TestRunAllSeedersIntegration:
                 await session.execute(text("SELECT count(*) FROM microphone_profiles"))
             ).scalar_one()
             user_count = (await session.execute(text("SELECT count(*) FROM users"))).scalar_one()
-            modules = dict(
-                (await session.execute(text("SELECT id, enabled FROM modules"))).tuples().all()
-            )
+            modules = dict((await session.execute(text("SELECT id, enabled FROM modules"))).all())
 
         await engine.dispose()
 

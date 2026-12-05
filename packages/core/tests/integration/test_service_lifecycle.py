@@ -28,7 +28,7 @@ from redis.asyncio import Redis
 from silvasonic.core.service import SilvaService
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 # ---------------------------------------------------------------------------
 # Tests: SilvaService lifecycle with real Redis

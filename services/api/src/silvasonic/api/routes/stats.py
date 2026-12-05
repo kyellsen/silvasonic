@@ -250,7 +250,7 @@ async def get_detection_timeline(
         .where(*conditions)
         .group_by(_hour_us, DetectionRollup.species_id)
     )
-    rows: list[Any] = list(result.tuples())
+    rows: list[Any] = list(result)
     return v1.DetectionTimeline(
         bucket=bucket, timezone=zone.key, items=timeline(rows, bucket, zone)
     )
@@ -283,5 +283,5 @@ async def get_detection_heatmap(
         .where(*conditions)
         .group_by(_hour_us)
     )
-    rows: list[Any] = list(result.tuples())
+    rows: list[Any] = list(result)
     return v1.DetectionHeatmap(timezone=zone.key, items=heatmap(rows, zone))

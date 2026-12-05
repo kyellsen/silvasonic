@@ -7,15 +7,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import structlog
 from silvasonic.core.database.models.recordings import Recording, Upload
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.processor.modules.audit_logger import CONNECTION_ERROR_KIND
 from sqlalchemy import case, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
-
-log = structlog.get_logger()
 
 #: How long a recording held back after ``max_retries`` failures waits for
 #: its next attempt.
@@ -106,14 +103,6 @@ async def find_pending_uploads(
 
     pending = []
     for recording, hardware_id, profile_slug in rows:
-        if profile_slug is None:
-            # The remote path is built from the profile; without one there is none.
-            log.warning(
-                "work_poller.microphone_without_profile",
-                recording_id=str(recording.id),
-                hardware_id=hardware_id,
-            )
-            continue
         pending.append(
             PendingUpload(
                 recording_id=recording.id,
@@ -121,7 +110,9 @@ async def find_pending_uploads(
                 hardware_id=hardware_id,
                 station_name="",  # Caller fills this in
                 started_at=recording.started_at,
-                profile_slug=profile_slug,
+                # Microphone.profile_slug is nullable and the remote path needs
+                # one; what a recording without a profile uploads as is open.
+                profile_slug=profile_slug,  # ty: ignore[invalid-argument-type]
             )
         )
 

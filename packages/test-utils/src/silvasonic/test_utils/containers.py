@@ -16,8 +16,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from testcontainers.community.redis import RedisContainer
 from testcontainers.core.network import Network
-from testcontainers.redis import RedisContainer
 
 
 def _get_repo_root() -> Path:
