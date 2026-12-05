@@ -158,6 +158,7 @@ Marking the recordings of other sample rates and counting the backlog both read 
 | --- | --- | --- |
 | The recording's file is not where its row says, or is deleted while it is read | `failed`, `file_missing` | Final: never claimed again |
 | The analysis raises | `failed`, `error` | Final |
+| The spectrogram or the model output holds NaN or infinity (a float file with NaN samples, wrong arithmetic) | `failed`, `error` | Final. Never `done`: a NaN level would read as silent, a NaN probability as a detection (`NonFiniteValuesError`) |
 | The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
 | The model cannot be opened (file missing, another SHA-256), or misses the golden values in the self-test | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |

@@ -4,22 +4,43 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+from silvasonic.bats import analysis as analysis_module
 from silvasonic.bats.analysis import (
     CHUNK_WINDOWS,
+    NonFiniteValuesError,
     UnsupportedSampleRateError,
     analyse_file,
     analyse_samples,
     read_mono,
 )
 from silvasonic.bats.model import LABELS
-from silvasonic.bats.spectrogram import FRAME_S, SAMPLE_RATE, WINDOW_FRAMES
+from silvasonic.bats.passes import merge_windows
+from silvasonic.bats.spectrogram import (
+    FRAME_S,
+    N_MELS,
+    SAMPLE_RATE,
+    WINDOW_FRAMES,
+    FloatArray,
+    mel_power,
+    window_starts,
+)
+from silvasonic.bats.trigger import active_windows, frame_levels, window_levels
 from silvasonic.core.schemas.bats import BatsSettings
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 DEFAULTS = BatsSettings()
+
+
+def _active_windows(mel: FloatArray) -> int:
+    """Count the windows the trigger finds active, asked as the analysis asks it."""
+    levels = window_levels(
+        frame_levels(mel, DEFAULTS.trigger_min_frequency_hz), window_starts(len(mel))
+    )
+    return sum(active_windows(levels, DEFAULTS.trigger_threshold_db))
 
 
 @pytest.mark.unit
@@ -161,6 +182,73 @@ class TestPasses:
         assert result.windows_active > CHUNK_WINDOWS
         assert max(sizes) <= CHUNK_WINDOWS
         assert sum(sizes) == result.windows_active
+
+
+@pytest.mark.unit
+class TestNonFiniteValues:
+    """NaN never becomes a silent recording or a detection."""
+
+    def test_samples_with_nan_stop_before_the_trigger(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        samples = synth.with_calls(3.0, [1.0, 1.1])
+        samples[SAMPLE_RATE // 2] = np.nan
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        with pytest.raises(NonFiniteValuesError, match="samples"):
+            analyse_samples(samples, model, DEFAULTS)
+        assert model.windows == 0
+
+    def test_nan_over_bat_calls_would_store_them_as_silent(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        """What a wrong BLAS kernel did under arm64 emulation, from finite samples.
+
+        NaN frames over the calls leave the trigger without an active window:
+        without the guard the recording would be ``done`` with
+        ``ultrasonic_activity`` false, silent for ``sync.archive.release_silent``.
+        """
+        samples = synth.with_calls(3.0, [1.0, 1.1])
+        mel = mel_power(samples)
+        broken = mel.copy()
+        # The calls lie in frames 500 to 560
+        broken[400:700] = np.nan
+        assert _active_windows(mel) > 0
+        assert _active_windows(broken) == 0
+
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        with (
+            patch.object(analysis_module, "mel_power", return_value=broken),
+            pytest.raises(NonFiniteValuesError, match="arithmetic"),
+        ):
+            analyse_samples(samples, model, DEFAULTS)
+        assert model.windows == 0
+
+    def test_nan_from_the_model_would_be_a_detection(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        """A NaN probability is not below the threshold.
+
+        Without the guard it would merge into a pass: a detection of a
+        species the model never scored.
+        """
+        model = fake_classifier({PIPISTRELLE: float("nan")})
+        answers = model.probabilities(np.zeros((1, WINDOW_FRAMES, N_MELS), dtype=np.float32))
+        passes = merge_windows([0], answers, DEFAULTS.min_confidence, WINDOW_FRAMES)
+        assert [LABELS[p.label_index] for p in passes] == [PIPISTRELLE]
+
+        model.windows = 0
+        with pytest.raises(NonFiniteValuesError, match="model output"):
+            analyse_samples(synth.with_calls(3.0, [1.0, 1.1]), model, DEFAULTS)
+        assert model.windows > 0
+
+    def test_a_float_file_with_nan_stops(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        samples = synth.noise(1.5)
+        samples[1000] = np.nan
+        path = synth.write_wav(tmp_path / "float.wav", samples, subtype="FLOAT")
+        with pytest.raises(NonFiniteValuesError):
+            analyse_file(path, fake_classifier(), DEFAULTS)
 
 
 @pytest.mark.unit

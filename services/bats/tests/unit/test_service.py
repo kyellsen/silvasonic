@@ -631,6 +631,23 @@ class TestHandle:
         assert (state.state, state.reason) == ("failed", "error")
         assert service.stats.total_errors == 1
 
+    async def test_a_model_answering_nan_fails_the_recording(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """No ``done`` entry and no detection from values that are not numbers."""
+        model = fake_classifier({PIPISTRELLE: float("nan")})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(3.0, [1.0, 1.1])
+        )
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert (state.state, state.reason) == ("failed", "error")
+        assert len(pull.finish.await_args.args) == 3
+        pull.species.assert_not_called()
+        assert list((tmp_path / "bats" / "clips").iterdir()) == []
+
     async def test_file_deleted_while_it_is_read_is_missing(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
     ) -> None:
