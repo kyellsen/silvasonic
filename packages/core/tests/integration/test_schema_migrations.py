@@ -1048,9 +1048,8 @@ class TestServiceRefusesAnotherVersion:
         try:
             async with engine.connect() as conn:
                 foreign_keys = (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one()
-                columns = [
-                    row[1] for row in await conn.exec_driver_sql("PRAGMA table_info(modules)")
-                ]
+                info = await conn.exec_driver_sql("PRAGMA table_info(modules)")
+                columns = [row["name"] for row in info.mappings()]
         finally:
             await engine.dispose()
         assert schema_version(new) == len(release)
