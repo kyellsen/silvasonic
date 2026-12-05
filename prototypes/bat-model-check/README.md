@@ -18,7 +18,7 @@ repository; every script takes their directories as arguments.
 | --- | --- | --- |
 | `check_frontend.py` | Does `frontend.py` (NumPy) give the segments of the original `data384.py` (librosa)? | the authors' code, recordings |
 | `check_onnx.py` | Do the six ONNX files give the logits of the six PyTorch checkpoints? | the authors' code, `.pt` and `.onnx` files, recordings |
-| `evaluate.py` | Which species does each checkpoint, and the ensemble, report for recordings of known species? What does the activity trigger drop? | `.onnx` files, recordings, `refs.json` |
+| `evaluate.py` | Which species does each checkpoint, and the ensemble, report for recordings of known species? What does the activity trigger drop, at which threshold and from which band edge? | `.onnx` files, recordings, `refs.json` |
 | `measure.py` | Time per window, real-time factor and peak memory: front end alone, one checkpoint, six | `.onnx` files |
 
 `frontend.py` holds the front end and the activity trigger as the worker has

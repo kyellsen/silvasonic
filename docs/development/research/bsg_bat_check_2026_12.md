@@ -12,7 +12,8 @@
 | NumPy front end against the original | **Checked** on synthetic signals, **open** on recordings | Equal to the original within 2 · 10⁻⁶ on a value range of 0 to 6 |
 | ONNX against PyTorch | **Open** | — |
 | One checkpoint or the ensemble | **Open**; the worker is built for one (`r1`) | The ensemble costs six times the inference and about 0.5 GB more memory |
-| Cost | Front end **checked** on the workstation; model and Raspberry Pi **open** | 19 ms for a recording without activity |
+| Cost | Front end **checked** on the workstation; model and Raspberry Pi **open** | 20 ms for a recording without activity |
+| Activity trigger | **Checked** on synthetic audio; threshold and band edge **open** on recordings | Recorded with every recording, apart from the model's result; 16 dB keeps 0.25 % of pure noise |
 | Which profiles record at 384 kHz | **Checked** | `ultramic_384_evo`, `pettersson_m500`, `audiomoth_usb`; `ultramic_192k` does not |
 | Rust kernel (ADR-0045) | **Checked** | None: NumPy runs the loop natively |
 | Service name | Proposal | `bats` |
@@ -89,11 +90,11 @@ On cost the ensemble is six inferences per window instead of one. The publisher 
 | Step | Time |
 | --- | --- |
 | Mel power | 17 ms |
-| Activity trigger | 2 ms |
+| Activity trigger | 2.4 ms |
 | 19 normalised segments | 16 ms |
 | Peak memory without the model | 101 MB |
 
-A recording without activity therefore costs about 19 ms plus reading the file; the segments are built only for windows the trigger lets through.
+A recording without activity therefore costs about 20 ms plus reading the file; the segments are built only for windows the trigger lets through.
 
 **Open:** time per window and memory with the model (`measure.py`), and everything on the Raspberry Pi 5 beside a running Recorder: real-time factor, peak memory, CPU. The worker's limits follow from that measurement (ADR-0020).
 
@@ -102,11 +103,38 @@ A recording without activity therefore costs about 19 ms plus reading the file; 
 The first stage of the worker, never of the Recorder ([`trigger.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py)). It reads the mel power the model would get anyway:
 
 - The noise floor of a mel bin is the lower quartile of its power over the recording. Calls are short, so a low quantile is the background, a steady carrier included. The lower quartile rather than the median, because a horseshoe bat calls more than half of the time.
-- A cell is hot when it exceeds its bin's floor by 16 dB, a frame active with two hot cells, a window active with two active frames.
+- The level of a frame is the excess over the floor, in decibels, that at least two of its cells reach; the level of a window is the level that at least two of its frames reach.
+- A window is active when its level reaches the threshold. The threshold is a comparison at the end: the level does not depend on it.
 
-**Checked** on synthetic audio: 200 recordings of 10 s of white noise gave 30 active frames in a million and no active window; 50 recordings of 1/f noise none; a steady 60 kHz carrier none. Sweeps of 5 ms at 5 and at 2 times the noise amplitude pass.
+### What rests on it
 
-**Open:** what it drops on real recordings. `evaluate.py` counts the windows in which the model reports a species and the trigger would not have let it see. The trigger is a cost saver and must err towards letting through; its four constants are set from that count.
+The trigger started as a cost saver. Since 2026-12-05 it also decides what a station keeps (ADR-0040, proposed): the archive on the NAS holds 2 to 3 TB for three months and two stations, continuous ultrasound is 64 GB a day and microphone, so a 384 kHz recording is kept when the trigger fired, whether or not the model names a species in it. A later model can then analyse what today's misses. What the trigger drops is gone, so it errs towards letting through, and its result is recorded apart from the model's.
+
+- **Per recording**, in the worker's `analysis_state` entry (`silvasonic.core.schemas.bats.BatsAnalysisState`): `ultrasonic_activity` (the trigger fired), `activity_db` (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), `windows` and `windows_active`. The storage rule reads `ultrasonic_activity`. No column is needed; the keys sit in the JSON the entry already is.
+- **Two settings**, section `bats`: `trigger_threshold_db` (default 16) and `trigger_min_frequency_hz` (default 9000, the lower edge of the model's band).
+- **Countable per night.** A recording keeps its row after its audio is deleted. The trigger rate of a night is a `GROUP BY` over those rows, and `activity_db` tells how many recordings another threshold would have kept, without the audio. That is the number a cap on bush-cricket nights has to be argued from; the service README has the query.
+
+### Checked on synthetic audio
+
+| Signal | Result |
+| --- | --- |
+| White noise, 2000 recordings of 10 s | Level of the strongest window: median 14.7 dB, 99th percentile 15.7 dB, maximum 16.5 dB. 5 recordings (0.25 %) reach 16 dB, none 17 dB |
+| 1/f noise, 50 recordings of 10 s | Median 14.7 dB, maximum 15.4 dB |
+| A steady 60 kHz carrier in noise | Not active: it is its own floor |
+| Sweeps of 5 ms at 5 and at 2 times the noise amplitude | Active |
+| Tone bursts at 12 kHz with the band starting at 20 kHz | Not active; active with the band at 9 kHz |
+
+At 16 dB, pure noise alone triggers about 22 of the 8640 recordings of a day: 0.17 GB a day and microphone before compression. That is the price of one decibel: at 17 dB none of the 2000 recordings triggered. It is paid on purpose until real calls say how faint a call the lower threshold saves. The trigger costs 2.4 ms for a recording of 10 s.
+
+### Open: threshold and band edge on real recordings
+
+Both defaults are set without a bat call. `evaluate.py` measures them once the reference recordings are there: for thresholds from 10 to 30 dB and band edges of 9, 12, 15, 17 and 20 kHz it counts the windows that would trigger and the windows in which a checkpoint reports a species and the trigger would not have let it see, and it reports the level of each recording's weakest window with a species.
+
+Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on an FFT peak above 17 kHz and −50 dBFS and writes files of 5 s with 1 s of lead; AudioMoth applies an amplitude threshold or a Goertzel frequency trigger behind a band filter. Both thresholds are absolute levels; this trigger is relative to the recording's own noise floor, so it needs no calibration per microphone and gain, and a loud, steady background raises the floor with it.
+
+- **Band edge.** Bush-crickets sing from July to October between 10 and 40 kHz, for minutes at a time; they will trigger in masses. An edge at 17 kHz, as WURB-2026 has it, shuts out most of the great green bush-cricket's song and with it *Tadarida teniotis* (10 to 14 kHz, not in northern Germany) and the social calls of several species. The model's band starts at 9 kHz, so the default drops nothing the model could see.
+- **A cap.** If bush-cricket nights exceed the archive's budget, the recorded levels and window counts of those nights say what a higher threshold or a share of active windows would have kept. That decision needs a season of numbers and is not taken here.
+- **Level and band.** `activity_db` answers for another threshold only. A recording analysed with another band edge has a level for that band, and the entry does not say which band it was.
 
 ## Which microphones the worker analyses
 
@@ -130,7 +158,7 @@ What a rename touches outside the service, none of it changed here:
 | `pyproject.toml` | `services/batdetect` in the workspace's exclude list |
 | `services/web-mock` | templates and mock data |
 
-The contract's `BatdetectSettings` has `min_confidence` and `window`. The worker's settings (`silvasonic.core.schemas.bats.BatsSettings`) are `min_confidence`, `clip_padding_s`, `thread_count` and `processing_order`. An analysis window is not built: the trigger makes a recording without bats cheap, and the BirdNET worker does not implement the contract's `window` either.
+The contract's `BatdetectSettings` has `min_confidence` and `window`. The worker's settings (`silvasonic.core.schemas.bats.BatsSettings`) are `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db` and `trigger_min_frequency_hz`. An analysis window is not built: the trigger makes a recording without bats cheap, and the BirdNET worker does not implement the contract's `window` either.
 
 ## Proposal: saying what the model does not know
 
@@ -167,6 +195,7 @@ The two recordings at 256 kHz show what the worker does with another sample rate
 - **Janitor and `skipped`.** The Janitor's Housekeeping mode deletes a recording when every entry in `analysis_state` is `done`. An entry `skipped` (every bird recording gets one from the bat worker) keeps a recording out of that mode until Defensive mode. And a recording BirdNET has finished counts as fully analysed before the bat worker has seen it. The condition should be: every enabled analyzer has an entry that is `done` or `skipped`.
 - **Worker Pull reads the whole table.** No index covers "no entry of this analyzer", so the claim and the backlog count of each worker walk every recording when nothing is waiting. The bat worker runs its two extra statements every 30 s instead of every poll; a partial index per analyzer would make all of them cheap.
 - **The API contract names the analyzer `batdetect`** (see above).
+- **The Station API does not show the trigger's result.** Its `AnalysisState` has `state`, `reason` and the detection count. A recordings list that says "ultrasonic activity, no species named" needs `ultrasonic_activity` there.
 
 ## Not checked
 

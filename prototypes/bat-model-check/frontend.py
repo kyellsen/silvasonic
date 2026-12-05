@@ -163,18 +163,29 @@ def original_window_starts(n_frames: int) -> list[int]:
 
 # --- Activity trigger -------------------------------------------------------
 
-#: A time-frequency cell is hot when its power exceeds its mel bin's noise
-#: floor by this much.
-TRIGGER_EXCESS_DB = 16.0
+#: Defaults of the worker's settings ``trigger_threshold_db`` and
+#: ``trigger_min_frequency_hz`` (``silvasonic.core.schemas.bats.BatsSettings``).
+TRIGGER_THRESHOLD_DB = 16.0
+TRIGGER_MIN_FREQUENCY_HZ = F_MIN
 #: The noise floor of a mel bin is this quantile of its power over the
 #: recording: calls are short, so a low quantile is the background, a steady
 #: tone included, and a bat calling more than half of the time (horseshoe
 #: bats) does not become its own floor.
 TRIGGER_FLOOR_QUANTILE = 0.25
-#: A frame is active with at least this many hot cells.
+#: A frame's level is the excess over the noise floor that at least this many
+#: of its cells reach.
 TRIGGER_MIN_BINS = 2
-#: A window is active with at least this many active frames.
+#: A window's level is the level that at least this many of its frames reach.
 TRIGGER_MIN_FRAMES = 2
+#: Level of a frame without any power, in place of minus infinity.
+TRIGGER_LEVEL_FLOOR_DB = -120.0
+
+
+def band_start(min_frequency_hz: float, min_bins: int = TRIGGER_MIN_BINS) -> int:
+    """First mel bin whose centre is at or above ``min_frequency_hz``."""
+    centres = mel_frequencies(N_MELS + 2)[1:-1]
+    first = int(np.searchsorted(centres, min_frequency_hz, side="left"))
+    return min(first, N_MELS - min_bins)
 
 
 def noise_floor(mel: np.ndarray, quantile: float = TRIGGER_FLOOR_QUANTILE) -> np.ndarray:
@@ -184,24 +195,38 @@ def noise_floor(mel: np.ndarray, quantile: float = TRIGGER_FLOOR_QUANTILE) -> np
     return np.partition(by_bin, k, axis=1)[:, k]
 
 
-def active_frames(
+def frame_levels(
     mel: np.ndarray,
-    excess_db: float = TRIGGER_EXCESS_DB,
+    min_frequency_hz: float = TRIGGER_MIN_FREQUENCY_HZ,
     min_bins: int = TRIGGER_MIN_BINS,
     quantile: float = TRIGGER_FLOOR_QUANTILE,
 ) -> np.ndarray:
-    """Boolean per frame: does it hold ultrasonic energy above the noise floor."""
-    threshold = np.maximum(noise_floor(mel, quantile), LOG_FLOOR) * 10.0 ** (excess_db / 10.0)
-    return (mel > threshold).sum(axis=1) >= min_bins
+    """Per frame, the excess over the noise floor in dB that ``min_bins`` cells reach."""
+    band = mel[:, band_start(min_frequency_hz, min_bins) :]
+    if len(band) == 0:
+        return np.empty(0, dtype=np.float32)
+    ratio = band / np.maximum(noise_floor(band, quantile), LOG_FLOOR)
+    k = ratio.shape[1] - min_bins
+    reached = np.partition(ratio, k, axis=1)[:, k]
+    levels = 10.0 * np.log10(np.maximum(reached, 10.0 ** (TRIGGER_LEVEL_FLOOR_DB / 10.0)))
+    return levels.astype(np.float32, copy=False)
 
 
-def active_windows(
-    active: np.ndarray, starts: list[int], min_frames: int = TRIGGER_MIN_FRAMES
-) -> list[bool]:
-    """Whether each window holds at least ``min_frames`` active frames."""
-    cumulative = np.concatenate([[0], np.cumsum(active)])
-    n = len(active)
-    return [
-        int(cumulative[min(start + WINDOW_FRAMES, n)] - cumulative[start]) >= min_frames
-        for start in starts
-    ]
+def window_levels(
+    levels: np.ndarray, starts: list[int], min_frames: int = TRIGGER_MIN_FRAMES
+) -> list[float]:
+    """Per window, the level that at least ``min_frames`` of its frames reach."""
+    result: list[float] = []
+    for start in starts:
+        window = levels[start : start + WINDOW_FRAMES]
+        if len(window) < min_frames:
+            result.append(TRIGGER_LEVEL_FLOOR_DB)
+            continue
+        k = len(window) - min_frames
+        result.append(float(np.partition(window, k)[k]))
+    return result
+
+
+def active_windows(levels: list[float], threshold_db: float = TRIGGER_THRESHOLD_DB) -> list[bool]:
+    """Whether each window's level reaches the threshold."""
+    return [level >= threshold_db for level in levels]

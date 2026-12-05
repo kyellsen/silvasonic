@@ -10,7 +10,7 @@ This package validates:
 """
 
 from .analysis import AnalysisState
-from .bats import BatsDetectionDetails, BatsSettings
+from .bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
 from .cloud_sync import (
     BaseRcloneConfig,
     DriveConfig,
@@ -41,6 +41,7 @@ __all__ = [
     "AudioConfig",
     "AuthDefaults",
     "BaseRcloneConfig",
+    "BatsAnalysisState",
     "BatsDetectionDetails",
     "BatsSettings",
     "BirdnetSettings",

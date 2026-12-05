@@ -23,8 +23,9 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
-from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
-from sqlalchemy import select, update
+from silvasonic.core.schemas.analysis import AnalysisState
+from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
+from sqlalchemy import select, text, update
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 NOCTULE = "Nyctalus noctula"
@@ -160,6 +161,11 @@ class TestWorker:
         # 1. The recording with calls: one pass, one detection
         entry = (await station.state(calls))["bats"]
         assert (entry["state"], entry["detection_count"]) == ("done", 1)
+        activity = BatsAnalysisState.model_validate(entry)
+        assert activity.ultrasonic_activity is True
+        assert activity.windows == 19
+        assert 0 < activity.windows_active < 19
+        assert activity.activity_db > 16.0
         (detection,) = await _detections()
         assert detection.recording_id == calls
         assert detection.analyzer == "bats"
@@ -214,17 +220,97 @@ class TestWorker:
         # 2. The recording without activity: analysed, nothing found, no inference
         entry = (await station.state(silent))["bats"]
         assert (entry["state"], entry["detection_count"]) == ("done", 0)
+        activity = BatsAnalysisState.model_validate(entry)
+        assert activity.ultrasonic_activity is False
+        assert (activity.windows, activity.windows_active) == (19, 0)
+        assert activity.activity_db < 16.0
         assert service.stats.total_silent == 1
-        assert model.windows == service.stats.total_windows_analysed
+        assert model.windows == service.stats.total_windows_active
         assert 0 < model.windows < 19
 
         # 3. The bird microphone's recording: skipped, with the reason
         entry = (await station.state(bird))["bats"]
         assert (entry["state"], entry["reason"]) == ("skipped", "sample_rate_unsupported")
+        assert "ultrasonic_activity" not in entry
         assert service.stats.total_skipped == 1
 
         assert service.stats.total_analyzed == 2
         assert service.stats.total_errors == 0
+
+    async def test_activity_is_recorded_apart_from_the_models_result(
+        self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
+    ) -> None:
+        """What the storage rule reads (ADR-0040) and what a night's count reads.
+
+        Three recordings of one night: calls the model names, calls it
+        rejects as background, and noise. The trigger fired on the first two.
+        """
+        recorder = tmp_path / "recorder"
+        ultra = await station.microphone("ultra")
+        named = await station.recording(ultra, raw_path="ultra/data/raw/named.wav", offset_s=0)
+        synth.write_wav(recorder / "ultra/data/raw/named.wav", synth.with_calls(4.0, [1.0, 1.1]))
+        rejected = await station.recording(
+            ultra, raw_path="ultra/data/raw/rejected.wav", offset_s=10
+        )
+        synth.write_wav(recorder / "ultra/data/raw/rejected.wav", synth.with_calls(4.0, [2.0, 2.1]))
+        silent = await station.recording(ultra, raw_path="ultra/data/raw/silent.wav", offset_s=20)
+        synth.write_wav(recorder / "ultra/data/raw/silent.wav", synth.noise(4.0, seed=6))
+
+        class NamesTheFirstOnly:
+            """Pipistrelle in the first recording it sees, background afterwards."""
+
+            def __init__(self) -> None:
+                self.bat = fake_classifier({PIPISTRELLE: 0.9})
+                self.background = fake_classifier({"Background": 0.99})
+                self.provenance = self.bat.provenance
+                self.calls = 0
+
+            def probabilities(self, segments: Any) -> Any:
+                self.calls += 1
+                return (self.bat if self.calls == 1 else self.background).probabilities(segments)
+
+        await _run_until([_service(tmp_path, NamesTheFirstOnly())], _all_handled)
+
+        states = {
+            name: (await station.state(recording))["bats"]
+            for name, recording in (("named", named), ("rejected", rejected), ("silent", silent))
+        }
+        assert [states[name]["detection_count"] for name in states] == [1, 0, 0]
+        assert [states[name]["ultrasonic_activity"] for name in states] == [True, True, False]
+
+        # The storage rule's read: one JSON path, no schema of the worker needed
+        async with get_session() as session:
+            kept = (
+                await session.execute(
+                    text(
+                        "SELECT raw_path FROM recordings "
+                        "WHERE json_extract(analysis_state, '$.bats.ultrasonic_activity') "
+                        "ORDER BY started_at"
+                    )
+                )
+            ).scalars()
+            assert list(kept) == ["ultra/data/raw/named.wav", "ultra/data/raw/rejected.wav"]
+
+            # The trigger rate of a night, and what a stricter threshold would keep
+            analysed, triggered, windows_active, above_40_db = (
+                await session.execute(
+                    text(
+                        "SELECT count(*), "
+                        "sum(json_extract(analysis_state, '$.bats.ultrasonic_activity')), "
+                        "sum(json_extract(analysis_state, '$.bats.windows_active')), "
+                        "sum(json_extract(analysis_state, '$.bats.activity_db') >= 40.0) "
+                        "FROM recordings "
+                        "WHERE json_extract(analysis_state, '$.bats.state') = 'done'"
+                    )
+                )
+            ).one()
+        assert (analysed, triggered) == (3, 2)
+        assert windows_active > 0
+        assert above_40_db == 0
+
+        # Every reader of the general entry still reads it (the Station API does)
+        general = AnalysisState.model_validate(states["rejected"])
+        assert (general.state, general.detection_count) == ("done", 0)
 
     async def test_other_analyzers_entries_are_kept(
         self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any

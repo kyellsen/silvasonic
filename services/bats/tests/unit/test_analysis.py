@@ -16,8 +16,10 @@ from silvasonic.bats.analysis import (
 )
 from silvasonic.bats.model import LABELS
 from silvasonic.bats.spectrogram import FRAME_S, SAMPLE_RATE, WINDOW_FRAMES
+from silvasonic.core.schemas.bats import BatsSettings
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
+DEFAULTS = BatsSettings()
 
 
 @pytest.mark.unit
@@ -28,32 +30,69 @@ class TestActivityTriggerComesFirst:
         self, synth: Any, fake_classifier: Any
     ) -> None:
         model = fake_classifier({PIPISTRELLE: 0.99})
-        result = analyse_samples(synth.noise(10.0), model, 0.5)
+        result = analyse_samples(synth.noise(10.0), model, DEFAULTS)
 
         assert model.windows == 0
         assert result.passes == []
         assert result.windows == 19
-        assert result.windows_analysed == 0
+        assert result.windows_active == 0
 
     def test_digital_silence(self, fake_classifier: Any) -> None:
         model = fake_classifier({PIPISTRELLE: 0.99})
-        result = analyse_samples(np.zeros(2 * SAMPLE_RATE, dtype=np.float32), model, 0.5)
+        result = analyse_samples(np.zeros(2 * SAMPLE_RATE, dtype=np.float32), model, DEFAULTS)
         assert model.windows == 0
         assert result.passes == []
 
     def test_only_active_windows_are_analysed(self, synth: Any, fake_classifier: Any) -> None:
         model = fake_classifier({PIPISTRELLE: 0.9})
         samples = synth.with_calls(10.0, [3.0, 3.1, 3.2, 3.3, 3.4])
-        result = analyse_samples(samples, model, 0.5)
+        result = analyse_samples(samples, model, DEFAULTS)
 
-        assert 0 < result.windows_analysed < result.windows
-        assert model.windows == result.windows_analysed
+        assert 0 < result.windows_active < result.windows
+        assert model.windows == result.windows_active
 
     def test_trigger_is_no_classifier(self, synth: Any, fake_classifier: Any) -> None:
         """Activity the model calls background yields no detection."""
         model = fake_classifier({"Background": 0.99})
-        result = analyse_samples(synth.with_calls(4.0, [1.0, 1.1]), model, 0.5)
-        assert result.windows_analysed > 0
+        result = analyse_samples(synth.with_calls(4.0, [1.0, 1.1]), model, DEFAULTS)
+        assert result.windows_active > 0
+        assert result.passes == []
+
+    def test_activity_is_reported_apart_from_the_model(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        """What the trigger found does not depend on what the model says."""
+        samples = synth.with_calls(4.0, [1.0, 1.1])
+        nothing = analyse_samples(samples, fake_classifier({"Background": 0.99}), DEFAULTS)
+        bat = analyse_samples(samples, fake_classifier({PIPISTRELLE: 0.9}), DEFAULTS)
+
+        assert nothing.passes == [] and bat.passes
+        assert nothing.windows_active == bat.windows_active > 0
+        assert nothing.activity_db == bat.activity_db > DEFAULTS.trigger_threshold_db
+
+    def test_level_of_a_recording_without_activity(self, synth: Any, fake_classifier: Any) -> None:
+        """Noise has a level too: below the threshold, so nothing was active."""
+        result = analyse_samples(synth.noise(10.0), fake_classifier(), DEFAULTS)
+        assert 0.0 < result.activity_db < DEFAULTS.trigger_threshold_db
+
+    def test_threshold_is_a_setting(self, synth: Any, fake_classifier: Any) -> None:
+        samples = synth.with_calls(4.0, [1.0, 1.1])
+        level = analyse_samples(samples, fake_classifier(), DEFAULTS).activity_db
+
+        above = BatsSettings(trigger_threshold_db=min(level + 1.0, 60.0))
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        result = analyse_samples(samples, model, above)
+        assert result.windows_active == 0 and model.windows == 0
+        # The level does not depend on the threshold in force
+        assert result.activity_db == level
+
+    def test_band_edge_is_a_setting(self, synth: Any, fake_classifier: Any) -> None:
+        """The test calls sweep below 60 kHz; a band from 90 kHz hears none."""
+        samples = synth.with_calls(4.0, [1.0, 1.1])
+        high = BatsSettings(trigger_min_frequency_hz=90_000.0)
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        result = analyse_samples(samples, model, high)
+        assert result.windows_active == 0 and model.windows == 0
         assert result.passes == []
 
 
@@ -64,12 +103,12 @@ class TestPasses:
     def test_one_pass_for_one_call_sequence(self, synth: Any, fake_classifier: Any) -> None:
         model = fake_classifier({PIPISTRELLE: 0.9})
         samples = synth.with_calls(10.0, [3.0, 3.1, 3.2, 3.3, 3.4])
-        result = analyse_samples(samples, model, 0.5)
+        result = analyse_samples(samples, model, DEFAULTS)
 
         assert len(result.passes) == 1
         bat_pass = result.passes[0]
         assert LABELS[bat_pass.label_index] == PIPISTRELLE
-        assert bat_pass.window_count == result.windows_analysed
+        assert bat_pass.window_count == result.windows_active
         # The pass encloses the calls, which lie between 3.0 and 3.4 s
         assert bat_pass.start_frame * FRAME_S <= 3.0
         assert bat_pass.end_frame * FRAME_S >= 3.4
@@ -78,25 +117,25 @@ class TestPasses:
     def test_two_call_sequences_are_two_passes(self, synth: Any, fake_classifier: Any) -> None:
         model = fake_classifier({PIPISTRELLE: 0.9})
         samples = synth.with_calls(10.0, [1.0, 1.1, 7.0, 7.1])
-        result = analyse_samples(samples, model, 0.5)
+        result = analyse_samples(samples, model, DEFAULTS)
         assert len(result.passes) == 2
         assert result.passes[0].end_frame < result.passes[1].start_frame
 
     def test_threshold_is_applied(self, synth: Any, fake_classifier: Any) -> None:
         model = fake_classifier({PIPISTRELLE: 0.6})
         samples = synth.with_calls(4.0, [1.0, 1.1])
-        assert analyse_samples(samples, model, 0.5).passes
-        assert not analyse_samples(samples, model, 0.7).passes
+        assert analyse_samples(samples, model, DEFAULTS).passes
+        assert not analyse_samples(samples, model, BatsSettings(min_confidence=0.7)).passes
 
     def test_duration_and_frames(self, synth: Any, fake_classifier: Any) -> None:
-        result = analyse_samples(synth.noise(10.0), fake_classifier(), 0.5)
+        result = analyse_samples(synth.noise(10.0), fake_classifier(), DEFAULTS)
         assert result.duration_s == pytest.approx(10.0)
         assert result.n_frames == 5001
 
     def test_short_recording(self, synth: Any, fake_classifier: Any) -> None:
         """Shorter than one window: one zero-padded window, a pass that ends with it."""
         model = fake_classifier({PIPISTRELLE: 0.9})
-        result = analyse_samples(synth.with_calls(0.5, [0.2, 0.3]), model, 0.5)
+        result = analyse_samples(synth.with_calls(0.5, [0.2, 0.3]), model, DEFAULTS)
         assert result.windows == 1
         assert len(result.passes) == 1
         assert result.passes[0].end_frame == result.n_frames < WINDOW_FRAMES
@@ -114,10 +153,10 @@ class TestPasses:
 
         seconds = 24.0
         calls = [0.2 + 0.1 * i for i in range(int((seconds - 0.4) / 0.1))]
-        result = analyse_samples(synth.with_calls(seconds, calls), Recorder(), 0.5)  # ty: ignore[invalid-argument-type]
-        assert result.windows_analysed > CHUNK_WINDOWS
+        result = analyse_samples(synth.with_calls(seconds, calls), Recorder(), DEFAULTS)  # ty: ignore[invalid-argument-type]
+        assert result.windows_active > CHUNK_WINDOWS
         assert max(sizes) <= CHUNK_WINDOWS
-        assert sum(sizes) == result.windows_analysed
+        assert sum(sizes) == result.windows_active
 
 
 @pytest.mark.unit
@@ -150,5 +189,5 @@ class TestReadMono:
 
     def test_analyse_file(self, synth: Any, fake_classifier: Any, tmp_path: Path) -> None:
         path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
-        result = analyse_file(path, fake_classifier({PIPISTRELLE: 0.9}), 0.5)
+        result = analyse_file(path, fake_classifier({PIPISTRELLE: 0.9}), DEFAULTS)
         assert len(result.passes) == 1

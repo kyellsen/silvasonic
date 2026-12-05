@@ -24,25 +24,25 @@ class TestCounters:
         assert stats.total_silent == 0
         assert stats.total_skipped == 0
         assert stats.total_windows == 0
-        assert stats.total_windows_analysed == 0
+        assert stats.total_windows_active == 0
         assert stats.total_duration_s == 0.0
 
     def test_record_analyzed(self) -> None:
         stats = BatsStats()
-        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_analysed=5)
-        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_analysed=0)
+        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_active=5)
+        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_active=0)
 
         assert stats.total_analyzed == 2
         assert stats.total_hits == 2
         assert stats.total_duration_s == pytest.approx(0.5)
         assert stats.total_windows == 38
-        assert stats.total_windows_analysed == 5
+        assert stats.total_windows_active == 5
 
     def test_silent_recordings_are_counted(self) -> None:
         """A recording the trigger found empty cost no inference."""
         stats = BatsStats()
-        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_analysed=0)
-        stats.record_analyzed(RECORDING, 0.3, hits=0, windows=19, windows_analysed=2)
+        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_active=0)
+        stats.record_analyzed(RECORDING, 0.3, hits=0, windows=19, windows_active=2)
         assert stats.total_silent == 1
 
     def test_record_skipped(self) -> None:
@@ -67,7 +67,7 @@ class TestTwoPhaseLogging:
     def test_startup_phase_logs_each_recording(self) -> None:
         stats = BatsStats(startup_duration_s=1000.0)
         with patch("silvasonic.bats.stats.log") as log:
-            stats.record_analyzed(RECORDING, 0.4, hits=1, windows=19, windows_analysed=3)
+            stats.record_analyzed(RECORDING, 0.4, hits=1, windows=19, windows_active=3)
             stats.record_skipped(4, "sample_rate_unsupported")
         events = [call.args[0] for call in log.info.call_args_list]
         assert events == ["bats.analyzed", "bats.skipped"]
@@ -75,14 +75,14 @@ class TestTwoPhaseLogging:
     def test_steady_state_is_quiet_per_recording(self) -> None:
         stats = BatsStats(startup_duration_s=0.0, summary_interval_s=1000.0)
         with patch("silvasonic.bats.stats.log") as log:
-            stats.record_analyzed(RECORDING, 0.4, hits=1, windows=19, windows_analysed=3)
+            stats.record_analyzed(RECORDING, 0.4, hits=1, windows=19, windows_active=3)
             stats.record_skipped(4, "sample_rate_unsupported")
         log.info.assert_not_called()
 
     def test_summary_reports_what_happened_since_the_last_one(self) -> None:
         stats = BatsStats(startup_duration_s=0.0, summary_interval_s=0.0)
-        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_analysed=3)
-        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_analysed=0)
+        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_active=3)
+        stats.record_analyzed(RECORDING, 0.1, hits=0, windows=19, windows_active=0)
         stats.record_skipped(7, "sample_rate_unsupported")
 
         with patch("silvasonic.bats.stats.log") as log:
@@ -102,7 +102,7 @@ class TestTwoPhaseLogging:
 
     def test_no_summary_before_the_interval_has_passed(self) -> None:
         stats = BatsStats(startup_duration_s=0.0, summary_interval_s=1000.0)
-        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_analysed=3)
+        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_active=3)
         with patch("silvasonic.bats.stats.log") as log:
             stats.maybe_emit_summary()
         assert "bats.summary" not in _events(log)
@@ -116,7 +116,7 @@ class TestTwoPhaseLogging:
 
     def test_final_summary(self) -> None:
         stats = BatsStats()
-        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_analysed=3)
+        stats.record_analyzed(RECORDING, 0.4, hits=2, windows=19, windows_active=3)
         stats.record_skipped(7, "sample_rate_unsupported")
         with patch("silvasonic.bats.stats.log") as log:
             stats.emit_final_summary()

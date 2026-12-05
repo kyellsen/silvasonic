@@ -58,7 +58,9 @@ def worker(onnx_dir: Path, members: int, threads: int, batch: int, repeats: int)
         start = time.perf_counter()
         mel = frontend.mel_power(samples)
         starts = frontend.window_starts(len(mel))
-        active = frontend.active_windows(frontend.active_frames(mel), starts)
+        active = frontend.active_windows(
+            frontend.window_levels(frontend.frame_levels(mel), starts)
+        )
         segments = np.stack([frontend.segment(mel, s) for s in starts])
         front_end.append(time.perf_counter() - start)
 
