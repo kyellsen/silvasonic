@@ -8,6 +8,11 @@
     that is switched off is ``stopped``; while the heartbeats cannot be read
     every one of them is ``unknown``.  The database and the API itself are
     ``running``: the answer was read through them.
+*   **Missing location.**  BirdNET narrows its species by place and season;
+    without the station's latitude and longitude it considers every species
+    it knows.  While it is switched on, its component then says
+    ``no_location`` — state unchanged, overall state unchanged — unless it
+    has a failure of its own to report.
 *   **The overall state** follows the contract's ``ok`` — every expected
     microphone records and no critical alert is active — and is stricter
     where the contract is silent: a station with no microphone to record
@@ -39,6 +44,12 @@ from silvasonic.core.schemas import api as v1
 
 #: ``message`` of an expected component without a heartbeat.
 NO_HEARTBEAT = "no_heartbeat"
+
+#: ``message`` of an analyzer that needs the station's location and lacks it.
+NO_LOCATION = "no_location"
+
+#: Analyzers that narrow their species by the station's location.
+LOCATION_ANALYZERS = frozenset({"birdnet"})
 
 #: Health details that mean a sub-system waits for work.
 _IDLE_DETAILS = frozenset({"idle", "polling", "state: outside_window"})
@@ -199,7 +210,12 @@ def processor_components(
 
 
 def analyzer_components(
-    analyzers: Iterable[str], enabled: Iterable[str], heartbeats: Heartbeats, now: datetime
+    analyzers: Iterable[str],
+    enabled: Iterable[str],
+    heartbeats: Heartbeats,
+    now: datetime,
+    *,
+    location_known: bool = True,
 ) -> list[v1.ComponentStatus]:
     """One ``analysis`` component per analyzer module the station has."""
     switched_on = set(enabled)
@@ -207,10 +223,18 @@ def analyzer_components(
     for analyzer in sorted(analyzers):
         beats = heartbeats.of_service(analyzer)
         if beats:
-            result.append(service_component(analyzer, "analysis", beats[0], main=analyzer))
+            component = service_component(analyzer, "analysis", beats[0], main=analyzer)
         else:
             expected = analyzer in switched_on
-            result.append(missing(analyzer, "analysis", heartbeats, now, expected=expected))
+            component = missing(analyzer, "analysis", heartbeats, now, expected=expected)
+        if (
+            not location_known
+            and analyzer in LOCATION_ANALYZERS
+            and analyzer in switched_on
+            and component.state != "failed"
+        ):
+            component = component.model_copy(update={"message": NO_LOCATION})
+        result.append(component)
     return result
 
 

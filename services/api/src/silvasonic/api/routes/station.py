@@ -82,6 +82,12 @@ def _not_set_up() -> ApiError:
     )
 
 
+async def station_settings(session: AsyncSession) -> StationSettings:
+    """The station's settings; the defaults before the Controller seeds them."""
+    row = await session.get(SettingsSection, "station")
+    return StationSettings.model_validate(row.value) if row is not None else StationSettings()
+
+
 @router.get("/station", response_model=v1.Station)
 async def get_station(session: Session, response: Response) -> v1.Station:
     """Identity, location and software of the station, with its ``ETag``."""
@@ -162,6 +168,7 @@ async def get_station_status(
     rows = await microphone_rows(session)
     enabled = await enabled_analyzers(session)
     sync = await sync_status(session, heartbeats)
+    station = await station_settings(session)
 
     expected = [row for row in rows if expected_to_record(row.microphone)]
     recording_count = sum(
@@ -174,7 +181,13 @@ async def get_station_status(
     components = [
         *capture_components(rows, heartbeats, now),
         *processor_components(heartbeats, sync.state, now),
-        *analyzer_components(ANALYZER_MODULES, enabled, heartbeats, now),
+        *analyzer_components(
+            ANALYZER_MODULES,
+            enabled,
+            heartbeats,
+            now,
+            location_known=station.latitude is not None and station.longitude is not None,
+        ),
         controller_component(heartbeats, now),
         v1.ComponentStatus(id="database", kind="database", state="running", updated_at=now),
         v1.ComponentStatus(id="api", kind="api", state="running", updated_at=now),
