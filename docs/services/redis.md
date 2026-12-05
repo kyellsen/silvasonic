@@ -64,7 +64,7 @@
 
 ## 6. Technology Stack
 
-*   **Image:** `redis:7-alpine` (official, minimal)
+*   **Image:** `redis:8-alpine` (official, minimal)
 *   **Persistence:** None (`--save ""` or default, data is volatile)
 
 ## 7. Open Questions & Future Ideas

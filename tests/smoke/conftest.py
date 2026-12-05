@@ -75,7 +75,7 @@ def redis_container_smoke(smoke_network: Network) -> Generator[DockerContainer]:
     via the 'test-redis' alias.
     """
     container = (
-        DockerContainer("docker.io/library/redis:7-alpine")
+        DockerContainer("docker.io/library/redis:8-alpine")
         .with_exposed_ports(6379)
         .with_command("redis-server --save ''")
         .with_network(smoke_network)

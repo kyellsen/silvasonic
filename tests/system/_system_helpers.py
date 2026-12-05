@@ -19,7 +19,7 @@ from redis import Redis
 from silvasonic.core.ids import uuid7
 
 PROCESSOR_IMAGE = "localhost/silvasonic_processor:latest"
-REDIS_IMAGE = "docker.io/library/redis:7-alpine"
+REDIS_IMAGE = "docker.io/library/redis:8-alpine"
 BIRDNET_IMAGE = "localhost/silvasonic_birdnet:latest"
 
 

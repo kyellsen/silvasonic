@@ -176,7 +176,7 @@ services:
   # Named volume used for bind-mount consistency (ADR-0006).
   redis:
     container_name: silvasonic-redis
-    image: docker.io/library/redis:7-alpine
+    image: docker.io/library/redis:8-alpine
     restart: unless-stopped
     # Disable persistence — all Redis data (heartbeats, status) is volatile by design.
     command: [ "redis-server", "--save", "" ]
