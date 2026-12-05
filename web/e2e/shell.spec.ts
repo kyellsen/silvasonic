@@ -147,7 +147,7 @@ test("the command palette opens by key and goes to a page", async ({ page }, tes
 });
 
 test("a page that is not built yet says so", async ({ page }) => {
-  await page.goto("/discover");
+  await page.goto("/timeline");
   await expect(page.getByTestId("coming-page")).toBeVisible();
 });
 

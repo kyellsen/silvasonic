@@ -41,7 +41,13 @@ export const shellMiddleware: Middleware = {
 
 /** Makes a client of the API on the page's own origin, with the shell's middleware. */
 export function makeClient<P extends {}>(): Client<P> {
-  const client = createClient<P>({ baseUrl: API_BASE, credentials: "same-origin" });
+  const client = createClient<P>({
+    baseUrl: API_BASE,
+    credentials: "same-origin",
+    // A list in the query is one parameter with commas, as the contract
+    // writes it (`style: form, explode: false`).
+    querySerializer: { array: { style: "form", explode: false } },
+  });
   client.use(shellMiddleware);
   return client;
 }

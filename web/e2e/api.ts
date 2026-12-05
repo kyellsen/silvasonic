@@ -92,6 +92,45 @@ function rangeOf(url: URL): RangeName | null {
   return null;
 }
 
+/** A list parameter of the contract: one value with commas, or a repeated one. */
+function listOf(url: URL, name: string): string[] | null {
+  const values = url.searchParams
+    .getAll(name)
+    .flatMap((value) => value.split(","))
+    .filter((value) => value !== "");
+  return values.length > 0 ? values : null;
+}
+
+/**
+ * Applies the filters of a request to a recorded list, as the API does. A
+ * request without one gets the recording as it is. The recording holds one
+ * page, so whatever is asked for after it is an empty last page.
+ */
+function narrowed(path: string, url: URL, body: unknown): unknown {
+  if (path === "/species") {
+    const categories = listOf(url, "category");
+    if (!categories) return body;
+    const { items } = body as Schemas["SpeciesPage"];
+    return { items: items.filter((item) => categories.includes(item.category)), next_cursor: null };
+  }
+  if (path !== "/detections") return body;
+  if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
+  const species = listOf(url, "species_id");
+  const microphones = listOf(url, "microphone_id");
+  const least = url.searchParams.get("min_confidence");
+  const sort = url.searchParams.get("sort") ?? "-started_at";
+  if (!species && !microphones && least === null && sort === "-started_at") return body;
+  const items = (body as Schemas["DetectionPage"]).items.filter(
+    (item) =>
+      (!species || species.includes(item.species_id)) &&
+      (!microphones || microphones.includes(item.microphone_id)) &&
+      (least === null || item.confidence >= Number(least)),
+  );
+  if (sort === "started_at") items.reverse();
+  if (sort === "-confidence") items.sort((a, b) => b.confidence - a.confidence);
+  return { items, next_cursor: null };
+}
+
 async function answer(route: Route, also: Record<string, unknown>): Promise<void> {
   const url = new URL(route.request().url());
   const path = url.pathname.replace(/^\/api\/v1/, "");
@@ -102,7 +141,7 @@ async function answer(route: Route, also: Record<string, unknown>): Promise<void
     body = FIXED[path];
   } else if (path in RANGED) {
     const name = rangeOf(url);
-    body = name ? RANGED[path]?.[name] : empty(path, url);
+    body = narrowed(path, url, name ? RANGED[path]?.[name] : empty(path, url));
   }
   if (body === undefined) {
     await route.fulfill({

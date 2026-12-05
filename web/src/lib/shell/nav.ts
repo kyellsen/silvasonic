@@ -44,7 +44,7 @@ const discover: NavEntry = {
   label: () => m.nav_discover(),
   icon: Eye,
   area: "silvasonic",
-  timeAxis: false,
+  timeAxis: true,
 };
 const timeline: NavEntry = {
   id: "timeline",
@@ -173,6 +173,7 @@ export function selectables(pathname: string): string[] {
   if (pathname === "/") {
     return [m.inspector_hint_detection(), m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
   }
+  if (pathname === "/discover") return [m.inspector_hint_discover()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];
   return [];
 }

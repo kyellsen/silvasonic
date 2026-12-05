@@ -37,7 +37,10 @@ function play(): void {
 <div class="space-y-4" data-testid="detection-details">
   <div>
     <h3 class="text-xl font-semibold">{detection.common_name}</h3>
-    <p class="text-muted-foreground italic">{detection.scientific_name}</p>
+    <!-- A sound class that is no species (an engine, speech) has one name for both. -->
+    {#if detection.scientific_name !== detection.common_name}
+      <p class="text-muted-foreground italic">{detection.scientific_name}</p>
+    {/if}
   </div>
 
   <div>
