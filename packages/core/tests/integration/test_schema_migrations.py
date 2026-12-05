@@ -342,6 +342,16 @@ class TestBaseline:
                 "detection_rollups_confidence_band_tenth",
             ),
             (
+                "INSERT INTO switches (subject, subject_id, enabled) VALUES ('recorder', 'x', 1)",
+                "switches_subject_known",
+            ),
+            (
+                "INSERT INTO species (id, analyzer, label_set, label, scientific_name, "
+                "common_names, descriptions, record_type) "
+                "VALUES ('x', 'a', 'l', 'x', 'X', '{}', '{}', 'taxon')",
+                "species_record_type_known",
+            ),
+            (
                 "INSERT INTO analysis_models (id, analyzer, name, version, weights_sha256, "
                 "license, label_set) VALUES ('x', 'a', 'n', '1', 'ABC', 'CC0-1.0', 'l')",
                 "analysis_models_weights_sha256_hex",

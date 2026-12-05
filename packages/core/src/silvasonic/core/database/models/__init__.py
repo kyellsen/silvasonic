@@ -8,6 +8,7 @@ from silvasonic.core.database.models.system import (
     Microphone,
     Module,
     SettingsSection,
+    Switch,
     User,
 )
 from silvasonic.core.database.models.weather import WeatherObservation
@@ -23,6 +24,7 @@ __all__ = [
     "Recording",
     "SettingsSection",
     "Species",
+    "Switch",
     "Upload",
     "User",
     "WeatherObservation",

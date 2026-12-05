@@ -75,6 +75,14 @@ INSERT INTO species (
     NULL, NULL, NULL, NULL, NULL, NULL
 );
 
+INSERT INTO species (
+    id, analyzer, label_set, label, scientific_name, common_names, descriptions, category,
+    record_type
+) VALUES (
+    'engine', 'birdnet', 'fixture-labels-1', 'Engine_Engine', 'Engine', '{"en": "Engine"}', '{}',
+    'environment', 'sound_class'
+);
+
 INSERT INTO weather_observations (
     observed_at, source, station_code, temperature_c, humidity_percent, pressure_hpa,
     wind_speed_kmh, wind_gusts_kmh, precipitation_mm, cloud_cover_percent, uv_index,
@@ -132,3 +140,8 @@ INSERT INTO uploads (
     '2025-12-01T12-00-00Z_10s.flac', 'silvasonic/fixture/2025-12-01T12-00-00Z_10s.flac', 512000,
     1, NULL
 );
+
+-- The triggers on microphones and modules wrote a switch for each row above.
+-- One more, as a migration that starts the history of an older row writes it.
+INSERT INTO switches (subject, subject_id, enabled, enrollment_state, switched_at, estimated)
+VALUES ('microphone', '019ad5c0000070008000000000000001', 1, 'enrolled', 1764547200000000, 1);

@@ -133,12 +133,39 @@ CREATE TABLE microphones (
     workspace_name TEXT UNIQUE
 ) STRICT;
 
+CREATE TRIGGER microphones_switch_changed AFTER UPDATE OF enabled, enrollment_state ON microphones
+FOR EACH ROW
+WHEN OLD.enabled IS NOT NEW.enabled OR OLD.enrollment_state IS NOT NEW.enrollment_state
+BEGIN
+    INSERT INTO switches (subject, subject_id, enabled, enrollment_state)
+    VALUES ('microphone', NEW.id, NEW.enabled, NEW.enrollment_state);
+END;
+
+CREATE TRIGGER microphones_switch_first AFTER INSERT ON microphones
+-- A microphone's first state starts its history
+BEGIN
+    INSERT INTO switches (subject, subject_id, enabled, enrollment_state)
+    VALUES ('microphone', NEW.id, NEW.enabled, NEW.enrollment_state);
+END;
+
 CREATE TABLE modules (
     id TEXT NOT NULL PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 1 CONSTRAINT modules_enabled_bool CHECK (enabled IN (0, 1)),
     updated_at INTEGER NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
 ) STRICT;
+
+CREATE TRIGGER modules_switch_changed AFTER UPDATE OF enabled ON modules
+FOR EACH ROW WHEN OLD.enabled IS NOT NEW.enabled
+BEGIN
+    INSERT INTO switches (subject, subject_id, enabled) VALUES ('module', NEW.id, NEW.enabled);
+END;
+
+CREATE TRIGGER modules_switch_first AFTER INSERT ON modules
+-- A module's first state starts its history
+BEGIN
+    INSERT INTO switches (subject, subject_id, enabled) VALUES ('module', NEW.id, NEW.enabled);
+END;
 
 CREATE TABLE recordings (
     id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(
@@ -215,6 +242,12 @@ CREATE TABLE species (
     description_sources TEXT NOT NULL DEFAULT '{}'
         CONSTRAINT species_description_sources_json CHECK (json_valid(description_sources)),
     category TEXT NOT NULL DEFAULT 'other',
+    -- species: a taxon; sound_class: a class that is none, such as an engine
+    -- or a human voice, which is not counted as a species. From the label
+    -- set where it says so, else from the category
+    -- (silvasonic.core.schemas.species.record_type_of)
+    record_type TEXT NOT NULL DEFAULT 'species'
+        CONSTRAINT species_record_type_known CHECK (record_type IN ('species', 'sound_class')),
     watched INTEGER NOT NULL DEFAULT 0 CONSTRAINT species_watched_bool CHECK (watched IN (0, 1)),
     -- Picture in the BirdNET workspace and what its licence asks to show with it
     image_path TEXT,
@@ -225,6 +258,95 @@ CREATE TABLE species (
     conservation_status TEXT,
     UNIQUE (label_set, label)
 ) STRICT;
+
+CREATE VIEW switch_intervals AS
+-- Each state of a microphone or module from its switch to the next one
+-- (ended_at NULL: the state it is in now). active: a module switched on, or
+-- a microphone switched on and enrolled, the state the Controller records
+-- from. "On at t" is active AND started_at <= t AND (ended_at IS NULL OR
+-- ended_at > t). Intervals follow the order of writing; their times are what
+-- the clock said, so after a clock set late one can end before it starts.
+SELECT
+    id AS switch_id,
+    subject,
+    subject_id,
+    enabled,
+    enrollment_state,
+    enabled = 1 AND (subject = 'module' OR enrollment_state = 'enrolled') AS active,
+    switched_at AS started_at,
+    lead(switched_at) OVER subject_order AS ended_at,
+    estimated
+FROM switches
+WINDOW subject_order AS (PARTITION BY subject, subject_id ORDER BY id);
+
+CREATE VIEW switched_on AS
+-- When each microphone and module was last switched on: the start of its
+-- latest active interval that follows an inactive one, or none. on_now: it
+-- is active still. A subject never active has no row.
+WITH changes AS (
+    SELECT
+        switch_id,
+        subject,
+        subject_id,
+        active,
+        started_at,
+        estimated,
+        lag(active) OVER (PARTITION BY subject, subject_id ORDER BY switch_id) AS was_active,
+        last_value(active) OVER (
+            PARTITION BY subject, subject_id ORDER BY switch_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        ) AS active_now
+    FROM switch_intervals
+)
+SELECT subject, subject_id, started_at AS switched_on_at, active_now AS on_now, estimated
+FROM changes
+WHERE switch_id IN (
+    SELECT max(switch_id)
+    FROM changes
+    WHERE active = 1 AND was_active IS NOT 1
+    GROUP BY subject, subject_id
+);
+
+CREATE TABLE switches (
+    -- Every state a microphone or a module was switched to, in the order the
+    -- station wrote them: what coverage ("was it meant to record at t?") and
+    -- overdue analysis ("since when is it on?") are computed from (views
+    -- switch_intervals and switched_on). Only grows: the triggers below
+    -- write it, two more refuse every UPDATE and DELETE. No reference to the
+    -- row it describes, so the history outlives a deleted microphone.
+    --
+    -- The order of writing, also where the clock went back
+    id INTEGER PRIMARY KEY,
+    subject TEXT NOT NULL
+        CONSTRAINT switches_subject_known CHECK (subject IN ('microphone', 'module')),
+    -- microphones.id or modules.id
+    subject_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL CONSTRAINT switches_enabled_bool CHECK (enabled IN (0, 1)),
+    -- microphones.enrollment_state; NULL for a module
+    enrollment_state TEXT,
+    -- When the state was written, as the station's clock said: an unset
+    -- clock gives a wrong time here as it does in recordings
+    switched_at INTEGER NOT NULL
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    -- 1: not seen when it happened but estimated, by a migration that starts
+    -- the history of a row older than the history; 0 for what a trigger wrote
+    estimated INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT switches_estimated_bool CHECK (estimated IN (0, 1)),
+    CONSTRAINT switches_enrollment_state_microphone_only
+        CHECK ((subject = 'microphone') = (enrollment_state IS NOT NULL))
+) STRICT;
+
+CREATE INDEX ix_switches_subject ON switches (subject, subject_id, id);
+
+CREATE TRIGGER switches_never_deleted BEFORE DELETE ON switches
+BEGIN
+    SELECT RAISE(ABORT, 'switches only grows: a switch is never deleted');
+END;
+
+CREATE TRIGGER switches_never_updated BEFORE UPDATE ON switches
+BEGIN
+    SELECT RAISE(ABORT, 'switches only grows: a switch is never changed');
+END;
 
 CREATE TABLE uploads (
     id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(

@@ -41,6 +41,13 @@ SPECIES_CATEGORIES: frozenset[str] = frozenset(get_args(SpeciesCategory))
 #: Categories whose classes are not a species with an article and a picture.
 NON_SPECIES_CATEGORIES: frozenset[str] = frozenset({"human", "environment", "other"})
 
+#: Whether a class is a taxon (``species``) or a sound that is none
+#: (``sound_class``: an engine, a human voice, a gunshot).  A sound class is
+#: not counted as a species.  BirdNET+ V3.0 states it per class
+#: (``record_type`` in its label file); for a label set that does not,
+#: :func:`record_type_of` derives it from the category.
+SpeciesRecordType = Literal["species", "sound_class"]
+
 #: The category of a taxon group as a model's taxonomy names it, lower case.
 #: Scientific class names and the English words both occur.
 _TAXON_GROUP_CATEGORIES: dict[str, SpeciesCategory] = {
@@ -90,6 +97,17 @@ def species_id(scientific_name: str) -> str:
 def is_species(category: str) -> bool:
     """Whether a class of this category is a species: something to look up and picture."""
     return category not in NON_SPECIES_CATEGORIES
+
+
+def record_type_of(category: str) -> SpeciesRecordType:
+    """The record type of a class whose label set states none, from its category.
+
+    >>> record_type_of("bird")
+    'species'
+    >>> record_type_of("environment")
+    'sound_class'
+    """
+    return "species" if is_species(category) else "sound_class"
 
 
 def category_of_taxon_group(taxon_group: str) -> SpeciesCategory | None:

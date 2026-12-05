@@ -61,6 +61,8 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [x] BirdNET claims a recording in a short transaction with a lease instead of a row lock held during inference
 - [x] Hourly rollups per microphone and species, written with each detection (`detection_rollups`)
 - [x] Janitor: batched retention of old detections (off by default), regular passive WAL checkpoint
+- [x] Switch history of microphones and modules in the baseline (`switches`, written by triggers, only grows), read through the views `switch_intervals` and `switched_on` (decided 2026-12-05, ADR-0037)
+- [x] `species.record_type`: a sound class (engine, voice) is told apart from a species in the baseline; BirdNET V2.4 derives it from the category until V3.0 states it per class
 - [x] Decide before the schema freezes whether a rollup row needs more key or columns: decided 2026-12-05, the key gains the recording's clock state and the confidence band in tenths, in the baseline (ADR-0037). A `min_confidence` filter on statistics is answerable in whole tenths; one between two tenths is refused
 - [x] Retention and checkpoint follow the clock instead of every Nth Indexer cycle, which can take many seconds on a full disk (the Janitor runs in its own task; bug hunt P-01)
 - [ ] Before retention is switched on anywhere: decide what happens to a detection whose clip cannot be removed (it stalls the retention) and to reviewed detections (deleted like all others). Each clip path is resolved against its analyzer's own workspace, and a path that leaves it is refused and logged (bug hunt S-03)

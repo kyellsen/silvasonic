@@ -164,13 +164,46 @@ The first six columns are the primary key. The table is `WITHOUT ROWID`, so the 
 
 **TO-BE:** The Janitor's batched retention of old detections (v0.9.0) keeps these rows. The API and the interface read their timelines and heat maps from here instead of scanning `detections` (v0.10.0, v0.11.0). Nothing reviews detections yet; whether a rejected or corrected detection changes a counter is decided with the code that writes the review.
 
+### Switch History
+
+**AS-IS:** `switches` holds every state a Microphone or a Module was switched to, in the order the station wrote them (decided 2026-12-05). Coverage ("was this microphone meant to record at t?") and overdue analysis ("since when is the bat module on?") are computed from it, by the API and the storage alike, through the two views below.
+
+| Column             | Type      | Meaning                                                                                       |
+| :----------------- | :-------- | :-------------------------------------------------------------------------------------------- |
+| `id`               | `INTEGER` | Order of writing, also where the clock went back                                              |
+| `subject`          | `TEXT`    | `microphone` or `module`                                                                      |
+| `subject_id`       | `TEXT`    | `microphones.id` (hex) or `modules.id`; no reference, so the history outlives a deleted row   |
+| `enabled`          | `INTEGER` | 0 or 1                                                                                        |
+| `enrollment_state` | `TEXT`    | `microphones.enrollment_state`; `NULL` for a module                                           |
+| `switched_at`      | `INTEGER` | When the state was written, as the station's clock said                                       |
+| `estimated`        | `INTEGER` | 1 where a migration estimated the state of a row older than the history; 0 for a trigger's row |
+
+*   **Written by triggers, never by code.** An insert into `microphones` or `modules` writes the row's first state, so no query needs a case without history. An update writes a switch when `enabled` (or a microphone's `enrollment_state`) takes another value, and nothing for any other column. Every writer, the ORM included, is covered.
+*   **Only grows.** Two triggers refuse every `UPDATE` and `DELETE` of `switches`. A rebuild of `switches` drops the triggers of `microphones` and `modules` and both views first and creates them again last; a rebuild of `microphones` or `modules` creates their two triggers again (ADR-0039 §2).
+*   **Times are what the clock said.** A switch while the clock was unset carries a wrong time, as `recordings` does. The order of the history is the order of writing (`id`), not of the times.
+
+| View               | Answers                    | Columns                                                                                                   |
+| :----------------- | :------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `switch_intervals` | Was it on at *t*?          | `switch_id`, `subject`, `subject_id`, `enabled`, `enrollment_state`, `active`, `started_at`, `ended_at` (`NULL`: now), `estimated` |
+| `switched_on`      | Since when has it been on? | `subject`, `subject_id`, `switched_on_at`, `on_now`, `estimated`; no row for one never on                 |
+
+`active` is a module switched on, or a microphone switched on **and** enrolled, the state the Controller records from. A microphone or module was on at *t* if
+
+```sql
+SELECT 1 FROM switch_intervals
+WHERE subject = :subject AND subject_id = :id AND active
+  AND started_at <= :t AND (ended_at IS NULL OR ended_at > :t)
+```
+
+finds a row; the expected time of a range is the sum of the active intervals clipped to it. `switched_on_at` is the start of the latest active interval that follows an inactive one: a second active state in a row is no new switch-on.
+
 ### Species Rows
 
 One row per class an analyzer reports (ADR-0033). The analyzer inserts the first block with the first detection of a label and does not touch the row again; the second and third are filled later by the species enrichment ([BirdNET](../birdnet/README.md#species-enrichment-task)) and stay empty on a station without internet.
 
 | Columns                                                         | Holds                                                                                                   | Written by                    |
 | :-------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------- |
-| `id`, `analyzer`, `label`, `scientific_name`, `common_names`, `category`, `watched` | Identity and names of the class                                                         | Analyzer, on first detection  |
+| `id`, `analyzer`, `label`, `scientific_name`, `common_names`, `category`, `record_type`, `watched` | Identity and names of the class; `record_type` is `species` for a taxon and `sound_class` for a sound that is none (engine, voice), which is not counted as a species | Analyzer, on first detection  |
 | `descriptions`, `description_sources`                           | Plain text by language, and per language the article URL and licence of that text                       | Species enrichment            |
 | `image_path`, `image_source`, `image_author`, `image_license`, `image_license_url` | Picture in the analyzer's workspace with its attribution: file page, author, licence name and licence URL as Wikimedia Commons reports them | Species enrichment            |
 | `conservation_status`                                           | IUCN Red List status                                                                                    | Nothing yet                   |

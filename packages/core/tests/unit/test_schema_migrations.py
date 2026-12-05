@@ -27,7 +27,7 @@ from silvasonic.core.database.schema import (
 # tests/fixtures/database/v0001.sql and regenerates schema.sql
 # (services/database/README.md, Schema Management); afterwards never again.
 RELEASED_SHA256 = {
-    1: "b1ad432a358803305c0ae038166f339518d4cf3f164e976542f7c2839665f488",
+    1: "09c7b687562fdef6058fff76d00753b68ece57f55b2fc19ee693b63ca0d0dc0a",
 }
 
 

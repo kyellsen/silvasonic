@@ -35,6 +35,7 @@ from silvasonic.test_utils.schema import (
     REBUILD_MODULES,
     connect,
     next_release,
+    rebuild,
     schema_objects,
     schema_version,
     table_names,
@@ -262,6 +263,35 @@ class TestUpgrade:
 
         assert problems == ["settings.birdnet: keys the model does not know: ['volume']"]
         assert schema_version(step.backup_path(path)) == SCHEMA_VERSION
+
+    async def test_switch_history_survives_rebuilds_and_keeps_growing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A rebuild of ``switches`` and of ``microphones`` keeps every switch and every trigger.
+
+        The triggers of ``microphones`` and ``modules`` and the two views name
+        ``switches``, so its rebuild drops and creates them again (ADR-0039 §2).
+        """
+        path = tmp_path / "silvasonic.db"
+        before = build(path, SCHEMA_VERSION)
+        release = next_release(rebuild("switches"), rebuild("microphones"))
+        monkeypatch.setattr(schema, "migrations", lambda: release)
+        monkeypatch.setattr(schema, "SCHEMA_VERSION", len(release))
+        monkeypatch.setattr(session, "SCHEMA_VERSION", len(release))
+
+        step.run(path, lock_timeout_s=5, available=release)
+
+        assert await problems_at_head(path, expected_at_head(before, SCHEMA_VERSION)) == []
+        connection = connect(path)
+        try:
+            connection.execute("UPDATE microphones SET enabled = 1 - enabled")
+            connection.execute("UPDATE modules SET enabled = 1 - enabled WHERE id = 'birdnet'")
+            written = connection.execute("SELECT count(*) FROM switches").fetchone()[0]
+            with pytest.raises(sqlite3.IntegrityError, match="switches only grows"):
+                connection.execute("DELETE FROM switches")
+        finally:
+            connection.close()
+        assert written == len(before["switches"]) + 2
 
     def test_fixture_database_refuses_a_broken_reference(self, tmp_path: Path) -> None:
         """The fixture is loaded with foreign keys on, as a station writes."""
