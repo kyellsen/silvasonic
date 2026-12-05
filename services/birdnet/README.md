@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [birdnet.md](../../docs/user_stories/birdnet.md)
 
-**AS-IS:** On-device inference service for avian species classification using BirdNET's native TFLite model pipeline. Automatically analyzes indexed recordings, writes detections to the database, and extracts audio clips of detected bird calls.
+**AS-IS:** On-device inference service for avian species classification: BirdNET V2.4 on LiteRT (ADR-0046). The worker can run BirdNET+ V3.0 on ONNX Runtime when the `model` setting names it, but the image does not ship the V3.0 files yet: a station that chooses V3.0 today falls back to V2.4 (TO-BE, [Technology Stack](#6-technology-stack)). Automatically analyzes indexed recordings, writes detections to the database, and extracts audio clips of detected bird calls.
 **Target:** Enriched species metadata (i18n, IUCN status), spectrogram overlays, custom model fine-tuning (v1.0.0+).
 
 ---
@@ -12,13 +12,13 @@
 ## 1. The Problem / The Gap
 
 *   **Audible Analysis:** Identifying bird species from audio recordings requires automated classification — manual review of 24/7 field recordings is infeasible.
-*   **Model Complexity:** BirdNET-Analyzer is a complex pipeline of TFLite models and custom logic, requiring a dedicated service to encapsulate the inference workflow and memory management.
+*   **Model Complexity:** BirdNET is a pipeline of an acoustic model, a range model, label tables and custom logic, requiring a dedicated service to encapsulate the inference workflow and memory management.
 *   **Resource Constraints:** Running ML inference on an RPi 5 demands explicit memory management (`gc.collect()`, executor-bound I/O) to prevent OOM conditions during continuous operation.
 
 ## 2. User Benefit
 
 *   **Biodiversity Insight:** Automatic species lists per recording session, location, and time period — no manual listening required. (US-B01)
-*   **Location Awareness:** Species detection is restricted to regionally and seasonally occurring species using the BirdNET meta-model and station coordinates. (US-B03)
+*   **Location Awareness:** Species detection is restricted to regionally and seasonally occurring species using the model's range model and station coordinates. (US-B03)
 *   **Tunable Accuracy:** Minimum confidence, sensitivity, overlap, and processing order are adjustable via database configuration. (US-B04, US-B07)
 *   **Backlog Processing:** The worker autonomously processes accumulated recordings when enabled or re-enabled. (US-B06)
 *   **Audio Evidence:** Each detection includes an extracted WAV clip with configurable padding for manual verification. (US-B01)
@@ -29,15 +29,19 @@
 
 ### Inputs
 
-*   **Audio Files:** Processed recordings (48 kHz) from the Recorder workspace, or the raw file of a raw-only microphone, which is 48 kHz by profile rule (ADR-0011). Mounted **read-only** (Consumer Principle, ADR-0009). BirdNET does not resample: a file at another rate is not analysed and its `analysis_state` entry becomes `skipped` with reason `sample_rate_unsupported`. The check reads the file itself, not `recordings.sample_rate_hz`, which holds the microphone's native rate.
+*   **Audio Files:** Processed recordings (48 kHz) from the Recorder workspace, or the raw file of a raw-only microphone, which is 48 kHz by profile rule (ADR-0011). Mounted **read-only** (Consumer Principle, ADR-0009). A file at another rate is not analysed and its `analysis_state` entry becomes `skipped` with reason `sample_rate_unsupported`. A model that takes another rate (V3.0: 32 kHz) gets the 48 kHz audio resampled by the worker; the Recorder is not touched. The check reads the file itself, not `recordings.sample_rate_hz`, which holds the microphone's native rate.
 *   **Database Queue:** Polls for unanalyzed files via the Worker Pull Pattern (ADR-0018).
-*   **Database Configuration:** Reads the `birdnet` and `station` sections of the `settings` table via Snapshot Refresh (ADR-0031): `min_confidence`, `sensitivity`, `overlap_s`, `clip_padding_s`, `thread_count`, `processing_order`, and the station's `latitude`/`longitude`.
+*   **Database Configuration:** Reads the `birdnet` and `station` sections of the `settings` table via Snapshot Refresh (ADR-0031): `model`, `min_confidence`, `sensitivity`, `overlap_s`, `clip_padding_s`, `thread_count`, `processing_order`, and the station's `latitude`/`longitude`.
 
 ### Processing
 
-*   **Native Inference:** Loads the BirdNET TFLite model once at startup via `ai-edge-litert` (resident in memory). Splits processed recordings into 3-second audio windows and runs inference per chunk on a background thread. When the windows do not divide the recording evenly, one extra window is aligned to its end, so every sample is analysed (a 10 s segment without overlap gets windows at 0, 3, 6 and 7 s). No CLI subprocess, no CSV intermediaries, no `birdnetlib` wrapper (ADR-0027).
+*   **Model Choice:** The `model` setting names `birdnet-2.4` (default until the image ships V3.0) or `birdnet-plus-3.0-10k-bnl` (FP16, 10 064 classes, its own label table with `record_type` and range model positions). The 12K build (FP32, 11 725 classes) is pinned in `silvasonic.birdnet.models` but not selectable: about 0.7 GB at its peak is above the worker's 512 MB limit until a measurement on the Pi says otherwise. Each model is a row in `analysis_models` and a set of files checked against their SHA-256 before loading.
+    *   **At the start**, a model that cannot be loaded (files missing, a row in `analysis_models` that differs) makes the worker fall back to V2.4 and log `birdnet.model_fallback` once; it ends only when V2.4 itself does not load.
+    *   **A changed setting** is loaded at the next refresh. The model in use is released first, so only one is in memory. If the new one fails (`birdnet.model_change_failed`), the previous one is loaded again, and the failed value is not tried again until the setting changes.
+    *   Which model becomes the Pi's default is decided by a measurement there (milestone v0.9.0).
+*   **Native Inference:** Loads the model once (resident in memory) through its runtime: V2.4 on `ai-edge-litert`, whose output is logits; V3.0 on `onnxruntime`, whose graph ends in the sigmoid. `engine.py` hides the difference behind one interface, and the `sensitivity` setting acts on both as the same slope on the logit. Splits processed recordings into 3-second audio windows and runs inference per chunk on a background thread; for V3.0 the recording is resampled to 32 kHz once (`soxr`, high quality), not per window. When the windows do not divide the recording evenly, one extra window is aligned to its end, so every sample is analysed (a 10 s segment without overlap gets windows at 0, 3, 6 and 7 s). No CLI subprocess, no CSV intermediaries, no `birdnetlib` wrapper (ADR-0027).
 *   **Segment Boundaries:** The Recorder splits audio into segments, which can cut a call in two. When the previous segment of the same microphone ends where the current one starts (within 1 s) and is still on disk, its last 1.5 s are prepended and one extra *seam window* spans the boundary. Its detections belong to the current recording and start up to 1.5 s before it. A gap (FFmpeg restart, device unplugged) or a deleted predecessor skips the seam window. Cost: one more inference per segment.
-*   **Location Filtering:** Runs the BirdNET meta-model with station coordinates + week-of-year to generate a species mask. Species outside the geographic/seasonal range are excluded from results. The week (BirdNET's 48-week year, four per month) comes from each recording's own timestamp, so a backlog is filtered by the season it was recorded in; masks are cached per week and dropped when the location changes.
+*   **Location Filtering:** Runs the range model of the model in use with station coordinates + week-of-year to generate a species mask, at BirdNET's threshold of 0.03. A class the range model does not know (a V3.0 sound class) is never filtered. Species outside the geographic/seasonal range are excluded from results. The week (BirdNET's 48-week year, four per month) comes from each recording's own timestamp, so a backlog is filtered by the season it was recorded in; masks are cached per week and dropped when the location changes. The range model is loaded for each new week and released once its mask is built, so it holds no memory between weeks.
 *   **Clip Extraction:** Extracts WAV audio clips for each detection (detection time range ± configurable padding).
 *   **Species Enrichment (best effort):** The first time a species is detected, a description (English and German) and a picture are fetched from Wikipedia and stored with the species, so the station can show them offline afterwards. This is the only step that needs internet access; without it a species simply has no description or picture yet. Sound classes that are not species are skipped, and a lookup that found no article or no usable picture is repeated after six hours at the earliest.
     *   **Never in the analysis loop.** The lookups run in a background task of their own with its own queue ([Species Enrichment Task](#species-enrichment-task)). The loop only hands over the labels it detected, so a station without internet analyses at full speed.
@@ -64,7 +68,7 @@
 | **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread; Wikipedia lookups in a separate asyncio task |
 | **State**        | Stateless (clips are output artifacts, not internal state)                             |
 | **Privileges**   | Rootless                                                                               |
-| **Resources**    | High — CPU-intensive inference (TFLite Lite variant for RPi)                           |
+| **Resources**    | High — CPU-intensive inference; memory limit 512 MB (`worker_registry.py`). Peak resident on x86_64, one thread: V2.4 about 350 MB, V3.0 BNL about 480 MB, V3.0 12K about 0.7 GB (hence not selectable) |
 | **QoS Priority** | `oom_score_adj=+500` — **Expendable**. OOM Killer targets this before Recorder.        |
 
 > [!IMPORTANT]
@@ -83,7 +87,7 @@
 | `SILVASONIC_WORKSPACE_DIR`                     | BirdNET workspace (clips, read-write)   | `/data/birdnet`     |
 | `SILVASONIC_RECORDINGS_DIR`                    | Processed recordings (read-only mount)  | `/data/recorder`    |
 | `SILVASONIC_REDIS_URL`                         | Redis connection string                 | `redis://…:6379/0`  |
-| `SILVASONIC_BIRDNET_MODEL_DIR`                 | Model directory (TFLite + labels)       | `/app/models`       |
+| `SILVASONIC_BIRDNET_MODEL_DIR`                 | Model directory (weights, labels, licences of every pinned model) | `/app/models` |
 | `${WORKSPACE}/recorder:ro,z`                   | All recorder workspaces (read-only)     | —                   |
 | `${WORKSPACE}/birdnet:z`                       | BirdNET workspace (clips, read-write)   | —                   |
 
@@ -96,11 +100,11 @@
 
 ## 6. Technology Stack
 
-*   **ML Runtime:** `ai-edge-litert` (Google's TFLite successor) — mandatory for resource-constrained RPi 5 deployment.
+*   **ML Runtimes:** `ai-edge-litert` (Google's TFLite successor) for V2.4, `onnxruntime` for V3.0 — no TensorFlow, no `birdnet` package (it brings `pandas`). `soxr` resamples.
 *   **Audio I/O:** `soundfile` (WAV read/write, clip extraction), `numpy` (spectrogram processing, 3-second chunk splitting).
 *   **HTTP:** `httpx` (Wikipedia lookups of the species enrichment).
 *   **Python:** `silvasonic-core` (core lifecycle infrastructure, health monitoring, two-phase logging, heartbeats), `structlog` (JSON logging).
-*   **Models:** BirdNET Global 6K V2.4 — FP32 classifier (~30 MB) + FP16 meta-model (~10 MB) + labels file. Models are downloaded at container build time from the `birdnetlib` PyPI wheel.
+*   **Models:** BirdNET Global 6K V2.4 — FP32 classifier (~30 MB) + FP16 meta-model (~10 MB) + labels file. Models are downloaded at container build time from the `birdnetlib` PyPI wheel. BirdNET+ V3.0 (Zenodo record 24362980) — 12K FP32 (345 MB) with the 14K range model, or BNL FP16 (68 MB) with its own range model; pinned in `silvasonic.birdnet.models`. **TO-BE:** the Containerfile fetches the V3.0 files against the same pins.
 *   **Base Image:** `python:3.14-slim-trixie` (Containerfile).
 
 ---
@@ -124,11 +128,11 @@ BirdNET implements the Worker Pull Orchestration pattern (ADR-0018):
 1. Polls the database for files that have not yet been analyzed by this service.
 2. Claims a single recording atomically.
 3. After successful inference, writes its `analysis_state` entry (`silvasonic.core.schemas.analysis.AnalysisState`): `{"state": "done", "reason": null, "finished_at": "<RFC 3339 UTC>", "detection_count": <n>}`.
-4. On failure it writes `failed` with a short reason code (`file_missing`, `error`), or `skipped` with `sample_rate_unsupported`, so the recording is not claimed again. The error text goes to the log, not the database.
+4. On failure it writes `failed` with a short reason code (`file_missing`, `error`), or `skipped` with `sample_rate_unsupported`, so the recording is not claimed again. The error text goes to the log, not the database. Scores that are NaN or infinite are a fault of the run, not of the recording: it is neither `done` nor `failed`, its claim stays `running` and is taken over after the claim lease (`birdnet.inference_error` in the log).
 
 ### Detections & Species
 
-Each detection stores `analyzer = "birdnet"`, `started_at`/`ended_at`, the label as BirdNET reported it (`"Turdus merula_Eurasian Blackbird"`) and `species_id`, the slug of the scientific name (`turdus-merula`, ADR-0033). The first time a label is detected, BirdNET inserts a minimal `species` row (`ON CONFLICT DO NOTHING`): `id`, `analyzer`, `label`, `scientific_name`, `common_names: {"en": …}`, empty `descriptions`, and `category` — `bird`, or `other` when both halves of the label are identical (a sound class such as `Dog_Dog`). Existing rows are never changed. The insert runs in its own short transaction, apart from the detections.
+Each detection stores `analyzer = "birdnet"`, `started_at`/`ended_at`, the label as BirdNET reported it (`"Turdus merula_Eurasian Blackbird"`) and `species_id`, the slug of the scientific name (`turdus-merula`, ADR-0033). The first time a label is detected, BirdNET inserts a minimal `species` row (`ON CONFLICT DO NOTHING`): `id`, `analyzer`, `label`, `scientific_name`, `common_names` (V3.0: up to 36 languages from its label table, keyed by language tag such as `de` or `pt-PT`; V2.4: English), empty `descriptions`, `category` from the class's taxon group (V3.0's *Homo sapiens* is `human`), and `record_type`, `species` or `sound_class` (V3.0 states it or its taxon group implies it; V2.4 derives it from the category). Existing rows are never changed. The insert runs in its own short transaction, apart from the detections.
 
 The detections of a recording, their hourly counts in `detection_rollups` and the recording's `analysis_state` entry are written in one transaction (`silvasonic.core.database.rollups.store_detections`): either all three are stored or none. The table is described in the [Database README](../database/README.md).
 
@@ -170,7 +174,8 @@ What a lookup stores and what it refuses to store is described under [Processing
 
 BirdNET uses the Snapshot Refresh pattern to dynamically react to configuration changes without requiring a full container restart:
 - Reads configuration values every poll cycle.
-- If latitude/longitude changed, the species mask is recomputed from the meta-model.
+- If latitude/longitude changed, the species mask is recomputed from the range model.
+- If `model` changed, the other model is loaded and every species mask is dropped.
 - Tuning parameters (`min_confidence`, `sensitivity`, `overlap_s`) take effect on the next recording.
 - A stored value the settings model rejects (`min_confidence: 0.0`, say) does not stop the worker: it analyses on with the values in use, or with the defaults if it has none yet, and logs `birdnet.settings_invalid` with every field at fault. Correct the row; the next refresh reads it. A database that cannot be read at the start is the same case: `birdnet.settings_unavailable`, then the defaults until the first refresh.
 

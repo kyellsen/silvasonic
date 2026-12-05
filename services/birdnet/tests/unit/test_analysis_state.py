@@ -86,8 +86,6 @@ async def _run_once(
             pass
 
     with (
-        patch("builtins.open"),
-        patch("silvasonic.birdnet.service.Interpreter"),
         patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
         patch("silvasonic.birdnet.service.register_species", new=AsyncMock()) as ensure,
         patch.object(service, "_refresh_config"),

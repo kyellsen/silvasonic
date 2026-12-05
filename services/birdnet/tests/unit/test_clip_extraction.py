@@ -5,7 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from silvasonic.birdnet.service import MODEL_SR, BirdNETService
+from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.service import INPUT_SR, WINDOW_SAMPLES, BirdNETService
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ class TestClipExtraction:
     async def test_clip_extraction_writes_wav(self, service: BirdNETService) -> None:
         """The loop should write bounded audio clips using Soundfile."""
         # Setup dummy audio (10 seconds)
-        audio_length = 10 * MODEL_SR
+        audio_length = 10 * INPUT_SR
         dummy_audio = np.ones(audio_length, dtype=np.float32)
 
         # Mock dependencies in run_in_executor
@@ -90,12 +91,12 @@ class TestClipExtraction:
                 side_effect=lambda p, *_a, **_k: Path(p).touch(),
             ) as mock_sf_write,
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
-            patch("silvasonic.birdnet.service.sf.read", return_value=(dummy_audio, MODEL_SR)),
+            patch("silvasonic.birdnet.service.sf.read", return_value=(dummy_audio, INPUT_SR)),
         ):
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                mock_interpreter,
+                LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
                 labels,
                 allowed_mask,
                 loc_filter_active=False,
@@ -115,14 +116,14 @@ class TestClipExtraction:
         # Written beside the clip under a temporary name, then renamed into place
         assert args[0] == str(service.clips_dir / ".42_0_3000_Turdusmerula.part.wav")
         assert (service.clips_dir / "42_0_3000_Turdusmerula.wav").exists()
-        assert len(args[1]) == int(4.0 * MODEL_SR)
+        assert len(args[1]) == int(4.0 * INPUT_SR)
 
     async def _sync_to_async(self, func: Any, *args: Any) -> Any:
         return func(*args)
 
     async def test_clip_extraction_soft_fails(self, service: BirdNETService) -> None:
         """If Soundfile fails, the detection should still persist but without clip_path."""
-        dummy_audio = np.ones(10 * MODEL_SR, dtype=np.float32)
+        dummy_audio = np.ones(10 * INPUT_SR, dtype=np.float32)
         mock_loop = MagicMock()
 
         def run_in_executor_mock(executor: Any, func: Any, *args: Any) -> asyncio.Task[Any]:
@@ -155,12 +156,12 @@ class TestClipExtraction:
         with (
             patch("silvasonic.birdnet.service.sf.write", side_effect=OSError("Disk Full")),
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
-            patch("silvasonic.birdnet.service.sf.read", return_value=(dummy_audio, MODEL_SR)),
+            patch("silvasonic.birdnet.service.sf.read", return_value=(dummy_audio, INPUT_SR)),
         ):
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                mock_interpreter,
+                LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
                 labels,
                 allowed_mask,
                 loc_filter_active=False,
@@ -181,7 +182,7 @@ class TestWriteClipWholeOrNotAtAll:
         from silvasonic.birdnet.service import write_clip
 
         dest = tmp_path / "rec_0_3000_Turdus.wav"
-        assert write_clip(dest, np.zeros(MODEL_SR, dtype=np.float32), MODEL_SR) is True
+        assert write_clip(dest, np.zeros(INPUT_SR, dtype=np.float32), INPUT_SR) is True
 
         assert dest.stat().st_size > 0
         assert sorted(p.name for p in tmp_path.iterdir()) == [dest.name]
@@ -196,7 +197,7 @@ class TestWriteClipWholeOrNotAtAll:
 
         dest = tmp_path / "rec_0_3000_Turdus.wav"
         with patch.object(svc_module.sf, "write", side_effect=full_disk):
-            written = svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), MODEL_SR)
+            written = svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), INPUT_SR)
 
         assert written is False
         assert list(tmp_path.iterdir()) == []
@@ -209,7 +210,7 @@ class TestWriteClipWholeOrNotAtAll:
         with patch.object(
             svc_module.sf, "write", side_effect=OSError(28, "No space left on device")
         ):
-            assert svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), MODEL_SR) is False
+            assert svc_module.write_clip(dest, np.zeros(10, dtype=np.float32), INPUT_SR) is False
 
         assert dest.read_bytes() == b"complete clip"
         assert sorted(p.name for p in tmp_path.iterdir()) == [dest.name]

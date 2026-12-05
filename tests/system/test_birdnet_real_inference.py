@@ -1,26 +1,71 @@
-"""System testing for BirdNET inference explicitly running real ai-edge-litert."""
+"""Golden recordings: every pinned bird model, run for real on known calls.
+
+Each model the ``model`` setting offers analyses the three reference
+recordings in ``tests/fixtures/audio/`` with its own runtime, label table and
+range model, as the worker does.  The test pins, per model and recording, the
+species with the highest score and that score, within a tolerance: a model
+file, a runtime or a resampler that changes the result shows here.
+
+The tolerance covers the difference between machines: the FP16 BNL build
+runs in another precision on the Pi's arm64 than on x86_64.
+
+The models' files are looked up in ``SILVASONIC_BIRDNET_MODEL_DIR``; where
+V2.4's are missing, they are copied out of the built image.  A model whose
+files are not there is skipped, so the test runs wherever the files are.
+"""
+
+from __future__ import annotations
 
 import os
 import subprocess
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from silvasonic.birdnet.service import BirdNETService
+from silvasonic.birdnet.engine import load_engine
+from silvasonic.birdnet.labels import read_label_table
+from silvasonic.birdnet.models import PINNED, BirdnetModel, verify_files
+from silvasonic.birdnet.service import BirdNETService, birdnet_week
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 
 # Default image name as built by podman-compose / just build
 _BIRDNET_IMAGE = "localhost/silvasonic_birdnet:latest"
 
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "audio"
+ROBIN = "XC521936 - European Robin - Erithacus rubecula.wav"
+BLACKBIRD = "XC589788 - Common Blackbird - Turdus merula.wav"
+SPARROW = "XC808026 - House Sparrow - Passer domesticus.wav"
 
-@pytest.fixture
-def fixtures_dir() -> Path:
-    """Return path to audio fixtures."""
-    return Path(__file__).parent.parent / "fixtures" / "audio"
+#: How far a score may lie from the golden one.
+SCORE_TOLERANCE = 0.05
+
+#: Per model and recording: the species with the highest score, and that score.
+#: Recorded on x86_64 at sensitivity 1, overlap 0, in Hamburg on 1 May.
+GOLDEN: dict[str, dict[str, tuple[str, float]]] = {
+    "birdnet-2.4": {
+        ROBIN: ("Erithacus rubecula", 0.87),
+        BLACKBIRD: ("Turdus merula", 0.65),
+        SPARROW: ("Passer domesticus", 0.93),
+    },
+    "birdnet-plus-3.0-12k": {
+        ROBIN: ("Erithacus rubecula", 0.89),
+        BLACKBIRD: ("Turdus merula", 0.84),
+        SPARROW: ("Passer domesticus", 0.83),
+    },
+    "birdnet-plus-3.0-10k-bnl": {
+        ROBIN: ("Erithacus rubecula", 0.93),
+        BLACKBIRD: ("Turdus merula", 0.88),
+        SPARROW: ("Passer domesticus", 0.85),
+    },
+}
 
 
 @pytest.fixture(scope="session")
 def birdnet_model_dir() -> Path:
-    """Ensure BirdNET models are available, extracting from container image if needed.
+    """The directory with the models' files, V2.4's copied out of the image if missing.
 
     On CI the models only exist inside the previously built container image.
     This fixture copies them to a host-local directory via ``podman cp`` so
@@ -29,7 +74,7 @@ def birdnet_model_dir() -> Path:
     model_dir = Path(
         os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/tmp/birdnet_models"),
     )
-    sentinel = model_dir / "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite"
+    sentinel = model_dir / PINNED["birdnet-2.4"].acoustic.weights.name
 
     if sentinel.exists():
         return model_dir
@@ -65,113 +110,98 @@ def birdnet_model_dir() -> Path:
             capture_output=True,
         )
 
-    if not sentinel.exists():
-        pytest.skip(f"Model extraction succeeded but {sentinel} is missing.")
-
     return model_dir
+
+
+async def best_detection(
+    model: BirdnetModel, model_dir: Path, recording_file: Path, workspace: Path
+) -> tuple[str, float]:
+    """Analyse one recording as the worker does; the top species and its score.
+
+    Runs the model's own engine, label table and range model, with the
+    location filter on for Hamburg on 1 May.
+    """
+    verify_files(model, model_dir)
+    table = read_label_table(model, model_dir)
+    engine = load_engine(model, model_dir, 1)
+
+    with patch.dict(
+        "os.environ",
+        {"SILVASONIC_INSTANCE_ID": "sys-w", "SILVASONIC_WORKSPACE_DIR": str(workspace)},
+    ):
+        worker = BirdNETService()
+    # The model is set on the worker below, not through the setting: the 12K
+    # build is pinned and tested, but no station may choose it yet.
+    worker.birdnet_config = BirdnetSettings(
+        min_confidence=0.1,
+        sensitivity=1.0,
+        overlap_s=0.0,
+        thread_count=1,
+    )
+    worker.station_config = StationSettings(latitude=53.55, longitude=9.99)
+    worker.model = model
+    worker.model_id = model.acoustic.id
+    worker.geo_model_id = model.geo.id
+    worker.label_table = table
+
+    recording = Recording(id=uuid.uuid4(), started_at=datetime(2024, 5, 1, tzinfo=UTC))
+    week = birdnet_week(recording.started_at)
+    with patch("silvasonic.birdnet.service.MODEL_DIR", model_dir):
+        allowed_mask, location_filter = worker._get_allowed_species_mask(table.names, week)
+    assert location_filter is True, "the range model did not load"
+
+    detections = await worker._process_recording(
+        recording=recording,
+        audio_path=recording_file,
+        engine=engine,
+        labels=table.names,
+        allowed_mask=allowed_mask,
+        loc_filter_active=location_filter,
+        week=week,
+    )
+    assert detections, f"{model.key} found nothing in {recording_file.name}"
+    best = max(detections, key=lambda d: d.confidence)
+    return best.label.split("_")[0], best.confidence
 
 
 @pytest.mark.system
 @pytest.mark.asyncio
-async def test_native_tflite_inference(
-    fixtures_dir: Path,
+@pytest.mark.parametrize(
+    ("model_key", "recording_name", "species", "score"),
+    [
+        pytest.param(key, name, species, score, id=f"{key}-{species}")
+        for key, recordings in GOLDEN.items()
+        for name, (species, score) in recordings.items()
+    ],
+)
+async def test_golden_recording(
     birdnet_model_dir: Path,
     tmp_path: Path,
+    model_key: str,
+    recording_name: str,
+    species: str,
+    score: float,
 ) -> None:
-    """Test actual TFLite inference using the real models against an explicit fixture.
+    """The model hears the reference species, with the golden score."""
+    model = PINNED[model_key]
+    missing = [
+        f.name
+        for p in model.models
+        for f in p.info.files
+        if not (birdnet_model_dir / f.name).exists()
+    ]
+    if missing:
+        pytest.skip(f"{model_key}: not in {birdnet_model_dir}: {', '.join(missing)}")
 
-    Validates that the ai-edge-litert bindings work correctly with our exact numpy slicing
-    and boolean mask implementations, independently of the DB.
-    """
-    # 1. Provide temporary env for the service config (skipping DB)
-    with patch.dict(
-        "os.environ",
-        {
-            "SILVASONIC_INSTANCE_ID": "sys-w",
-            "SILVASONIC_WORKSPACE_DIR": str(tmp_path),
-        },
-    ):
-        worker = BirdNETService()
-
-    from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
-
-    worker.birdnet_config = BirdnetSettings(
-        min_confidence=0.20,
-        sensitivity=1.0,
-        overlap_s=0.0,
-        thread_count=1,
-        processing_order="oldest_first",
-    )
-    # Hamburg defaults for testing location filtering
-    worker.station_config = StationSettings(latitude=53.55, longitude=9.99)
-
-    # 2. Use models provided by the birdnet_model_dir fixture
-    model_dir = birdnet_model_dir
-    model_path = model_dir / "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite"
-    assert model_path.exists(), "TFLite Model missing."
-    meta_model_path = model_dir / "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite"
-    labels_file = model_dir / "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
-
-    with open(labels_file) as f:
-        labels = [line.strip() for line in f.readlines()]
-
-    # We must explicitly import Interpreter here to test it natively
-    from ai_edge_litert.interpreter import Interpreter
-
-    interpreter = Interpreter(model_path=str(model_path), num_threads=1)
-    interpreter.allocate_tensors()
-
-    # Create a fake Recording DB representation
-    import uuid
-    from datetime import UTC, datetime
-
-    from silvasonic.birdnet.service import birdnet_week
-    from silvasonic.core.database.models.recordings import Recording
-
-    # Only id and started_at are used inside _process_recording
-    recording = Recording(id=uuid.uuid4(), started_at=datetime(2024, 5, 1, tzinfo=UTC))
-    week = birdnet_week(recording.started_at)
-
-    # Precompute mask for the recording's season
-    with patch("silvasonic.birdnet.service.META_MODEL_PATH", meta_model_path):
-        allowed_mask, loc_active = worker._get_allowed_species_mask(labels, week)
-
-    assert loc_active is True
-
-    # Test Fixture 1: European Robin
-    robin_path = fixtures_dir / "XC521936 - European Robin - Erithacus rubecula.wav"
-    assert robin_path.exists(), f"Fixture missing: {robin_path}"
-
-    dets = await worker._process_recording(
-        recording=recording,
-        audio_path=robin_path,
-        interpreter=interpreter,
-        labels=labels,
-        allowed_mask=allowed_mask,
-        loc_filter_active=loc_active,
-        week=week,
+    found, confidence = await best_detection(
+        model, birdnet_model_dir, FIXTURES / recording_name, tmp_path
     )
 
-    assert len(dets) > 0, "No detections found for Robin fixture"
+    assert found == species
+    assert confidence == pytest.approx(score, abs=SCORE_TOLERANCE)
 
-    # Verify Robin is in top detections
-    found_robin = any("Erithacus rubecula" in d.label for d in dets)
-    assert found_robin is True, "Failed to accurately detect Erithacus rubecula"
 
-    # Test Fixture 2: Common Blackbird
-    bbird_path = fixtures_dir / "XC589788 - Common Blackbird - Turdus merula.wav"
-    assert bbird_path.exists(), f"Fixture missing: {bbird_path}"
-
-    dets = await worker._process_recording(
-        recording=recording,
-        audio_path=bbird_path,
-        interpreter=interpreter,
-        labels=labels,
-        allowed_mask=allowed_mask,
-        loc_filter_active=loc_active,
-        week=week,
-    )
-
-    assert len(dets) > 0, "No detections found for Blackbird fixture"
-    found_bb = any("Turdus merula" in d.label for d in dets)
-    assert found_bb is True, "Failed to accurately detect Turdus merula"
+@pytest.mark.system
+def test_every_pinned_model_has_golden_recordings() -> None:
+    """A pinned model cannot ship without its golden results, selectable or not."""
+    assert set(GOLDEN) == set(PINNED)
