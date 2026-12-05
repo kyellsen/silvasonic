@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 from silvasonic.fleet import models
+from silvasonic.fleet.reports import timezone_of
 from silvasonic.fleet.routes.alerts import alert_of
-from silvasonic.fleet.routes.stations import timezone_of
 from silvasonic.fleet.routes.tokens import token_of
 
 T0 = datetime(2027, 1, 1, 6, 30, tzinfo=UTC)

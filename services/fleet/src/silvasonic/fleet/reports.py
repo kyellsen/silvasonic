@@ -36,6 +36,15 @@ def _as_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def timezone_of(document: dict[str, Any]) -> str:
+    """The time zone whose days a station counts in, as a stored report names it."""
+    for part in ("detection_timeline", "station"):
+        value = document.get(part)
+        if isinstance(value, dict) and isinstance(value.get("timezone"), str):
+            return str(value["timezone"])
+    return "UTC"
+
+
 def sample_of(
     report: StationReport, *, received_at: datetime, state: str, clock_offset_s: float
 ) -> models.Sample:

@@ -238,7 +238,8 @@ class TestStationState:
         await fleet.add("Garten Nord")
         impatient = settings.model_copy(update={"SILENT_AFTER_S": 120.0})
         clock.advance(days=-1)
-        async with restarted(impatient, engine, clock) as client:
+        async with restarted(impatient, engine, clock) as server:
+            client = server.client
             clock.advance(days=1, minutes=2)
 
             [item] = (await client.get(STATIONS)).json()["items"]
@@ -256,7 +257,8 @@ class TestStationState:
         await fleet.add("Garten Nord")
         last_contact = iso(clock())
         clock.advance(hours=3)
-        async with restarted(settings, engine, clock) as client:
+        async with restarted(settings, engine, clock) as server:
+            client = server.client
             [at_start] = (await client.get(STATIONS)).json()["items"]
             clock.advance(minutes=14, seconds=59)
             [before] = (await client.get(STATIONS)).json()["items"]
@@ -297,7 +299,8 @@ class TestStationState:
     ) -> None:
         await fleet.add("Garten Nord", storage=None)
         clock.advance(hours=3)
-        async with restarted(settings, engine, clock) as client:
+        async with restarted(settings, engine, clock) as server:
+            client = server.client
             silent = await client.get(STATIONS, params={"state": "silent"})
             degraded = await client.get(STATIONS, params={"state": "degraded"})
 

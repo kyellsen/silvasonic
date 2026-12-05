@@ -1,5 +1,124 @@
-# Fleet Server
+# silvasonic-fleet
 
-> **Status:** partial · **Tier:** none: it runs on a server, not on a station · **Instances:** Single
+> **Status:** Partial (fleet stage 1; the roadmap assigns the version) · **Tier:** none: it runs on a server, not on a station · **Instances:** Single · **Port:** 8000
+>
+> 📋 **User Stories:** n/a
 
-Receives the status reports of stations, keeps what they last said and serves it under `/api/v1` ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). The plan and what is still to build are in [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a Python process; no station reports yet, because the [Fleet-Agent](../../docs/services/fleet_agent.md) is not built.
+**Target:** The container image with the Console's static build in it, and the example to run it behind a reverse proxy. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+
+> [!WARNING]
+> **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. Every other route, the ones that delete a station and create station tokens included, answers whoever reaches the port. A reverse proxy or a private network in front of it has to keep people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
+
+---
+
+## 1. The Problem / The Gap
+
+*   Stations report; something has to listen, remember and notice when the reports stop.
+*   A station that is down cannot say so. Only a watcher outside it can.
+*   The Console needs one address that answers for all stations of an owner.
+
+## 2. User Benefit
+
+*   One request shows every station: last contact, microphones recording, days until the disk is cleaned, recordings waiting for upload, clock, software version, detections of the day.
+*   A message arrives within about a quarter of an hour when a station is silent or a microphone records nothing, and again when it is back, saying how long it lasted and whether the station kept running.
+*   The alerts stay after they end: they are the place to look up what was disturbed when. A station keeps no such history itself.
+
+## 3. Core Responsibilities
+
+### Inputs
+
+*   `POST /api/v1/reports` from stations, each with its station token.
+*   Requests of people, scripts and (later) the Console under `/api/v1`.
+*   Its own database file.
+
+### Processing
+
+*   Checks the token, binds it to the station of its first report, refuses a body over 256 KiB or a second report within ten seconds, and accepts a repeated report once.
+*   Replaces the station's last report, appends one row of numbers to the history and updates the counts per day.
+*   Judges every station every 30 seconds and at once when a report arrives: silent, a microphone stalled, or neither. It raises and resolves alerts and sends one message for each change.
+*   Once a day it deletes the history rows older than the configured history.
+
+### Outputs
+
+*   The answers of the [Fleet API](../../docs/api/index.md#fleet-api).
+*   Messages through the configured channels; without a channel, a log line per message.
+*   Rows in its own database. It writes nowhere else and calls no station.
+
+## 4. Operational Constraints & Rules
+
+| Aspect           | Value / Rule                                                                 |
+| ---------------- | ---------------------------------------------------------------------------- |
+| **Immutable**    | Yes (configured by environment)                                              |
+| **DB Access**    | Its own SQLite file (WAL), read-write. Never a station's database            |
+| **Concurrency**  | Event Loop (FastAPI / Uvicorn) with one background task, the watch           |
+| **State**        | Stateful: the database file on a volume                                      |
+| **Privileges**   | Rootless; one volume, no socket, no device                                   |
+| **Resources**    | Low. The limits (`256m`, `0.5` CPU for a few dozen stations) arrive with the image |
+| **QoS Priority** | n/a on a server: no Recorder runs beside it. ADR-0020 governs stations       |
+
+## 5. Configuration & Environment
+
+### Infrastructure (.env / Container Variables)
+
+Each period, the history, the channels and the language are questions ADR-0047 leaves to the operator; the defaults are its recommendations.
+
+| Variable / Mount                          | Description                                                                 | Default / Example           |
+| ----------------------------------------- | --------------------------------------------------------------------------- | --------------------------- |
+| `SILVASONIC_FLEET_SERVER_PORT`            | Listen port                                                                 | `8000`                      |
+| `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
+| `SILVASONIC_FLEET_SERVER_SILENT_AFTER_S`  | Seconds without a report until a station is silent                          | `900`                       |
+| `SILVASONIC_FLEET_SERVER_STALLED_AFTER_S` | Seconds without a segment, by the station's clock, until a microphone is stalled | `900`                  |
+| `SILVASONIC_FLEET_SERVER_HISTORY_DAYS`    | Days the row of numbers of a report is kept                                 | `90`                        |
+| `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`     | Channels for messages: [Apprise URLs](https://github.com/caronc/apprise/wiki), separated by spaces or line breaks. Empty: messages go to the log only. **Each URL holds its channel's secret** | `ntfys://<token>@ntfy.example.org/<topic>` |
+| `SILVASONIC_FLEET_SERVER_PUBLIC_URL`      | Address of the Console, the last line of every message                      | `https://fleet.example.org` |
+| `SILVASONIC_FLEET_SERVER_LANGUAGE`        | Language of the messages (`en`, `de`)                                       | `en`                        |
+| `<volume>:/data/fleet:z`                  | Holds the database file                                                     | —                           |
+
+The server terminates no TLS. A URL in `NOTIFY_URLS` that Apprise does not know stops the start: an alarm that cannot leave is worse than none.
+
+### Application Settings (Dynamic)
+
+None. The server has no settings table; everything is in the variables above.
+
+## 6. Technology Stack
+
+*   **Framework:** `fastapi` on Uvicorn, with the HTTP plumbing of the `api` service (problem documents, request ids, paging, parameters), imported from the `silvasonic-api` package.
+*   **Database:** `sqlalchemy` async with `aiosqlite`; migrations are numbered SQL files in the format of [ADR-0039](../../docs/adr/0039-schema-migrations.md).
+*   **Shapes:** `silvasonic.core.schemas.fleet`, and the alert codes of `silvasonic.core.schemas.alerts`, which the station shares (AGENTS.md §8).
+*   **Messages:** `apprise` (BSD-2-Clause, pure Python): ntfy, e-mail, webhooks and the rest of its list, each configured as a URL.
+*   **Contract tests:** `jsonschema` checks every answer against `docs/api/fleet-openapi.yaml`.
+*   **No Redis:** logging from `silvasonic.core`, no heartbeat.
+
+## 7. Out of Scope
+
+*   **Does NOT** store audio, clips, detections or species, and does not relay audio ([ADR-0038](../../docs/adr/0038-connection-classes-and-upload-path.md)).
+*   **Does NOT** call, configure or update a station.
+*   **Does NOT** terminate TLS or authenticate people (stage 1).
+*   **Does NOT** send a message for anything but a silent station and a stalled microphone. An unsynchronised clock, a full disk or a failed component show in the station's `state`.
+*   **Does NOT** remind while an alert stays active, and alerts cannot be acknowledged (reserved in the contract).
+*   **Does NOT** run on a station.
+
+## 8. Implementation Details (Domain Specific)
+
+*   **Running it.** `python -m silvasonic.fleet` serves the API. `python -m silvasonic.fleet token create --name <station>` prints a station token once; `token list` and `token revoke <id>` manage them. The token commands open the database file directly, so they work beside a running server and before its first start.
+*   **Which operations exist** is pinned by `tests/unit/test_contract_coverage.py`, as in the `api` service.
+*   **Two connections to one file.** Reports are written through a writer that takes the write lock at `BEGIN`; everything else reads through a `query_only` reader. A report never waits for a reader.
+*   **The last report is served as it arrived.** Fields a newer station sends and this server does not know pass through to the reader unchanged.
+*   **Migrations** are applied at start by a loop in this package. It is replaced by the migration run of `silvasonic.core` once that exists; the files stay as they are.
+*   **Silence has three answers.** A station is silent when its last report is older than the period, not silent when it is newer, and *cannot be told* while the server itself has listened for less than one period. In that third case nothing is raised and nothing is resolved: a `station.silent` alert from before a restart stays active and the station stays `silent`, until the station reports or the server has listened long enough to judge again. A restart therefore neither ends a silence nor announces it twice.
+*   **A stall is judged by the station's clock,** from the last report: the time of the report against the time of the microphone's last segment. It needs no synchronised clock, and it stands while the station is silent, because nothing newer says otherwise. A report without its `microphones`, or a stored report this version can no longer read, leaves stalls untouched instead of resolving them.
+*   **A microphone that has never written a segment is not judged.** It has no time to measure from. It shows in the station's `state` when its recording state says `failed` or `stopped`, and raises no message.
+*   **An alert is one occurrence.** Each raise is a new row with its own id, and the row stays after it is resolved, with what ended it (`params.resolution`: `reported`, `recording`, `not_expected`), how long it lasted and, for a silence, the station's uptime and `dropped_count` at its return. A station's own alerts are identified by their condition instead; the two are not the same id. An index allows one active alert per station, code and subject.
+*   **Messages are sent from the alert rows.** An alert remembers when the message of its raise and of its end left. A message is built from the row alone, so one that could not leave is the same message a pass later. An alert that ended before its first message left gets one message, the one that says it is over. The database is never written while a message travels.
+*   **One channel that takes a message is enough.** A second channel is there for the day the first is down; trying a message again would repeat it where it arrived. When no channel takes it, it stays due and the next pass tries again.
+*   **The words** are in `messages.py`, in English and German, chosen by `LANGUAGE`. Times are in the station's time zone. A returning station is said to have kept running when it has been up for longer than it was silent, and to have restarted otherwise.
+*   **A watch that stopped is told.** `GET /api/v1/health` answers `503` (`watch_stalled`) when no pass has finished for five minutes. Whatever polls the server from outside then learns that nobody is judging silence.
+
+## 9. References
+
+*   [ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md) — Fleet Stage 1: Stations Report Their Status
+*   [Fleet API contract](../../docs/api/index.md#fleet-api) · [`fleet-openapi.yaml`](../../docs/api/fleet-openapi.yaml)
+*   [Fleet Server Deployment](../../docs/deployment/fleet_server.md) — what a server has to provide
+*   [Fleet-Agent](../../docs/services/fleet_agent.md) — the service that reports (planned)
+*   [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md)

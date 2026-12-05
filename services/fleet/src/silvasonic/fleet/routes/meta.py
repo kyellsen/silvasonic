@@ -1,6 +1,7 @@
 """Meta: ``GET /info`` and ``GET /health``."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from silvasonic.api.problems import ApiError
 from silvasonic.core import __version__
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
@@ -30,11 +31,14 @@ async def get_info() -> v1.Info:
 
 
 @router.get("/health", response_model=v1.Health)
-async def get_health(session: Session) -> v1.Health:
-    """``200`` while the server can reach its database, and so accept reports.
+async def get_health(request: Request, session: Session) -> v1.Health:
+    """``200`` while the server can accept reports and judge silence.
 
     A database that cannot be read answers ``503`` through the problem
-    handler, which is what an outside monitor waits for.
+    handler, and so does a watch that has stopped passing: either way no
+    alarm would be raised, which is what an outside monitor waits for.
     """
     await session.execute(text("SELECT 1"))
+    if request.app.state.watch.stalled():
+        raise ApiError(503, "watch_stalled", "The server no longer judges its stations.")
     return v1.Health()

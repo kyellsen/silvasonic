@@ -9,14 +9,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from fastapi import FastAPI
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from silvasonic.core.ids import uuid7
 from silvasonic.fleet.app import create_app
 from silvasonic.fleet.database import create_fleet_engine
+from silvasonic.fleet.messages import Message
+from silvasonic.fleet.notify import NotifyError
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token
+from silvasonic.fleet.watch import Watch
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 PREFIX = "/api/v1"
@@ -135,17 +139,55 @@ class Fleet:
         station.last_report = document
 
 
+class Outbox:
+    """A channel that keeps what it is given; while ``down`` it takes nothing."""
+
+    def __init__(self) -> None:
+        self.messages: list[Message] = []
+        self.down = False
+
+    async def send(self, message: Message) -> None:
+        """Keep the message, or refuse it as a channel that is down does."""
+        if self.down:
+            raise NotifyError("the channel is down")
+        self.messages.append(message)
+
+    def take(self) -> list[Message]:
+        """The messages sent since the last look."""
+        messages, self.messages = self.messages, []
+        return messages
+
+
+@dataclass
+class Server:
+    """A server under test: a client on it, and its application."""
+
+    client: httpx.AsyncClient
+    app: FastAPI
+
+    @property
+    def watch(self) -> Watch:
+        """The server's watch; a test runs its passes one by one."""
+        watch: Watch = self.app.state.watch
+        return watch
+
+
 @asynccontextmanager
 async def restarted(
-    settings: FleetServerSettings, engine: AsyncEngine, clock: FakeClock
-) -> AsyncGenerator[httpx.AsyncClient]:
-    """A server started now on the same database, and a client on it."""
+    settings: FleetServerSettings,
+    engine: AsyncEngine,
+    clock: FakeClock,
+    outbox: Outbox | None = None,
+) -> AsyncGenerator[Server]:
+    """A server started now on the same database."""
     reader = create_fleet_engine(settings.DB_PATH, read_only=True)
-    app = create_app(settings, engine=engine, reader=reader, clock=clock)
+    app = create_app(
+        settings, engine=engine, reader=reader, clock=clock, notifier=outbox or Outbox()
+    )
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://fleet") as http:
-            yield http
+            yield Server(http, app)
     finally:
         await reader.dispose()
 

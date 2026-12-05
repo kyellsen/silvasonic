@@ -1,0 +1,216 @@
+"""The watch: the one background task of the fleet server.
+
+Every pass does three things in this order:
+
+1.  It judges every station and raises or resolves alerts
+    (:mod:`silvasonic.fleet.alerting`).
+2.  It sends the messages that are due: one for each alert that was raised
+    and one for each that ended.  An alert remembers when its message left,
+    so a message is sent once, and one that no channel took is tried again
+    with the next pass.
+3.  Once a day it deletes the history rows that are older than the history.
+    Daily counts and alerts are kept.
+
+A pass runs every :data:`INTERVAL_S` seconds, and at once when a report
+arrives, so the end of a silence is told within seconds.
+
+The database is written in short transactions and never while a message
+travels: a slow channel must not make a station's report wait.
+"""
+
+import asyncio
+import contextlib
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import structlog
+from silvasonic.core.database.types import UTCDateTime
+from silvasonic.fleet import models
+from silvasonic.fleet.alerting import judge
+from silvasonic.fleet.deps import Clock
+from silvasonic.fleet.judgement import SilenceRule
+from silvasonic.fleet.messages import Language, Message, Notice, message_for
+from silvasonic.fleet.notify import Notifier, NotifyError
+from silvasonic.fleet.reports import timezone_of
+from silvasonic.fleet.settings import FleetServerSettings
+from sqlalchemy import and_, delete, func, literal, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+logger = structlog.get_logger()
+
+#: Seconds between two passes when no report wakes the watch.
+INTERVAL_S = 30.0
+
+#: Seconds without a finished pass after which the watch counts as stalled.
+STALLED_AFTER_S = 300.0
+
+#: How often old history rows are deleted.
+PRUNE_EVERY = timedelta(days=1)
+
+type Sessions = async_sessionmaker[AsyncSession]
+
+
+@dataclass(frozen=True)
+class Due:
+    """A message that has not left yet, and the alert it belongs to."""
+
+    alert_id: uuid.UUID
+    #: Whether the message says the alert is over.
+    resolved: bool
+    message: Message
+
+
+async def due_messages(
+    session: AsyncSession, *, language: Language, public_url: str | None
+) -> list[Due]:
+    """The messages that are due, oldest alert first.
+
+    An alert that ended before the message of its raise could leave gets one
+    message, the one that says it is over: it carries both times.
+    """
+    over = and_(models.Alert.resolved_at.is_not(None), models.Alert.resolve_notified_at.is_(None))
+    rows = await session.execute(
+        select(models.Alert, models.Station)
+        .join(models.Station, models.Station.id == models.Alert.station_id)
+        .where(or_(models.Alert.raise_notified_at.is_(None), over))
+        .order_by(models.Alert.raised_at, models.Alert.id)
+    )
+    due: list[Due] = []
+    for alert, station in rows:
+        if alert.resolved_at is not None and alert.resolve_notified_at is not None:
+            # Over, and said so: the message of the raise is no longer worth sending.
+            continue
+        notice = Notice(
+            station_name=station.name,
+            timezone=timezone_of(station.report),
+            code=alert.code,
+            params=alert.params,
+            raised_at=alert.raised_at,
+            resolved_at=alert.resolved_at,
+        )
+        message = message_for(notice, language=language, public_url=public_url)
+        due.append(Due(alert.id, alert.resolved_at is not None, message))
+    return due
+
+
+async def mark_sent(session: AsyncSession, due: Due, *, now: datetime) -> None:
+    """Remember that the message of ``due`` left at ``now``; the caller commits."""
+    # coalesce() does not pass the column's type on to the value beside it.
+    left_at = literal(now, UTCDateTime())
+    values = {"raise_notified_at": func.coalesce(models.Alert.raise_notified_at, left_at)}
+    if due.resolved:
+        values["resolve_notified_at"] = func.coalesce(models.Alert.resolve_notified_at, left_at)
+    await session.execute(
+        update(models.Alert).where(models.Alert.id == due.alert_id).values(values)
+    )
+
+
+async def prune_history(session: AsyncSession, *, now: datetime, history: timedelta) -> None:
+    """Delete the history rows received more than ``history`` ago; the caller commits."""
+    await session.execute(delete(models.Sample).where(models.Sample.received_at < now - history))
+
+
+class Watch:
+    """Judges, tells and tidies, pass after pass."""
+
+    def __init__(
+        self,
+        *,
+        write_sessions: Sessions,
+        read_sessions: Sessions,
+        notifier: Notifier,
+        settings: FleetServerSettings,
+        clock: Clock,
+        started_at: datetime,
+    ) -> None:
+        """Prepare the watch; :meth:`start` begins the passes."""
+        self._write_sessions = write_sessions
+        self._read_sessions = read_sessions
+        self._notifier = notifier
+        self._settings = settings
+        self._clock = clock
+        self._started_at = started_at
+        self._pruned_at: datetime | None = None
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._last_pass = time.monotonic()
+
+    async def run_once(self) -> None:
+        """One pass: judge, send what is due, delete what is too old."""
+        now = self._clock()
+        rule = SilenceRule.at(
+            now, started_at=self._started_at, silent_after=self._settings.silent_after
+        )
+        async with self._write_sessions() as session:
+            changes = await judge(
+                session, now=now, rule=rule, stalled_after=self._settings.stalled_after
+            )
+            await session.commit()
+        if changes:
+            logger.info("fleet.alerts_changed", raised=changes.raised, resolved=changes.resolved)
+        await self._send_due(now)
+        if self._pruned_at is None or now - self._pruned_at >= PRUNE_EVERY:
+            history = timedelta(days=self._settings.HISTORY_DAYS)
+            async with self._write_sessions() as session:
+                await prune_history(session, now=now, history=history)
+                await session.commit()
+            self._pruned_at = now
+
+    async def _send_due(self, now: datetime) -> None:
+        async with self._read_sessions() as session:
+            due = await due_messages(
+                session,
+                language=self._settings.LANGUAGE,
+                public_url=self._settings.PUBLIC_URL,
+            )
+        for item in due:
+            try:
+                await self._notifier.send(item.message)
+            except NotifyError as exc:
+                # Every channel is down; the rest would fail the same way.
+                logger.warning("fleet.message_failed", waiting=len(due), error=str(exc))
+                return
+            async with self._write_sessions() as session:
+                await mark_sent(session, item, now=now)
+                await session.commit()
+
+    async def run(self) -> None:
+        """Pass after pass until cancelled; a pass that fails does not end the watch."""
+        while True:
+            try:
+                await self.run_once()
+            except Exception:
+                # Whatever went wrong, the next pass must happen: a watch
+                # that has stopped raises no alarm, and nobody would know.
+                logger.exception("fleet.watch_pass_failed")
+            else:
+                self._last_pass = time.monotonic()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=INTERVAL_S)
+            self._wake.clear()
+
+    def start(self) -> None:
+        """Begin the passes as a task of the running event loop."""
+        self._last_pass = time.monotonic()
+        self._task = asyncio.create_task(self.run(), name="fleet-watch")
+
+    async def stop(self) -> None:
+        """End the passes."""
+        if self._task is None:
+            return
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+        self._task = None
+
+    def wake(self) -> None:
+        """Ask for a pass now: a report has arrived."""
+        self._wake.set()
+
+    def stalled(self) -> bool:
+        """Whether the started watch has stopped passing: then nobody judges silence."""
+        if self._task is None:
+            return False
+        return self._task.done() or time.monotonic() - self._last_pass > STALLED_AFTER_S

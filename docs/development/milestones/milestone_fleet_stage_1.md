@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 2 and 3 are built on the fleet server; ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
+> **Status:** 🚧 In progress — Phases 2 to 4 are built: the fleet server accepts reports, serves them, judges and sends messages. It has no image yet and no station reports to it (Phase 5). ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -91,18 +91,21 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] The judgement as a function of the stored reports and a clock that tests can set
-- [ ] Alerts `station.silent` and `recording.stalled`: raised once, resolved once
-- [ ] The waiting period after the server's own start
-- [ ] Messages through the configured channels, with a text catalogue in English and German; an empty configuration logs them
-- [ ] Daily deletion of history rows older than 90 days
+- [x] The judgement as a function of the stored reports and a clock that tests can set
+- [x] Alerts `station.silent` and `recording.stalled`: raised once, resolved once. Their codes come from the enumeration the station shares (`silvasonic.core.schemas.alerts`)
+- [x] The waiting period after the server's own start; an alert raised before a restart holds through it
+- [x] Messages through the configured channels (Apprise URLs), with a text catalogue in English and German; an empty configuration logs them
+- [x] Daily deletion of history rows older than 90 days
+- [x] `GET /health` answers `503` when the judgement has stopped running
 
 ### Test
 
-- [ ] Unit, with a set clock: not silent one second before the period, silent at it; a disabled or unenrolled microphone never stalls; a stalled microphone on a reporting station does; two microphones stall separately; nothing is judged silent before the waiting period has passed
-- [ ] Unit: the resolving message carries the duration and tells a station that kept running from one that restarted
-- [ ] Integration: silence → one alert → one message; a report → resolved → one message; a second pass of the judgement sends nothing
-- [ ] Unit: the deletion removes rows past 90 days and keeps the counts per day and the alerts
+- [x] Unit, with a set clock: not silent one second before the period, silent at it; a disabled or unenrolled microphone never stalls; a stalled microphone on a reporting station does; two microphones stall separately; nothing is judged silent before the waiting period has passed
+- [x] Unit: the resolving message carries the duration and tells a station that kept running from one that restarted
+- [x] Integration: silence → one alert → one message; a report → resolved → one message; a second pass of the judgement sends nothing
+- [x] Integration: a restart of the server neither ends a silence nor tells it twice; a message no channel took leaves with a later pass, once
+- [x] Integration: a message leaves through Apprise to an HTTP receiver of the test
+- [x] Integration: the deletion removes rows past 90 days and keeps the counts per day and the alerts
 
 ---
 
@@ -154,7 +157,8 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 ### Tasks
 
 - [ ] `deploy/fleet/`: compose file, Caddyfile, `.env.example`
-- [ ] `services/fleet/README.md` and `services/fleet-agent/README.md`; the planning documents become link-stubs
+- [ ] `services/fleet/Containerfile` with its resource limits; the image serves the Console's build
+- [ ] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
 - [ ] The documents ADR-0047 names under "On acceptance"
 - [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs
 

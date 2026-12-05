@@ -1,0 +1,253 @@
+"""The words of an alarm, in both languages (ADR-0047 §2.6)."""
+
+import string
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from silvasonic.fleet.messages import CATALOGUE, Notice, kept_running, message_for, span
+
+RAISED = datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC)
+MICROPHONE = "Ultramic 384 EVO"
+
+
+def _silent(*, resolved_after: timedelta | None = None, **params: Any) -> Notice:
+    return Notice(
+        station_name="Garten Nord",
+        timezone="Europe/Berlin",
+        code="station.silent",
+        params={"last_report_at": "2027-01-01T06:30:02Z", **params},
+        raised_at=RAISED,
+        resolved_at=RAISED + resolved_after if resolved_after is not None else None,
+    )
+
+
+def _stalled(*, resolved: bool = False, **params: Any) -> Notice:
+    return Notice(
+        station_name="Garten Nord",
+        timezone="Europe/Berlin",
+        code="recording.stalled",
+        params={
+            "microphone_name": MICROPHONE,
+            "last_segment_at": "2027-01-01T06:14:50Z",
+            **params,
+        },
+        raised_at=RAISED,
+        resolved_at=RAISED + timedelta(minutes=35) if resolved else None,
+    )
+
+
+@pytest.mark.unit
+class TestSpan:
+    @pytest.mark.parametrize(
+        ("seconds", "text"),
+        [
+            (0, "0 min"),
+            (59 * 60 + 29, "59 min"),
+            (40 * 60, "40 min"),
+            (3 * 3600, "3 h"),
+            (3 * 3600 + 10 * 60, "3 h 10 min"),
+            (2 * 86400, "2 d"),
+            (2 * 86400 + 4 * 3600 + 20 * 60, "2 d 4 h"),
+            (-5, "0 min"),
+        ],
+    )
+    def test_a_duration_reads_as_a_person_says_it(self, seconds: float, text: str) -> None:
+        assert span(seconds) == text
+
+
+@pytest.mark.unit
+class TestKeptRunning:
+    def test_up_for_longer_than_the_silence_means_it_kept_running(self) -> None:
+        assert kept_running(864000, 2400) is True
+        assert kept_running(2400, 2400) is True
+
+    def test_up_for_less_than_the_silence_means_it_restarted(self) -> None:
+        assert kept_running(300, 2400) is False
+
+    @pytest.mark.parametrize(("uptime", "duration"), [(None, 2400), (864000, None), (True, 1)])
+    def test_without_both_numbers_nothing_is_claimed(self, uptime: Any, duration: Any) -> None:
+        assert kept_running(uptime, duration) is None
+
+
+@pytest.mark.unit
+class TestSilentStation:
+    def test_the_raise_names_the_station_and_the_last_report_in_its_time_zone(self) -> None:
+        message = message_for(_silent(), language="en")
+
+        assert message.title == "Garten Nord is silent"
+        assert message.body == (
+            "No report since 2027-01-01 07:30 CET. The station or its connection is down."
+        )
+        assert message.urgent is True
+
+    def test_the_raise_in_german(self) -> None:
+        message = message_for(_silent(), language="de")
+
+        assert message.title == "Garten Nord meldet sich nicht"
+        assert message.body.startswith("Kein Bericht seit 01.01.2027 07:30 CET.")
+
+    def test_the_end_carries_the_duration_and_says_the_station_kept_running(self) -> None:
+        """Up for ten days and silent for forty minutes: the connection was down."""
+        notice = _silent(
+            resolved_after=timedelta(minutes=25),
+            resolution="reported",
+            duration_s=2400,
+            uptime_s=864000,
+            dropped_count=39,
+        )
+
+        message = message_for(notice, language="en")
+
+        assert message.title == "Garten Nord reports again"
+        assert message.body == (
+            "It was silent for 40 min, since 2027-01-01 07:30 CET. "
+            "The station kept running; 39 reports did not arrive."
+        )
+        assert message.urgent is False
+
+    @pytest.mark.parametrize(
+        ("dropped", "english", "german"),
+        [
+            (0, "The station kept running.", "Die Station lief weiter."),
+            (
+                1,
+                "The station kept running; 1 report did not arrive.",
+                "Die Station lief weiter; 1 Bericht kam nicht an.",
+            ),
+            (
+                2,
+                "The station kept running; 2 reports did not arrive.",
+                "Die Station lief weiter; 2 Berichte kamen nicht an.",
+            ),
+        ],
+    )
+    def test_one_report_is_not_called_reports(
+        self, dropped: int, english: str, german: str
+    ) -> None:
+        notice = _silent(
+            resolved_after=timedelta(minutes=25),
+            resolution="reported",
+            duration_s=2400,
+            uptime_s=864000,
+            dropped_count=dropped,
+        )
+
+        assert message_for(notice, language="en").body.endswith(english)
+        assert message_for(notice, language="de").body.endswith(german)
+
+    def test_the_end_says_when_the_station_restarted(self) -> None:
+        """Up for five minutes after forty minutes of silence: the station was off."""
+        notice = _silent(
+            resolved_after=timedelta(minutes=25),
+            resolution="reported",
+            duration_s=2400,
+            uptime_s=300,
+            dropped_count=0,
+        )
+
+        english = message_for(notice, language="en")
+        german = message_for(notice, language="de")
+
+        assert english.body.endswith("The station restarted 5 min ago.")
+        assert german.title == "Garten Nord meldet sich wieder"
+        assert german.body == (
+            "Sie war 40 min still, seit 01.01.2027 07:30 CET. "
+            "Die Station ist vor 5 min neu gestartet."
+        )
+
+    def test_the_end_claims_nothing_the_report_does_not_tell(self) -> None:
+        notice = _silent(
+            resolved_after=timedelta(minutes=25),
+            resolution="reported",
+            duration_s=2400,
+            uptime_s=None,
+            dropped_count=0,
+        )
+
+        message = message_for(notice, language="en")
+
+        assert message.body == "It was silent for 40 min, since 2027-01-01 07:30 CET."
+
+
+@pytest.mark.unit
+class TestStalledMicrophone:
+    def test_the_raise_names_the_microphone(self) -> None:
+        message = message_for(_stalled(), language="en")
+
+        assert message.title == f"Garten Nord: {MICROPHONE} records nothing"
+        assert message.body == "No segment since 2027-01-01 07:14 CET."
+        assert message.urgent is True
+
+    def test_the_end_says_how_long_it_recorded_nothing(self) -> None:
+        notice = _stalled(resolved=True, resolution="recording", duration_s=50 * 60)
+
+        english = message_for(notice, language="en")
+        german = message_for(notice, language="de")
+
+        assert english.title == f"Garten Nord: {MICROPHONE} records again"
+        assert english.body == "It recorded nothing for 50 min, since 2027-01-01 07:14 CET."
+        assert german.title == f"Garten Nord: {MICROPHONE} nimmt wieder auf"
+        assert english.urgent is False
+
+    def test_a_microphone_that_shall_no_longer_record_is_not_said_to_record_again(self) -> None:
+        notice = _stalled(resolved=True, resolution="not_expected")
+
+        message = message_for(notice, language="en")
+
+        assert message.title == f"Garten Nord: {MICROPHONE} is no longer meant to record"
+        assert "records again" not in message.title + message.body
+
+    def test_a_microphone_without_a_name_is_still_a_sentence(self) -> None:
+        notice = _stalled(microphone_name=None)
+
+        assert message_for(notice, language="en").title == (
+            "Garten Nord: a microphone records nothing"
+        )
+
+
+@pytest.mark.unit
+class TestEveryMessage:
+    def test_the_address_of_the_console_closes_the_message(self) -> None:
+        message = message_for(_silent(), language="en", public_url="https://fleet.example.org")
+
+        assert message.body.endswith("\nhttps://fleet.example.org")
+
+    def test_a_time_zone_nobody_knows_is_read_as_utc(self) -> None:
+        notice = Notice(
+            "Garten Nord", "Mars/Olympus", "station.silent", _silent().params, RAISED, None
+        )
+
+        assert "2027-01-01 06:30 UTC" in message_for(notice, language="en").body
+
+    def test_params_the_server_cannot_read_do_not_stop_the_message(self) -> None:
+        notice = Notice("Garten Nord", "UTC", "station.silent", {"last_report_at": 7}, RAISED, None)
+
+        assert message_for(notice, language="en").body.startswith("No report since an unknown time")
+
+    def test_a_code_without_sentences_of_its_own_is_still_told(self) -> None:
+        notice = Notice("Garten Nord", "UTC", "storage.critical", {}, RAISED, None)
+        over = Notice(
+            "Garten Nord", "UTC", "storage.critical", {}, RAISED, RAISED + timedelta(hours=1)
+        )
+
+        raised, resolved = message_for(notice, language="en"), message_for(over, language="en")
+
+        assert (raised.title, raised.body) == (
+            "Garten Nord: storage.critical",
+            "Raised at 2027-01-01 06:45 UTC.",
+        )
+        assert resolved.title == "Garten Nord: storage.critical is over"
+        assert (raised.urgent, resolved.urgent) == (True, False)
+
+    def test_both_languages_have_the_same_sentences_with_the_same_gaps(self) -> None:
+        """A sentence added in one language, or a value used in one only, is noticed."""
+
+        def gaps(text: str) -> set[str]:
+            return {name for _, name, _, _ in string.Formatter().parse(text) if name}
+
+        english, german = CATALOGUE["en"], CATALOGUE["de"]
+        assert set(english) == set(german)
+        for key in english:
+            if key != "time":
+                assert gaps(english[key]) == gaps(german[key]), key

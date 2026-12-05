@@ -16,9 +16,10 @@ from silvasonic.fleet.app import create_app
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token
+from silvasonic.fleet.watch import Watch
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from ._support import Contract, FakeClock, Fleet
+from ._support import Contract, FakeClock, Fleet, Outbox
 
 
 @pytest.fixture
@@ -48,16 +49,33 @@ def sessions(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 
 
 @pytest.fixture
+def outbox() -> Outbox:
+    """The one channel of the server under test: it keeps what it is given."""
+    return Outbox()
+
+
+@pytest.fixture
 async def app(
-    settings: FleetServerSettings, engine: AsyncEngine, clock: FakeClock
+    settings: FleetServerSettings, engine: AsyncEngine, clock: FakeClock, outbox: Outbox
 ) -> AsyncIterator[FastAPI]:
-    """The application, started one day before the test's time."""
+    """The application, started one day before the test's time.
+
+    Its watch does not run by itself: a test that judges calls
+    ``watch.run_once()`` at the time it has set.
+    """
     reader = create_fleet_engine(settings.DB_PATH, read_only=True)
     clock.advance(days=-1)
-    app = create_app(settings, engine=engine, reader=reader, clock=clock)
+    app = create_app(settings, engine=engine, reader=reader, clock=clock, notifier=outbox)
     clock.advance(days=1)
     yield app
     await reader.dispose()
+
+
+@pytest.fixture
+def watch(app: FastAPI) -> Watch:
+    """The watch of the server under test."""
+    watch: Watch = app.state.watch
+    return watch
 
 
 @pytest.fixture

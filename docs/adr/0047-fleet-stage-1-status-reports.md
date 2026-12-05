@@ -96,10 +96,11 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 | `station.silent` | no report has arrived for 15 minutes | the next report |
 | `recording.stalled` | a report shows an enrolled, enabled microphone without a segment for 15 minutes, both times by the station's clock | a report with a newer segment |
 
-*   **One message when an alarm is raised and one when it is resolved.** The second says how long it lasted and, from `dropped_count` and the uptime, whether the station kept running.
-*   **The server's own outage is not a station's silence.** After a start it waits one full silence period before it judges anyone.
-*   **Everything else is shown, not sent:** an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station `degraded` in the Console. Stage 1 sends no message for them.
-*   **Channel.** Messages leave through one interface whose channels are configured, not coded. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.
+*   **One message when an alarm is raised and one when it is resolved.** The second says how long it lasted and, from `dropped_count` and the uptime, whether the station kept running. A report is judged when it arrives, so the second message follows the station's return within seconds.
+*   **The alerts are the record of what was disturbed when.** Every raise is a row of its own and stays after it is resolved, with what ended it and how long it lasted. A station keeps no history of its own alerts.
+*   **The server's own outage is not a station's silence.** After a start it waits one full silence period before it judges anyone. An alarm raised before the restart holds through that wait: the restart neither ends it nor tells it a second time.
+*   **Everything else is shown, not sent:** an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station `degraded` in the Console. Stage 1 sends no message for them. The same holds for a microphone that has never written a segment: there is no time to measure its silence from, so its recording state shows and no alarm is raised.
+*   **Channel.** Messages leave through one interface whose channels are configured, not coded: Apprise (BSD-2-Clause, pure Python), where a channel is one URL. A message counts as sent when one channel took it. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.
 *   **A server that is down raises no alarm.** Something outside the VM has to poll `GET /api/v1/health`. Home Assistant on the house's `brain` is at hand: the house watches the server, the server watches the house.
 
 ### 2.7 Server and Console
@@ -199,4 +200,5 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 *   `docs/glossary.md`: Fleet server, Console, fleet-agent, station report, station token.
 *   ADR-0034 (the sentence deferring a station's identity, and the token for the station's own services) and ADR-0038 (its first open point).
 *   `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` (the `fleet` profile and its variables).
+*   `AGENTS.md` §5: `apprise` as the library for outgoing messages.
 *   `ROADMAP.md`: the version this stage gets; the plan is [Milestone: Fleet Stage 1](../development/milestones/milestone_fleet_stage_1.md).
