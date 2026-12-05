@@ -202,12 +202,24 @@ class TestSpeciesQueries:
 class TestStatistics:
     """What the hourly rollups can and cannot answer."""
 
-    def test_min_confidence_is_refused(self) -> None:
-        """Not served from the rollups' confidence bands yet."""
-        stats.refuse_min_confidence(None)
+    def test_min_confidence_in_whole_tenths(self) -> None:
+        """A whole tenth sums the bands from it upward; 0.0 and none filter nothing."""
+        assert stats.confidence_floor(None) == []
+        assert stats.confidence_floor(0.0) == []
+        [condition] = stats.confidence_floor(0.7)
+        compiled = condition.compile()
+        assert str(compiled) == "detection_rollups.confidence_band >= :confidence_band_1"
+        assert compiled.params == {"confidence_band_1": 7}
+        [top] = stats.confidence_floor(0.9)
+        assert top.compile().params == {"confidence_band_1": 9}
+
+    @pytest.mark.parametrize("value", [0.75, 0.05, 0.95, 1.0])
+    def test_min_confidence_inside_a_band_is_refused(self, value: float) -> None:
+        """A band cannot be split; 1.0 lies inside band 9."""
         with pytest.raises(ApiError) as raised:
-            stats.refuse_min_confidence(0.5)
+            stats.confidence_floor(value)
         assert raised.value.errors[0].code == "not_supported"
+        assert raised.value.errors[0].pointer == "min_confidence"
 
     def test_from_and_to_must_be_on_the_hour(self) -> None:
         """A window edge inside an hour cannot be cut out of an hourly counter."""
