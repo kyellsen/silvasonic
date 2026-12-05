@@ -1,5 +1,6 @@
 """Unit tests: the alerts derived from the station's state, their ids, times and pages."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -252,6 +253,24 @@ class TestOutcomeCache:
         assert await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=59), read) != first
         await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=120), read)
         assert len(reads) == 3
+
+    async def test_one_reading_at_a_time(self) -> None:
+        """Requests that miss together wait for one reading instead of each taking one."""
+        reads: list[None] = []
+        release = asyncio.Event()
+
+        async def read() -> alerts.AnalysisReading:
+            reads.append(None)
+            await release.wait()
+            return alerts.AnalysisReading([], pending_count=len(reads))
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        waiting = [asyncio.create_task(cache.get({"birdnet"}, NOW, read)) for _ in range(3)]
+        await asyncio.sleep(0)
+        release.set()
+        first, second, third = await asyncio.gather(*waiting)
+        assert len(reads) == 1
+        assert first is second is third
 
     async def test_zero_never_reuses(self) -> None:
         """``refresh_s=0`` reads on every request."""
