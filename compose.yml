@@ -62,8 +62,12 @@ services:
       # The directory: the step writes its backup beside the database.
       - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
     network_mode: none
-    # Resource Limits & QoS (ADR-0020): the page cache of SQLite is small.
+    # Resource Limits & QoS (ADR-0020): the page cache of SQLite is small, and
+    # half a core keeps a long migration on the Pi from starving a running
+    # Recorder. scripts/compose.py passes oom_score_adj 300, as for every
+    # Tier 1 container.
     mem_limit: 256m
+    cpus: 0.5
 
   # --- Controller (API / Orchestration) ---
   controller:
