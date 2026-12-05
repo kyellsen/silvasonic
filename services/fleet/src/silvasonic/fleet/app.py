@@ -24,6 +24,7 @@ Beside the requests one task runs, the watch (:mod:`silvasonic.fleet.watch`):
 it raises and resolves alerts and sends their messages.
 """
 
+import time
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import Clock
+from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.notify import Notifier, notifier_from
 from silvasonic.fleet.routes import admin_router, public_router
 from silvasonic.fleet.settings import FleetServerSettings
@@ -84,6 +86,7 @@ class FleetServer:
         engine: AsyncEngine | None = None,
         reader: AsyncEngine | None = None,
         clock: Clock = utc_now,
+        monotonic: Callable[[], float] | None = None,
         notifier: Notifier | None = None,
     ) -> None:
         """Prepare the server; :meth:`running` starts and ends its watch.
@@ -93,6 +96,10 @@ class FleetServer:
             engine: The engine that writes; one on ``DB_PATH`` if omitted.
             reader: The read-only engine on the same file; created if omitted.
             clock: Returns the server's time.  Tests pass one they can set.
+            monotonic: Seconds on a clock that is never stepped, for the time
+                listened (:mod:`~silvasonic.fleet.listening`).  ``time.monotonic``
+                with the real clock; with a clock a test sets, it follows that
+                clock unless the test passes one of its own.
             notifier: Sends the messages; the channels of ``NOTIFY_URLS`` if omitted.
 
         Raises:
@@ -104,7 +111,9 @@ class FleetServer:
         self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
         self._reader = reader or create_fleet_engine(self.settings.DB_PATH, read_only=True)
         self.clock = clock
-        self.started_at = clock()
+        if monotonic is None:
+            monotonic = time.monotonic if clock is utc_now else lambda: clock().timestamp()
+        self.listening = Listening(clock, monotonic)
         self.write_sessions = async_sessionmaker(
             self._engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
         )
@@ -117,7 +126,7 @@ class FleetServer:
             notifier=self.notifier,
             settings=self.settings,
             clock=clock,
-            started_at=self.started_at,
+            listening=self.listening,
         )
 
     @asynccontextmanager
@@ -166,7 +175,7 @@ def _application(
     app.state.server = server
     app.state.settings = server.settings
     app.state.clock = server.clock
-    app.state.started_at = server.started_at
+    app.state.listening = server.listening
     app.state.write_sessions = server.write_sessions
     app.state.sessions = server.read_sessions
     app.state.watch = server.watch
@@ -196,6 +205,7 @@ def create_app(
     engine: AsyncEngine | None = None,
     reader: AsyncEngine | None = None,
     clock: Clock = utc_now,
+    monotonic: Callable[[], float] | None = None,
     notifier: Notifier | None = None,
 ) -> FastAPI:
     """The whole contract as one application that runs its own watch.
@@ -204,7 +214,14 @@ def create_app(
     silvasonic.fleet`` serves the two listeners instead; the arguments are
     those of :class:`FleetServer`, which ``app.state.server`` holds.
     """
-    server = FleetServer(settings, engine=engine, reader=reader, clock=clock, notifier=notifier)
+    server = FleetServer(
+        settings,
+        engine=engine,
+        reader=reader,
+        clock=clock,
+        monotonic=monotonic,
+        notifier=notifier,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:

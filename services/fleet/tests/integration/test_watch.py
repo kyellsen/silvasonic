@@ -291,6 +291,49 @@ class TestRestart:
         assert (at_start, before) == ([], [])
         assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
 
+    async def test_a_clock_set_forward_after_the_start_raises_no_silence(
+        self,
+        fleet: Fleet,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+    ) -> None:
+        """A Pi without a real-time clock starts at its shutdown time; NTP then steps it."""
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=1)
+        async with restarted(settings, engine, clock, outbox) as server:
+            await server.watch.run_once()
+            clock.advance(minutes=1)
+            clock.step(hours=3)
+            await server.watch.run_once()
+            after_step = outbox.take()
+            shown = await _station(server.client)
+            clock.advance(minutes=15)
+
+            await server.watch.run_once()
+
+        assert after_step == []
+        assert shown["state"] != "silent"
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_a_clock_set_forward_while_running_raises_no_silence(
+        self, fleet: Fleet, watch: Watch, clock: FakeClock, outbox: Outbox
+    ) -> None:
+        """Stations reporting through the step are not silent by the new time."""
+        station = await fleet.add("Garten Nord")
+        await watch.run_once()
+        clock.step(hours=2)
+        await watch.run_once()
+        after_step = outbox.take()
+        for _ in range(4):
+            clock.advance(minutes=5)
+            await fleet.report(station)
+            await watch.run_once()
+
+        assert after_step == []
+        assert outbox.take() == []
+
     async def test_an_alert_from_before_the_restart_holds_and_is_told_once(
         self,
         fleet: Fleet,

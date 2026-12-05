@@ -36,6 +36,7 @@ from silvasonic.fleet import models
 from silvasonic.fleet.alerting import judge
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
+from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import Notifier, NotifyError
 from silvasonic.fleet.reports import timezone_of
@@ -131,7 +132,7 @@ class Watch:
         notifier: Notifier,
         settings: FleetServerSettings,
         clock: Clock,
-        started_at: datetime,
+        listening: Listening,
     ) -> None:
         """Prepare the watch; :meth:`start` begins the passes."""
         self._write_sessions = write_sessions
@@ -139,7 +140,7 @@ class Watch:
         self._notifier = notifier
         self._settings = settings
         self._clock = clock
-        self._started_at = started_at
+        self._listening = listening
         self._pruned_at: datetime | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -151,7 +152,7 @@ class Watch:
         """One pass: judge, send what is due, delete what is too old."""
         now = self._clock()
         rule = SilenceRule.at(
-            now, started_at=self._started_at, silent_after=self._settings.silent_after
+            now, listening_since=self._listening.since(), silent_after=self._settings.silent_after
         )
         async with self._write_sessions() as session:
             changes = await judge(
