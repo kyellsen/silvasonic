@@ -1430,7 +1430,7 @@ components:
     From: {name: from, in: query, description: 'Start of the time range, inclusive', schema: {type: string, format: date-time}}
     To: {name: to, in: query, description: 'End of the time range, exclusive', schema: {type: string, format: date-time}}
     Timezone: {name: timezone, in: query, description: IANA time zone for bucketing; the station's when absent (UTC while the station has none), schema: {type: string, examples: [Europe/Berlin]}}
-    MinConfidence: {name: min_confidence, in: query, schema: {type: number, minimum: 0, maximum: 1}}
+    MinConfidence: {name: min_confidence, in: query, description: 'On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there', schema: {type: number, minimum: 0, maximum: 1}}
     SpeciesFilter: {name: species_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
     CategoryFilter: {name: category, in: query, description: 'The species'' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
     AnalyzerFilter: {name: analyzer, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}

@@ -9,8 +9,10 @@ per UTC hour, microphone and species, kept when detection retention deletes
 the detections themselves.  What an hourly counter cannot answer is refused
 with ``422`` rather than approximated:
 
-*   ``min_confidence`` — the rollups keep the confidence only in tenths
-    (``confidence_band``); this API does not filter by it yet.
+*   A ``min_confidence`` between two tenths: the rollups count per
+    confidence band in tenths (``confidence_band``), so a whole tenth sums
+    the bands from it upward and finds what ``confidence >= b/10`` finds on
+    the detections, but a band cannot be split.
 *   A ``from`` or ``to`` that is not on a whole UTC hour.
 *   A time zone whose offset is not a whole number of hours, where a local
     day or hour does not consist of whole UTC hours.
@@ -43,7 +45,7 @@ from silvasonic.api.params import (
 from silvasonic.api.problems import invalid_parameter
 from silvasonic.api.routes.station import station_timezone
 from silvasonic.core.database.models import DetectionRollup, Recording, Species
-from silvasonic.core.database.rollups import HOUR_US
+from silvasonic.core.database.rollups import CONFIDENCE_BANDS, HOUR_US
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import ColumnElement, Integer, func, select, type_coerce
@@ -57,19 +59,26 @@ _hour_us = type_coerce(DetectionRollup.hour_started_at, Integer())
 _UNANSWERABLE = "not_supported"
 
 
-def refuse_min_confidence(min_confidence: float | None) -> None:
-    """Refuse ``min_confidence``: not served from the rollups' confidence bands yet.
+def confidence_floor(min_confidence: float | None) -> list[ColumnElement[bool]]:
+    """The ``WHERE`` for ``min_confidence`` on the rollups: bands from its tenth up.
+
+    Band *b* holds ``b/10 <= confidence < (b+1)/10`` and 1.0 (ADR-0037), so
+    bands *b* to 9 hold exactly the detections with ``confidence >= b/10``.
 
     Raises:
-        ApiError: 422 if ``min_confidence`` is given.
+        ApiError: 422 if ``min_confidence`` is not a whole tenth from 0.0 to 0.9.
     """
-    if min_confidence is not None:
-        raise invalid_parameter(
-            "min_confidence",
-            _UNANSWERABLE,
-            "Detection statistics are counted per hour (detection_rollups); "
-            "this API does not filter them by confidence yet.",
-        )
+    if min_confidence is None:
+        return []
+    for band in range(CONFIDENCE_BANDS):
+        if min_confidence == band / CONFIDENCE_BANDS:
+            return [DetectionRollup.confidence_band >= band] if band else []
+    raise invalid_parameter(
+        "min_confidence",
+        _UNANSWERABLE,
+        "Detection statistics are counted per hour and tenth of confidence "
+        "(detection_rollups); only 0.0, 0.1, ... 0.9 can be answered.",
+    )
 
 
 def hour_aligned(name: str, moment: datetime | None) -> int | None:
@@ -206,7 +215,7 @@ async def get_stats_summary(
     """
     check_range(from_, to)
     categories = split_list(category)
-    refuse_min_confidence(min_confidence)
+    floor = confidence_floor(min_confidence)
     start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
 
     recordings = select(func.count(), func.coalesce(func.sum(Recording.duration_s), 0.0))
@@ -216,7 +225,7 @@ async def get_stats_summary(
         recordings = recordings.where(Recording.started_at < to)
     recording_count, recorded_s = (await session.execute(recordings)).one()
 
-    conditions = rollup_conditions(start_us, end_us, (), (), (), categories=categories)
+    conditions = [*rollup_conditions(start_us, end_us, (), (), (), categories=categories), *floor]
     detection_count, species_count = (
         await session.execute(
             select(
@@ -226,7 +235,11 @@ async def get_stats_summary(
         )
     ).one()
 
-    first = select(func.min(_hour_us).label("first_us")).group_by(DetectionRollup.species_id)
+    first = (
+        select(func.min(_hour_us).label("first_us"))
+        .where(*floor)
+        .group_by(DetectionRollup.species_id)
+    )
     if categories:
         first = first.where(of_categories(categories))
     first_hours = first.subquery()
@@ -262,15 +275,18 @@ async def get_detection_timeline(
 ) -> v1.DetectionTimeline:
     """Detections and distinct species per hour, day, week or month (local time)."""
     check_range(from_, to)
-    refuse_min_confidence(min_confidence)
+    floor = confidence_floor(min_confidence)
     zone = parse_timezone(timezone, await station_timezone(session))
-    conditions = rollup_conditions(
-        hour_aligned("from", from_),
-        hour_aligned("to", to),
-        split_list(species_id),
-        split_list(analyzer),
-        parse_uuids("microphone_id", microphone_id),
-    )
+    conditions = [
+        *rollup_conditions(
+            hour_aligned("from", from_),
+            hour_aligned("to", to),
+            split_list(species_id),
+            split_list(analyzer),
+            parse_uuids("microphone_id", microphone_id),
+        ),
+        *floor,
+    ]
     result = await session.execute(
         select(_hour_us, DetectionRollup.species_id, func.sum(DetectionRollup.detection_count))
         .where(*conditions)
@@ -295,15 +311,18 @@ async def get_detection_heatmap(
 ) -> v1.DetectionHeatmap:
     """Detections by local date and hour of day; cells without detections are left out."""
     check_range(from_, to)
-    refuse_min_confidence(min_confidence)
+    floor = confidence_floor(min_confidence)
     zone = parse_timezone(timezone, await station_timezone(session))
-    conditions = rollup_conditions(
-        hour_aligned("from", from_),
-        hour_aligned("to", to),
-        split_list(species_id),
-        split_list(analyzer),
-        parse_uuids("microphone_id", microphone_id),
-    )
+    conditions = [
+        *rollup_conditions(
+            hour_aligned("from", from_),
+            hour_aligned("to", to),
+            split_list(species_id),
+            split_list(analyzer),
+            parse_uuids("microphone_id", microphone_id),
+        ),
+        *floor,
+    ]
     result = await session.execute(
         select(_hour_us, func.sum(DetectionRollup.detection_count))
         .where(*conditions)

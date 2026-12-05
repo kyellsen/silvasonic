@@ -117,7 +117,7 @@ class TestSummary:
     @pytest.mark.parametrize(
         ("params", "pointer", "code"),
         [
-            ({"min_confidence": 0.5}, "min_confidence", "not_supported"),
+            ({"min_confidence": 0.55}, "min_confidence", "not_supported"),
             ({"from": "2026-11-10T00:30:00Z"}, "from", "not_on_hour"),
             ({"to": "2026-11-10T00:00:01Z"}, "to", "not_on_hour"),
             ({"from": "yesterday"}, "from", "invalid_format"),
@@ -204,7 +204,7 @@ class TestTimeline:
             ({}, "bucket"),
             ({"bucket": "year"}, "bucket"),
             ({"bucket": "day", "timezone": "Mars/Olympus"}, "timezone"),
-            ({"bucket": "day", "min_confidence": 0.7}, "min_confidence"),
+            ({"bucket": "day", "min_confidence": 0.72}, "min_confidence"),
             ({"bucket": "day", "microphone_id": "a"}, "microphone_id"),
             ({"bucket": "day", "from": "2026-11-09T06:15:00Z"}, "from"),
         ],
@@ -266,11 +266,46 @@ class TestHeatmap:
         explicit = await _get(client, HEATMAP, timezone="UTC", species_id="turdus-merula")
         assert explicit["timezone"] == "UTC"
 
-    async def test_min_confidence_is_refused(self, client: httpx.AsyncClient) -> None:
-        """Not served from the rollups' confidence bands yet."""
-        response = await client.get(HEATMAP, params={"min_confidence": 0.5})
-        assert response.status_code == 422
-        assert response.json()["errors"][0]["code"] == "not_supported"
+
+@pytest.mark.integration
+class TestMinConfidence:
+    """A whole tenth of confidence from the rollups' bands; the same as on the detections."""
+
+    async def test_whole_tenth(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Bands 7 to 9 hold what ``confidence >= 0.7`` finds, 1.0 and the boundary included."""
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        robin = species("Erithacus rubecula", {"en": "European Robin"})
+        first, second = recording(mic, T0), recording(mic, T0 + timedelta(hours=1))
+        await station.add(mic, blackbird, robin)
+        await station.add(first, second)
+        await station.detect(
+            detection(first, blackbird, 1.0, confidence=0.7),
+            detection(first, blackbird, 2.0, confidence=0.6999999999999999),
+            detection(first, robin, 3.0, confidence=0.65),
+            detection(second, blackbird, 1.0, confidence=1.0),
+        )
+        params = {"min_confidence": 0.7}
+        summary = await _get(client, SUMMARY, **params)
+        assert (summary["detection_count"], summary["species_count"]) == (2, 1)
+        assert summary["new_species_count"] == 1  # the robin never reached 0.7
+        timeline = await _get(client, TIMELINE, bucket="hour", timezone="UTC", **params)
+        assert [item["detection_count"] for item in timeline["items"]] == [1, 1]
+        heatmap = await _get(client, HEATMAP, timezone="UTC", **params)
+        assert [cell["detection_count"] for cell in heatmap["items"]] == [1, 1]
+        detections = await _get(client, "/api/v1/detections", **params)
+        assert len(detections["items"]) == summary["detection_count"]
+
+        everything = await _get(client, SUMMARY, min_confidence=0.0)
+        assert (everything["detection_count"], everything["species_count"]) == (4, 2)
+
+    async def test_inside_a_band_is_refused(self, client: httpx.AsyncClient) -> None:
+        """0.75 lies inside band 7: refused, not rounded."""
+        for path in (SUMMARY, TIMELINE, HEATMAP):
+            params: dict[str, Any] = {"min_confidence": 0.75, "bucket": "day"}
+            response = await client.get(path, params=params)
+            assert response.status_code == 422, path
+            assert response.json()["errors"][0]["code"] == "not_supported"
 
 
 @pytest.mark.integration
