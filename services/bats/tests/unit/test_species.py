@@ -39,11 +39,13 @@ class TestSpeciesRows:
         assert row == {
             "id": "nyctalus-noctula",
             "analyzer": "bats",
+            "label_set": "bsg-bat-0-21",
             "label": "Nyctalus noctula",
             "scientific_name": "Nyctalus noctula",
             "common_names": {"en": "Common noctule", "de": "Großer Abendsegler"},
             "descriptions": {},
             "category": "bat",
+            "record_type": "species",
         }
 
     def test_category_is_a_known_one(self) -> None:

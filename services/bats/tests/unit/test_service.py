@@ -17,6 +17,7 @@ from silvasonic.bats.model import ModelFileError
 from silvasonic.bats.pull import MAX_ATTEMPTS
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
+from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.schemas.bats import BatsSettings
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
@@ -54,15 +55,20 @@ def _recording(raw_path: str = "mic/data/raw/seg.wav", attempt: int = 1) -> Any:
 
 @pytest.fixture
 def pull() -> Iterator[SimpleNamespace]:
-    """The four database statements of the worker, faked."""
+    """The database statements of the worker, faked."""
     with (
         patch.object(service_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
         patch.object(service_module, "finish", new=AsyncMock()) as finish,
         patch.object(service_module, "mark_skipped", new=AsyncMock(return_value=0)) as skip,
         patch.object(service_module, "count_pending", new=AsyncMock(return_value=0)) as count,
         patch.object(service_module, "register_species", new=AsyncMock()) as species,
+        patch.object(
+            service_module, "register_model", new=AsyncMock(return_value="fake-bat-0-0-abababab")
+        ) as model,
     ):
-        yield SimpleNamespace(claim=claim, finish=finish, skip=skip, count=count, species=species)
+        yield SimpleNamespace(
+            claim=claim, finish=finish, skip=skip, count=count, species=species, model=model
+        )
 
 
 def _stop_after(service: BatsService, mock: AsyncMock, calls: int, result: Any = None) -> None:
@@ -136,17 +142,20 @@ class TestHeartbeat:
     def test_model_provenance_once_the_model_is_open(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
     ) -> None:
-        service = _service(tmp_path, model=fake_classifier())
+        model = fake_classifier()
+        service = _service(tmp_path, model=model)
         assert service.get_extra_meta()["model"] is None
 
         service._shutdown_event.set()
         asyncio.run(service.run())
 
+        pull.model.assert_awaited_once_with(model.provenance)
         assert service.get_extra_meta()["model"] == {
+            "id": "fake-bat-0-0-abababab",
             "name": "FAKE-BAT",
             "version": "0.0",
-            "sha256": "ab" * 32,
-            "licence": "CC0-1.0",
+            "weights_sha256": "ab" * 32,
+            "license": "CC0-1.0",
         }
 
 
@@ -189,6 +198,22 @@ class TestModelStart:
         ):
             await service.run()
         pull.claim.assert_not_called()
+        pull.model.assert_not_called()
+
+    async def test_a_conflicting_model_row_ends_the_worker(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """No result is stored under a row that describes another model (ADR-0046)."""
+        pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
+        service = _service(tmp_path, model=fake_classifier())
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await service.run()
+
+        pull.claim.assert_not_called()
+        status = service.health.get_status()
+        assert status["components"]["bats"]["healthy"] is False
+        assert "different license" in status["components"]["bats"]["details"]
+        assert service.get_extra_meta()["model"] is None
 
 
 @pytest.mark.unit
@@ -457,7 +482,7 @@ class TestHandle:
         assert state.trigger_min_frequency_hz == 90_000.0
         assert state.ultrasonic_activity is False
 
-    async def test_pass_becomes_a_detection_with_clip_and_provenance(
+    async def test_pass_becomes_a_detection_with_clip_and_model(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
     ) -> None:
         model = fake_classifier({PIPISTRELLE: 0.9})
@@ -481,9 +506,7 @@ class TestHandle:
         assert detection.label == PIPISTRELLE
         assert detection.species_id == "pipistrellus-pipistrellus"
         assert detection.confidence == pytest.approx(0.9)
-        assert detection.details["model_name"] == "FAKE-BAT"
-        assert detection.details["model_sha256"] == "ab" * 32
-        assert detection.details["model_licence"] == "CC0-1.0"
+        assert detection.model_id == "fake-bat-0-0-abababab"
 
         # The clip lies in the workspace, under the path the detection names
         assert detection.clip_path.startswith("clips/")

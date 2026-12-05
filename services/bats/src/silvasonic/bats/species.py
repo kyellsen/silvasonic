@@ -1,7 +1,8 @@
 """Register the bat model's species (ADR-0033).
 
 The model reports a class by its scientific name. The first time a species is
-detected a ``species`` row is inserted with the names below; an existing row
+detected a ``species`` row of the label set ``LABEL_SET`` is inserted with the
+names below; an existing row
 (curated names, descriptions, the ``watched`` flag, or the same species
 reported earlier by another analyzer) is never touched.
 """
@@ -18,6 +19,9 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ANALYZER = "bats"
+#: The model's list of classes as ``species.label_set`` and
+#: ``analysis_models.label_set`` name it: the 21 species of BSG-BAT v0.21.
+LABEL_SET = "bsg-bat-0-21"
 
 #: English and German common names of the species BSG-BAT v0.21 reports.
 COMMON_NAMES: dict[str, dict[str, str]] = {
@@ -58,11 +62,14 @@ def species_row(label: str) -> dict[str, Any]:
     return {
         "id": label_species_id(label),
         "analyzer": ANALYZER,
+        "label_set": LABEL_SET,
         "label": label,
         "scientific_name": label,
         "common_names": dict(COMMON_NAMES.get(label, {})),
         "descriptions": {},
         "category": "bat",
+        # Every class but ``Background`` is a species, and that one is never stored
+        "record_type": "species",
     }
 
 

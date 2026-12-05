@@ -46,7 +46,7 @@ class TestGoldenModel:
         np.testing.assert_allclose(logits, GOLDEN["logits_r1_pytorch"], atol=1e-3)
 
     def test_provenance_is_the_checked_file(self, model: BsgBatModel) -> None:
-        assert model.provenance.sha256 == GOLDEN["original"]["onnx_sha256"]
+        assert model.provenance.weights_sha256 == GOLDEN["original"]["onnx_sha256"]
 
     def test_analysis_names_the_species(self, model: BsgBatModel) -> None:
         analysis = analyse_file(AUDIO, model, BatsSettings())

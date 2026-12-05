@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from silvasonic.bats.model import MODEL_INFO
 from silvasonic.bats.pull import (
     MAX_ATTEMPTS,
     claim_attempt,
@@ -16,6 +17,7 @@ from silvasonic.bats.pull import (
     finish,
     mark_skipped,
 )
+from silvasonic.bats.service import register_model
 from silvasonic.bats.species import label_species_id, register_species
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
@@ -49,6 +51,7 @@ def _detection(
     return Detection(
         recording_id=recording_id,
         analyzer=ANALYZER,
+        model_id=MODEL_INFO.id,
         started_at=started_at,
         ended_at=started_at + timedelta(seconds=1.024),
         label=label,
@@ -264,6 +267,7 @@ class TestFinish:
     """Result, detections and their hourly counts in one transaction."""
 
     async def test_done_with_detections_and_rollups(self, station: Any) -> None:
+        await register_model(MODEL_INFO)
         await register_species({PIPISTRELLE})
         mic = await station.microphone("ultra")
         recording_id = await station.recording(mic, analysis_state=BIRDNET_DONE)
@@ -286,6 +290,7 @@ class TestFinish:
             rollup = (await session.execute(select(DetectionRollup))).scalar_one()
         assert rollup.microphone_id == mic
         assert rollup.species_id == "pipistrellus-pipistrellus"
+        assert rollup.model_id == "bsg-bat-0-21-42f209d0"
         assert rollup.detection_count == 2
         assert rollup.hour_started_at == claimed.started_at.replace(minute=0, second=0)
 
@@ -302,6 +307,7 @@ class TestFinish:
 
     async def test_all_or_nothing(self, station: Any) -> None:
         """A detection the database refuses takes state and counts with it."""
+        await register_model(MODEL_INFO)
         await register_species({PIPISTRELLE})
         mic = await station.microphone("ultra")
         recording_id = await station.recording(mic)

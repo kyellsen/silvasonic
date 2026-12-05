@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ import structlog
 from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
 from silvasonic.bats.detections import build_detection, pass_bounds_s
-from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelProvenance
+from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
 from silvasonic.bats.pull import (
     MAX_ATTEMPTS,
     REASON_ATTEMPTS_EXHAUSTED,
@@ -26,6 +25,7 @@ from silvasonic.bats.settings import BatsEnvSettings
 from silvasonic.bats.species import ANALYZER, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.bats.stats import BatsStats
+from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
@@ -35,6 +35,7 @@ from silvasonic.core.schemas.analysis import (
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
 )
+from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
@@ -52,6 +53,33 @@ HOUSEKEEPING_INTERVAL_S = 30.0
 #: The model's spectrogram is defined for 384 kHz only (see ``spectrogram``).
 _ANALYSABLE = Recording.sample_rate_hz == SAMPLE_RATE
 _NOT_ANALYSABLE = Recording.sample_rate_hz != SAMPLE_RATE
+
+
+async def register_model(info: AnalysisModelInfo) -> str:
+    """Record the model in ``analysis_models``, in one short transaction.
+
+    Returns:
+        The id every detection of the model stores in ``detections.model_id``.
+
+    Raises:
+        AnalysisModelConflictError: If the database describes the model
+            differently; the worker must not store results under that row.
+    """
+    async with get_session() as session:
+        model_id = await register_analysis_model(session, info)
+        await session.commit()
+    return model_id
+
+
+def model_meta(info: AnalysisModelInfo) -> dict[str, str]:
+    """The model as the heartbeat and the log name it."""
+    return {
+        "id": info.id,
+        "name": info.name,
+        "version": info.version,
+        "weights_sha256": info.weights_sha256,
+        "license": info.license,
+    }
 
 
 class BatsService(SilvaService):
@@ -91,7 +119,7 @@ class BatsService(SilvaService):
         # Snapshot Refresh: monitor the worker's tuning (ADR-0031)
         self._config_sections = [SETTINGS_SECTION]
         self._model = model
-        self._provenance: ModelProvenance | None = None
+        self._provenance: AnalysisModelInfo | None = None
         self._backlog_pending = 0
         self._housekeeping_due = 0.0
 
@@ -110,7 +138,7 @@ class BatsService(SilvaService):
                 "windows_total": self.stats.total_windows,
                 "windows_active": self.stats.total_windows_active,
             },
-            "model": asdict(self._provenance) if self._provenance else None,
+            "model": model_meta(self._provenance) if self._provenance else None,
         }
 
     async def load_config(self) -> None:
@@ -188,7 +216,7 @@ class BatsService(SilvaService):
                     recording_started_at=recording.started_at,
                     duration_s=analysis.duration_s,
                     bat_pass=bat_pass,
-                    provenance=model.provenance,
+                    model_id=model.provenance.id,
                     min_confidence=config.min_confidence,
                     clip_path=f"{CLIPS_DIR}/{name}" if written else None,
                 )
@@ -254,6 +282,8 @@ class BatsService(SilvaService):
         self.health.update_status("bats", True, "loading model")
         try:
             model = await self._open_model()
+            # Results are stored only under a row that describes this model (ADR-0046)
+            await register_model(model.provenance)
         except Exception as e:
             log.error("bats.init_failed", error=str(e))
             self.health.update_status("bats", False, str(e))
@@ -262,7 +292,7 @@ class BatsService(SilvaService):
             return
 
         self._provenance = model.provenance
-        log.info("bats.model_ready", **asdict(model.provenance))
+        log.info("bats.model_ready", **model_meta(model.provenance))
         self.health.update_status("bats", True, "idle")
 
         while not self._shutdown_event.is_set():

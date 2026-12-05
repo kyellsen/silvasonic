@@ -8,18 +8,20 @@ species and ``Background``. The worker runs the ONNX conversion
 
 The weights are not part of the repository. The image fetches them at build
 time; the worker refuses a file whose SHA-256 is not the one named here, so
-the provenance it records with every detection is true.
+the ``analysis_models`` row its detections name (``MODEL_INFO``) describes
+the file that produced them.
 """
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+from silvasonic.bats.species import ANALYZER, LABEL_SET
 from silvasonic.bats.spectrogram import FloatArray
+from silvasonic.core.schemas.analysis_models import AnalysisModelInfo, ModelFile
 
 MODEL_NAME = "BSG-BAT"
 MODEL_VERSION = "0.21"
@@ -28,6 +30,27 @@ MODEL_LICENCE = "CC-BY-4.0"
 #: The checkpoint the worker runs: the first of the six the authors published.
 MODEL_FILE = "bsgbat_v0.21_r1.onnx"
 MODEL_SHA256 = "42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6"
+MODEL_SIZE_BYTES = 83_101_506
+#: Where the image fetches the file: the ONNX conversion at a fixed revision.
+MODEL_SOURCE_URL = (
+    "https://huggingface.co/tphakala/BSG-BAT/resolve/"
+    "1be47684af77f1d3e65d14e70bfb3377a93641bd/bsgbat_v0.21_r1.onnx"
+)
+
+#: The model as its ``analysis_models`` row describes it (ADR-0046):
+#: ``bsg-bat-0-21-42f209d0``.
+MODEL_INFO = AnalysisModelInfo(
+    analyzer=ANALYZER,
+    name=MODEL_NAME,
+    version=MODEL_VERSION,
+    weights_sha256=MODEL_SHA256,
+    license=MODEL_LICENCE,
+    label_set=LABEL_SET,
+    source_url=MODEL_SOURCE_URL,
+    files=[
+        ModelFile(role="weights", name=MODEL_FILE, sha256=MODEL_SHA256, size_bytes=MODEL_SIZE_BYTES)
+    ],
+)
 
 #: The model's classes in output order: scientific names, then ``Background``.
 LABELS: tuple[str, ...] = (
@@ -61,16 +84,6 @@ BACKGROUND = LABELS.index("Background")
 BATCH_WINDOWS = 4
 
 
-@dataclass(frozen=True)
-class ModelProvenance:
-    """Which model produced a result: what ADR-0046 records with every detection."""
-
-    name: str
-    version: str
-    sha256: str
-    licence: str
-
-
 class ModelFileError(RuntimeError):
     """The weights are missing or are not the file the worker was built for."""
 
@@ -78,7 +91,8 @@ class ModelFileError(RuntimeError):
 class Classifier(Protocol):
     """What the worker needs from a model."""
 
-    provenance: ModelProvenance
+    #: The model's ``analysis_models`` row: what its detections name.
+    provenance: AnalysisModelInfo
 
     def probabilities(self, segments: FloatArray) -> FloatArray:
         """Return per-class probabilities, shape ``(len(segments), len(LABELS))``."""
@@ -122,9 +136,7 @@ class BsgBatModel:
                 f"{path} has SHA-256 {actual}, expected {MODEL_SHA256}: not {MODEL_NAME} "
                 f"{MODEL_VERSION}"
             )
-        self.provenance = ModelProvenance(
-            name=MODEL_NAME, version=MODEL_VERSION, sha256=actual, licence=MODEL_LICENCE
-        )
+        self.provenance = MODEL_INFO
         self._session = _open_session(path, threads)
 
     def probabilities(self, segments: FloatArray) -> FloatArray:

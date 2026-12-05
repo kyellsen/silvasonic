@@ -28,7 +28,7 @@ import json, sys
 from pathlib import Path
 import numpy as np
 from silvasonic.bats.analysis import analyse_file, read_mono
-from silvasonic.bats.model import LABELS, BsgBatModel
+from silvasonic.bats.model import LABELS, MODEL_FILE, BsgBatModel, file_sha256
 from silvasonic.bats.spectrogram import mel_power, segment
 from silvasonic.core.schemas.bats import BatsSettings
 audio, start = Path(sys.argv[1]), int(sys.argv[2])
@@ -36,7 +36,7 @@ model = BsgBatModel(Path("/app/models"), 1)
 p = model.probabilities(segment(mel_power(read_mono(audio)), start)[None])[0]
 analysis = analyse_file(audio, model, BatsSettings())
 print(json.dumps({
-    "sha256": model.provenance.sha256,
+    "sha256": file_sha256(Path("/app/models") / MODEL_FILE),
     "logits": np.log(p / (1.0 - p)).tolist(),
     "windows": analysis.windows,
     "windows_active": analysis.windows_active,

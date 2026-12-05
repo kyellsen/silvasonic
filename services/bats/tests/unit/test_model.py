@@ -16,9 +16,11 @@ from silvasonic.bats.model import (
     BATCH_WINDOWS,
     LABELS,
     MODEL_FILE,
+    MODEL_INFO,
     MODEL_LICENCE,
     MODEL_NAME,
     MODEL_SHA256,
+    MODEL_SIZE_BYTES,
     MODEL_VERSION,
     BsgBatModel,
     ModelFileError,
@@ -71,6 +73,20 @@ class TestConstants:
         assert MODEL_VERSION in MODEL_FILE
         assert re.fullmatch(r"[0-9a-f]{64}", MODEL_SHA256)
 
+    def test_analysis_models_row(self) -> None:
+        """The row the detections name describes the file the worker checks (ADR-0046)."""
+        assert MODEL_INFO.id == "bsg-bat-0-21-42f209d0"
+        assert MODEL_INFO.analyzer == "bats"
+        assert (MODEL_INFO.name, MODEL_INFO.version) == (MODEL_NAME, MODEL_VERSION)
+        assert MODEL_INFO.weights_sha256 == MODEL_SHA256
+        assert MODEL_INFO.license == MODEL_LICENCE
+        assert MODEL_INFO.label_set == "bsg-bat-0-21"
+        assert MODEL_INFO.source_url is not None
+        assert MODEL_INFO.source_url.endswith(f"/{MODEL_FILE}")
+        (weights,) = MODEL_INFO.files
+        assert (weights.role, weights.name, weights.sha256) == ("weights", MODEL_FILE, MODEL_SHA256)
+        assert weights.size_bytes == MODEL_SIZE_BYTES
+
 
 @pytest.mark.unit
 class TestHelpers:
@@ -118,10 +134,7 @@ class TestWeightsAreVerified:
             model = BsgBatModel(model_dir, threads=2)
 
         open_session.assert_called_once_with(model_dir / MODEL_FILE, 2)
-        assert model.provenance.name == "BSG-BAT"
-        assert model.provenance.version == "0.21"
-        assert model.provenance.sha256 == digest
-        assert model.provenance.licence == "CC-BY-4.0"
+        assert model.provenance == MODEL_INFO
 
 
 @pytest.mark.unit

@@ -12,12 +12,14 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import soundfile as sf
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
+from silvasonic.core.database.analysis_models import model_row
+from silvasonic.core.database.models.analysis import AnalysisModel
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
@@ -185,12 +187,14 @@ class TestWorker:
         assert 0.0 <= start_s <= 3.0
         assert 3.3 <= end_s <= 10.0
 
-        # ... with the model's provenance (ADR-0046)
+        # ... naming the model that found it (ADR-0046)
+        assert detection.model_id == "fake-bat-0-0-abababab"
+        async with get_session() as session:
+            stored = (await session.execute(select(AnalysisModel))).scalar_one()
+        assert (stored.id, stored.analyzer, stored.name) == (detection.model_id, "bats", "FAKE-BAT")
+        assert (stored.weights_sha256, stored.license) == ("ab" * 32, "CC0-1.0")
+        assert stored.label_set == "bsg-bat-0-21"
         details = BatsDetectionDetails.model_validate(detection.details)
-        assert details.model_name == "FAKE-BAT"
-        assert details.model_version == "0.0"
-        assert details.model_sha256 == "ab" * 32
-        assert details.model_licence == "CC0-1.0"
         assert details.min_confidence == 0.5
 
         # ... with its clip, cut from the raw file at its own rate
@@ -408,6 +412,43 @@ class TestWorker:
 
 
 @pytest.mark.integration
+class TestModelRow:
+    """The model's row in ``analysis_models`` (ADR-0046)."""
+
+    async def test_a_restart_changes_nothing(self, tmp_path: Path, fake_classifier: Any) -> None:
+        """Every start registers the model again; the first row stays as it is."""
+        for _ in range(2):
+            service = _service(tmp_path, fake_classifier())
+            service._shutdown_event.set()
+            await service.run()
+        async with get_session() as session:
+            rows = list((await session.execute(select(AnalysisModel))).scalars())
+        assert [row.id for row in rows] == ["fake-bat-0-0-abababab"]
+
+    async def test_a_conflicting_row_stops_the_worker_before_it_claims(
+        self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
+    ) -> None:
+        """A row that says another licence: no recording is claimed, no result stored."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        async with get_session() as session:
+            session.add(AnalysisModel(**{**model_row(model.provenance), "license": "Apache-2.0"}))
+            await session.commit()
+        ultra = await station.microphone("ultra")
+        calls = await station.recording(ultra, raw_path="ultra/data/raw/calls.wav")
+        synth.write_wav(
+            tmp_path / "recorder/ultra/data/raw/calls.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+
+        service = _service(tmp_path, model)
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await service.run()
+
+        assert "bats" not in await station.state(calls)
+        assert await _detections() == []
+        assert service.health.get_status()["components"]["bats"]["healthy"] is False
+
+
+@pytest.mark.integration
 class TestSpecies:
     """Species rows of the bat model."""
 
@@ -430,6 +471,8 @@ class TestSpecies:
         assert rows["pipistrellus-pipistrellus"].common_names == {"en": "Pip", "de": "Zwerg"}
         assert rows["pipistrellus-pipistrellus"].watched is True
         assert rows["nyctalus-noctula"].category == "bat"
+        assert rows["nyctalus-noctula"].label_set == "bsg-bat-0-21"
+        assert rows["nyctalus-noctula"].record_type == "species"
 
     async def test_no_labels_no_statement(self) -> None:
         await register_species(set())
