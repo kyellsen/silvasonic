@@ -193,7 +193,7 @@ CMD ["silvasonic.<name>"]
 ```
 
 > [!WARNING]
-> **UV version** (`0.10.3`) **must** match across all Containerfiles. When upgrading,
+> **UV version** (`0.13.13`) **must** match across all Containerfiles. When upgrading,
 > update all services at once.
 
 ### Mandatory Rules

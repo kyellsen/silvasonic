@@ -176,8 +176,8 @@ missing-type-argument = "error"
 # on its line (scripts/check.py refuses `type: ignore` for the same reason).
 blanket-ignore-comment = "error"
 # unsound-return-statement (strict's warn_return_any) stays off: its findings
-# depend on the order ty checks the files (astral-sh/ty#4221), and it is wrong
-# on sorted(..., key=lambda ...) (astral-sh/ty#4311), both open in 0.0.98.
+# depend on the order ty checks the files (astral-sh/ty#4221, still open on
+# 2026-12-05; #4311, a false positive on sorted(..., key=lambda ...), is closed).
 
 [tool.ty.terminal]
 # ty's default, stated because the gate relies on it: a warning (deprecated, an
