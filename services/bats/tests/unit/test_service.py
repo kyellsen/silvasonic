@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import numpy as np
 import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
@@ -22,7 +23,7 @@ from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsSer
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.schemas.analysis import CLAIM_LEASE
-from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
 from sqlalchemy.exc import OperationalError
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
@@ -609,10 +610,45 @@ class TestHandle:
         await service._handle(recording, model)
 
         (detection,) = pull.finish.await_args.args[3]
-        span_s = (detection.ended_at - detection.started_at).total_seconds()
         info = sf.info(str(tmp_path / "bats" / detection.clip_path))
         assert info.samplerate == SAMPLE_RATE
-        assert info.frames / SAMPLE_RATE == pytest.approx(span_s + 1.0, abs=0.001)
+        # One window of 1.024 s with 0.5 s on either side
+        assert info.frames / SAMPLE_RATE == pytest.approx(1.024 + 1.0, abs=0.001)
+
+        # The details say where in the recording the clip lies, to the sample
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert details.clip_start_s is not None and details.clip_end_s is not None
+        source, _ = sf.read(str(tmp_path / "recorder" / "mic/data/raw/seg.wav"), dtype="int32")
+        clip, _ = sf.read(str(tmp_path / "bats" / detection.clip_path), dtype="int32")
+        start = round(details.clip_start_s * SAMPLE_RATE)
+        stop = round(details.clip_end_s * SAMPLE_RATE)
+        assert np.array_equal(clip, source[start:stop])
+
+    async def test_a_long_pass_gets_the_clip_of_one_window(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A bat hunting through the segment: the detection spans it, the clip does not."""
+        import soundfile as sf
+
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        calls = [0.2 + 0.25 * i for i in range(38)]
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, calls)
+        )
+        await service._handle(_recording(), model)
+
+        (detection,) = pull.finish.await_args.args[3]
+        span_s = (detection.ended_at - detection.started_at).total_seconds()
+        clip_s = sf.info(str(tmp_path / "bats" / detection.clip_path)).frames / SAMPLE_RATE
+        assert span_s > 9.0
+        # Every window scores the same, so the first is the strongest: the clip
+        # starts with the recording and has its padding after the window only
+        assert clip_s == pytest.approx(1.024 + service.bats_config.clip_padding_s, abs=0.001)
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert (details.clip_start_s, details.clip_end_s) == pytest.approx(
+            (0.0, 1.024 + service.bats_config.clip_padding_s)
+        )
 
     async def test_failed_clip_keeps_the_detection(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
@@ -628,6 +664,8 @@ class TestHandle:
 
         (detection,) = pull.finish.await_args.args[3]
         assert detection.clip_path is None
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert (details.clip_start_s, details.clip_end_s) == (None, None)
 
     async def test_file_at_another_rate_is_skipped_with_a_reason(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

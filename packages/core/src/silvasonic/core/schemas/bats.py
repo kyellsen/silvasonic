@@ -23,7 +23,7 @@ class BatsSettings(BaseModel):
     #: Probability a species must reach in a window to be reported. The
     #: model's own default is 0.5 (a logit above 0).
     min_confidence: float = Field(0.5, ge=0.01, le=0.99)
-    #: Audio kept before and after a detection in its clip.
+    #: Audio kept before and after a detection's strongest window in its clip.
     clip_padding_s: float = Field(0.25, ge=0.0, le=5.0)
     #: Inference threads of the model's session, read when the worker starts.
     #: At most the reference station's four cores; above the worker's CPU
@@ -107,8 +107,12 @@ class BatsAnalysisState(AnalysisState):
 class BatsDetectionDetails(BaseModel):
     """Data contract for the ``details`` field of a bat detection.
 
-    What the pass was found with.  The model itself is not repeated here:
-    ``detections.model_id`` names it (ADR-0046).
+    What the pass was found with, and where its clip lies.  The model itself
+    is not repeated here: ``detections.model_id`` names it (ADR-0046).
+
+    The detection's ``started_at`` and ``ended_at`` span the whole pass. Its
+    clip is an excerpt of that span: the window the model scored highest,
+    with ``clip_padding_s`` on either side, within the recording.
     """
 
     min_confidence: float
@@ -116,3 +120,21 @@ class BatsDetectionDetails(BaseModel):
     window_count: int = Field(..., ge=1)
     #: Mean of those windows' probabilities; ``confidence`` is their maximum.
     mean_confidence: float
+    #: Start of the clip in seconds from the recording's start; ``None`` when
+    #: no clip was written (``clip_path`` is empty).
+    clip_start_s: float | None = Field(..., ge=0.0)
+    #: End of the clip in seconds from the recording's start; ``None`` with
+    #: ``clip_start_s``.
+    clip_end_s: float | None = Field(..., ge=0.0)
+
+    @model_validator(mode="after")
+    def _clip_span(self) -> Self:
+        """A clip has both ends, the end after the start, or neither."""
+        start, end = self.clip_start_s, self.clip_end_s
+        if (start is None) != (end is None):
+            msg = "clip_start_s and clip_end_s are both set or both None"
+            raise ValueError(msg)
+        if start is not None and end is not None and not start < end:
+            msg = "a clip ends after it starts"
+            raise ValueError(msg)
+        return self
