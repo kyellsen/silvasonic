@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.0 — The schema and database engine the station keeps from v1.0.0 on, and versioned migrations from this release on
 >
-> **Status:** 🔨 In Progress (naming, SQLite, rollups, detection retention and species enrichment on `dev` since 2026-12-02; ADR-0039 and ADR-0046 accepted; migrations and the model switch open)
+> **Status:** 🔨 In Progress (naming, SQLite, rollups, detection retention and species enrichment on `dev` since 2026-12-02; ADR-0039 and ADR-0046 accepted; migrations built, their system tests and the model switch open)
 >
 > **References:** [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0030](../../adr/0030-database-resilience.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -32,7 +32,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 - [x] ADR-0033 (naming and global identifiers) accepted
 - [x] Accept or reject ADR-0037 (SQLite); on acceptance set ADR-0026 to *Superseded* and carry out the document changes ADR-0037 lists
-- [x] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Accepted on 2026-12-02; questions 4 and 8 of its §5 stay open
+- [x] ADR-0039: the migration tool (required by ADR-0033 before v1.0.0); it must rebuild tables, as SQLite's `ALTER TABLE` cannot change types or constraints (ADR-0037). Accepted on 2026-12-02; question 4 of its §5 was answered with Phase 4, question 8 stays open
 - [x] ADR-0046: permissive analysis models, BirdNET+ V3.0 for birds, bats in the MVP (accepted on 2026-12-02)
 - [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on a measurement. Measurement device assembled on 2026-12-05, not yet set up: Raspberry Pi 5, 8 GB, 1 TB NVMe ([parts](../../hardware.md#measurement-device)). The measurement also answers how little is enough: the same board limited to 2 GB and 4 GB of RAM (`mem=` on the kernel command line), and booted from an endurance SD card without the NVMe
 - [ ] ADR-0040: storage classes and the hardware floor, superseding ADR-0015 (SD card allowed for 48 kHz stations, SSD required for ultrasonic recording; the smallest RAM a station runs on)
@@ -59,7 +59,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 - [x] `silvasonic.core.database` opens every connection with WAL, `synchronous=NORMAL`, foreign keys and a busy timeout; `STRICT` tables
 - [x] BirdNET claims a recording in a short transaction with a lease instead of a row lock held during inference
-- [x] Hourly rollups per microphone and species, written with each detection (`detection_rollups`, schema version 2)
+- [x] Hourly rollups per microphone and species, written with each detection (`detection_rollups`)
 - [x] Janitor: batched retention of old detections (off by default), regular passive WAL checkpoint
 - [ ] Decide before the schema freezes whether a rollup row needs more key or columns: detections of recordings with an unsynchronised clock are counted under their stale hour and cannot be told apart later, and the API contract's `min_confidence` filter on statistics cannot be answered from one count per key
 - [x] Retention and checkpoint follow the clock instead of every Nth Indexer cycle, which can take many seconds on a full disk (the Janitor runs in its own task; bug hunt P-01)
@@ -75,10 +75,13 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 ### Tasks
 
-- [ ] Migration runner integrated per ADR-0039: numbered SQL files, one transaction per run, a one-shot step before the database clients, a backup with `VACUUM INTO` first
-- [ ] Baseline migration equals the v0.9.0 schema, with named `CHECK` constraints; `schema.sql` becomes a snapshot generated from the migrations
-- [ ] A test that upgrades a database at the baseline to the current head
-- [ ] What a service does with a database version it refuses (ADR-0039 §5, question 4)
+- [x] Migration runner integrated per ADR-0039: numbered SQL files, one transaction per run, a one-shot step before the database clients (`database-migrate` in `compose.yml`), a backup with `VACUUM INTO` first
+- [x] Baseline migration equals the v0.9.0 schema, with named `CHECK` constraints; `schema.sql` becomes a snapshot generated from the migrations. Until the tag the baseline still changes: a schema change of this milestone edits `0001_baseline.sql`, its pinned checksum and the fixture `v0001.sql`, and regenerates `schema.sql`
+- [x] A test that upgrades a database at the baseline to the current head: the frozen fixture of every released version, compared row by row
+- [x] What a service does with a database version it refuses (ADR-0039 §5, question 4): it stays alive and reports the health component `database_schema`. Built that way; Kyell has not confirmed it
+- [ ] Run the system tier on images built from this state: `tests/system/test_database_migration_image.py` (the migration files, the fixtures and a table rebuild on the SQLite of the image) and a start of the stack through the one-shot step. Written, not run
+- [ ] The one-shot step as a unit in `deploy/`, ordered before the database clients (ADR-0039 §5, question 3)
+- [ ] The API service, web-mock and db-viewer answer `/healthy` themselves: let them report a refused schema version there as the other services do
 
 ---
 
@@ -88,11 +91,11 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 
 ### Tasks
 
-- [ ] Every detection records model, version, SHA-256 of the weights and licence; species and rollups carry the label set they come from
-- [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09), so non-bird classes and bats get their own group
+- [x] Every detection records model, version, SHA-256 of the weights and licence; species and rollups carry the label set they come from (table `analysis_models`; the worker checks its model files against their pinned SHA-256 before it loads them)
+- [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09), so non-bird classes and bats get their own group. Built: the category is the taxon group of the class. Left: BirdNET V2.4 publishes no taxonomy, and its table `taxonomy/birdnet_2_4.csv` holds only the thirteen classes whose label repeats one name; the non-bird species with a common name of their own come from the label table of V3.0, once that file is here
 - [x] Read and record the Acceptable Use Policy of BirdNET+ V3.0 (guidance, no added licence conditions; recorded in ADR-0046 on 2026-12-02)
-- [ ] BirdNET worker on BirdNET+ V3.0 through the `birdnet` package on ONNX Runtime, without TensorFlow; V2.4 selectable by a setting
-- [ ] Golden test fixtures for the bird model: reference recordings with expected species and a score tolerance
+- [ ] BirdNET worker on BirdNET+ V3.0 on ONNX Runtime, without TensorFlow; V2.4 selectable by a setting. Not started: it waits for the model files (Zenodo record 24362980: ONNX weights 345 MB, label table 8 MB, range model 111 MB, licence and acceptable-use texts), which come through the dataset catalogue and need Kyell's yes. Left: `onnxruntime` and a resampler as dependencies; the `model` setting; an engine per runtime behind one interface; resampling 48 kHz to the 32 kHz V3.0 takes, in the worker (the Recorder stays untouched); the label table with taxon groups and names by language; the range model of V3.0; the files pinned by SHA-256 in `silvasonic.birdnet.models` and fetched in the Containerfile against the same pins. The `birdnet` package (1.6.0) brings `pandas`, `pyarrow` and `scipy`, so the worker loads the ONNX file with ONNX Runtime directly, the way ADR-0046 §2 names for that case
+- [ ] Golden test fixtures for the bird model: reference recordings with expected species and a score tolerance. Waits for the model files as well; the three reference recordings are in `tests/fixtures/audio/`
 - [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU) and set the worker's limits from it (ADR-0020)
 
 ---

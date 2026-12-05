@@ -2,6 +2,8 @@
 
 > **Status:** Accepted • **Date:** 2026-11-25 (accepted by Kyell on 2026-12-02) • **Amends:** [ADR-0023](0023-configuration-management.md), [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0037](0037-sqlite-station-database.md)
 
+> **Built** in v0.9.0 Phase 4 (2026-12-05). How the schema is changed and migrated today is in [`services/database/README.md`](../../services/database/README.md#schema-management); §1 below describes the state before.
+
 ## 1. Context & Problem
 
 [ADR-0033](0033-unified-naming-and-global-identifiers.md) made its rename the last change done by editing the init schema: from the first release on, a schema change ships as a versioned migration, because a station in the field cannot be recreated. It left the tool to this ADR. [Milestone v0.9.0](../development/milestones/milestone_0_9_0.md) integrates the tool (Phase 4) and asks the same ADR how a new or renamed field in `settings` reaches an existing station (Phase 2). [Milestone v0.14.0](../development/milestones/milestone_0_14_0.md) builds the update on it: backup, migrate, restart, health check, and a rollback from the backup.
@@ -157,8 +159,11 @@ That step has to fit this engine, this schema and this device:
     *   `services/database/README.md`: schema management names this ADR as the way from v0.9.0 on.
     *   The v0.9.0 milestone: the ADR-0039 task of Phase 1, the settings task of Phase 2 and the tasks of Phase 4.
     *   The v0.14.0 milestone, Phase 4: the order is stop the database clients, back up, migrate, start, health check. A failed step leads back to the previous images without a restore; a failed health check leads to the restore.
-*   **These change with the runner, not before it** (v0.9.0 Phase 4), because they describe what the code does:
-    *   The "Schema Management" table of `services/database/README.md` and the docstring of `silvasonic.core.database.schema`: schema management no longer edits `schema.sql`, and "stops every service" is made true or corrected.
+*   **These changed with the runner** (v0.9.0 Phase 4, 2026-12-05), because they describe what the code does:
+    *   The "Schema Management" section of `services/database/README.md` and the docstring of `silvasonic.core.database.schema`: schema management no longer edits `schema.sql`, and nothing claims any more that an update stops every service.
+*   **Still open:**
+    *   The one-shot step as a unit in `deploy/`: question 3 names compose and a unit, and compose has it.
+    *   The API service, web-mock and db-viewer answer `/healthy` themselves and do not read the health state of question 4.
     *   ADR-0016: only if question 8 is answered with a seeder that updates built-in profiles.
 
 ## 5. Questions for the Owner
@@ -170,7 +175,7 @@ That step has to fit this engine, this schema and this device:
 | 1 Runner of our own | accepted: the exception to the house rule holds |
 | 2 Named `CHECK` constraints | yes, in the baseline before the v0.9.0 tag |
 | 3 Who runs the step | the recommendation: a one-shot container ordered before the database clients |
-| 4 A refused version | still open; decided with the service work of v0.9.0 Phase 4 |
+| 4 A refused version | built on 2026-12-05 as: the service stays alive and shows a health state of its own (below); not confirmed by Kyell yet |
 | 5 Backup | the recommendation: the step writes one with `VACUUM INTO` |
 | 6 Rollback by restore | accepted as §2 describes it; the rollout ADR of v0.14.0 states the loss and the procedure |
 | 7 Complete settings rows | the recommendation: complete rows |
@@ -181,6 +186,7 @@ That step has to fit this engine, this schema and this device:
 2.  **Name the `CHECK` constraints in the baseline before the v0.9.0 tag?** It is a few lines of the baseline now and a rebuild of every table after the tag. A violated constraint then reports its name instead of its expression. It does not decide the tool. Recommendation: yes.
 3.  **Who runs the step, and who stops the Tier 2 database clients, until the update procedure of v0.14.0 exists?** Recommendation: a one-shot container from an image the station already has, ordered before the database clients, in compose and as a unit; never the startup of a service. Order stops nothing, so whoever starts the update stops the Tier 2 database clients first, and the check at every `BEGIN` catches the one that was missed. ADR-0042 (systemd as supervisor, planned for v0.13.0) then keeps that order.
 4.  **What does a service do with a version it refuses?** End the process, which is the fail-fast ADR-0030 words for a malformed schema and under `restart: unless-stopped` a restart loop; or stay alive with a health state of its own that the health check of v0.14.0 can read. Not decided here; today it soft-fails like a locked database.
+    *   **Built in v0.9.0 Phase 4 as: stay alive, with a health state of its own.** The refusing connection reports the component `database_schema` for the whole process (`silvasonic.core.health.report_condition`), so `/healthy` answers 503 and the heartbeat carries the message that says what resolves it; the first transaction that finds the expected version clears it. Reasons: ending the process is a restart loop under `restart: unless-stopped` that tells an operator less than a named state, the Controller has to stay up to supervise the Recorders it already started, and the health check of v0.14.0 needs a state it can read. `podman-compose` does not read the exit code of the one-shot step, so this state is also how a failed step shows. Kyell can overrule it: ending the process instead is one place, where the session reports the refusal.
 5.  **Who takes the backup until v0.14.0 does, and where does it live?** Recommendation: the step itself writes one with `VACUUM INTO` before it applies anything to a database that holds data. One copy, in the `database/` directory, replaced by the next run and counted in the free-space check; v0.14.0 reuses it and deletes it after a passed health check. A copy left lying moves the Janitor's fill levels against the recordings for good.
 6.  **Rollback by restoring the backup.** Rows written between the backup and the restore are lost from the database; the audio files are not, and the Indexer registers them again. Is that acceptable? The rollout ADR of v0.14.0 has to state it either way, together with the restore procedure of §2.
 7.  **Settings rows stay complete, so changed defaults reach new stations only.** The price is a line in a migration for every new field. The alternatives: no backfill, as the code works today, where a changed default also reaches every station whose row is older than the field; or rows that hold only what somebody set, which changes the seeder and lets a changed default reach every station that did not set the field. Recommendation: complete rows.
