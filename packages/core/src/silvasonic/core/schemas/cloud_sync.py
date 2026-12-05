@@ -4,6 +4,11 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+#: ``kind`` in an upload's JSON ``error_message`` when the attempt never
+#: reached the remote (network down, DNS, timeout).  The Upload Worker writes
+#: it; the Station API reads it for ``last_connection_error_at``.
+CONNECTION_ERROR_KIND = "connection"
+
 
 class BaseRcloneConfig(BaseModel):
     """Base configuration for Rclone remotes."""

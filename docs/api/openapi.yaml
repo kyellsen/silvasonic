@@ -1765,7 +1765,7 @@ components:
           type: object
           properties:
             state: {type: string}
-            pending_count: {type: integer}
+            pending_count: {type: [integer, 'null'], description: As in `SyncStatus`; `null` unless an archive target is set}
         alerts:
           type: object
           required: [critical_count, warning_count]
@@ -2219,14 +2219,31 @@ components:
             secret: {type: string, format: password, writeOnly: true, description: Password or secret key. Stored encrypted and never returned.}
     SyncStatus:
       type: object
-      required: [enabled, configured, state, pending_count]
+      required: [enabled, configured, target_state, state, pending_count]
       properties:
         enabled: {type: boolean}
         configured: {type: boolean}
+        target_state:
+          type: string
+          enum: ['off', no_target, set]
+          description: >-
+            Whether an archive exists: `off` (the `cloud_sync` module is off), `no_target`
+            (on, but no target type set), `set`. Only an archive owes recordings anything.
         state: {type: string, enum: [disabled, unconfigured, idle, uploading, waiting_for_window, failing]}
-        pending_count: {type: integer}
-        pending_bytes: {type: [integer, 'null'], format: int64}
-        last_success_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        pending_count:
+          type: [integer, 'null']
+          description: >-
+            Recordings the archive still owes; `null` unless `target_state` is `set`, so "no
+            archive" never reads as "everything waiting". Switching an archive on later makes the
+            recordings still on disk pending.
+        pending_bytes: {type: [integer, 'null'], format: int64, description: Their raw size; `null` like `pending_count`}
+        last_success_at: {$ref: '#/components/schemas/NullableTimestamp', description: The newest successful upload}
+        last_connection_error_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+          description: >-
+            The newest attempt that never reached the target (network, name resolution,
+            timeout). Newer than `last_success_at` while `pending_count` grows: the target is
+            unreachable.
         last_error:
           type: [object, 'null']
           properties:

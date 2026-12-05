@@ -213,7 +213,11 @@ async def read_station(
         storage=await storage_usage(session, settings.API_STORAGE_PATH),
         clock_synced=clock_synced(heartbeats),
         sync=sync,
-        sync_failing_since=await failing_since(session) if sync.state == "failing" else None,
+        sync_failing_since=(
+            await failing_since(session)
+            if sync.target_state == "set" and sync.state == "failing"
+            else None
+        ),
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
     )

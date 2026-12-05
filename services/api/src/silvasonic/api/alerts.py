@@ -16,7 +16,8 @@ history).  The codes and their severities are
 *   ``clock.unsynced`` — a Recorder reports a clock without a time source.
 *   ``station.location_missing`` — BirdNET is switched on and the station
     has no latitude or longitude.
-*   ``sync.failing`` — the upload state is ``failing``.
+*   ``sync.failing`` — an archive target is set and the upload state is
+    ``failing``.
 
 **Identity.**  ``id`` is a UUIDv5 of the station, the code and the subject
 (``alert_id`` in core): the same while the condition holds, across restarts
@@ -120,7 +121,7 @@ def conditions(facts: StationFacts) -> list[Condition]:
         found.append(
             Condition(AlertCode.STATION_LOCATION_MISSING, since=facts.location_missing_since)
         )
-    if facts.sync.state == "failing":
+    if facts.sync.target_state == "set" and facts.sync.state == "failing":
         found.append(
             Condition(
                 AlertCode.SYNC_FAILING,

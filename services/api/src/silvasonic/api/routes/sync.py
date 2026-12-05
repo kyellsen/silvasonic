@@ -6,6 +6,14 @@ attempt and sets ``recordings.uploaded_at`` on success.  Whether it runs at
 all is the ``cloud_sync`` row of ``modules``; where it uploads to is the
 ``sync`` settings section.
 
+Whether an archive exists at all is ``target_state``: ``off`` (module off),
+``no_target`` (on, but no ``remote_type``) or ``set``.  Only an archive owes
+anything, so the count of waiting recordings is ``None`` unless it is
+``set`` — "no archive" never reads as "everything waiting".  An attempt that
+never reached the target carries ``"kind": "connection"`` in its JSON
+``error_message``; the newest of them is ``last_connection_error_at``, so an
+unreachable target shows as that being newer than ``last_success_at``.
+
 The state is read from those rows, and from the Upload Worker's health in
 the Processor's heartbeat:
 
@@ -37,8 +45,9 @@ from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.cloud_sync import CONNECTION_ERROR_KIND
 from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
-from sqlalchemy import Integer, func, or_, select, type_coerce
+from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Sync"])
@@ -59,6 +68,14 @@ OPTION_KEYS = ("vendor", "region", "acl", "provider")
 URL_KEYS = ("url", "endpoint", "host")
 
 _ATTEMPTED_US = type_coerce(Upload.attempted_at, Integer())
+
+#: The ``kind`` of a failed attempt, read only from a valid JSON ``error_message``.
+_ERROR_KIND = case(
+    (
+        func.json_valid(Upload.error_message) == 1,
+        func.json_extract(Upload.error_message, "$.kind"),
+    )
+)
 
 NEWEST_FIRST = SortOrder(
     "-attempted_at", (_ATTEMPTED_US, Upload.id), (True, True), (int, uuid.UUID)
@@ -145,16 +162,31 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
     settings = await sync_settings(session)
     target = target_of(settings)
     configured = target is not None and bool(settings.remote_config)
+    target_state: v1.SyncTargetState = (
+        "off" if not enabled else "set" if settings.remote_type else "no_target"
+    )
 
-    pending_count, pending_bytes = (
-        await session.execute(
-            select(func.count(), func.coalesce(func.sum(Recording.raw_size_bytes), 0)).where(
-                Recording.uploaded_at.is_(None), Recording.deleted_at.is_(None)
+    # Only an archive owes anything: without one, no recording waits.
+    pending_count: int | None = None
+    pending_bytes: int | None = None
+    if target_state == "set":
+        count, size = (
+            await session.execute(
+                select(func.count(), func.coalesce(func.sum(Recording.raw_size_bytes), 0)).where(
+                    Recording.uploaded_at.is_(None), Recording.deleted_at.is_(None)
+                )
             )
-        )
-    ).one()
+        ).one()
+        pending_count, pending_bytes = int(count), int(size)
     last_success = (
         await session.execute(select(func.max(_ATTEMPTED_US)).where(Upload.success.is_(True)))
+    ).scalar_one()
+    last_connection_error = (
+        await session.execute(
+            select(func.max(_ATTEMPTED_US)).where(
+                Upload.success.is_(False), _ERROR_KIND == CONNECTION_ERROR_KIND
+            )
+        )
     ).scalar_one()
     last_failure = (
         await session.execute(
@@ -182,10 +214,14 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
     return v1.SyncStatus(
         enabled=enabled,
         configured=configured,
+        target_state=target_state,
         state=state,
         pending_count=pending_count,
-        pending_bytes=int(pending_bytes),
+        pending_bytes=pending_bytes,
         last_success_at=from_epoch_us(last_success) if last_success is not None else None,
+        last_connection_error_at=(
+            from_epoch_us(last_connection_error) if last_connection_error is not None else None
+        ),
         last_error=(
             v1.SyncError(
                 time=last_failure.attempted_at,

@@ -44,8 +44,9 @@ def facts(**values: Any) -> StationFacts:
         ),
         "clock_synced": True,
         "sync": v1.SyncStatus(
-            enabled=False, configured=False, state="disabled", pending_count=0,
-            pending_bytes=0, last_success_at=None, last_error=None, target=None,
+            enabled=False, configured=False, target_state="off", state="disabled",
+            pending_count=None, pending_bytes=None, last_success_at=None,
+            last_connection_error_at=None, last_error=None, target=None,
         ),
         "sync_failing_since": None,
         "location_missing": False,
@@ -105,7 +106,9 @@ class TestConditions:
 
     def test_clock_location_and_sync(self) -> None:
         """An unsynchronised clock, BirdNET without a location, failing uploads."""
-        sync = facts().sync.model_copy(update={"state": "failing", "pending_count": 4})
+        sync = facts().sync.model_copy(
+            update={"target_state": "set", "state": "failing", "pending_count": 4}
+        )
         since = NOW - timedelta(hours=1)
         found = conditions(
             facts(
@@ -124,6 +127,8 @@ class TestConditions:
         assert found[1].since == since
         assert found[2].params == {"pending_count": 4}
         assert conditions(facts(clock_synced=None)) == []
+        no_target = sync.model_copy(update={"target_state": "no_target"})
+        assert conditions(facts(sync=no_target)) == []
 
 
 @pytest.mark.unit
