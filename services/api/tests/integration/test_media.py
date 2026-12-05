@@ -1,12 +1,27 @@
 """Integration tests: audio, clips and pictures, read from the read-only workspaces."""
 
+import asyncio
 from pathlib import Path
 
 import httpx
 import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import Recording
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy.pool import QueuePool
+from starlette.types import Message, Scope
 
-from ._factories import T0, Station, detection, microphone, recording, species, write_wav
+from ._factories import (
+    T0,
+    StaticStatus,
+    Station,
+    detection,
+    microphone,
+    recording,
+    species,
+    write_wav,
+)
 
 PROBLEM = "application/problem+json"
 
@@ -149,6 +164,60 @@ class TestRecordingAudio:
         for stream in ("raw", "processed"):
             response = await client.get(f"/api/v1/recordings/{rec.id}/audio?stream={stream}")
             assert response.status_code == 410, stream
+
+
+@pytest.mark.integration
+async def test_stream_holds_no_database_connection(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> None:
+    """A file still being sent (a paused player) holds no snapshot and no pooled connection."""
+    rec = await stored_recording(station, workspace)
+    write_wav(workspace / "recorder" / str(rec.processed_path), seconds=2.0)  # several chunks
+    reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+    )
+    app = create_app(settings, engine=reader, status_source=status)
+    pool = reader.sync_engine.pool
+    assert isinstance(pool, QueuePool)
+    held: list[int] = []
+    requested = False
+
+    async def receive() -> Message:
+        nonlocal requested
+        if not requested:
+            requested = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()  # the client stays connected
+        raise AssertionError("unreachable")
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body"):
+            # The client has the first chunk and the rest is still to come.
+            held.append(pool.checkedout())
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/api/v1/recordings/{rec.id}/audio",
+        "raw_path": f"/api/v1/recordings/{rec.id}/audio".encode(),
+        "query_string": b"",
+        "headers": [(b"host", b"station")],
+        "client": ("127.0.0.1", 1),
+        "server": ("station", 80),
+        "root_path": "",
+    }
+    try:
+        await app(scope, receive, send)
+    finally:
+        await reader.dispose()
+    assert held, "the file was sent in one chunk; the test needs several"
+    assert set(held) == {0}
 
 
 @pytest.mark.integration

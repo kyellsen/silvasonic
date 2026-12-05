@@ -71,6 +71,12 @@ def vary_on_language(response: Response) -> None:
 VARY_ON_LANGUAGE = Depends(vary_on_language)
 
 Session = Annotated[AsyncSession, Depends(get_session)]
+#: The read session of a route that streams a file: closed when the route
+#: returns, before the first byte is sent.  A request-scoped session would
+#: hold its snapshot and pooled connection until the last byte; a paused
+#: ``<audio>`` player then pins both, and enough of them exhaust the pool
+#: and keep the WAL from being reset.
+MediaSession = Annotated[AsyncSession, Depends(get_session, scope="function")]
 Settings = Annotated[ApiSettings, Depends(get_settings)]
 LiveStatus = Annotated[Heartbeats, Depends(get_heartbeats)]
 Host = Annotated[HostProbe, Depends(get_host)]

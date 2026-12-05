@@ -6,7 +6,13 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
-from silvasonic.api.deps import VARY_ON_LANGUAGE, Session, Settings, detection_clip_url
+from silvasonic.api.deps import (
+    VARY_ON_LANGUAGE,
+    MediaSession,
+    Session,
+    Settings,
+    detection_clip_url,
+)
 from silvasonic.api.localization import parse_accept_language, pick
 from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
@@ -186,7 +192,7 @@ async def get_detection(
     "/detections/{detection_id}/clip", methods=["GET", "HEAD"], response_class=Response
 )
 async def get_detection_clip(
-    request: Request, session: Session, settings: Settings, detection_id: uuid.UUID
+    request: Request, session: MediaSession, settings: Settings, detection_id: uuid.UUID
 ) -> Response:
     """The clip of a detection: its window with padding before and after (WAV).
 

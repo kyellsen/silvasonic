@@ -10,7 +10,7 @@ import structlog
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
-from silvasonic.api.deps import Renderer, Session, Settings, recording_audio_url
+from silvasonic.api.deps import MediaSession, Renderer, Session, Settings, recording_audio_url
 from silvasonic.api.media import IMMUTABLE, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import (
@@ -283,7 +283,7 @@ async def get_recording(session: Session, recording_id: uuid.UUID) -> v1.Recordi
 )
 async def get_recording_audio(
     request: Request,
-    session: Session,
+    session: MediaSession,
     settings: Settings,
     recording_id: uuid.UUID,
     stream: Annotated[StreamKind, Query()] = "processed",
@@ -316,7 +316,7 @@ async def get_recording_audio(
 @router.get("/recordings/{recording_id}/spectrogram", response_class=Response)
 async def get_recording_spectrogram(
     request: Request,
-    session: Session,
+    session: MediaSession,
     settings: Settings,
     renderer: Renderer,
     recording_id: uuid.UUID,
