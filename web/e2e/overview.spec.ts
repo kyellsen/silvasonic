@@ -189,7 +189,7 @@ test("a station without a time zone is shown in the device's, and the page says 
   await playBack(page);
   await page.goto("/");
   await expect(page.getByTestId("zone-note")).toHaveText(
-    "The station has no time zone set; times are in this device's (Europe/Berlin).",
+    "The station has no time zone set; times are in this device's time zone (Europe/Berlin).",
   );
 });
 

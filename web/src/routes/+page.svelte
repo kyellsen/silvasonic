@@ -77,9 +77,12 @@ $effect(() => {
 });
 
 let name = $derived(station.identity.data?.name ?? null);
+// On a phone the page is the "Today" tab, and says so while the range is
+// today; over any other range it is the overview of that range.
+let today = $derived(range.choice.kind === "preset" && range.choice.preset === "today");
 </script>
 
-<PageHead title={viewport.wide ? m.nav_overview() : m.nav_today()}>
+<PageHead title={viewport.wide || !today ? m.nav_overview() : m.nav_today()}>
   {#if name && viewport.wide}<p class="text-muted-foreground">{name}</p>{/if}
 </PageHead>
 

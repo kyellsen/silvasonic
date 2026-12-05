@@ -1,12 +1,14 @@
 <script lang="ts">
-// The player bar (web_interface_shell.md §7): what is sounding, its progress,
-// stop. It appears only while a clip or a recording plays; selecting it opens
+// The player bar (web_interface_shell.md §7): what is sounding, its position
+// (a slider, the keyboard's way to seek), stop. It appears only while a clip or a recording plays; selecting it opens
 // the detection or the recording in the inspector. On a phone it is the mini
 // player above the tab bar.
 import Pause from "@lucide/svelte/icons/pause";
 import Play from "@lucide/svelte/icons/play";
 import X from "@lucide/svelte/icons/x";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { formatPercent } from "#lib/format/number.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { player } from "./player.svelte.ts";
 import { selection } from "./selection.svelte.ts";
@@ -44,12 +46,20 @@ function show(): void {
         {player.failed ? m.player_failed() : player.track.subtitle}
       </span>
     </button>
-    <progress
-      class="hidden h-1 w-40 overflow-hidden rounded-full accent-primary sm:block"
+    <!-- The position as a slider: arrow keys and Home/End move the playback. -->
+    <input
+      type="range"
+      class="hidden w-40 accent-primary sm:block"
+      min="0"
       max="1"
+      step="0.01"
       value={player.progress}
+      disabled={player.failed}
       aria-label={m.player_progress()}
-    ></progress>
+      aria-valuetext={formatPercent(player.progress * 100, i18n.locale)}
+      oninput={(event) => player.seek(Number(event.currentTarget.value))}
+      data-testid="player-position"
+    />
     <Button variant="ghost" size="icon" aria-label={m.player_stop()} onclick={() => player.stop()}>
       <X aria-hidden="true" />
     </Button>

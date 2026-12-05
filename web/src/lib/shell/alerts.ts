@@ -4,7 +4,7 @@
 import type { Schemas } from "#lib/api/client.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
-import { analyzerLabel } from "#lib/labels.ts";
+import { analyzerLabel, isKnownAlert } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 type Alert = Schemas["Alert"];
@@ -18,9 +18,12 @@ export function alertPath(code: string): string | null {
     case "storage.critical":
     case "sync.failing":
       return "/station/storage";
+    case "sync.budget_exhausted":
+      return "/station/storage";
     case "clock.unsynced":
     case "analysis.failing":
     case "analysis.stalled":
+    case "analysis.lagging":
       return "/station/diagnostics";
     default:
       return null;
@@ -31,9 +34,17 @@ function count(value: unknown, locale: string): string | null {
   return typeof value === "number" ? formatNumber(value, locale) : null;
 }
 
+/** A parameter of an alert the app has no words for, as the API sent it. */
+function raw(value: unknown, locale: string): string {
+  if (typeof value === "number") return formatNumber(value, locale);
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
+}
+
 /**
- * The line under an alert's title: which microphone, how full, how many. Null
- * where the alert carries nothing to say, or has a code the app does not know.
+ * The line under an alert's title: which microphone, how full, how many. For
+ * a code the app does not know, its subject and parameters as the API sent
+ * them. Null where the alert carries nothing to say.
  */
 export function alertDetail(
   alert: Alert,
@@ -61,16 +72,25 @@ export function alertDetail(
       return [analyzer, text].filter(Boolean).join(" · ") || null;
     }
     case "analysis.stalled": {
+      const overdue = count(params.overdue_count, locale);
       const since =
         typeof params.oldest_waiting_at === "string"
-          ? m.alert_detail_waiting_since({
+          ? m.alert_detail_oldest_recorded({
               time: formatRelative(new Date(params.oldest_waiting_at), now, locale),
             })
           : null;
       const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
-      return [analyzer, since].filter(Boolean).join(" · ") || null;
+      return (
+        [analyzer, overdue === null ? null : m.alert_detail_overdue({ count: overdue }), since]
+          .filter(Boolean)
+          .join(" · ") || null
+      );
     }
-    default:
-      return null;
+    default: {
+      if (isKnownAlert(alert.code)) return null;
+      const parts = Object.entries(params).map(([key, value]) => `${key}: ${raw(value, locale)}`);
+      if (subject) parts.unshift(`${subject.type} ${subject.id}`);
+      return parts.join(" · ") || null;
+    }
   }
 }
