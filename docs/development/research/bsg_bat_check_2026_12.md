@@ -49,9 +49,10 @@ The Hugging Face repository also carries the authors' code unchanged; the check 
 The original computes the spectrogram with librosa:
 
 ```python
-S = librosa.feature.melspectrogram(y=y, sr=384000, n_fft=1024, hop_length=768,
-                                   n_mels=128, fmin=9000, fmax=150000).T
-segment = normalize(np.log10(S[start:start + 512] + 1e-6))
+S = librosa.feature.melspectrogram(
+    y=y, sr=384000, n_fft=1024, hop_length=768, n_mels=128, fmin=9000, fmax=150000
+).T
+segment = normalize(np.log10(S[start : start + 512] + 1e-6))
 ```
 
 `normalize` standardises the segment (mean and standard deviation over all of it), subtracts each mel bin's median over time and clips to 0…6.
