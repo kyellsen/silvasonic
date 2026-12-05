@@ -197,3 +197,42 @@ class TestAlerts:
         )
         codes = {item["code"] for item in (await client.get(ALERTS)).json()["items"]}
         assert "analysis.failing" not in codes
+
+    @pytest.mark.parametrize(
+        ("analyzer_on", "states", "raised"),
+        [
+            (True, ["failed"] * 20, True),
+            (True, ["failed"], False),
+            (True, ["skipped"] * 30, False),
+            (False, ["failed"] * 30, False),
+        ],
+        ids=["lasting-failure", "single-failure", "skipped-alone", "analyzer-off"],
+    )
+    async def test_when_analysis_failing_is_raised(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        analyzer_on: bool,
+        states: list[str],
+        raised: bool,
+    ) -> None:
+        """Only a lasting failure of a switched-on analyzer raises it."""
+        await station.identity(latitude=53.55, longitude=9.99)
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=analyzer_on)
+        mic = microphone(enabled=False)
+        await station.add(mic)
+        now = datetime.now(UTC)
+        finished = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        await station.add(
+            *(
+                recording(
+                    mic,
+                    now - timedelta(minutes=20, seconds=10 * n),
+                    analysis_state={"birdnet": {"state": state, "finished_at": finished}},
+                )
+                for n, state in enumerate(states)
+            )
+        )
+        codes = [item["code"] for item in (await client.get(ALERTS)).json()["items"]]
+        assert ("analysis.failing" in codes) is raised

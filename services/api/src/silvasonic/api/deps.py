@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request, Response
-from silvasonic.api.alerts import FirstSeen
+from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.settings import ApiSettings
@@ -50,6 +50,12 @@ def get_first_seen(request: Request) -> FirstSeen:
     return first_seen
 
 
+def get_outcome_cache(request: Request) -> OutcomeCache:
+    """The analyzers' outcomes, shared by the status and the alerts."""
+    cache: OutcomeCache = request.app.state.outcomes
+    return cache
+
+
 def get_renderer(request: Request) -> SpectrogramRenderer:
     """The spectrogram renderer: one rendering at a time for the whole API."""
     renderer: SpectrogramRenderer = request.app.state.renderer
@@ -70,6 +76,7 @@ LiveStatus = Annotated[Heartbeats, Depends(get_heartbeats)]
 Host = Annotated[HostProbe, Depends(get_host)]
 Renderer = Annotated[SpectrogramRenderer, Depends(get_renderer)]
 AlertsSeen = Annotated[FirstSeen, Depends(get_first_seen)]
+Outcomes = Annotated[OutcomeCache, Depends(get_outcome_cache)]
 
 
 def recording_audio_url(recording_id: object, stream: str) -> str:

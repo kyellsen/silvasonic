@@ -49,6 +49,7 @@ async def client(
         API_STORAGE_PATH=tmp_path,
         API_RECORDINGS_PATH=workspace / "recorder",
         API_ANALYZER_WORKSPACES_PATH=workspace,
+        API_ANALYSIS_REFRESH_S=0,
     )
     app = create_app(settings, engine=reader, status_source=status)
     transport = httpx.ASGITransport(app=app)

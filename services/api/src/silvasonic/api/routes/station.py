@@ -14,12 +14,13 @@ from silvasonic.api.activity import activity_of, clock_synced, expected_to_recor
 from silvasonic.api.alerts import (
     ANALYSIS_WINDOW,
     AnalyzerOutcomes,
+    OutcomeCache,
     StationFacts,
     alerts_of,
     conditions,
     counts,
 )
-from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Session, Settings
+from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.problems import ApiError
@@ -158,10 +159,12 @@ def _waiting_for(analyzer: str) -> ColumnElement[bool]:
     return or_(entry.is_(None), state == "running")
 
 
-#: Recordings made this long before now are not searched for finished analyses.
-#: A wider bound costs a JSON read per row on every status request; an
-#: analyzer that fails on everything fails fast and reaches recent recordings.
-ANALYSIS_LOOKBACK = timedelta(hours=6)
+#: Recordings made this long before now are searched for finished analyses:
+#: as long as the Upload Worker waits for a bat analysis before it decides
+#: (ADR-0040), so failures while a backlog drains count too.  Five
+#: microphones' day costs about 80 ms on the workstation; ``OutcomeCache``
+#: reads it at most once a minute.
+ANALYSIS_LOOKBACK = timedelta(hours=24)
 
 
 async def analysis_outcomes(
@@ -245,9 +248,10 @@ class StationReading:
 
 
 async def read_station(
-    session: AsyncSession, settings: ApiSettings, heartbeats: Heartbeats
+    session: AsyncSession, settings: ApiSettings, heartbeats: Heartbeats, cache: OutcomeCache
 ) -> StationReading:
     """Read microphones, storage, upload state, analyzers and the station's settings."""
+    now = datetime.now(UTC)
     sync = await sync_status(session, heartbeats)
     enabled = await enabled_analyzers(session)
     row = await session.get(SettingsSection, "station")
@@ -272,18 +276,23 @@ async def read_station(
         ),
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
-        analysis=await analysis_outcomes(session, enabled, datetime.now(UTC)),
+        analysis=await cache.get(enabled, now, lambda: analysis_outcomes(session, enabled, now)),
     )
     return StationReading(station=station, enabled=enabled, facts=facts)
 
 
 @router.get("/station/status", response_model=v1.StationStatus)
 async def get_station_status(
-    session: Session, settings: Settings, heartbeats: LiveStatus, host: Host, seen: AlertsSeen
+    session: Session,
+    settings: Settings,
+    heartbeats: LiveStatus,
+    host: Host,
+    seen: AlertsSeen,
+    outcomes: Outcomes,
 ) -> v1.StationStatus:
     """Is everything running: recording, analysis, upload, storage and the computer."""
     now = datetime.now(UTC)
-    reading = await read_station(session, settings, heartbeats)
+    reading = await read_station(session, settings, heartbeats, outcomes)
     facts, enabled, station = reading.facts, reading.enabled, reading.station
     storage, rows, sync, synced = facts.storage, facts.rows, facts.sync, facts.clock_synced
 
