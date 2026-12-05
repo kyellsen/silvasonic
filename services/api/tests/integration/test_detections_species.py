@@ -131,8 +131,29 @@ class TestDetections:
             id_of("weak"),
             id_of("best"),
         ]
-        assert await ids(analyzer="batdetect") == []
+        assert await ids(analyzer="bats") == []
         assert await ids(**{"from": "2026-11-10T00:00:00Z"}) == [id_of("red"), id_of("rejected")]
+
+    async def test_category(self, client: httpx.AsyncClient, station: Station) -> None:
+        """The detected species' category, comma-separated or repeated; unknown matches nothing."""
+        rows = await _birds(station)
+        daubenton = species("Myotis daubentonii", {"en": "Daubenton's Bat"}, category="bat")
+        await station.add(daubenton)
+        bat = detection(rows.rec_a, daubenton, offset_s=9.0, analyzer="bats")
+        await station.detect(bat)
+
+        async def ids(params: Any) -> set[str]:
+            response = await client.get("/api/v1/detections", params=params)
+            assert response.status_code == 200, response.text
+            return {item["id"] for item in response.json()["items"]}
+
+        birds = {str(d.id) for d in (rows.best, rows.weak, rows.rejected, rows.red)}
+        assert await ids({"category": "bat"}) == {str(bat.id)}
+        assert await ids({"category": "bird"}) == birds
+        assert await ids({"category": "bird,bat"}) == birds | {str(bat.id)}
+        assert await ids([("category", "bird"), ("category", "bat")]) == birds | {str(bat.id)}
+        assert await ids({"category": "dragon"}) == set()
+        assert await ids({"category": "bat", "species_id": "turdus-merula"}) == set()
 
     async def test_paging_by_confidence(self, client: httpx.AsyncClient, station: Station) -> None:
         """Paging over a float key returns every detection once."""
@@ -235,7 +256,7 @@ class TestSpecies:
         assert await ids(min_confidence=0.8) == ["turdus-merula"]
         assert await ids(**{"to": "2026-11-10T00:00:00Z"}) == ["turdus-merula"]
         assert await ids(sort="-detection_count") == ["turdus-merula", "erithacus-rubecula"]
-        assert await ids(analyzer="batdetect") == []
+        assert await ids(analyzer="bats") == []
         assert await ids(watched="true") == []
 
     async def test_window_keeps_first_ever(
@@ -305,3 +326,43 @@ class TestSpecies:
         malformed = await client.get("/api/v1/species/Turdus merula")
         assert malformed.status_code == 422
         assert malformed.json()["errors"][0]["pointer"] == "species_id"
+
+
+@pytest.mark.integration
+class TestLanguageChain:
+    """Requested language, then English, then the scientific name; ``Vary`` says so."""
+
+    async def test_without_english_the_scientific_name(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A name in neither the requested language nor English is the scientific one."""
+        mic = microphone()
+        shrike = species("Lanius collurio", {"de": "Neuntöter", "fr": "Pie-grièche écorcheur"})
+        rec = recording(mic, T0)
+        await station.add(mic, shrike)
+        await station.add(rec)
+        found = detection(rec, shrike, confidence=0.8)
+        await station.detect(found)
+        spanish = {"Accept-Language": "es"}
+
+        body = (await client.get(f"/api/v1/detections/{found.id}", headers=spanish)).json()
+        assert body["common_name"] == "Lanius collurio"
+        body = (await client.get("/api/v1/species/lanius-collurio", headers=spanish)).json()
+        assert (body["common_name"], body["description"]) == ("Lanius collurio", None)
+        german = {"Accept-Language": "de"}
+        body = (await client.get(f"/api/v1/detections/{found.id}", headers=german)).json()
+        assert body["common_name"] == "Neuntöter"
+
+    async def test_vary(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Every response that chooses names by language says so to caches."""
+        rows = await _birds(station)
+        for path in (
+            "/api/v1/detections",
+            f"/api/v1/detections/{rows.best.id}",
+            "/api/v1/species",
+            "/api/v1/species/turdus-merula",
+        ):
+            response = await client.get(path)
+            assert response.status_code == 200, path
+            assert response.headers["vary"] == "Accept-Language", path
+        assert "vary" not in (await client.get("/api/v1/station/status")).headers

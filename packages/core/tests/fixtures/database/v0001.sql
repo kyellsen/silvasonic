@@ -26,7 +26,7 @@ INSERT INTO microphones (
 
 INSERT INTO settings (section, value, revision, updated_at) VALUES
     ('station',
-     '{"id": "019ad5c0-0000-7000-8000-0000000000aa", "name": "Fixture Station", "latitude": 53.55, "longitude": 9.99}',
+     '{"id": "019ad5c0-0000-7000-8000-0000000000aa", "name": "Fixture Station", "latitude": 53.55, "longitude": 9.99, "timezone": "Europe/Berlin"}',
      3, 1764547200000001),
     ('recording',
      '{"auto_enrollment": false, "max_microphones": 3}',

@@ -1,0 +1,425 @@
+"""Unit tests: heartbeats, the computer's readings, recording state and component states."""
+
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from silvasonic.api import activity, station_status
+from silvasonic.api.heartbeats import (
+    REDIS_KEY_PREFIX,
+    Heartbeats,
+    RedisStatusSource,
+    as_int,
+    as_text,
+    first_problem,
+    parse_heartbeats,
+)
+from silvasonic.api.host import HostProbe
+from silvasonic.api.routes.sync import target_of, within_window
+from silvasonic.core.database.models import Microphone
+from silvasonic.core.heartbeat import HeartbeatPayload
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
+
+NOW = datetime(2026, 11, 9, 6, tzinfo=UTC)
+
+
+def beat(
+    service: str,
+    instance_id: str | None = None,
+    *,
+    status: str = "ok",
+    components: dict[str, Any] | None = None,
+    **meta: Any,
+) -> HeartbeatPayload:
+    """A heartbeat as ``silvasonic.core.heartbeat`` publishes it."""
+    return HeartbeatPayload(
+        service=service,
+        instance_id=instance_id or service,
+        timestamp=NOW.timestamp(),
+        health={"status": status, "live": True, "components": components or {}},
+        activity="idle",
+        meta=meta,
+    )
+
+
+def beats(*payloads: HeartbeatPayload) -> Heartbeats:
+    """The heartbeats of ``payloads``, readable."""
+    return Heartbeats(True, {payload.instance_id: payload for payload in payloads})
+
+
+def mic(**values: Any) -> Microphone:
+    """An enrolled, connected, enabled microphone with a profile."""
+    defaults: dict[str, Any] = {
+        "id": uuid.UUID(int=1),
+        "hardware_id": "0869-0389-1",
+        "enabled": True,
+        "enrollment_state": "enrolled",
+        "connection_state": "connected",
+        "profile_slug": "ultramic_384_evo",
+    }
+    return Microphone(**(defaults | values))
+
+
+class FakeRedis:
+    """The two calls the status source makes, over a dictionary."""
+
+    def __init__(self, store: dict[str, str], error: Exception | None = None) -> None:
+        """Serve ``store``; raise ``error`` on every call if given."""
+        self.store = store
+        self.error = error
+        self.closed = False
+
+    async def scan_iter(self, match: str, count: int) -> AsyncIterator[str]:
+        """Keys with the prefix of ``match``."""
+        if self.error is not None:
+            raise self.error
+        for key in list(self.store):
+            if key.startswith(match.rstrip("*")):
+                yield key
+
+    async def mget(self, keys: Sequence[str]) -> list[str | None]:
+        """Values of ``keys``; ``None`` where one expired."""
+        return [self.store.get(key) for key in keys]
+
+    async def aclose(self) -> None:
+        """Remember the close."""
+        self.closed = True
+
+
+@pytest.mark.unit
+class TestHeartbeats:
+    """Reading the heartbeats from Redis and from the payload."""
+
+    async def test_redis_source_reads_every_snapshot(self) -> None:
+        """Valid snapshots are read by instance id; foreign keys and garbage are skipped."""
+        recorder = beat("recorder", "0869-0389-1", recording={"active": True})
+        store = {
+            REDIS_KEY_PREFIX + "0869-0389-1": recorder.model_dump_json(),
+            REDIS_KEY_PREFIX + "broken": "{not json",
+            "silvasonic:other": beat("x").model_dump_json(),
+        }
+        fake = FakeRedis(store)
+        source = RedisStatusSource("redis://unused", client=cast(Any, fake))
+        result = await source.read()
+        assert result.available
+        assert set(result.by_instance) == {"0869-0389-1"}
+        assert result.of_service("recorder") == [recorder]
+        await source.close()
+        assert fake.closed
+
+    async def test_redis_source_down(self) -> None:
+        """An unreachable Redis is ``unavailable``, never an error; reading resumes after."""
+        fake = FakeRedis({}, error=ConnectionError("refused"))
+        source = RedisStatusSource("redis://unused", client=cast(Any, fake))
+        assert (await source.read()) == Heartbeats.unavailable()
+        assert (await source.read()).available is False
+        fake.error = None
+        assert (await source.read()).available
+
+    def test_parse_skips_expired_and_invalid(self) -> None:
+        """``None`` (expired between list and read) and invalid documents are skipped."""
+        valid = beat("processor").model_dump_json()
+        assert set(parse_heartbeats([None, "{}", valid.encode()])) == {"processor"}
+
+    def test_readers(self) -> None:
+        """The first required, unhealthy component names the problem; values are typed."""
+        payload = beat(
+            "processor",
+            status="error",
+            components={
+                "indexer": {"healthy": True},
+                "optional": {"healthy": False, "required": False},
+                "janitor": {"healthy": False, "details": "disk full"},
+                "upload_worker": {"healthy": False},
+            },
+        )
+        assert first_problem(payload) == "janitor: disk full"
+        assert (as_int(3), as_int(True), as_int("3")) == (3, None, None)
+        assert (as_text("x"), as_text(""), as_text(1)) == ("x", None, None)
+
+
+@pytest.mark.unit
+class TestHostProbe:
+    """The computer's readings never fail a request."""
+
+    def test_readings(self, tmp_path: Path) -> None:
+        """Millidegrees become degrees; memory used excludes the page cache."""
+        zone = tmp_path / "temp"
+        zone.write_text("48312\n")
+        resources = HostProbe(thermal_zone=zone).resources()
+        assert resources.temperature_c == 48.3
+        assert 0 < resources.memory_used_bytes <= resources.memory_total_bytes
+        assert resources.cpu_count >= 1
+        assert 0 <= resources.cpu_percent <= 100
+        assert HostProbe.uptime_s() > 0
+
+    def test_no_sensor(self, tmp_path: Path) -> None:
+        """A missing or unreadable sensor is ``None``."""
+        assert HostProbe(thermal_zone=tmp_path / "absent").temperature_c() is None
+        (tmp_path / "odd").write_text("hot")
+        assert HostProbe(thermal_zone=tmp_path / "odd").temperature_c() is None
+
+
+@pytest.mark.unit
+class TestRecordingActivity:
+    """The database says what is wanted; the Recorder's heartbeat what happens."""
+
+    @pytest.mark.parametrize(
+        ("recording", "status", "state", "reason"),
+        [
+            ({"active": True}, "ok", "recording", None),
+            ({"active": False}, "ok", "starting", None),
+            ({"active": False, "watchdog_restarts": 2}, "ok", "starting", None),
+            (
+                {"active": True, "watchdog_giving_up": True, "watchdog_last_failure": "stall"},
+                "ok",
+                "failed",
+                "stall",
+            ),
+            ({"watchdog_giving_up": True}, "ok", "failed", "watchdog_gave_up"),
+            ({"active": False}, "error", "failed", "unhealthy"),
+        ],
+    )
+    def test_from_the_heartbeat(
+        self, recording: dict[str, Any], status: str, state: str, reason: str | None
+    ) -> None:
+        """Recording, starting or failed, with the watchdog's reason."""
+        microphone = mic()
+        payload = beat("recorder", microphone.hardware_id, status=status, recording=recording)
+        result = activity.activity_of(microphone, None, beats(payload))
+        assert (result.state, result.failure_reason) == (state, reason)
+
+    def test_counters(self) -> None:
+        """Segments and restarts are passed on; anything but an integer is left out."""
+        payload = beat(
+            "recorder",
+            "0869-0389-1",
+            recording={
+                "active": True,
+                "segments_promoted": 12,
+                "watchdog_restarts": 1,
+                "watchdog_max_restarts": "5",
+            },
+        )
+        result = activity.activity_of(mic(), NOW, beats(payload))
+        assert (result.segment_count, result.restart_count, result.restart_limit) == (12, 1, None)
+        assert "restart_limit" not in result.model_dump(mode="json")
+        assert result.last_segment_at == NOW
+
+    @pytest.mark.parametrize(
+        ("values", "available", "state", "reason"),
+        [
+            ({"enabled": False}, True, "stopped", None),
+            ({"enrollment_state": "pending"}, True, "stopped", None),
+            ({"connection_state": "disconnected"}, True, "stopped", None),
+            ({}, False, "unknown", None),
+            ({}, True, "failed", "no_heartbeat"),
+            ({"profile_slug": None}, True, "failed", "no_profile"),
+        ],
+    )
+    def test_without_a_heartbeat(
+        self, values: dict[str, Any], available: bool, state: str, reason: str | None
+    ) -> None:
+        """Not wanted is stopped; unreadable is unknown; wanted but silent is failed."""
+        heartbeats = Heartbeats(available)
+        result = activity.activity_of(mic(**values), None, heartbeats)
+        assert (result.state, result.failure_reason) == (state, reason)
+
+    def test_switched_off_beats_a_lingering_heartbeat(self) -> None:
+        """A heartbeat that has not expired yet does not revive a switched-off microphone."""
+        microphone = mic(enabled=False)
+        payload = beat("recorder", microphone.hardware_id, recording={"active": True})
+        assert activity.activity_of(microphone, None, beats(payload)).state == "stopped"
+
+    def test_another_service_with_the_same_id(self) -> None:
+        """Only a Recorder's heartbeat counts for a microphone."""
+        microphone = mic()
+        payload = beat("controller", microphone.hardware_id)
+        assert activity.activity_of(microphone, None, beats(payload)).state == "failed"
+
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [([True, True], True), ([True, False], False), ([None], None), ([], None)],
+    )
+    def test_clock(self, values: list[bool | None], expected: bool | None) -> None:
+        """One unsynchronised Recorder is enough; no value is ``None``."""
+        payloads = [
+            beat("recorder", f"r{i}", recording={"clock_synchronized": value})
+            for i, value in enumerate(values)
+        ]
+        assert activity.clock_synced(beats(*payloads)) is expected
+
+
+def _component(state: v1.ComponentState) -> v1.ComponentStatus:
+    return v1.ComponentStatus(id="x", kind="indexing", state=state, updated_at=NOW)
+
+
+@pytest.mark.unit
+class TestStationStatus:
+    """Component states and the overall verdict."""
+
+    @pytest.mark.parametrize(
+        ("component", "state"),
+        [
+            ({"healthy": False, "details": "idle"}, "failed"),
+            ({"healthy": True, "details": "idle"}, "idle"),
+            ({"healthy": True, "details": "state: outside_window"}, "idle"),
+            ({"healthy": True, "details": "state: disabled"}, "stopped"),
+            ({"healthy": True, "details": "indexed 3"}, "running"),
+            ({}, "running"),
+        ],
+    )
+    def test_part_state(self, component: dict[str, Any], state: str) -> None:
+        """A health component's details map to a component state."""
+        assert station_status.part_state(component) == state
+
+    def test_processor_parts(self) -> None:
+        """Indexer and Janitor as reported; the Upload Worker as ``sync``."""
+        processor = beat(
+            "processor",
+            components={
+                "indexer": {"healthy": True, "details": "polling"},
+                "janitor": {"healthy": False, "details": "disk full"},
+                "upload_worker": {"healthy": True, "details": "uploading"},
+            },
+            status="error",
+        )
+        parts = station_status.processor_components(beats(processor), "uploading", NOW)
+        assert [(p.id, p.state, p.message) for p in parts] == [
+            ("indexing", "idle", "polling"),
+            ("retention", "failed", "disk full"),
+            ("sync", "running", "uploading"),
+        ]
+        parts = station_status.processor_components(beats(processor), "disabled", NOW)
+        assert parts[-1].state == "stopped"
+
+    def test_processor_silent(self) -> None:
+        """Without the Processor its parts failed; with no status, unknown."""
+        parts = station_status.processor_components(beats(), "idle", NOW)
+        assert {(p.state, p.message) for p in parts} == {("failed", "no_heartbeat")}
+        parts = station_status.processor_components(Heartbeats.unavailable(), "idle", NOW)
+        assert {p.state for p in parts} == {"unknown"}
+        starting = beat("processor", components={"indexer": {"healthy": True}})
+        assert station_status.processor_components(beats(starting), "idle", NOW)[-1].state == (
+            "starting"
+        )
+
+    def test_analyzers(self) -> None:
+        """A switched-off analyzer without a heartbeat is stopped; a switched-on one failed."""
+        birdnet = beat("birdnet", components={"birdnet": {"healthy": True, "details": "idle"}})
+        parts = station_status.analyzer_components(
+            ("birdnet", "bats"), ("birdnet",), beats(birdnet), NOW
+        )
+        assert [(p.id, p.state) for p in parts] == [("bats", "stopped"), ("birdnet", "idle")]
+        parts = station_status.analyzer_components(("birdnet",), ("birdnet",), beats(), NOW)
+        assert parts[0].state == "failed"
+
+    def test_analyzer_without_location(self) -> None:
+        """BirdNET switched on says ``no_location``; a failure or a switched-off one does not."""
+        idle = beat("birdnet", components={"birdnet": {"healthy": True, "details": "idle"}})
+        sick = beat("birdnet", components={"birdnet": {"healthy": False, "details": "model"}})
+
+        def birdnet(enabled: tuple[str, ...], heartbeats: Heartbeats) -> tuple[str, str | None]:
+            (part,) = station_status.analyzer_components(
+                ("birdnet",), enabled, heartbeats, NOW, location_known=False
+            )
+            return part.state, part.message
+
+        assert birdnet(("birdnet",), beats(idle)) == ("idle", station_status.NO_LOCATION)
+        assert birdnet(("birdnet",), Heartbeats(False)) == (
+            "unknown",
+            station_status.NO_LOCATION,
+        )
+        assert birdnet(("birdnet",), beats(sick))[0] == "failed"
+        assert birdnet(("birdnet",), beats(sick))[1] != station_status.NO_LOCATION
+        assert birdnet(("birdnet",), beats()) == ("failed", station_status.NO_HEARTBEAT)
+        assert birdnet((), beats()) == ("stopped", None)
+        (bats,) = station_status.analyzer_components(
+            ("bats",), ("bats",), beats(), NOW, location_known=False
+        )
+        assert bats.message == station_status.NO_HEARTBEAT
+
+    def test_capture_of_an_unknown_recorder(self) -> None:
+        """A Recorder for a device the database does not know is shown too."""
+        stranger = beat("recorder", "dead-beef", recording={"active": True})
+        rows = [station_status.MicrophoneRow(mic(enabled=False), None)]
+        [part] = station_status.capture_components(rows, beats(stranger), NOW)
+        assert (part.id, part.state) == ("capture:dead-beef", "running")
+
+    @pytest.mark.parametrize(
+        ("changes", "state"),
+        [
+            ({}, "ok"),
+            ({"recording_count": 0}, "error"),
+            ({"recording_count": 1, "expected_count": 2}, "degraded"),
+            ({"expected_count": 0, "recording_count": 0}, "degraded"),
+            ({"heartbeats_available": False, "recording_count": 0}, "degraded"),
+            ({"components": [_component("failed")]}, "degraded"),
+            ({"retention_level": "critical"}, "degraded"),
+            ({"clock_synced": False}, "degraded"),
+            ({"clock_synced": None}, "ok"),
+            ({"components": [_component("stopped")]}, "ok"),
+        ],
+    )
+    def test_overall_state(self, changes: dict[str, Any], state: str) -> None:
+        """Everything recording is ok; nothing recording is error; anything less degraded."""
+        values: dict[str, Any] = {
+            "heartbeats_available": True,
+            "recording_count": 2,
+            "expected_count": 2,
+            "components": [_component("running")],
+            "retention_level": "warning",
+            "clock_synced": True,
+        }
+        assert station_status.overall_state(**(values | changes)) == state
+
+
+@pytest.mark.unit
+class TestSyncReading:
+    """The upload window and the target without its secrets."""
+
+    @pytest.mark.parametrize(
+        ("window", "hour", "inside"),
+        [
+            (None, 12, True),
+            (("08:00", "18:00"), 12, True),
+            (("08:00", "18:00"), 18, False),
+            (("22:00", "06:00"), 23, True),
+            (("22:00", "06:00"), 5, True),
+            (("22:00", "06:00"), 12, False),
+            (("06:00", "06:00"), 6, False),
+        ],
+    )
+    def test_window(self, window: tuple[str, str] | None, hour: int, inside: bool) -> None:
+        """The window is UTC, may cross midnight, and is empty when start equals end."""
+        span = TimeWindow(start=window[0], end=window[1]) if window else None
+        assert within_window(span, NOW.replace(hour=hour)) is inside
+
+    def test_target(self) -> None:
+        """Encrypted values stay hidden; plain options and the server are shown."""
+        settings = SyncSettings(
+            remote_type="webdav",
+            remote_config={
+                "url": "https://cloud.example.org/dav",
+                "user": "enc:abc",
+                "pass": "enc:def",
+                "vendor": "nextcloud",
+                "bearer": "plain-but-unknown",
+            },
+        )
+        target = target_of(settings)
+        assert target is not None
+        assert (target.url, target.username, target.has_secret) == (
+            "https://cloud.example.org/dav",
+            None,
+            True,
+        )
+        assert target.options == {"vendor": "nextcloud"}
+        assert target_of(SyncSettings()) is None
+        plain = target_of(SyncSettings(remote_type="s3", remote_config={"user": "station"}))
+        assert plain is not None
+        assert (plain.username, plain.has_secret) == ("station", False)

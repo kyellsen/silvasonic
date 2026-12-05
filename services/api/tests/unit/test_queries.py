@@ -12,7 +12,7 @@ from silvasonic.api.pagination import SortOrder, decode_cursor, encode_cursor
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes import detections, microphones, recordings, species, station, stats
 from silvasonic.api.routes import storage as storage_route
-from silvasonic.core.database.models import Detection, Microphone, Recording
+from silvasonic.core.database.models import Detection, Recording
 from silvasonic.core.database.rollups import HOUR_US
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
@@ -95,15 +95,39 @@ class TestRecordingQueries:
         finished = "2026-11-10T06:30:00Z"
         stored = {
             "birdnet": {"state": "done", "finished_at": finished, "detection_count": 2},
-            "batdetect": {"state": "running", "claimed_at": finished},
+            "bats": {"state": "running", "claimed_at": finished},
             "old": {"state": "done", "finished_at": finished},
         }
-        result = recordings.analysis_of(stored, {"birdnet", "batdetect", "weather"}, deleted=False)
-        assert set(result) == {"birdnet", "batdetect", "weather"}  # "old" is not enabled
+        result = recordings.analysis_of(stored, {"birdnet", "bats", "weather"}, deleted=False)
+        assert set(result) == {"birdnet", "bats", "weather"}  # "old" is not enabled
         assert result["birdnet"].state == "done"
         assert result["birdnet"].detection_count == 2
-        assert result["batdetect"].state == "pending"
+        assert result["bats"].state == "pending"
         assert result["weather"].state == "pending"
+
+    def test_activity(self) -> None:
+        """Only a finished analysis of an analyzer with a trigger says whether it fired."""
+        finished = "2026-11-10T06:30:00Z"
+        bats = {"state": "done", "finished_at": finished, "detection_count": 0}
+        stored = {
+            "birdnet": {"state": "done", "finished_at": finished, "ultrasonic_activity": True},
+            "bats": bats | {"ultrasonic_activity": True, "activity_db": 21.5},
+        }
+        result = recordings.analysis_of(stored, {"birdnet", "bats"}, deleted=False)
+        assert (result["bats"].activity, result["birdnet"].activity) == (True, None)
+        quiet = {"bats": bats | {"ultrasonic_activity": False}}
+        assert recordings.analysis_of(quiet, {"bats"}, False)["bats"].activity is False
+        odd = {"bats": bats | {"ultrasonic_activity": "yes"}}
+        assert recordings.analysis_of(odd, {"bats"}, False)["bats"].activity is None
+        failed = {"bats": {"state": "failed", "finished_at": finished, "ultrasonic_activity": True}}
+        assert recordings.analysis_of(failed, {"bats"}, False)["bats"].activity is None
+
+    def test_activity_filter_paths(self) -> None:
+        """Only analyzers with a trigger become JSON paths; none at all matches nothing."""
+        sql = _sql(recordings.activity_found(["bats", "$.x') OR 1=1 --"]))
+        assert "ultrasonic_activity" in sql
+        assert "OR 1=1" not in sql
+        assert _sql(recordings.activity_found(["birdnet"])) == "0"  # SQLite's false
 
     def test_analysis_of_a_deleted_recording_without_entry_is_skipped(self) -> None:
         """Audio that is gone is never analysed: skipped, file_missing."""
@@ -178,12 +202,24 @@ class TestSpeciesQueries:
 class TestStatistics:
     """What the hourly rollups can and cannot answer."""
 
-    def test_min_confidence_is_refused(self) -> None:
-        """The rollups keep no confidence."""
-        stats.refuse_min_confidence(None)
+    def test_min_confidence_in_whole_tenths(self) -> None:
+        """A whole tenth sums the bands from it upward; 0.0 and none filter nothing."""
+        assert stats.confidence_floor(None) == []
+        assert stats.confidence_floor(0.0) == []
+        [condition] = stats.confidence_floor(0.7)
+        compiled = condition.compile()
+        assert str(compiled) == "detection_rollups.confidence_band >= :confidence_band_1"
+        assert compiled.params == {"confidence_band_1": 7}
+        [top] = stats.confidence_floor(0.9)
+        assert top.compile().params == {"confidence_band_1": 9}
+
+    @pytest.mark.parametrize("value", [0.75, 0.05, 0.95, 1.0])
+    def test_min_confidence_inside_a_band_is_refused(self, value: float) -> None:
+        """A band cannot be split; 1.0 lies inside band 9."""
         with pytest.raises(ApiError) as raised:
-            stats.refuse_min_confidence(0.5)
+            stats.confidence_floor(value)
         assert raised.value.errors[0].code == "not_supported"
+        assert raised.value.errors[0].pointer == "min_confidence"
 
     def test_from_and_to_must_be_on_the_hour(self) -> None:
         """A window edge inside an hour cannot be cut out of an hourly counter."""
@@ -196,9 +232,14 @@ class TestStatistics:
         assert raised.value.errors[0].code == "not_on_hour"
 
     def test_rollup_filters(self) -> None:
-        """An analyzer filter goes through the species, which belong to one analyzer."""
-        sql = _sql(stats.rollup_conditions(0, HOUR_US, ["turdus-merula"], ["birdnet"], [])[3])
-        assert "SELECT species.id FROM species WHERE species.analyzer IN ('birdnet')" in sql
+        """An analyzer filter goes through the model that counted the row, not the species."""
+        conditions = stats.rollup_conditions(
+            0, HOUR_US, ["turdus-merula"], ["birdnet"], [], models=["m-1"]
+        )
+        analyzer, model = _sql(conditions[3]), _sql(conditions[4])
+        assert "detection_rollups.model_id IN (SELECT analysis_models.id" in analyzer
+        assert "WHERE analysis_models.analyzer IN ('birdnet')" in analyzer
+        assert model == "detection_rollups.model_id IN ('m-1')"
 
     def test_half_hour_time_zone_is_refused(self) -> None:
         """India is 5:30 from UTC: its local hours are not UTC hours."""
@@ -290,24 +331,6 @@ class TestStationAndMicrophones:
         assert hardware.model == "Raspberry Pi 5 Model B Rev 1.0"
         assert hardware.serial_number == "10000000abcdef"
         assert station.read_hardware.__wrapped__(tmp_path / "absent").model is None
-
-    @pytest.mark.parametrize(
-        ("enabled", "enrollment", "connection", "state"),
-        [
-            (True, "enrolled", "connected", "unknown"),
-            (False, "enrolled", "connected", "stopped"),
-            (True, "pending", "connected", "stopped"),
-            (True, "enrolled", "disconnected", "stopped"),
-        ],
-    )
-    def test_activity_from_the_database(
-        self, enabled: bool, enrollment: str, connection: str, state: str
-    ) -> None:
-        """Only "stopped" is known without the Recorder's heartbeat."""
-        microphone = Microphone(
-            enabled=enabled, enrollment_state=enrollment, connection_state=connection
-        )
-        assert microphones.activity_of(microphone, None).state == state
 
     def test_capture_from_the_profile(self) -> None:
         """The profile's audio and stream settings; an unreadable profile gives none."""

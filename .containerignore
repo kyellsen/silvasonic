@@ -39,6 +39,8 @@ wheels/
 
 # Documentation (Not needed in runtime containers)
 docs/
+# ... except the Station API contract, which the api service reads.
+!docs/api/openapi.yaml
 site/
 README.md
 AGENTS.md

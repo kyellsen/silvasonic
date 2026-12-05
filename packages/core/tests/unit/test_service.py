@@ -445,6 +445,22 @@ class TestConfigSchemas:
         assert s.name == "München"
         assert s.model_dump(mode="json")["id"] == str(station_id)
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"latitude": 90.5},
+            {"latitude": -91},
+            {"longitude": 180.01},
+            {"longitude": -200},
+            {"latitude": float("nan")},
+        ],
+    )
+    def test_station_location_bounds(self, values: dict[str, float]) -> None:
+        """A latitude beyond ±90° or a longitude beyond ±180° is refused."""
+        with pytest.raises(ValidationError):
+            StationSettings.model_validate(values)
+        assert StationSettings(latitude=-90, longitude=180).longitude == 180
+
 
 @pytest.mark.unit
 class TestTimeWindow:

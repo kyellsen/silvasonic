@@ -41,9 +41,12 @@ info:
     - **Lists** return `{items, next_cursor}`. Pass `next_cursor` back as
       `cursor`; `null` means the end. `limit` defaults to 50, maximum 500.
     - **Localisation:** `Accept-Language` selects `common_name` and
-      `description`; the full dictionaries are in `common_names` and
-      `descriptions`. Alerts and events carry a `code` plus `params`; the
-      client owns the wording.
+      `description`, always by the same chain: the requested languages, best
+      first; then English; then the scientific name (for a description,
+      `null`). A species carries the full dictionaries in `common_names` and
+      `descriptions`; a detection carries only the chosen name. Responses
+      chosen this way carry `Vary: Accept-Language`. Alerts and events carry
+      a `code` plus `params`; the client owns the wording.
     - **Enums are open:** a client must tolerate unknown enum values and
       unknown fields. Adding either is not a breaking change.
     - **Writes** to `/station` and `/settings/*` require `If-Match` with the
@@ -471,6 +474,11 @@ paths:
       tags: [Events]
       operationId: listAlerts
       summary: Conditions that need attention
+      description: >-
+        Most urgent first, then newest. Until the station keeps an alert history, every alert
+        is a condition derived at the moment of the request: only `active` alerts exist, a
+        condition that clears disappears, and asking for `acknowledged` or `resolved` ones
+        gives an empty page.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -486,8 +494,10 @@ paths:
       tags: [Events]
       operationId: acknowledgeAlert
       summary: Mark an alert as seen
-      description: The alert stays until its condition clears; acknowledging stops notifications for it.
-      x-maturity: core
+      description: >-
+        The alert stays until its condition clears; acknowledging stops notifications for it.
+        Needs the station's alert history, which comes with sign-in and roles.
+      x-maturity: planned
       x-required-role: operator
       parameters: [{$ref: '#/components/parameters/AlertId'}]
       responses:
@@ -654,6 +664,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {name: has_detections, in: query, schema: {type: boolean}}
+        - {name: activity, in: query, description: 'Only recordings in which the activity trigger of one of these analyzers fired (`analysis.<analyzer>.activity`), switched on or not; an analyzer without a trigger matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
         - {name: uploaded, in: query, schema: {type: boolean}}
         - {name: deleted, in: query, description: '`exclude` hides recordings whose audio was deleted, `only` lists just those (the deletion log), `include` shows both', schema: {type: string, enum: [exclude, only, include], default: exclude}}
         - {name: clock_synced, in: query, schema: {type: boolean}}
@@ -709,18 +720,58 @@ paths:
       tags: [Recordings]
       operationId: getRecordingSpectrogram
       summary: A rendered spectrogram image
-      description: For audio the browser cannot decode itself, such as ultrasound. The dashboard draws ordinary spectrograms from the audio.
-      x-maturity: planned
+      description: |
+        For audio the browser cannot decode itself, such as ultrasound. The
+        dashboard draws ordinary spectrograms from the audio.
+
+        The image is an intensity map, not a picture: an 8-bit greyscale PNG
+        of exactly `width` × `height` pixels, without palette, axes or text.
+        The client colours it and draws the axes from its own design tokens.
+
+        - **Time (x):** the image spans the audio file from its first to its
+          last sample (the recording's `duration_s`). Column `i` covers
+          `[i, i + 1) × duration_s / width` seconds after `started_at`.
+        - **Frequency (y):** linear from `max_frequency_hz` at the top edge
+          to `min_frequency_hz` at the bottom edge. Row `j` (0 at the top)
+          covers `max − (j + 1) × (max − min) / height` to
+          `max − j × (max − min) / height` Hz. Above the stream's Nyquist
+          frequency (half its `sample_rate_hz`) the rows are 0.
+        - **Level (grey value):** `g = round(255 × (L + 120) / 120)`, clipped
+          to 0…255, where `L` is the level in dBFS of a Hann-windowed
+          short-time spectrum, scaled so a full-scale sine reads 0 dBFS. So
+          0 is −120 dBFS or quieter and 255 is 0 dBFS. Each pixel holds the
+          loudest level within its time and frequency cell, so a call shorter
+          than a column still shows.
+
+        A recording never changes: the response carries a strong `ETag` and
+        may be kept for a year. The station renders one spectrogram at a
+        time; a request that cannot start within a few seconds is answered
+        `503` (`busy`) with `Retry-After`.
+      x-maturity: core
       x-required-role: viewer
       parameters:
         - {$ref: '#/components/parameters/RecordingId'}
-        - {name: stream, in: query, schema: {$ref: '#/components/schemas/StreamKind'}}
+        - name: stream
+          in: query
+          description: '`raw` (the default here) carries the ultrasound; `processed` is 48 kHz'
+          schema: {type: string, enum: [processed, raw], default: raw}
         - {name: width, in: query, schema: {type: integer, minimum: 100, maximum: 4000, default: 1200}}
         - {name: height, in: query, schema: {type: integer, minimum: 50, maximum: 2000, default: 400}}
+        - {name: min_frequency_hz, in: query, description: Bottom edge of the image, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: max_frequency_hz, in: query, description: 'Top edge of the image; the stream''s Nyquist frequency if absent. Bats: 9000 to 150000', schema: {type: integer, minimum: 1}}
       responses:
-        '200': {description: Image, content: {image/png: {schema: {type: string, format: binary}}}}
+        '200':
+          description: Greyscale image
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {image/png: {schema: {type: string, format: binary}}}
+        '304': {description: The client's copy (`If-None-Match`) is current}
         '404': {$ref: '#/components/responses/NotFound'}
         '410': {$ref: '#/components/responses/Gone'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503':
+          description: Busy rendering other spectrograms (`busy`); retry after the given seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Detections ───────────────────────────────
@@ -735,6 +786,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
@@ -760,6 +812,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
@@ -827,7 +880,7 @@ paths:
       parameters:
         - {name: detected, in: query, schema: {type: boolean, default: true}}
         - {name: q, in: query, description: Search in scientific and common names, schema: {type: string}}
-        - {name: category, in: query, schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {name: watched, in: query, schema: {type: boolean}}
         - {$ref: '#/components/parameters/From'}
@@ -884,12 +937,18 @@ paths:
       tags: [Statistics]
       operationId: getStatsSummary
       summary: Headline numbers for a time window
+      description: >-
+        `category` narrows the detection and species figures to species of those categories,
+        e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the
+        recording figures do not depend on a species and stay as they are.
       x-maturity: core
       x-required-role: viewer
       parameters:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StatsSummary'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -909,6 +968,7 @@ paths:
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionTimeline'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -927,6 +987,7 @@ paths:
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
+        - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionHeatmap'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -935,7 +996,25 @@ paths:
       tags: [Statistics]
       operationId: getRecordingCoverage
       summary: How much of each period was actually recorded
-      description: Shows gaps in the record, per microphone. A dataset is only as good as its coverage.
+      description: |-
+        Shows gaps in the record, per microphone. A dataset is only as good as its coverage.
+
+        Per microphone and bucket, `expected_s` is the time the microphone was enrolled
+        and switched on for recording, whether or not it was connected and whether or not
+        the station was running: a station that was off is a gap, and shows as one.
+        `recorded_s` is the time covered by recordings, including those whose audio
+        retention has deleted since. Per-hour analyses (detections per recording hour)
+        rest on `recorded_s` alone.
+
+        Expected time begins no earlier than the microphone's enrollment and ends when it
+        is unenrolled or switched off, as far as the station database records these. Today
+        it records neither moment, only the microphone's current state and when it was
+        first seen; so an enrolled, switched-on microphone is expected from `first_seen_at`
+        (or its first recording, if earlier) on, and any other microphone in no bucket. With
+        auto-enrollment, first sighting and enrollment coincide; a microphone enrolled by
+        hand is expected from its first sighting. A gap is a pause in the expected time
+        longer than 2 s; the newest 2 minutes are not judged. A bucket in which a
+        microphone was neither expected nor recorded is left out.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -1053,6 +1132,12 @@ paths:
       tags: [Modules]
       operationId: listModules
       summary: Optional features, whether they are wanted and what they are doing
+      description: |-
+        Every module this station can run, by id, in one page. `state` is read from the
+        same components as `GET /station/status`: an analyzer from its worker's heartbeat,
+        `cloud_sync` from the Upload Worker's. A switched-on module without a heartbeat is
+        `starting` for three minutes after it was switched, then `failed`
+        (`message: no_heartbeat`); a switched-off one is `disabled` once it has stopped.
       x-maturity: core
       x-required-role: viewer
       responses:
@@ -1074,14 +1159,21 @@ paths:
       tags: [Modules]
       operationId: updateModule
       summary: Switch a module on or off
-      description: 'Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.'
+      description: |-
+        Writes the desired state; `state` follows. A module the station cannot run (`available: false`, or not listed) answers `409 module_unavailable`;
+        switching `cloud_sync` on while no upload target is set answers `409 conflict`.
+        `updated_at` moves only when `enabled` changes. While the station accepts no changes
+        (`Info.writes_enabled: false`) this answers `403 writes_disabled`; a database that stays
+        locked answers `503 database_busy` with `Retry-After`.
       x-maturity: core
       x-required-role: operator
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/ModuleUpdate'}}}}
       responses:
         '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Module'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/DatabaseBusy'}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Settings ───────────────────────────────
@@ -1341,13 +1433,15 @@ components:
     Cursor: {name: cursor, in: query, description: The `next_cursor` of the previous page, schema: {type: string}}
     From: {name: from, in: query, description: 'Start of the time range, inclusive', schema: {type: string, format: date-time}}
     To: {name: to, in: query, description: 'End of the time range, exclusive', schema: {type: string, format: date-time}}
-    Timezone: {name: timezone, in: query, description: IANA time zone for bucketing; the station's when absent, schema: {type: string, examples: [Europe/Berlin]}}
-    MinConfidence: {name: min_confidence, in: query, schema: {type: number, minimum: 0, maximum: 1}}
+    Timezone: {name: timezone, in: query, description: IANA time zone for bucketing; the station's when absent (UTC while the station has none), schema: {type: string, examples: [Europe/Berlin]}}
+    MinConfidence: {name: min_confidence, in: query, description: 'On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there', schema: {type: number, minimum: 0, maximum: 1}}
     SpeciesFilter: {name: species_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
+    CategoryFilter: {name: category, in: query, description: 'The species'' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing', schema: {type: array, items: {$ref: '#/components/schemas/SpeciesCategory'}}, style: form, explode: false}
     AnalyzerFilter: {name: analyzer, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
+    ModelFilter: {name: model_id, in: query, description: 'The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses', schema: {type: array, items: {type: string}}, style: form, explode: false}
     MicrophoneFilter: {name: microphone_id, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Uuid'}}, style: form, explode: false}
     ReviewStateFilter: {name: review_state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/ReviewState'}}, style: form, explode: false}
-    AcceptLanguage: {name: Accept-Language, in: header, description: Language for `common_name` and `description`; the station's when absent, schema: {type: string, examples: [de]}}
+    AcceptLanguage: {name: Accept-Language, in: header, description: 'Language for `common_name` and `description`; then English, then the scientific name (see Localisation)', schema: {type: string, examples: [de]}}
     IfMatch: {name: If-Match, in: header, required: true, description: The `ETag` of the version this change is based on, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, description: A client-chosen key; a repeated request with the same key has no second effect, schema: {type: string, maxLength: 128}}
     SessionId: {name: session_id, in: path, required: true, schema: {$ref: '#/components/schemas/Uuid'}}
@@ -1375,6 +1469,12 @@ components:
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Conflict:
       description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`)
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    WritesDisabled:
+      description: The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    DatabaseBusy:
+      description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Gone:
       description: The entry exists but its media was deleted (`media_unavailable`)
@@ -1415,10 +1515,10 @@ components:
       enum: [viewer, operator, admin]
       description: '`viewer` reads and listens. `operator` also controls microphones and modules and reviews detections. `admin` also changes settings, users, tokens and the system.'
     Severity: {type: string, enum: [info, warning, critical]}
-    Analyzer: {type: string, enum: [birdnet, batdetect], description: Open enum; the analysis module that produced a result}
-    ModuleId: {type: string, enum: [birdnet, batdetect, weather, cloud_sync, live_audio, remote_access], description: Open enum}
+    Analyzer: {type: string, enum: [birdnet, bats], description: Open enum; the analysis module that produced a result}
+    ModuleId: {type: string, enum: [birdnet, bats, weather, cloud_sync, live_audio, remote_access], description: Open enum}
     StreamKind: {type: string, enum: [processed, raw], default: processed}
-    SettingsSectionName: {type: string, enum: [recording, storage, sync, birdnet, batdetect, weather, notifications], description: Open enum}
+    SettingsSectionName: {type: string, enum: [recording, storage, sync, birdnet, bats, weather, notifications], description: Open enum}
     EnrollmentState: {type: string, enum: [pending, enrolled, ignored]}
     ConnectionState: {type: string, enum: [connected, disconnected]}
     ReviewState: {type: string, enum: [unreviewed, confirmed, rejected]}
@@ -1444,7 +1544,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
@@ -1462,7 +1562,7 @@ components:
     # ───── meta ─────
     Info:
       type: object
-      required: [api_version, software_version, setup_required, auth_methods, capabilities]
+      required: [api_version, software_version, setup_required, auth_methods, capabilities, writes_enabled]
       properties:
         api_version: {type: string, description: Version of this contract the station implements, examples: ['1.0.0']}
         software_version: {type: string}
@@ -1470,6 +1570,7 @@ components:
         auth_methods: {type: array, items: {type: string, enum: [password, totp, passkey, oidc]}, description: Open enum; ways to sign in on this station}
         capabilities: {type: array, items: {type: string}, description: 'Planned features this station implements, e.g. `live_audio`, `weather`, `exports`', examples: [[birdnet, cloud_sync]]}
         trusted_origins: {type: array, items: {type: string, format: uri}, description: Origins under which the station presents a publicly trusted certificate}
+        writes_enabled: {type: boolean, description: 'Whether the station accepts changes. Until sign-in with roles exists, an operator switches writes on per station; while they are off every write answers `403 writes_disabled`, so a client shows no control that would not work'}
     Health:
       type: object
       required: [status]
@@ -1625,7 +1726,13 @@ components:
         id: {$ref: '#/components/schemas/Uuid'}
         name: {type: string, examples: [Garten Nord]}
         location: {anyOf: [{$ref: '#/components/schemas/Location'}, {type: 'null'}]}
-        timezone: {type: string, description: IANA time zone, examples: [Europe/Berlin]}
+        timezone:
+          type: [string, 'null']
+          description: >-
+            IANA time zone in which the station counts local days and hours (the default of
+            every `timezone` parameter); `null` until it is set, and UTC is used meanwhile.
+            Every time on the wire stays UTC.
+          examples: [Europe/Berlin]
         language: {$ref: '#/components/schemas/LanguageTag'}
         software:
           type: object
@@ -1663,7 +1770,15 @@ components:
         id: {type: string, description: 'Stable name, e.g. `capture:<microphone_id>`, `indexing`, `retention`, `sync`, `birdnet`. New ones may appear.'}
         kind: {type: string, enum: [capture, indexing, retention, sync, analysis, orchestration, database, api, weather, live_audio], description: Open enum}
         state: {type: string, enum: [running, idle, starting, stopped, failed, unknown]}
-        message: {type: [string, 'null']}
+        message:
+          type: [string, 'null']
+          description: >-
+            A stable code where the station has one, otherwise the component's own health
+            detail; the client owns the wording. `no_heartbeat`: the component is expected but
+            sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station
+            has no latitude or longitude, so BirdNET considers every species it knows instead of
+            those of the place and season; `state` and the overall state are unchanged. New
+            codes may appear.
         microphone_id: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         updated_at: {$ref: '#/components/schemas/Timestamp'}
     StationStatus:
@@ -1704,7 +1819,7 @@ components:
           type: object
           properties:
             state: {type: string}
-            pending_count: {type: integer}
+            pending_count: {type: [integer, 'null'], description: As in `SyncStatus`; `null` unless an archive target is set}
         alerts:
           type: object
           required: [critical_count, warning_count]
@@ -1763,16 +1878,49 @@ components:
       type: object
       required: [id, code, severity, state, params, raised_at]
       properties:
-        id: {$ref: '#/components/schemas/Uuid'}
+        id:
+          $ref: '#/components/schemas/Uuid'
+          description: >-
+            UUIDv5 of the station, the code and the subject: the same while the condition
+            holds, and the same again when it returns.
         code:
           type: string
-          description: What is wrong; open enum. The client owns the wording.
-          examples: [recording.stalled, microphone.disconnected, clock.unsynced, storage.warning, storage.critical, analysis.backlog, sync.failing, module.failed, update.available]
+          description: >-
+            What is wrong; open enum. The client owns the wording. Raised by the station:
+            `recording.stalled` (a microphone that should record has failed; subject: the
+            microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention
+            level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
+            `station.location_missing` (BirdNET is on and the station has no location),
+            `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer
+            finished at least 20 recordings as failed in the last 30 minutes and none as done;
+            subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled`
+            (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30
+            minutes while a recording made in the last day, older than that, waits for it: a dead or
+            stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`,
+            `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the
+            oldest recording made since its last switching on that still waits for it is older than
+            12 hours, half the archive's wait for an analysis, after which recordings are archived
+            without it: the worker does not keep up, a matter of resource limits or hardware; not
+            raised while the analyzer is `analysis.stalled`; subject: the module;
+            `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server:
+            `station.silent`.
+          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}
         subject: {anyOf: [{$ref: '#/components/schemas/ResourceRef'}, {type: 'null'}]}
         params: {type: object, additionalProperties: true, description: Values for the message, examples: [{used_percent: 82.4}]}
-        raised_at: {$ref: '#/components/schemas/Timestamp'}
+        raised_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: >-
+            The earliest time the station knows the condition held: for `recording.stalled` the
+            start of the microphone's newest segment (or when it was first seen), for
+            `station.location_missing` the later of the last change to the location and to
+            BirdNET's switch, for `sync.failing` the first upload that failed after the last
+            success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled`
+            the latest of the analyzer's last finished analysis, its switching on and the station's
+            boot, for `analysis.lagging` the moment the oldest waiting recording passed 12 hours.
+            Where the station knows no such time, when the API first saw the
+            condition; that resets when the API restarts.
         acknowledged_at: {$ref: '#/components/schemas/NullableTimestamp'}
         acknowledged_by: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         resolved_at: {$ref: '#/components/schemas/NullableTimestamp'}
@@ -1929,6 +2077,7 @@ components:
         reason: {type: [string, 'null'], description: 'Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `error`'}
         finished_at: {$ref: '#/components/schemas/NullableTimestamp'}
         detection_count: {type: [integer, 'null']}
+        activity: {type: [boolean, 'null'], description: 'Whether the analyzer''s activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`)'}
     Recording:
       type: object
       required: [id, microphone_id, started_at, duration_s, clock_synced, sample_rate_hz, raw, analysis, detection_count]
@@ -2045,7 +2194,7 @@ components:
         recording_count: {type: integer}
         recorded_duration_s: {type: number}
         detection_count: {type: integer}
-        species_count: {type: integer}
+        species_count: {type: integer, description: 'Species (`record_type: species`); sound classes count as detections only'}
         new_species_count: {type: integer, description: Species detected for the first time ever within the window}
     DetectionTimeline:
       type: object
@@ -2091,9 +2240,9 @@ components:
             properties:
               start: {$ref: '#/components/schemas/Timestamp'}
               microphone_id: {$ref: '#/components/schemas/Uuid'}
-              recorded_s: {type: number}
-              expected_s: {type: number, description: Seconds the microphone was enabled and enrolled in the bucket}
-              gap_count: {type: integer}
+              recorded_s: {type: number, description: Seconds of the bucket covered by recordings, deleted audio included}
+              expected_s: {type: number, description: 'Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`)'}
+              gap_count: {type: integer, description: Pauses longer than 2 s in the expected time; a pause spanning buckets counts in each}
 
     # ───── storage ─────
     Storage:
@@ -2139,14 +2288,31 @@ components:
             secret: {type: string, format: password, writeOnly: true, description: Password or secret key. Stored encrypted and never returned.}
     SyncStatus:
       type: object
-      required: [enabled, configured, state, pending_count]
+      required: [enabled, configured, target_state, state, pending_count]
       properties:
         enabled: {type: boolean}
         configured: {type: boolean}
+        target_state:
+          type: string
+          enum: ['off', no_target, set]
+          description: >-
+            Whether an archive exists: `off` (the `cloud_sync` module is off), `no_target`
+            (on, but no target type set), `set`. Only an archive owes recordings anything.
         state: {type: string, enum: [disabled, unconfigured, idle, uploading, waiting_for_window, failing]}
-        pending_count: {type: integer}
-        pending_bytes: {type: [integer, 'null'], format: int64}
-        last_success_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        pending_count:
+          type: [integer, 'null']
+          description: >-
+            Recordings the archive still owes; `null` unless `target_state` is `set`, so "no
+            archive" never reads as "everything waiting". Switching an archive on later makes the
+            recordings still on disk pending.
+        pending_bytes: {type: [integer, 'null'], format: int64, description: Their raw size; `null` like `pending_count`}
+        last_success_at: {$ref: '#/components/schemas/NullableTimestamp', description: The newest successful upload}
+        last_connection_error_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+          description: >-
+            The newest attempt that never reached the target (network, name resolution,
+            timeout). Newer than `last_success_at` while `pending_count` grows: the target is
+            unreachable.
         last_error:
           type: [object, 'null']
           properties:
@@ -2187,7 +2353,7 @@ components:
         category: {type: string, enum: [analysis, sync, environment, audio, network], description: Open enum}
         available: {type: boolean, description: Whether this station can run the module at all}
         enabled: {type: boolean, description: Desired state}
-        state: {type: string, enum: [disabled, starting, running, idle, failed, unavailable], description: Actual state}
+        state: {type: string, enum: [disabled, starting, running, idle, failed, unavailable, unknown], description: 'Actual state; `unknown` while the services'' heartbeats cannot be read. Open enum'}
         message: {type: [string, 'null']}
         activity:
           type: object
@@ -2249,12 +2415,16 @@ components:
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
         location_filter: {type: boolean, default: true, description: Report only species plausible at the station's location and season; needs a location}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Analyse only recordings made within this window}
-    BatdetectSettings:
+    BatsSettings:
       type: object
+      description: >-
+        The `bats` section. Mirrors `BatsSettings` in `silvasonic.core.schemas.bats` field for
+        field; that model is the source, and a change there changes this schema.
       properties:
-        min_confidence: {type: number, minimum: 0.01, maximum: 0.99}
-        window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}]}
-      additionalProperties: true
+        min_confidence: {type: number, minimum: 0.01, maximum: 0.99, default: 0.5, description: Probability a species must reach in an analysis window to be reported}
+        clip_padding_s: {type: number, minimum: 0, maximum: 5, default: 0.25, description: Audio kept before and after a detection in its clip}
+        thread_count: {type: integer, minimum: 1, default: 1}
+        processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
     WeatherSettings:
       type: object
       properties:
@@ -2284,7 +2454,7 @@ components:
         storage: {$ref: '#/components/schemas/StorageSettings'}
         sync: {$ref: '#/components/schemas/SyncSettings'}
         birdnet: {$ref: '#/components/schemas/BirdnetSettings'}
-        batdetect: {$ref: '#/components/schemas/BatdetectSettings'}
+        bats: {$ref: '#/components/schemas/BatsSettings'}
         weather: {$ref: '#/components/schemas/WeatherSettings'}
         notifications: {$ref: '#/components/schemas/NotificationSettings'}
     SettingsSectionValue:
@@ -2294,7 +2464,7 @@ components:
         - {$ref: '#/components/schemas/StorageSettings'}
         - {$ref: '#/components/schemas/SyncSettings'}
         - {$ref: '#/components/schemas/BirdnetSettings'}
-        - {$ref: '#/components/schemas/BatdetectSettings'}
+        - {$ref: '#/components/schemas/BatsSettings'}
         - {$ref: '#/components/schemas/WeatherSettings'}
         - {$ref: '#/components/schemas/NotificationSettings'}
 

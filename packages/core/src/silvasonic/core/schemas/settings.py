@@ -38,8 +38,13 @@ class StationSettings(BaseModel):
 
     id: uuid.UUID | None = None
     name: str = "Silvasonic MVP"
-    latitude: float | None = None
-    longitude: float | None = None
+    #: Degrees north, WGS 84; bounds as ``Location`` in the Station API contract.
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    #: Degrees east, WGS 84.
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    #: IANA time zone name (e.g. ``Europe/Berlin``) for local days and hours;
+    #: ``None`` until set.  Every stored time stays UTC.
+    timezone: str | None = None
 
 
 class RecordingSettings(BaseModel):

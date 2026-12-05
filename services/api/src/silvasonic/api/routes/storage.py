@@ -3,6 +3,8 @@
 import asyncio
 import shutil
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Protocol
 
 from fastapi import APIRouter
 from silvasonic.api.deps import Session, Settings
@@ -12,6 +14,21 @@ from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.settings import StorageSettings
 from sqlalchemy import Integer, func, select, type_coerce
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+class DiskUsage(Protocol):
+    """What ``shutil.disk_usage`` returns, in bytes."""
+
+    @property
+    def total(self) -> int: ...  # noqa: D102
+
+    @property
+    def used(self) -> int: ...  # noqa: D102
+
+    @property
+    def free(self) -> int: ...  # noqa: D102
+
 
 router = APIRouter(tags=["Storage"])
 
@@ -57,18 +74,49 @@ def days_until_cleanup(
     return max(total * warning_percent / 100 - used, 0) / growth
 
 
-@router.get("/storage", response_model=v1.Storage)
-async def get_storage(session: Session, settings: Settings) -> v1.Storage:
-    """Disk usage of the recordings' filesystem, retention level and forecast."""
+async def disk_usage(path: Path) -> DiskUsage:
+    """Measure the filesystem that holds ``path``.
+
+    Raises:
+        ApiError: 503 if it cannot be measured (the mount is missing).
+    """
     try:
-        usage = await asyncio.to_thread(shutil.disk_usage, settings.API_STORAGE_PATH)
+        return await asyncio.to_thread(shutil.disk_usage, path)
     except OSError as exc:
         raise ApiError(
             503, "storage_unavailable", "The recordings' filesystem cannot be measured."
         ) from exc
 
+
+async def thresholds_of(session: AsyncSession) -> StorageSettings:
+    """The retention thresholds of the ``storage`` settings section."""
     row = await session.get(SettingsSection, "storage")
-    thresholds = StorageSettings.model_validate(row.value) if row is not None else StorageSettings()
+    return StorageSettings.model_validate(row.value) if row is not None else StorageSettings()
+
+
+def usage_of(usage: DiskUsage, thresholds: StorageSettings) -> v1.StorageUsage:
+    """Disk use and the retention level it puts the Janitor at."""
+    used_percent = usage.used / usage.total * 100 if usage.total else 0.0
+    return v1.StorageUsage(
+        total_bytes=usage.total,
+        used_bytes=usage.used,
+        free_bytes=usage.free,
+        used_percent=round(used_percent, 2),
+        retention_level=retention_level(used_percent, thresholds),
+    )
+
+
+async def storage_usage(session: AsyncSession, path: Path) -> v1.StorageUsage:
+    """Disk use of the recordings' filesystem with its retention level."""
+    return usage_of(await disk_usage(path), await thresholds_of(session))
+
+
+@router.get("/storage", response_model=v1.Storage)
+async def get_storage(session: Session, settings: Settings) -> v1.Storage:
+    """Disk usage of the recordings' filesystem, retention level and forecast."""
+    usage = await disk_usage(settings.API_STORAGE_PATH)
+    thresholds = await thresholds_of(session)
+    current = usage_of(usage, thresholds)
 
     on_disk = (
         await session.execute(
@@ -91,17 +139,11 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
         )
     ).one()
 
-    used_percent = usage.used / usage.total * 100 if usage.total else 0.0
-    level = retention_level(used_percent, thresholds)
     growth = growth_per_day(
         int(recent[0]), from_epoch_us(recent[1]) if recent[1] is not None else None, now
     )
     return v1.Storage(
-        total_bytes=usage.total,
-        used_bytes=usage.used,
-        free_bytes=usage.free,
-        used_percent=round(used_percent, 2),
-        retention_level=level,
+        **current.model_dump(),
         thresholds=v1.StorageThresholds(
             warning_percent=thresholds.warning_percent,
             critical_percent=thresholds.critical_percent,
@@ -112,7 +154,11 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
         ),
         growth_bytes_per_day=growth,
         days_until_cleanup=days_until_cleanup(
-            level, usage.total, usage.used, thresholds.warning_percent, growth
+            current.retention_level,
+            usage.total,
+            usage.used,
+            thresholds.warning_percent,
+            growth,
         ),
         oldest_recording_at=from_epoch_us(on_disk[2]) if on_disk[2] is not None else None,
     )

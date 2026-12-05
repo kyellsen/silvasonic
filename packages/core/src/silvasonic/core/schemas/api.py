@@ -12,6 +12,10 @@ is missing is in ``services/api/README.md``.
 Timestamps are aware datetimes and serialise as RFC 3339 in UTC (``…Z``).
 A field the contract marks as an open enum is a plain ``str``: the station
 may report a value the draft does not list yet, and a client must tolerate it.
+
+A field the contract makes optional but not nullable (an ``integer`` that may
+be absent) is declared with :func:`omitted`: ``None`` here means "not known",
+and the field is left out of the JSON instead of being sent as ``null``.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import uuid
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from silvasonic.core.schemas.alerts import Severity
 
 #: ``info.version`` of the contract these shapes implement.
 API_VERSION = "1.0.0-draft.1"
@@ -32,6 +37,24 @@ ReviewState = Literal["unreviewed", "confirmed", "rejected"]
 RetentionLevel = Literal["normal", "warning", "critical", "emergency"]
 ActivityState = Literal["recording", "starting", "stopped", "failed", "unknown"]
 AnalysisStateValue = Literal["pending", "done", "failed", "skipped"]
+StationState = Literal["ok", "degraded", "error"]
+ComponentState = Literal["running", "idle", "starting", "stopped", "failed", "unknown"]
+SyncState = Literal[
+    "disabled", "unconfigured", "idle", "uploading", "waiting_for_window", "failing"
+]
+SyncTargetState = Literal["off", "no_target", "set"]
+AlertState = Literal["active", "acknowledged", "resolved"]
+#: Open enum: ``unknown`` while the services' heartbeats cannot be read.
+ModuleState = Literal["disabled", "starting", "running", "idle", "failed", "unavailable", "unknown"]
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def omitted() -> Any:
+    """A field that is left out of the JSON while it is ``None``."""
+    return Field(default=None, exclude_if=_is_none)
 
 
 # --- Lists and errors ---------------------------------------------------------
@@ -76,6 +99,7 @@ class Info(BaseModel):
     setup_required: bool
     auth_methods: list[str]
     capabilities: list[str]
+    writes_enabled: bool
 
 
 class Health(BaseModel):
@@ -116,11 +140,95 @@ class Station(BaseModel):
     id: uuid.UUID
     name: str
     location: Location | None
-    timezone: str
+    #: IANA name; ``None`` until set.
+    timezone: str | None
     language: str
     software: StationSoftware
     hardware: StationHardware
     created_at: AwareDatetime
+
+
+class StorageUsage(BaseModel):
+    """Disk usage of the recordings' filesystem (``StorageUsage``)."""
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    used_percent: float
+    retention_level: RetentionLevel
+
+
+class ClockStatus(BaseModel):
+    """Whether the station clock follows a time source (``StationStatus.clock``)."""
+
+    synced: bool | None
+
+
+class StationResources(BaseModel):
+    """What the station's computer uses right now (``StationStatus.resources``)."""
+
+    cpu_percent: float
+    cpu_count: int
+    memory_total_bytes: int
+    memory_used_bytes: int
+    temperature_c: float | None
+
+
+class RecordingSummary(BaseModel):
+    """How many microphones record (``StationStatus.recording``)."""
+
+    recording_count: int = Field(description="Microphones recording right now")
+    expected_count: int = Field(description="Microphones connected, enrolled and enabled")
+    last_segment_at: AwareDatetime | None
+
+
+class AnalysisSummary(BaseModel):
+    """The analysis backlog (``StationStatus.analysis``)."""
+
+    pending_count: int
+
+
+class SyncSummary(BaseModel):
+    """The upload in brief (``StationStatus.sync``)."""
+
+    state: SyncState
+    #: ``None`` unless an archive target is set (``SyncStatus.target_state``).
+    pending_count: int | None
+
+
+class AlertCounts(BaseModel):
+    """Active alerts by severity (``StationStatus.alerts``)."""
+
+    critical_count: int
+    warning_count: int
+
+
+class ComponentStatus(BaseModel):
+    """One part of the station and what it does (``ComponentStatus``)."""
+
+    id: str
+    #: Open enum.
+    kind: str
+    state: ComponentState
+    message: str | None = None
+    microphone_id: uuid.UUID | None = None
+    updated_at: AwareDatetime
+
+
+class StationStatus(BaseModel):
+    """Is everything running — one snapshot for the dashboard (``StationStatus``)."""
+
+    state: StationState
+    time: AwareDatetime
+    clock: ClockStatus
+    uptime_s: int
+    resources: StationResources
+    storage: StorageUsage
+    recording: RecordingSummary
+    analysis: AnalysisSummary
+    sync: SyncSummary
+    alerts: AlertCounts
+    components: list[ComponentStatus]
 
 
 # --- Microphones ---------------------------------------------------------------
@@ -139,10 +247,18 @@ class CaptureConfig(BaseModel):
 
 
 class RecordingActivity(BaseModel):
-    """Whether and how a microphone records (``RecordingActivity``)."""
+    """Whether and how a microphone records (``RecordingActivity``).
+
+    The counters come from the Recorder's heartbeat and are left out while
+    no Recorder reports for the microphone.
+    """
 
     state: ActivityState
     last_segment_at: AwareDatetime | None = None
+    segment_count: int | None = omitted()
+    restart_count: int | None = omitted()
+    restart_limit: int | None = omitted()
+    failure_reason: str | None = None
 
 
 class Microphone(BaseModel):
@@ -183,6 +299,8 @@ class AnalysisState(BaseModel):
     reason: str | None = None
     finished_at: AwareDatetime | None = None
     detection_count: int | None = None
+    #: The analyzer's activity trigger fired; ``None`` without a trigger or a result.
+    activity: bool | None = None
 
 
 class Recording(BaseModel):
@@ -319,6 +437,30 @@ class DetectionHeatmap(BaseModel):
     items: list[HeatmapCell]
 
 
+class CoverageBucket(BaseModel):
+    """What one microphone recorded in one bucket (``RecordingCoverage.items[]``).
+
+    ``expected_s`` counts the time the microphone was enrolled and switched on,
+    whether the station ran or not, so a station that was off is a gap.  It
+    begins no earlier than enrollment and ends at unenrollment or switch-off,
+    as far as the database records them (``getRecordingCoverage`` says how far).
+    """
+
+    start: AwareDatetime
+    microphone_id: uuid.UUID
+    recorded_s: float
+    expected_s: float
+    gap_count: int
+
+
+class RecordingCoverage(BaseModel):
+    """How much of each period was recorded, per microphone (``RecordingCoverage``)."""
+
+    bucket: str
+    timezone: str
+    items: list[CoverageBucket]
+
+
 # --- Storage -------------------------------------------------------------------
 
 
@@ -337,16 +479,124 @@ class StorageBreakdown(BaseModel):
     recordings_processed_bytes: int
 
 
-class Storage(BaseModel):
+class Storage(StorageUsage):
     """Disk usage, retention level and forecast (``Storage``)."""
 
-    total_bytes: int
-    used_bytes: int
-    free_bytes: int
-    used_percent: float
-    retention_level: RetentionLevel
     thresholds: StorageThresholds
     breakdown: StorageBreakdown
     growth_bytes_per_day: float | None
     days_until_cleanup: float | None
     oldest_recording_at: AwareDatetime | None
+
+
+# --- Sync ----------------------------------------------------------------------
+
+
+class SyncTarget(BaseModel):
+    """The configured remote target, without its secret (``SyncTarget``)."""
+
+    #: Open enum: ``webdav``, ``s3``, ``sftp``, and whatever rclone backend is set.
+    type: str
+    url: str | None
+    path: str | None
+    username: str | None
+    has_secret: bool
+    options: dict[str, str]
+
+
+class SyncError(BaseModel):
+    """The last failed upload (``SyncStatus.last_error``)."""
+
+    time: AwareDatetime
+    message: str
+
+
+class SyncStatus(BaseModel):
+    """Upload state, queue and target (``SyncStatus``)."""
+
+    enabled: bool
+    configured: bool
+    target_state: SyncTargetState
+    state: SyncState
+    #: ``None`` unless ``target_state`` is ``set``: without an archive nothing waits.
+    pending_count: int | None
+    pending_bytes: int | None
+    last_success_at: AwareDatetime | None
+    last_connection_error_at: AwareDatetime | None
+    last_error: SyncError | None
+    target: SyncTarget | None
+
+
+class Upload(BaseModel):
+    """One upload attempt (``Upload``)."""
+
+    id: uuid.UUID
+    recording_id: uuid.UUID
+    attempted_at: AwareDatetime
+    remote_path: str | None
+    size_bytes: int
+    success: bool
+    error_message: str | None
+
+
+# --- Events and alerts ----------------------------------------------------------
+
+
+class ModuleActivity(BaseModel):
+    """What a module is doing (``Module.activity``); fields depend on the module."""
+
+    model_config = ConfigDict(extra="allow")
+
+    pending_count: int | None = None
+    processed_count: int | None = None
+    error_count: int | None = None
+    average_duration_ms: float | None = None
+    last_activity_at: AwareDatetime | None = None
+    model_version: str | None = None
+
+
+class ModuleUpdate(BaseModel):
+    """The switch of a module (``ModuleUpdate``, a merge patch)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class Module(BaseModel):
+    """An optional feature, whether it is wanted and what it does (``Module``)."""
+
+    #: Open enum (``ModuleId``).
+    id: str
+    #: Open enum: ``analysis``, ``sync``, ``environment``, ``audio``, ``network``.
+    category: str
+    available: bool
+    enabled: bool
+    state: ModuleState
+    message: str | None = None
+    activity: ModuleActivity | None = None
+    updated_at: AwareDatetime
+
+
+class ResourceRef(BaseModel):
+    """The resource an alert or event is about (``ResourceRef``)."""
+
+    #: Open enum, e.g. ``microphone``.
+    type: str
+    id: str
+
+
+class Alert(BaseModel):
+    """A condition that needs attention (``Alert``)."""
+
+    id: uuid.UUID
+    #: Open enum; the station's codes are ``AlertCode`` (``schemas.alerts``).
+    code: str
+    severity: Severity
+    state: AlertState
+    subject: ResourceRef | None
+    params: dict[str, Any]
+    raised_at: AwareDatetime
+    acknowledged_at: AwareDatetime | None
+    acknowledged_by: uuid.UUID | None
+    resolved_at: AwareDatetime | None

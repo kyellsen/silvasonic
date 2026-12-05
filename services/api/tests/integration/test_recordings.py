@@ -5,6 +5,9 @@ from typing import Any
 
 import httpx
 import pytest
+from silvasonic.api.routes import recordings
+from silvasonic.core.database.models import Module
+from sqlalchemy import update
 
 from ._factories import T0, Station, detection, microphone, recording, species
 
@@ -54,6 +57,7 @@ class TestRecordings:
                 "reason": None,
                 "finished_at": "2026-11-09T06:01:00Z",
                 "detection_count": 1,
+                "activity": None,
             }
         }
         assert body["detection_count"] == 1
@@ -110,6 +114,62 @@ class TestRecordings:
             str(other.id),
             str(late.id),
         ]
+
+    async def test_bats_states_and_activity(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each bats state as stored, the trigger's result, and the filter on it.
+
+        Until the bats worker is merged, ``bats`` is not among the analyzer
+        modules core knows; the test adds it.
+        """
+        monkeypatch.setattr(recordings, "ANALYZER_MODULES", ("birdnet", "bats"))
+        await station.modules(birdnet=True, bats=True)
+        mic = microphone()
+        await station.add(mic)
+        finished = "2026-11-09T06:01:00Z"
+
+        def bats(state: str, **values: Any) -> dict[str, Any]:
+            return {"bats": {"state": state, "finished_at": finished} | values}
+
+        done = {"detection_count": 0, "activity_db": 3.0, "windows": 10, "windows_active": 0}
+        stored = {
+            "active": bats("done", **done | {"ultrasonic_activity": True, "activity_db": 24.5}),
+            "quiet": bats("done", **done | {"ultrasonic_activity": False}),
+            "skipped": bats("skipped", reason="sample_rate_unsupported"),
+            "failed": bats("failed", reason="error"),
+            "running": {"bats": {"state": "running", "claimed_at": finished}},
+            "none": {},
+        }
+        rows = {
+            name: recording(mic, T0 + timedelta(minutes=n), analysis_state=value)
+            for n, (name, value) in enumerate(stored.items())
+        }
+        await station.add(*rows.values())
+
+        items = (await client.get("/api/v1/recordings", params={"sort": "started_at"})).json()
+        seen = {
+            item["id"]: (item["analysis"]["bats"]["state"], item["analysis"]["bats"]["activity"])
+            for item in items["items"]
+        }
+        assert [seen[str(rows[name].id)] for name in stored] == [
+            ("done", True),
+            ("done", False),
+            ("skipped", None),
+            ("failed", None),
+            ("pending", None),
+            ("pending", None),
+        ]
+        assert all(item["analysis"]["birdnet"]["activity"] is None for item in items["items"])
+
+        active = [str(rows["active"].id)]
+        assert await _ids(client, activity="bats") == active
+        assert await _ids(client, activity="bats,birdnet") == active
+        assert await _ids(client, activity="birdnet") == []
+        assert await _ids(client, activity="dragon") == []
+        async with station.engine.begin() as connection:
+            await connection.execute(update(Module).values(enabled=False))
+        assert await _ids(client, activity="bats") == active  # what was found stays found
 
     async def test_paging_walks_every_recording_once(
         self, client: httpx.AsyncClient, station: Station
