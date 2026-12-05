@@ -1,0 +1,269 @@
+{
+  "items": [
+    {
+      "id": "01a2474d-2dff-7f46-9f1c-a94fdfad4297",
+      "recording_id": "01a24749-990a-7177-9f28-40a4b03d1dd4",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "power-tools",
+      "scientific_name": "Power tools",
+      "common_name": "Power tools",
+      "started_at": "2026-12-05T17:38:47Z",
+      "ended_at": "2026-12-05T17:38:50Z",
+      "offset_s": 3,
+      "confidence": 0.7287490367889404,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474d-2dff-7f46-9f1c-a94fdfad4297/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474d-2897-7210-8ad0-c2fd06b04132",
+      "recording_id": "01a24749-5a59-7895-94fa-019c77f2541f",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "human-non-vocal",
+      "scientific_name": "Human non-vocal",
+      "common_name": "Human non-vocal",
+      "started_at": "2026-05-06T12:25:00.500000Z",
+      "ended_at": "2026-05-06T12:25:03.500000Z",
+      "offset_s": -1.5,
+      "confidence": 0.6935871839523315,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474d-2897-7210-8ad0-c2fd06b04132/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-de97-7445-affe-2d94498bdd83",
+      "recording_id": "01a24749-596e-7206-994f-99ec66f3ddc2",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "human-non-vocal",
+      "scientific_name": "Human non-vocal",
+      "common_name": "Human non-vocal",
+      "started_at": "2026-05-06T12:08:45Z",
+      "ended_at": "2026-05-06T12:08:48Z",
+      "offset_s": 3,
+      "confidence": 0.6807411313056946,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-de97-7445-affe-2d94498bdd83/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-b12a-7f8f-867d-69304691a162",
+      "recording_id": "01a24749-58b6-7ae0-8b9f-a1963ca96566",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "bubo-bubo",
+      "scientific_name": "Bubo bubo",
+      "common_name": "Eurasian Eagle-Owl",
+      "started_at": "2026-05-06T11:58:50.500000Z",
+      "ended_at": "2026-05-06T11:58:53.500000Z",
+      "offset_s": -1.5,
+      "confidence": 0.6691886782646179,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-b12a-7f8f-867d-69304691a162/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-8612-7001-b141-d70eea16cea9",
+      "recording_id": "01a24749-582f-7f63-b000-e1958140dca4",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "engine",
+      "scientific_name": "Engine",
+      "common_name": "Engine",
+      "started_at": "2026-05-06T11:49:30.500000Z",
+      "ended_at": "2026-05-06T11:49:33.500000Z",
+      "offset_s": -1.5,
+      "confidence": 0.7503455281257629,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-8612-7001-b141-d70eea16cea9/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-853a-7748-b997-e44f6586d749",
+      "recording_id": "01a24749-582e-77ea-be42-fde055e8a005",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "engine",
+      "scientific_name": "Engine",
+      "common_name": "Engine",
+      "started_at": "2026-05-06T11:49:28Z",
+      "ended_at": "2026-05-06T11:49:31Z",
+      "offset_s": 6,
+      "confidence": 0.8039615750312805,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-853a-7748-b997-e44f6586d749/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-7e99-717a-892a-e5e5edc7b350",
+      "recording_id": "01a24749-581f-7103-a980-e9905cbf5f53",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "bulweria-bulwerii",
+      "scientific_name": "Bulweria bulwerii",
+      "common_name": "Bulwer's Petrel",
+      "started_at": "2026-05-06T11:47:55Z",
+      "ended_at": "2026-05-06T11:47:58Z",
+      "offset_s": 3,
+      "confidence": 0.7141238451004028,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-7e99-717a-892a-e5e5edc7b350/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    },
+    {
+      "id": "01a2474c-6e56-724d-ba76-b61faa8110ca",
+      "recording_id": "01a24749-57eb-7582-87f6-9aae3c53e93c",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "psiloscops-flammeolus",
+      "scientific_name": "Psiloscops flammeolus",
+      "common_name": "Flammulated Owl",
+      "started_at": "2026-05-06T11:43:50.500000Z",
+      "ended_at": "2026-05-06T11:43:53.500000Z",
+      "offset_s": -1.5,
+      "confidence": 0.9570204019546509,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474c-6e56-724d-ba76-b61faa8110ca/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    }
+  ],
+  "next_cursor": "WyItc3RhcnRlZF9hdCIsWzE3NzgwNjc4MzA1MDAwMDAsIjAxYTI0NzRjNmU1NjcyNGRiYTc2YjYxZmFhODExMGNhIl1d"
+}

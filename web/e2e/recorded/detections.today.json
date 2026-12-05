@@ -1,0 +1,38 @@
+{
+  "items": [
+    {
+      "id": "01a2474d-2dff-7f46-9f1c-a94fdfad4297",
+      "recording_id": "01a24749-990a-7177-9f28-40a4b03d1dd4",
+      "microphone_id": "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+      "analyzer": "birdnet",
+      "species_id": "power-tools",
+      "scientific_name": "Power tools",
+      "common_name": "Power tools",
+      "started_at": "2026-12-05T17:38:47Z",
+      "ended_at": "2026-12-05T17:38:50Z",
+      "offset_s": 3,
+      "confidence": 0.7287490367889404,
+      "clock_synced": true,
+      "clip_url": "/api/v1/detections/01a2474d-2dff-7f46-9f1c-a94fdfad4297/clip",
+      "model_version": "v2.4",
+      "details": {
+        "model_version": "v2.4",
+        "sensitivity": 1,
+        "overlap_s": 0,
+        "min_confidence": 0.65,
+        "location_filter_active": false,
+        "lat": null,
+        "lon": null,
+        "week": null
+      },
+      "review": {
+        "state": "unreviewed",
+        "corrected_species_id": null,
+        "note": null,
+        "reviewed_at": null,
+        "reviewed_by": null
+      }
+    }
+  ],
+  "next_cursor": null
+}

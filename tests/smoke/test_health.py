@@ -137,6 +137,40 @@ class TestServiceHealth:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
+    def test_gateway_answers_every_host(
+        self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
+    ) -> None:
+        """Gateway asks for the login and then serves under any name or address.
+
+        A phone reaches the station by its IP address, a desk by localhost or
+        whatever host name the device has; none of them may miss the site.
+        """
+        host = gateway_container.get_container_host_ip()
+        port = int(gateway_container.get_exposed_port(80))
+        url = f"http://{host}:{port}/web-mock/healthy"
+        for name in ("localhost", "127.0.0.1", "192.0.2.10", "station.example"):
+            anonymous = httpx.get(url, timeout=5.0, headers={"Host": name})
+            assert anonymous.status_code == 401, f"Host {name}: {anonymous.status_code}"
+            assert anonymous.headers.get("www-authenticate", "").lower().startswith("basic")
+            resp = httpx.get(url, timeout=5.0, headers={"Host": name}, auth=gateway_credentials)
+            assert resp.status_code == 200, f"Host {name}: {resp.status_code}"
+            assert resp.json()["status"] == "ok"
+
+    def test_gateway_redirects_only_after_login(
+        self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
+    ) -> None:
+        """The redirect to a trailing slash needs the login like every other answer."""
+        host = gateway_container.get_container_host_ip()
+        port = int(gateway_container.get_exposed_port(80))
+        url = f"http://{host}:{port}/web-mock"
+        anonymous = httpx.get(url, timeout=5.0, headers={"Host": "station.example"})
+        assert anonymous.status_code == 401
+        resp = httpx.get(
+            url, timeout=5.0, headers={"Host": "station.example"}, auth=gateway_credentials
+        )
+        assert resp.is_redirect
+        assert resp.headers["location"].endswith("/web-mock/")
+
 
 def _poll_redis_key(redis_client: Redis, key: str, timeout: float = 30.0) -> dict[str, Any]:
     """Poll Redis for a key until it exists or timeout. Returns parsed JSON."""

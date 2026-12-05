@@ -1,0 +1,27 @@
+# The Gateway: Caddy with the Station app's static build inside (ADR-0036).
+
+# Stage 1: build the Station app (web/) to static files. The files are the
+# same for every platform, so this stage runs on the build machine's own
+# platform: an image built for arm64 on another machine (deploy/prototype)
+# needs no emulation for Node.
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26-alpine AS web
+
+WORKDIR /web
+
+# pnpm in the version web/package.json names (`packageManager`).
+RUN npm install --global pnpm@12.18.0
+
+# Dependencies first, so a change to the sources keeps this layer. The design
+# tokens are a linked package inside the tree (web/vendor/arbo-design).
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+COPY web/vendor/ vendor/
+RUN pnpm install --frozen-lockfile
+
+COPY web/ ./
+RUN pnpm run build
+
+# Stage 2: Caddy serves the build and proxies the services behind it.
+FROM docker.io/library/caddy:2-alpine
+
+COPY --from=web /web/build /srv/station
+COPY services/gateway/Caddyfile /etc/caddy/Caddyfile

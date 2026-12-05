@@ -1,0 +1,17 @@
+{
+  "id": "01a24743-a147-74dc-b41e-8587d4d20330",
+  "name": "Silvasonic MVP",
+  "location": null,
+  "timezone": null,
+  "language": "en",
+  "software": {
+    "version": "0.8.0",
+    "api_version": "1.0.0-draft.1"
+  },
+  "hardware": {
+    "model": null,
+    "architecture": "x86_64",
+    "serial_number": null
+  },
+  "created_at": "2026-12-05T17:32:24.263000Z"
+}

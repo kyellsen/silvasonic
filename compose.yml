@@ -19,7 +19,10 @@ services:
   # Tier 1 - Unified Entry Point for all web services
   gateway:
     container_name: silvasonic-gateway
-    image: docker.io/library/caddy:2-alpine
+    # Caddy with the Station app's static build inside (ADR-0036).
+    build:
+      context: .
+      dockerfile: services/gateway/Containerfile
     restart: unless-stopped
     env_file: .env
     ports:

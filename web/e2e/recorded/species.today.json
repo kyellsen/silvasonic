@@ -1,0 +1,32 @@
+{
+  "items": [
+    {
+      "id": "power-tools",
+      "scientific_name": "Power tools",
+      "common_name": "Power tools",
+      "common_names": {
+        "en": "Power tools"
+      },
+      "category": "other",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": null,
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": null,
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 1,
+        "first_detected_at": "2026-12-05T17:38:47Z",
+        "last_detected_at": "2026-12-05T17:38:47Z",
+        "max_confidence": 0.7287490367889404,
+        "first_ever_detected_at": "2026-12-05T17:38:47Z"
+      }
+    }
+  ],
+  "next_cursor": null
+}

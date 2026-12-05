@@ -1,0 +1,262 @@
+// The Overview: the numbers of the range, the latest detections, the most
+// heard species, the timeline and the heat map, from the recorded answers of
+// a real station; and an empty state for what the API does not serve yet.
+import { expect, type Locator, type Page, test } from "@playwright/test";
+import { asked, onPhone, playBack, recorded } from "./api.ts";
+import { reported } from "./reported.ts";
+
+const number = new Intl.NumberFormat("en");
+const ANIMALS = ["bird", "bat", "mammal", "amphibian", "insect"];
+
+/** The animal species of a recorded page; sound classes are not species. */
+function animals(page: { items: { category: string; common_name: string }[] }) {
+  return page.items.filter((item) => ANIMALS.includes(item.category));
+}
+const NO_DETECTIONS = "No detections in this range.";
+
+function details(page: Page, phone: boolean): Locator {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector");
+}
+
+test("today's numbers are the ones the API reports", async ({ page }) => {
+  await playBack(page);
+  // Detections and species are asked for of animal species only.
+  const numbers = asked(page, "/stats/summary", { category: ANIMALS.join(",") });
+  await page.goto("/");
+  await numbers;
+  const summary = recorded.summary.today;
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(summary.detection_count),
+  );
+  await expect(page.getByTestId("tile-species")).toContainText(
+    number.format(summary.species_count),
+  );
+  await expect(page.getByTestId("tile-recorded")).toContainText(
+    `Recordings: ${number.format(summary.recording_count)}`,
+  );
+  const latest = recorded.detections.today.items;
+  await expect(page.getByTestId("latest-detections").getByRole("button")).toHaveCount(
+    latest.length,
+  );
+  await expect(page.getByTestId("latest-detections")).toContainText(latest[0]?.common_name ?? "");
+});
+
+test("the season shows its detections, species in order and both charts", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/?range=season");
+  const summary = recorded.summary.season;
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(summary.detection_count),
+  );
+  await expect(page.getByTestId("tile-recorded")).toContainText(
+    `Recordings: ${number.format(summary.recording_count)}`,
+  );
+  await expect(page.getByTestId("latest-detections").getByRole("button")).toHaveCount(
+    recorded.detections.season.items.length,
+  );
+  const season = animals(recorded.species.season);
+  const names = season.map((species) => species.common_name);
+  const rows = page.getByTestId("top-species").getByRole("listitem");
+  await expect(rows).toHaveCount(names.length);
+  for (const [index, name] of names.entries()) {
+    await expect(rows.nth(index)).toContainText(name);
+  }
+  // Sound classes, such as an engine, are not listed as species.
+  const sound = recorded.species.season.items.find((item) => !ANIMALS.includes(item.category));
+  if (sound) await expect(page.getByTestId("top-species")).not.toContainText(sound.common_name);
+  // Both charts are drawn: an SVG with marks inside each chart region.
+  const charts = page.getByRole("application");
+  await expect(charts).toHaveCount(2);
+  await expect(charts.nth(0).locator("svg path").first()).toBeAttached();
+  await expect(charts.nth(1).locator("svg path").first()).toBeAttached();
+});
+
+test("a busy database is a calm notice, and the numbers follow by themselves", async ({ page }) => {
+  await playBack(page);
+  let busy = true;
+  await page.route("**/api/v1/stats/summary?*", (route) => {
+    if (!busy) return route.fallback();
+    return route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      headers: { "Retry-After": "1" },
+      body: JSON.stringify({ title: "Service Unavailable", status: 503, code: "database_busy" }),
+    });
+  });
+  await page.goto("/");
+  const tile = page.getByTestId("tile-detections");
+  await expect(tile.getByTestId("query-busy")).toHaveText(
+    "The station is busy for a moment. The page asks again by itself.",
+  );
+  await expect(tile.getByRole("alert")).toHaveCount(0);
+  busy = false;
+  await expect(tile).toContainText(number.format(recorded.summary.today.detection_count));
+  await expect(tile.getByTestId("query-busy")).toHaveCount(0);
+});
+
+test("what the API does not serve yet is an empty state, not an error", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/");
+  for (const [testid, title] of [
+    ["tile-recording", "Live status is not reported yet"],
+    ["tile-upload", "Upload state is not reported yet"],
+    ["coverage", "Recording gaps are not reported yet"],
+  ] as const) {
+    const state = page.getByTestId(testid).locator('[data-state="unavailable"]');
+    await expect(state).toBeVisible();
+    await expect(state).toContainText(title);
+  }
+  // Storage is served: the tile next to them holds a number.
+  await expect(page.getByTestId("tile-storage")).toContainText("%");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("the cards fill in as soon as the operations answer", async ({ page }) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("tile-upload")).toContainText("In the queue");
+  // 5,400 of 6,600 seconds recorded, three gaps.
+  await expect(page.getByTestId("coverage")).toContainText("81.8%");
+  await expect(page.getByTestId("coverage")).toContainText("Gaps: 3");
+  await expect(page.locator('[data-state="unavailable"]')).toHaveCount(0);
+});
+
+test("a detection opens in the details and closes again", async ({ page }, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  const first = recorded.detections.season.items[0];
+  const row = page.getByTestId("latest-detections").getByRole("button").first();
+  await row.click();
+  const shown = details(page, phone).getByTestId("detection-details");
+  await expect(shown).toBeVisible();
+  await expect(shown).toContainText(first?.common_name ?? "");
+  await expect(shown).toContainText(first?.scientific_name ?? "");
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("inspector-sheet")).toHaveCount(0);
+  } else {
+    await expect(row).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("inspector-empty")).toBeVisible();
+  }
+});
+
+test("a clip that the API does not serve yet is named as missing", async ({ page }, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  await page.getByTestId("latest-detections").getByRole("button").first().click();
+  const shown = details(page, phone).getByTestId("detection-details");
+  await shown.getByRole("button", { name: "Play clip" }).click();
+  await expect(shown.locator('[data-state="unavailable"]')).toBeVisible();
+});
+
+test("a new language renames the open detection and the clip in the bar", async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    onPhone(testInfo.project.name),
+    "on the phone the language is set on another page, and leaving a page closes the details",
+  );
+  const first = recorded.detections.season.items[0];
+  if (!first) throw new Error("the recording holds no detection");
+  const german = "Name auf Deutsch";
+  await playBack(page);
+  // The station once it has German names: this detection, asked for in German.
+  await page.route(`**/api/v1/detections/${first.id}`, async (route) => {
+    const language = route.request().headers()["accept-language"] ?? "";
+    const common_name = language.startsWith("de") ? german : first.common_name;
+    await route.fulfill({ json: { ...first, common_name } });
+  });
+  await page.goto("/?range=season");
+  await page.getByTestId("latest-detections").getByRole("button").first().click();
+  const shown = page.getByTestId("inspector").getByTestId("detection-details");
+  await shown.getByRole("button", { name: "Play clip" }).click();
+  const bar = page.getByTestId("player-bar");
+  await expect(bar).toContainText(first.common_name);
+  await page.getByRole("button", { name: "Language: English" }).click();
+  await page.getByRole("menuitemradio", { name: "Deutsch" }).click();
+  await expect(shown).toContainText(german);
+  await expect(bar).toContainText(german);
+});
+
+test("a bar of the timeline is reached by key and becomes the range", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "keys belong to the wide shell");
+  await playBack(page);
+  await page.goto("/");
+  const timeline = page.getByRole("application").first();
+  await expect(timeline.locator("svg path").first()).toBeAttached();
+  await timeline.focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  const period = page.getByTestId("inspector").getByTestId("period-details");
+  await expect(period).toBeVisible();
+  await period.getByRole("button", { name: "Set as range" }).click();
+  // The last hour of the day in Europe/Berlin, as local time in the address.
+  await expect(page).toHaveURL(/from=2026-12-05T23%3A00&to=2026-12-06T00%3A00/);
+});
+
+test("a range with nothing in it says so", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/?range=7d");
+  await expect(page.getByTestId("tile-detections")).toContainText("0");
+  await expect(page.getByRole("main")).toContainText(NO_DETECTIONS);
+  await expect(page.getByTestId("latest-detections")).toHaveCount(0);
+});
+
+test("an unreachable station is told, with the page still there", async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-12-05T18:50:00Z"));
+  await page.route("**/api/v1/**", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+});
+
+test("a station without a time zone is shown in the device's, and the page says so", async ({
+  page,
+}) => {
+  // The recorded station has no time zone set; the browser is in Berlin.
+  expect(recorded.station.timezone).toBeNull();
+  await playBack(page);
+  await page.goto("/");
+  await expect(page.getByTestId("zone-note")).toHaveText(
+    "The station has no time zone set; times are in this device's time zone (Europe/Berlin).",
+  );
+});
+
+test("a station with a time zone is shown and bucketed in it, wherever it is read", async ({
+  page,
+}) => {
+  await playBack(page, { "/station": { ...recorded.station, timezone: "America/New_York" } });
+  const bucketed = page.waitForRequest(
+    (request) =>
+      request.url().includes("/api/v1/stats/detections/heatmap") &&
+      new URL(request.url()).searchParams.get("timezone") === "America/New_York",
+  );
+  await page.goto("/");
+  await bucketed;
+  await expect(page.getByTestId("zone-note")).toHaveText(
+    "Times are in the station's time zone (America/New_York).",
+  );
+});
+
+test("an upload that is switched off shows its state, not a queue", async ({ page }) => {
+  await playBack(page, {
+    ...reported,
+    "/sync": {
+      enabled: false,
+      configured: false,
+      target_state: "off",
+      state: "disabled",
+      pending_count: null,
+    },
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-upload")).toContainText("Switched off");
+  await expect(page.getByTestId("tile-upload")).not.toContainText("In the queue");
+});

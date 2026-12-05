@@ -1,0 +1,19 @@
+{
+  "total_bytes": 2045613441024,
+  "used_bytes": 1036816621568,
+  "free_bytes": 1003361951744,
+  "used_percent": 50.68,
+  "retention_level": "normal",
+  "thresholds": {
+    "warning_percent": 70,
+    "critical_percent": 80,
+    "emergency_percent": 90
+  },
+  "breakdown": {
+    "recordings_raw_bytes": 10470454350,
+    "recordings_processed_bytes": 1302287350
+  },
+  "growth_bytes_per_day": 179685100,
+  "days_until_cleanup": 2198.9179244622956,
+  "oldest_recording_at": "2026-05-06T08:41:43Z"
+}

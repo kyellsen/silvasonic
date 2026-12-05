@@ -1,0 +1,11 @@
+{
+  "bucket": "hour",
+  "timezone": "Europe/Berlin",
+  "items": [
+    {
+      "start": "2026-12-05T17:00:00Z",
+      "detection_count": 1,
+      "species_count": 1
+    }
+  ]
+}
