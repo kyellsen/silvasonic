@@ -35,7 +35,7 @@ def fleet_agent_runs() -> bool:
     return bool(os.environ.get("SILVASONIC_FLEET_URL") or load_env_value("SILVASONIC_FLEET_URL"))
 
 
-def compose(*args: str, check: bool = True, quiet: bool = False) -> None:
+def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     """Run a podman-compose command.
 
     Args:
@@ -43,6 +43,9 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> None:
         check: If True, exit on failure.
         quiet: If True, suppress stderr (useful for cleanup where
                'no container found' errors are expected and harmless).
+
+    Returns:
+        The exit code of podman-compose; for ``run``, the container's.
     """
     binary = "podman-compose"
     if not shutil.which(binary):
@@ -81,11 +84,10 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> None:
     cmd = [binary, *oom_args, *compose_files, *profiles, *args]
 
     if quiet:
-        subprocess.run(
+        return subprocess.run(
             cmd,
             cwd=PROJECT_ROOT,
             check=False,
             stderr=subprocess.DEVNULL,
-        )
-    else:
-        run_command(cmd, cwd=PROJECT_ROOT, check=check)
+        ).returncode
+    return run_command(cmd, cwd=PROJECT_ROOT, check=check).returncode
