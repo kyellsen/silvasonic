@@ -65,7 +65,7 @@ def summarise(probabilities: np.ndarray, species: str | None) -> dict[str, objec
         "top_probability": round(float(peak.max()), 4),
         "expected_probability": round(float(peak[LABELS.index(species)]), 4) if known else None,
         "expected_detected": (species in detected) if known else None,
-        "top_is_expected": (top == species and peak.max() >= THRESHOLD) if known else None,
+        "top_is_expected": bool(top == species and peak.max() >= THRESHOLD) if known else None,
         "other_species": [name for name in detected if name != species],
         "positive_windows": int((probabilities[:, :BACKGROUND] >= THRESHOLD).any(axis=1).sum()),
     }

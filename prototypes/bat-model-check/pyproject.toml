@@ -11,6 +11,7 @@ dependencies = [
     # The original's side of the comparison
     "librosa",
     "torch",
+    "resampy>=0.4.3",
 ]
 
 # CPU-only PyTorch: the default wheel on Linux pulls the CUDA libraries.

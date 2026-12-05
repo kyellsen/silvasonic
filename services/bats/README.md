@@ -132,7 +132,7 @@
 | **Input** | Log-mel spectrogram, 512 frames × 128 mel bins (1.024 s at 384 kHz) |
 | **Output** | 21 European bat species and `Background`, each with its own probability |
 
-The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). The provenance stored with a detection is therefore the hash of the file that produced it. How the ONNX file compares with the authors' PyTorch checkpoint, and why the worker runs one of the six checkpoints, is in the [model check](../../docs/development/research/bsg_bat_check_2026_12.md).
+The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). The provenance stored with a detection is therefore the hash of the file that produced it. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) found the ONNX file equal to the authors' PyTorch checkpoint (largest logit difference 5 · 10⁻⁶, no decision changed) and the worker's own path equal to the logits the authors published for their examples; it also says why the worker runs one of the six checkpoints and not their ensemble. Golden fixtures keep it so ([`tests/fixtures/`](tests/fixtures/README.md)).
 
 **Species the model knows:** *Barbastella barbastellus*, *Eptesicus nilssonii*, *E. serotinus*, *Hypsugo savii*, *Miniopterus schreibersii*, *Myotis alcathoe*, *M. crypticus*, *M. daubentonii*, *Nyctalus leisleri*, *N. noctula*, *Pipistrellus kuhlii*, *P. nathusii*, *P. pipistrellus*, *P. pygmaeus*, *Plecotus auritus*, *P. austriacus*, *Rhinolophus euryale*, *R. ferrumequinum*, *R. hipposideros*, *Tadarida teniotis*, *Vespertilio murinus*.
 
@@ -192,8 +192,8 @@ GROUP BY night;
 
 `activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it.
 
-> [!WARNING]
-> Both defaults are not measured on bat calls yet. 9 kHz is the lower edge of the model's band, so nothing the model could see is dropped, and it lets through whatever else sounds there: bush-crickets sing between 10 and 40 kHz from July to October and will trigger in masses. 16 dB is close to what stationary noise reaches by chance: synthetic noise has a median level of 14.7 dB, 5 of 2000 recordings reached 16 dB and none 17 dB, which at 16 dB is about 22 recordings a day and microphone kept for nothing. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) measures both on reference recordings.
+> [!NOTE]
+> Both defaults are measured on 13 reference recordings, not yet on a station's own ([model check](../../docs/development/research/bsg_bat_check_2026_12.md)). Every recording of a bat triggered, apart from one that most likely holds no bat; 16 dB dropped one window of a horseshoe bat whose recording was kept anyway, 12 dB would have dropped none. 9 kHz is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold. Whatever else sounds above 9 kHz gets through: a grasshopper triggered every window and the model named nothing in it, and bush-crickets sing between 10 and 40 kHz from July to October. 16 dB is close to what stationary noise reaches by chance: synthetic noise has a median level of 14.7 dB, 5 of 2000 recordings reached 16 dB and none 17 dB, which at 16 dB is about 22 recordings a day and microphone kept for nothing.
 
 ### Detections & Provenance
 
