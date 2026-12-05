@@ -52,7 +52,7 @@ router = APIRouter(tags=["Statistics"])
 Bucket = Literal["hour", "day", "week", "month"]
 CoverageBucket = Literal["hour", "day"]
 
-_hour_us = type_coerce(DetectionRollup.hour_started_at, Integer)
+_hour_us = type_coerce(DetectionRollup.hour_started_at, Integer())
 _UNANSWERABLE = "not_supported"
 
 

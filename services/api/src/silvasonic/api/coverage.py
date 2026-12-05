@@ -164,7 +164,7 @@ async def islands_by_microphone(
 ) -> dict[uuid.UUID, list[Island]]:
     """The islands of recordings that may reach into ``[start_us, end_us)``."""
     started = type_coerce(Recording.started_at, Integer())
-    ended = started + cast(Recording.duration_s * _US, Integer)
+    ended = started + cast(Recording.duration_s * _US, Integer())
     conditions = [started < end_us]
     if start_us is not None:
         conditions.append(started >= start_us - int(MAX_SEGMENT.total_seconds() * _US))
