@@ -709,7 +709,7 @@ class TestModuleSeeder:
     """Tests for the module switch seeder."""
 
     async def test_seed_inserts_missing_modules(self) -> None:
-        """Seeder inserts a row per worker (on) and cloud_sync (off)."""
+        """Seeder inserts a row per worker (as its registry entry says) and cloud_sync (off)."""
         seeder = ModuleSeeder()
         session = AsyncMock(add=MagicMock())
         session.get = AsyncMock(return_value=None)
@@ -717,7 +717,7 @@ class TestModuleSeeder:
         await seeder.seed(session)
 
         added = {call.args[0].id: call.args[0].enabled for call in session.add.call_args_list}
-        assert added == {"birdnet": True, "cloud_sync": False}
+        assert added == {"birdnet": True, "bats": False, "cloud_sync": False}
 
     async def test_seed_skips_existing_modules(self) -> None:
         """Seeder does not overwrite existing user-modified rows."""

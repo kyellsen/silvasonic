@@ -4,7 +4,7 @@
 >
 > 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)
 
-**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it; it is not yet in the Controller's worker registry, so no station starts it ([What is missing](#what-is-missing)).
+**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it. The Controller starts it once its module `bats` is switched on; a new station has it switched off, because its limits are an estimate until it is measured on the reference station ([What is missing](#what-is-missing)).
 **Target:** Started by the Controller like BirdNET, measured on the reference station, with the model provenance in columns of `detections` (v0.9.0 schema).
 
 ---
@@ -57,11 +57,11 @@
 | **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`) |
 | **State**        | Stateless (clips are output artifacts, not internal state)                                    |
 | **Privileges**   | Rootless                                                                                      |
-| **Resources**    | High — one inference thread; limits come from the measurement on the reference station        |
+| **Resources**    | High — one inference thread; 512 MB and one CPU. About 370 MB at peak and a real-time factor of 0.05 on the workstation; the reference station is not measured |
 | **QoS Priority** | `oom_score_adj=+500` — **Expendable**. OOM Killer targets this before Recorder.               |
 
 > [!IMPORTANT]
-> The worker is **expendable** (ADR-0020). It reads recordings the Recorder has finished, holds no database transaction while the model runs, uses one inference thread that does not spin while idle, and is the first to go under memory pressure. Limits and `oom_score_adj` are set by the Controller's worker registry, where the worker has no entry yet.
+> The worker is **expendable** (ADR-0020). It reads recordings the Recorder has finished, holds no database transaction while the model runs, uses one inference thread that does not spin while idle, and is the first to go under memory pressure. Limits and `oom_score_adj` are set by the Controller's worker registry (`worker_registry.py`): 512 MB, one CPU, `oom_score_adj=500`. On the workstation the worker's whole path peaks at about 370 MB with one checkpoint and four windows per inference, and a 10 s recording with every window active takes 0.46 s on one thread ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#cost)). The limit stays an estimate until the same is measured on the reference station.
 
 ---
 
@@ -148,6 +148,19 @@ The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any 
 
 Marking the recordings of other sample rates and counting the backlog both read every recording without a `bats` entry, so they run every 30 s, not in every poll.
 
+**What a failure leaves behind.** The Janitor and the station's alarm on a failing analyzer read these entries:
+
+| Case | Entry | Then |
+| --- | --- | --- |
+| The recording's file is not where its row says | `failed`, `file_missing` | Final: never claimed again |
+| The analysis raises | `failed`, `error` | Final |
+| The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
+| The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
+| The model cannot be opened (file missing, another SHA-256) | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |
+| The database cannot be reached | None | The loop retries; health state `database_unavailable` |
+
+A recording whose audio the Janitor has deleted is never claimed, so a deletion does not produce `failed` entries. The last two cases, and a worker dying on one recording until its third takeover, write neither `failed` nor `done` meanwhile: a check that counts `failed` entries does not see them. The station's alarm on an analyzer that writes no end state for 30 minutes while recordings wait does.
+
 ### Activity trigger
 
 The trigger works on the mel power the model's spectrogram is built from, in three steps:
@@ -226,13 +239,17 @@ Verbose per recording during the startup phase, then periodic summaries with del
 
 ### What is missing
 
-Outside this service, each in another one's hands:
+The module `bats` is seeded switched off. Before a station switches it on for continuous operation, each of these must hold:
 
-*   **Controller:** an entry in `worker_registry.py` (image `localhost/silvasonic_bats:latest`, limits, `oom_score_adj=500`, Recorder read access, own workspace), the `bats` row in `modules`, the `bats` section in the seeder and `config/defaults.yml`; a block in `compose.yml`.
+1.  **The model is checked.** Holds since 2026-12-05: the ONNX file gives the results of the authors' PyTorch checkpoint, and the trigger's defaults are measured on 13 reference recordings ([model check](../../docs/development/research/bsg_bat_check_2026_12.md)). Golden fixtures keep the front end and the trigger in every test run, the model when its file is present.
+2.  **The image is built and a system test runs it.** The build fetches the model at a pinned revision and refuses another SHA-256. Holds on the workstation since 2026-12-05 (459 MB, x86-64): system tests run the model inside the image against the golden values, the whole path from the Processor's index to a detection with its clip, and the Controller starting and stopping the worker (`tests/system/test_bats_*.py`, `test_singleton_worker_lifecycle.py`). It is not built for arm64 yet.
+3.  **The limits are measured.** 512 MB and one CPU are estimates; the workstation needs about 370 MB. Real-time factor, peak memory and CPU are measured on the reference station beside the running Recorder, and the limits in the Controller's worker registry are set from that measurement.
+4.  **The Janitor counts enabled analyzers.** The rule this worker was written against treats a recording as fully analysed when every entry in `analysis_state` is `done`. With `bats` switched on, a `skipped` entry (every recording that is not at 384 kHz gets one) then keeps a recording out of Housekeeping deletion, and a recording BirdNET has finished may be deleted before this worker has seen it. The station's version must hold the rule that every enabled analyzer has reached an end state (with the storage rule, ADR-0040, proposed).
+
+Not a condition, each in another one's hands:
+
 *   **Schema (v0.9.0):** columns for the model provenance instead of `details`.
-*   **Janitor:** it treats a recording as fully analysed when every entry in `analysis_state` is `done`. A `skipped` entry therefore keeps a recording out of Housekeeping deletion, and a recording BirdNET has finished may be deleted before this worker has seen it.
-*   **Station API:** a read-only mount of the worker's workspace to serve its clips.
-*   **Measurement:** real-time factor, peak memory and CPU beside the running Recorder on the reference station; system tests with the built image.
+*   **Station API:** its container mounts this worker's workspace read-only at `/data/bats`; serving the clips and showing the trigger's result are its part.
 
 ---
 
