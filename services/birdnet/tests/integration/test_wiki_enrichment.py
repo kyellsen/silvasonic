@@ -20,7 +20,7 @@ import httpx
 import pytest
 from silvasonic.birdnet import wiki_enricher
 from silvasonic.birdnet.enrichment_task import EnrichmentTask
-from silvasonic.birdnet.species import ensure_species
+from silvasonic.birdnet.species import ensure_species, v24_label
 from silvasonic.birdnet.wiki_enricher import (
     TEXT_LICENSE,
     ImageAttribution,
@@ -33,6 +33,7 @@ from silvasonic.core.database.session import get_session
 from sqlalchemy import update
 
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
+LABEL_SET = "birdnet-2-4"
 IMAGE_URL = "https://upload.wikimedia.org/wikipedia/commons/a/a9/Blackbird.jpg"
 ATTRIBUTION = ImageAttribution(
     author="Andreas Trepte",
@@ -67,7 +68,7 @@ async def test_enrichment_is_stored_and_then_served_from_the_row(
     wiki_enricher._next_attempt.clear()
 
     async with get_session() as session:
-        await ensure_species(session, [BLACKBIRD])
+        await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
         await session.commit()
 
     fetch = AsyncMock(side_effect=_fake_fetch)
@@ -102,6 +103,44 @@ async def test_enrichment_is_stored_and_then_served_from_the_row(
     # What BirdNET registered is untouched
     assert row.common_names == {"en": "Eurasian Blackbird"}
     assert row.category == "bird"
+
+
+@pytest.mark.integration
+async def test_another_spelling_of_the_species_finds_its_row(
+    station_db: Path, tmp_path: Path
+) -> None:
+    """The row is found by the species, not by the label text.
+
+    A station that changes its model keeps its species rows; the new label
+    set may give the same species another common name.
+    """
+    await check_database_connection()
+    wiki_enricher._next_attempt.clear()
+    async with get_session() as session:
+        await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+        await session.commit()
+
+    with (
+        patch(
+            "silvasonic.birdnet.wiki_enricher.fetch_wiki_summary",
+            new=AsyncMock(side_effect=_fake_fetch),
+        ),
+        patch(
+            "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution",
+            new=AsyncMock(return_value=ATTRIBUTION),
+        ),
+        patch("silvasonic.birdnet.wiki_enricher._download_image", new=_fake_download),
+        patch("silvasonic.birdnet.wiki_enricher.asyncio.sleep", new=AsyncMock()),
+    ):
+        result = await enrich_if_needed("Turdus merula_Common Blackbird", tmp_path)
+
+    assert result.settled is True
+    async with get_session() as session:
+        row = await session.get(Species, "turdus-merula")
+    assert row is not None
+    assert row.descriptions == {"en": "Blackbird (en).", "de": "Blackbird (de)."}
+    # The label the row was registered under stays
+    assert row.label == BLACKBIRD
 
 
 @pytest.mark.integration
@@ -222,7 +261,7 @@ async def _register(*labels: str) -> None:
     await check_database_connection()
     wiki_enricher._next_attempt.clear()
     async with get_session() as session:
-        await ensure_species(session, labels)
+        await ensure_species(session, [v24_label(label) for label in labels], LABEL_SET)
         await session.commit()
 
 
@@ -335,7 +374,7 @@ async def test_offline_station_keeps_the_species_queued_and_the_row_untouched(
 async def test_seed_lists_species_lacking_description_or_picture(station_db: Path) -> None:
     """Sound classes and complete rows are left out; a missing picture alone is enough."""
     great_tit = "Parus major_Great Tit"
-    await _register(BLACKBIRD, ROBIN, great_tit, "Dog_Dog")
+    await _register(BLACKBIRD, ROBIN, great_tit, "Engine_Engine", "Human vocal_Human vocal")
     async with get_session() as session:
         await session.execute(
             update(Species)

@@ -164,3 +164,15 @@ class BirdnetSettings(BaseModel):
     sensitivity: float = 1.0
     thread_count: int = Field(1, ge=1)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
+
+
+#: The model of each section a ``settings`` row can hold, in the order of
+#: ``config/defaults.yml``.  ``auth`` is not among them: its values become a
+#: ``users`` row.  A row holds every field of its model (ADR-0039 §2).
+SETTINGS_SECTIONS: dict[str, type[BaseModel]] = {
+    "station": StationSettings,
+    "recording": RecordingSettings,
+    "storage": StorageSettings,
+    "sync": SyncSettings,
+    "birdnet": BirdnetSettings,
+}

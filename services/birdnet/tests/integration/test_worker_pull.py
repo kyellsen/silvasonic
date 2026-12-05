@@ -113,7 +113,6 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
             # Simulate processing time
             await asyncio.sleep(0.1)
             details = BirdnetDetectionDetails(
-                model_version="v2.4",
                 sensitivity=1.0,
                 overlap_s=0.0,
                 min_confidence=0.3,
@@ -125,6 +124,7 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
                 Detection(
                     recording_id=recording.id,
                     analyzer="birdnet",
+                    model_id=self.model_id,
                     started_at=recording.started_at,
                     ended_at=recording.started_at + timedelta(seconds=3),
                     label="Turdus merula_Eurasian Blackbird",

@@ -52,9 +52,10 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 import structlog
-from silvasonic.birdnet.species import ANALYZER, split_label
+from silvasonic.birdnet.species import ANALYZER, label_species_id, split_label
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
+from silvasonic.core.schemas.species import NON_SPECIES_CATEGORIES, is_species
 from sqlalchemy import select, update
 
 log = structlog.get_logger()
@@ -526,7 +527,10 @@ async def labels_to_enrich(analyzer: str = ANALYZER) -> list[str]:
         rows = (
             await session.execute(
                 select(Species.label, Species.descriptions, Species.image_path)
-                .where(Species.analyzer == analyzer, Species.category != "other")
+                .where(
+                    Species.analyzer == analyzer,
+                    Species.category.not_in(sorted(NON_SPECIES_CATEGORIES)),
+                )
                 .order_by(Species.label)
             )
         ).all()
@@ -587,7 +591,11 @@ async def enrich_if_needed(
         species = (
             (
                 await session.execute(
-                    select(Species).where(Species.analyzer == analyzer, Species.label == label)
+                    # By id, not by label: another label set may spell the
+                    # common name of the same species differently
+                    select(Species).where(
+                        Species.analyzer == analyzer, Species.id == label_species_id(label)
+                    )
                 )
             )
             .scalars()
@@ -601,7 +609,7 @@ async def enrich_if_needed(
     result = _cached(species, workspace_dir, scientific_name)
 
     if not force:
-        if species.category == "other":
+        if not is_species(species.category):
             # A sound class such as an engine or speech: no article describes it
             result.settled = True
             return result

@@ -5,12 +5,77 @@ liveness watchdog, HTTP handler (200/503/404), and start_health_server.
 """
 
 import time as _time
+from collections.abc import Iterator
 from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from silvasonic.core.health import HealthMonitor
+from silvasonic.core.health import HealthMonitor, process_conditions, report_condition
+
+
+@pytest.mark.unit
+class TestProcessConditions:
+    """A fault of the whole process shows in every monitor until it is cleared."""
+
+    @pytest.fixture(autouse=True)
+    def _clear(self) -> Iterator[None]:
+        yield
+        for component in process_conditions():
+            report_condition(component, None)
+
+    def test_condition_makes_every_monitor_unhealthy(self) -> None:
+        """Reported once, far from the service's own health code."""
+        first, second = HealthMonitor(), HealthMonitor()
+        first.update_status("main", True, "running")
+
+        report_condition("database_schema", "version 2, expected 1")
+
+        for monitor in (first, second):
+            status = monitor.get_status()
+            assert status["status"] == "error"
+            assert status["components"]["database_schema"] == {
+                "healthy": False,
+                "details": "version 2, expected 1",
+                "required": True,
+            }
+        assert first.get_status()["components"]["main"]["healthy"] is True
+
+    def test_cleared_condition_is_gone(self) -> None:
+        """The monitor is healthy again, and the component is not listed any more."""
+        monitor = HealthMonitor()
+        monitor.update_status("main", True)
+        report_condition("database_schema", "version 2, expected 1")
+
+        report_condition("database_schema", None)
+
+        status = monitor.get_status()
+        assert status["status"] == "ok"
+        assert "database_schema" not in status["components"]
+        assert process_conditions() == {}
+
+    def test_condition_overrides_a_component_of_the_same_name(self) -> None:
+        """A service that calls its own component healthy does not hide the fault."""
+        monitor = HealthMonitor()
+        monitor.update_status("database_schema", True, "fine", required=False)
+        report_condition("database_schema", "refused")
+        assert monitor.get_status()["status"] == "error"
+        assert monitor.get_status()["components"]["database_schema"]["details"] == "refused"
+
+    def test_return_value_says_whether_anything_changed(self) -> None:
+        """So that a caller logs a change of state once, not at every check."""
+        assert report_condition("database_schema", None) is False
+        assert report_condition("database_schema", "refused") is True
+        assert report_condition("database_schema", "refused") is False
+        assert report_condition("database_schema", "refused differently") is True
+        assert report_condition("database_schema", None) is True
+        assert report_condition("database_schema", None) is False
+
+    def test_conditions_are_a_copy(self) -> None:
+        """Nobody clears a condition by editing what they were handed."""
+        report_condition("database_schema", "refused")
+        process_conditions().clear()
+        assert process_conditions() == {"database_schema": "refused"}
 
 
 @pytest.mark.unit

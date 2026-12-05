@@ -23,7 +23,7 @@ from silvasonic.api.params import (
     split_list,
 )
 from silvasonic.api.problems import not_found
-from silvasonic.core.database.models import Detection, Recording, Species
+from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import Integer, Select, select, type_coerce
@@ -70,9 +70,11 @@ def statement() -> Select[*tuple[Any, ...]]:
             Recording.clock_synced,
             Species.scientific_name,
             Species.common_names,
+            AnalysisModel.version.label("model_version"),
         )
         .join(Recording, Recording.id == Detection.recording_id)
         .join(Species, Species.id == Detection.species_id)
+        .join(AnalysisModel, AnalysisModel.id == Detection.model_id)
     )
 
 
@@ -80,7 +82,6 @@ def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
     """The contract's representation of one detection row."""
     detection: Detection = row.Detection
     name = pick(row.common_names or {}, languages)
-    model_version = (detection.details or {}).get("model_version")
     return v1.Detection(
         id=detection.id,
         recording_id=detection.recording_id,
@@ -95,7 +96,7 @@ def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
         confidence=detection.confidence,
         clock_synced=row.clock_synced,
         clip_url=detection_clip_url(detection.id) if detection.clip_path else None,
-        model_version=model_version if isinstance(model_version, str) else None,
+        model_version=row.model_version,
         details=dict(detection.details or {}),
         review=v1.DetectionReview(
             state=detection.review_state,  # ty: ignore[invalid-argument-type]

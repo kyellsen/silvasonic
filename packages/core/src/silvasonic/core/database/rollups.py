@@ -1,20 +1,41 @@
 """Hourly detection rollups (ADR-0037).
 
 The station keeps detections in full for a limited horizon and its
-statistics indefinitely.  The statistics are counters per hour, microphone
-and species in ``detection_rollups``.  Whoever writes detections increments
-them in the same transaction, so a counter and the rows it counted cannot
-disagree: :func:`store_detections` is that write path, for every analyzer.
+statistics indefinitely.  The statistics are counters per hour, microphone,
+species, model, clock state and confidence band in ``detection_rollups``.  Whoever writes detections
+increments them in the same transaction, so a counter and the rows it counted
+cannot disagree: :func:`store_detections` is that write path, for every
+analyzer.
 
 The hour comes from the detection's own ``started_at`` in UTC, not from the
 recording's start or the time of analysis.  A detection without a
 ``species_id`` has no species to be counted under and is not rolled up.
+
+The model is part of the key because a count is a statement of one model:
+two models, or two versions of one, report different classes with different
+scores, and their counts must not be added up unseen (ADR-0046).  The model
+row names the label set, so a rollup row says which list of classes its
+species belongs to.
+
+Two more key columns keep what the counts could not regain once the
+detections are gone (decided by Kyell on 2026-12-05, before the v0.9.0
+baseline froze):
+
+*   ``clock_synced``: the recording's clock state, so counts of hours whose
+    time is uncertain can be left out later.
+*   ``confidence_band``: the tenth of the confidence, 0 to 9
+    (:func:`confidence_band`), so the counts answer a minimum confidence at
+    any tenth exactly.
+
+What a rollup row is keyed by is decided in one place: :class:`RollupKey`
+names the key columns and :func:`rollup_key` fills them from a detection.
 """
 
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+from typing import NamedTuple
 
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
@@ -25,8 +46,43 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 HOUR_US = 3_600_000_000
 
-# Hour (UTC), microphone, species: the key of one row in ``detection_rollups``.
-type RollupKey = tuple[datetime, uuid.UUID, str]
+
+class RollupKey(NamedTuple):
+    """The key of one row in ``detection_rollups``.
+
+    The fields are the primary-key columns of the table, in key order.
+    """
+
+    hour_started_at: datetime
+    microphone_id: uuid.UUID
+    species_id: str
+    model_id: str
+    clock_synced: bool
+    confidence_band: int
+
+
+class RecordingFacts(NamedTuple):
+    """What a rollup row takes from the recording a detection belongs to."""
+
+    microphone_id: uuid.UUID
+    clock_synced: bool
+
+
+#: Bands of a tenth each: band b holds a confidence c with b/10 <= c < (b+1)/10,
+#: band 9 holds 1.0 as well.
+CONFIDENCE_BANDS = 10
+
+
+def confidence_band(confidence: float) -> int:
+    """Return the tenth of ``confidence``, 0 to 9.
+
+    The band is the number of tenths from 0.1 to 0.9 that ``confidence``
+    reaches, compared as a query compares it (``confidence >= 0.7``).  So the
+    rows of bands 7 to 9 hold exactly the detections such a query finds, also
+    for a value whose product with 10 would round across the boundary.  1.0
+    falls into band 9; a value outside 0 to 1 into the band at that end.
+    """
+    return sum(confidence >= tenth / CONFIDENCE_BANDS for tenth in range(1, CONFIDENCE_BANDS))
 
 
 def hour_bucket(moment: datetime) -> datetime:
@@ -39,33 +95,41 @@ def hour_bucket(moment: datetime) -> datetime:
     return from_epoch_us(epoch_us - epoch_us % HOUR_US)
 
 
+def rollup_key(detection: Detection, recording: RecordingFacts, species_id: str) -> RollupKey:
+    """Return the rollup row a detection of ``species_id`` is counted in."""
+    return RollupKey(
+        hour_started_at=hour_bucket(detection.started_at),
+        microphone_id=recording.microphone_id,
+        species_id=species_id,
+        model_id=detection.model_id,
+        clock_synced=recording.clock_synced,
+        confidence_band=confidence_band(detection.confidence),
+    )
+
+
 def count_detections(
     detections: Iterable[Detection],
-    microphone_ids: Mapping[uuid.UUID, uuid.UUID],
+    recordings: Mapping[uuid.UUID, RecordingFacts],
 ) -> dict[RollupKey, int]:
-    """Count detections per hour, microphone and species.
+    """Count detections per rollup key (:class:`RollupKey`).
 
     Args:
         detections: The detections to count; one without ``species_id`` is
             left out.
-        microphone_ids: The microphone of each recording the detections
-            belong to, by recording id.
+        recordings: Microphone and clock state of each recording the
+            detections belong to, by recording id.
 
     Returns:
         The number of detections under each rollup key.
 
     Raises:
-        KeyError: If a detection's recording is missing from ``microphone_ids``.
+        KeyError: If a detection's recording is missing from ``recordings``.
     """
     counts: Counter[RollupKey] = Counter()
     for detection in detections:
         if detection.species_id is None:
             continue
-        key = (
-            hour_bucket(detection.started_at),
-            microphone_ids[detection.recording_id],
-            detection.species_id,
-        )
+        key = rollup_key(detection, recordings[detection.recording_id], detection.species_id)
         counts[key] += 1
     return dict(counts)
 
@@ -78,21 +142,12 @@ def rollup_upsert(counts: Mapping[RollupKey, int]) -> Insert:
     """
     statement = insert(DetectionRollup).values(
         [
-            {
-                "hour_started_at": hour,
-                "microphone_id": microphone_id,
-                "species_id": species_id,
-                "detection_count": count,
-            }
-            for (hour, microphone_id, species_id), count in sorted(counts.items())
+            {**dict(zip(RollupKey._fields, key, strict=True)), "detection_count": count}
+            for key, count in sorted(counts.items())
         ]
     )
     return statement.on_conflict_do_update(
-        index_elements=[
-            DetectionRollup.hour_started_at,
-            DetectionRollup.microphone_id,
-            DetectionRollup.species_id,
-        ],
+        index_elements=[getattr(DetectionRollup, name) for name in RollupKey._fields],
         set_={
             "detection_count": DetectionRollup.detection_count + statement.excluded.detection_count
         },
@@ -118,8 +173,13 @@ async def store_detections(session: AsyncSession, detections: Sequence[Detection
 
     recording_ids = {detection.recording_id for detection in detections}
     rows = await session.execute(
-        select(Recording.id, Recording.microphone_id).where(Recording.id.in_(recording_ids))
+        select(Recording.id, Recording.microphone_id, Recording.clock_synced).where(
+            Recording.id.in_(recording_ids)
+        )
     )
-    counts = count_detections(detections, {row.id: row.microphone_id for row in rows})
+    counts = count_detections(
+        detections,
+        {row.id: RecordingFacts(row.microphone_id, bool(row.clock_synced)) for row in rows},
+    )
     if counts:
         await session.execute(rollup_upsert(counts))

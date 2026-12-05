@@ -92,7 +92,11 @@ class TestStationDatabase:
         await engine.dispose()
 
     async def test_unknown_schema_version_is_refused(self, tmp_path: Path) -> None:
-        """A file from another schema version stops the service instead of being used."""
+        """A file from another schema version is refused instead of being used.
+
+        What a service does then, and the same check at every ``BEGIN``:
+        ``test_schema_migrations.py``.
+        """
         path = tmp_path / "future.db"
         engine = create_station_engine(path)
         async with engine.begin() as conn:  # user_version is transactional
@@ -105,13 +109,14 @@ class TestStationDatabase:
                 await conn.exec_driver_sql("SELECT 1")
         await engine.dispose()
 
-    def test_previous_schema_version_is_refused_with_instructions(self, tmp_path: Path) -> None:
-        """A file from the previous version is refused, and the message says what to do."""
-        path = tmp_path / "old.db"
+    def test_newer_schema_version_is_refused_with_instructions(self, tmp_path: Path) -> None:
+        """A file from a later version is refused, and the message says what to do."""
+        path = tmp_path / "newer.db"
         con = sqlite3.connect(path, isolation_level=None)
         try:
-            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
-            with pytest.raises(SchemaVersionError, match="delete") as raised:
+            ensure_schema(con)
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+            with pytest.raises(SchemaVersionError, match="deleted") as raised:
                 ensure_schema(con)
         finally:
             con.close()

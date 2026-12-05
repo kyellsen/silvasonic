@@ -22,6 +22,7 @@ from silvasonic.core.database.models import (
 )
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.ids import uuid7
+from silvasonic.test_utils.analysis_models import TEST_LABEL_SET, TEST_MODEL_ID, add_test_model
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 #: A Monday in November: whole UTC hours, no daylight-saving switch nearby.
@@ -37,14 +38,16 @@ class Station:
     engine: AsyncEngine
 
     async def add(self, *rows: Any) -> None:
-        """Insert ``rows`` in one transaction."""
+        """Insert ``rows`` in one transaction; the test model is there for them."""
         async with AsyncSession(self.engine, expire_on_commit=False) as session:
+            await add_test_model(session)
             session.add_all(rows)
             await session.commit()
 
     async def detect(self, *detections: Detection) -> None:
         """Insert detections and count them in the rollups, as an analyzer does."""
         async with AsyncSession(self.engine, expire_on_commit=False) as session:
+            await add_test_model(session)
             await store_detections(session, list(detections))
             await session.commit()
 
@@ -122,6 +125,7 @@ def species(
     return Species(
         id=slug,
         analyzer=analyzer,
+        label_set=values.pop("label_set", TEST_LABEL_SET),
         label=f"{scientific_name}_{common_names.get('en', slug)}",
         scientific_name=scientific_name,
         common_names=common_names,
@@ -147,9 +151,10 @@ def detection(
         started_at=started_at,
         ended_at=started_at + timedelta(seconds=3),
         analyzer=values.pop("analyzer", sp.analyzer if sp is not None else "birdnet"),
+        model_id=values.pop("model_id", TEST_MODEL_ID),
         confidence=confidence,
         label=sp.label if sp is not None else "Unknown_unknown",
         species_id=sp.id if sp is not None else None,
-        details=values.pop("details", {"model_version": "v2.4", "sensitivity": 1.0}),
+        details=values.pop("details", {"sensitivity": 1.0}),
         **values,
     )
