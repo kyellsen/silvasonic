@@ -1,6 +1,7 @@
-http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
-    #tls internal
-
+# Every name and address on port 80: the station's IP address from a phone,
+# localhost, or whatever host name the device has. A host name counts again
+# with TLS (SILVASONIC_DOMAIN_NAME), since a certificate needs one.
+:80 {
     # Per-installation login from .env: `just setup` generates the password,
     # prints it once and stores only its bcrypt hash (scripts/setup.py).
     basic_auth /* {
@@ -11,8 +12,14 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
         output file /var/log/caddy/access.log
     }
 
+    # The redirects to the trailing slash sit inside `handle`: a bare `redir`
+    # runs before `basic_auth` in Caddy's directive order and would answer
+    # without a login.
+
     # Proxy to Web-Mock (dev tool; stays until the Station app covers its views)
-    redir /web-mock /web-mock/
+    handle /web-mock {
+        redir * /web-mock/
+    }
     handle_path /web-mock/* {
         reverse_proxy web-mock:8001
     }
@@ -24,13 +31,17 @@ http://{$SILVASONIC_DOMAIN_NAME:silvasonic.local} {
     }
 
     # Proxy to DB Viewer
-    redir /db-viewer /db-viewer/
+    handle /db-viewer {
+        redir * /db-viewer/
+    }
     handle_path /db-viewer/* {
         reverse_proxy db-viewer:8002
     }
 
     # Proxy to Docs (MkDocs running on host)
-    redir /docs /docs/
+    handle /docs {
+        redir * /docs/
+    }
     handle_path /docs/* {
         reverse_proxy host.containers.internal:8085
     }
