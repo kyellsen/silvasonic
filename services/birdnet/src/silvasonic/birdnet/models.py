@@ -34,6 +34,11 @@ LabelsFormat = Literal["lines", "csv"]
 
 Runtime = Literal["litert", "onnx"]
 
+#: How a class of the acoustic model finds its value in the range model's
+#: output: the same position (V2.4), the label table's ``geo_ix`` column
+#: (BNL), or the range model's own label table, matched by ``birdnet_id``.
+GeoIndex = Literal["same_order", "geo_ix", "birdnet_id"]
+
 
 class ModelFileError(RuntimeError):
     """A model file is missing or is not the file this worker was built for."""
@@ -115,6 +120,9 @@ class BirdnetModel:
     geo: PinnedModel
     runtime: Runtime
     labels_format: LabelsFormat
+    geo_index: GeoIndex
+    #: Whether the model's output already holds probabilities; else logits.
+    sigmoid_in_graph: bool
     #: What the acoustic model takes: mono audio at this rate ...
     sample_rate_hz: int
     #: ... in windows of this length.
@@ -183,9 +191,127 @@ BIRDNET_V2_4 = BirdnetModel(
     ),
     runtime="litert",
     labels_format="lines",
+    geo_index="same_order",
+    sigmoid_in_graph=False,
     sample_rate_hz=48_000,
     window_s=3.0,
 )
 
-#: The models this worker can run, by the value of the ``model`` setting.
-MODELS: dict[str, BirdnetModel] = {BIRDNET_V2_4.key: BIRDNET_V2_4}
+# --- BirdNET+ V3.0 (Apache-2.0) ---------------------------------------------
+# The files of Zenodo record 24362980 (DOI 10.5281/zenodo.24362980, v3.0.1);
+# the range model and the BNL build are pinned as their archives unpack.
+
+_V3_SOURCE = "https://doi.org/10.5281/zenodo.24362980"
+_V3_LICENSE = PinnedFile(
+    role="license",
+    name="MODEL_LICENSE.txt",
+    sha256="42ee5f54ac7992463b34c9b4676923f955a3ce86c187fcf35ec8f009cc278dbc",
+    size_bytes=11_836,
+)
+
+BIRDNET_PLUS_V3_0_12K = BirdnetModel(
+    key="birdnet-plus-3.0-12k",
+    acoustic=PinnedModel(
+        name="BirdNET+ Global 12K",
+        version="3.0",
+        license="Apache-2.0",
+        label_set="birdnet-plus-3-0-global-12k",
+        source_url=_V3_SOURCE,
+        weights=PinnedFile(
+            role="weights",
+            name="BirdNET+_V3.0_Global_12K_FP32.onnx",
+            sha256="1486452fd754cbddca267f1ef6f15bd244178f117fd1461a4fbc0b14a8dca223",
+            size_bytes=345_363_389,
+        ),
+        labels=PinnedFile(
+            role="labels",
+            name="BirdNET+_V3.0_Global_12K_Labels.csv",
+            sha256="88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640",
+            size_bytes=8_007_144,
+        ),
+        license_files=(_V3_LICENSE,),
+    ),
+    # Its own list of 14 057 species in its own order: matched by birdnet_id.
+    geo=PinnedModel(
+        name="BirdNET+ Geomodel Global 14K",
+        version="3.0.5",
+        license="Apache-2.0",
+        label_set="birdnet-plus-geomodel-3-0-5-global-14k",
+        source_url=_V3_SOURCE,
+        weights=PinnedFile(
+            role="weights",
+            name="BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx",
+            sha256="d10a2e3194a7ad36776dc15128f6301ff3ea6dc7b2b880769aa2fd51c4904cc3",
+            size_bytes=15_280_275,
+        ),
+        labels=PinnedFile(
+            role="labels",
+            name="BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.csv",
+            sha256="7c397572a08e2dd2b4f3cd3931395fb278eab064d6107d443c2ce60fa8b36f39",
+            size_bytes=9_020_177,
+        ),
+        license_files=(_V3_LICENSE,),
+    ),
+    runtime="onnx",
+    labels_format="csv",
+    geo_index="birdnet_id",
+    sigmoid_in_graph=True,
+    sample_rate_hz=32_000,
+    window_s=3.0,
+)
+
+# The BirdNET Live build: half-precision convolutions, 10 064 classes, one
+# label table for both models (its ``geo_ix`` column), from
+# ``BirdNET+_V3.0_Global_10K_BNL.zip``.
+_BNL_LABELS = PinnedFile(
+    role="labels",
+    name="BirdNET+_V3.0_Global_10K_Labels.csv",
+    sha256="ea7bda5fc9c0cba7c2869b27317b77bca1e43d480c9e4e8cc0b94705d4001c98",
+    size_bytes=7_359_202,
+)
+
+BIRDNET_PLUS_V3_0_10K_BNL = BirdnetModel(
+    key="birdnet-plus-3.0-10k-bnl",
+    acoustic=PinnedModel(
+        name="BirdNET+ Global 10K BNL",
+        version="3.0",
+        license="Apache-2.0",
+        label_set="birdnet-plus-3-0-global-10k",
+        source_url=_V3_SOURCE,
+        weights=PinnedFile(
+            role="weights",
+            name="BirdNET+_V3.0_Global_10K_FP16_BNL.onnx",
+            sha256="fa5611f56f8f84c0f36d6a40aed1e21e3abcf67340779dca084f4cccab8d1231",
+            size_bytes=68_058_418,
+        ),
+        labels=_BNL_LABELS,
+        license_files=(_V3_LICENSE,),
+    ),
+    geo=PinnedModel(
+        name="BirdNET+ Geomodel Global 10K BNL",
+        version="3.0.5",
+        license="Apache-2.0",
+        label_set="birdnet-plus-geomodel-3-0-5-global-10k",
+        source_url=_V3_SOURCE,
+        weights=PinnedFile(
+            role="weights",
+            name="BirdNET+_Geomodel_V3.0.5_Global_10K_FP16_BNL.onnx",
+            sha256="86a074fe542207e10a01bc073265dbf6338c8da04d31682c7821874430e0678e",
+            size_bytes=6_944_132,
+        ),
+        labels=_BNL_LABELS,
+        license_files=(_V3_LICENSE,),
+    ),
+    runtime="onnx",
+    labels_format="csv",
+    geo_index="geo_ix",
+    sigmoid_in_graph=True,
+    sample_rate_hz=32_000,
+    window_s=3.0,
+)
+
+#: The models this worker can run, by the value of the ``model`` setting
+#: (``silvasonic.core.schemas.settings.BirdnetModelKey``).
+MODELS: dict[str, BirdnetModel] = {
+    model.key: model for model in (BIRDNET_V2_4, BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL)
+}

@@ -80,6 +80,10 @@ _TAXON_GROUP_CATEGORIES: dict[str, SpeciesCategory] = {
     "humans": "human",
     "environment": "environment",
     "environmental": "environment",
+    # The groups of BirdNET+ V3.0's sound classes: engines, sirens, fire, music
+    "anthropogenic": "environment",
+    "geophony": "environment",
+    "music": "environment",
 }
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")

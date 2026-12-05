@@ -11,9 +11,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import soundfile as sf
+from silvasonic.birdnet.engine import LiteRtEngine
 from silvasonic.birdnet.service import (
-    MODEL_SR,
+    INPUT_SR,
     SEAM_SAMPLES,
+    WINDOW_SAMPLES,
     BirdNETService,
     is_contiguous,
     read_tail,
@@ -100,8 +102,8 @@ class TestReadTail:
     def test_returns_last_samples(self, tmp_path: Path) -> None:
         """The tail is read without loading the whole file."""
         path = tmp_path / "prev.wav"
-        audio = np.linspace(-0.5, 0.5, 10 * MODEL_SR, dtype=np.float32)
-        sf.write(str(path), audio, MODEL_SR, subtype="FLOAT")
+        audio = np.linspace(-0.5, 0.5, 10 * INPUT_SR, dtype=np.float32)
+        sf.write(str(path), audio, INPUT_SR, subtype="FLOAT")
 
         tail = read_tail(path, SEAM_SAMPLES)
 
@@ -118,7 +120,7 @@ class TestReadTail:
     def test_too_short_gives_none(self, tmp_path: Path) -> None:
         """A previous segment shorter than the lead-in is not used."""
         path = tmp_path / "prev.wav"
-        sf.write(str(path), np.zeros(MODEL_SR, dtype=np.float32), MODEL_SR)
+        sf.write(str(path), np.zeros(INPUT_SR, dtype=np.float32), INPUT_SR)
 
         assert read_tail(path, SEAM_SAMPLES) is None
 
@@ -132,13 +134,13 @@ class TestSeamWindow:
         self, service: BirdNETService, tmp_path: Path
     ) -> None:
         """The seam window spans [-1.5 s, +1.5 s] around the recording's start."""
-        prev_audio = np.zeros(10 * MODEL_SR, dtype=np.float32)
-        prev_audio[int(9.8 * MODEL_SR)] = 0.5  # the call's first half, before the cut
+        prev_audio = np.zeros(10 * INPUT_SR, dtype=np.float32)
+        prev_audio[int(9.8 * INPUT_SR)] = 0.5  # the call's first half, before the cut
         prev_path = tmp_path / "prev.wav"
-        sf.write(str(prev_path), prev_audio, MODEL_SR, subtype="FLOAT")
+        sf.write(str(prev_path), prev_audio, INPUT_SR, subtype="FLOAT")
 
         current_path = tmp_path / "current.wav"
-        sf.write(str(current_path), np.zeros(10 * MODEL_SR, dtype=np.float32), MODEL_SR)
+        sf.write(str(current_path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
         recording = MagicMock()
         recording.id = 8
         recording.started_at = T0
@@ -156,7 +158,7 @@ class TestSeamWindow:
             detections = await service._process_recording(
                 recording,
                 current_path,
-                _fake_interpreter(),
+                LiteRtEngine(_fake_interpreter(), INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
@@ -170,14 +172,14 @@ class TestSeamWindow:
 
     async def test_unreadable_lead_in_is_skipped(self, service: BirdNETService) -> None:
         """A lead-in the Janitor already removed costs only the seam window."""
-        current = np.zeros(10 * MODEL_SR, dtype=np.float32)
-        current[int(0.5 * MODEL_SR)] = 0.5
+        current = np.zeros(10 * INPUT_SR, dtype=np.float32)
+        current[int(0.5 * INPUT_SR)] = 0.5
         recording = MagicMock()
         recording.id = 9
         recording.started_at = T0
 
         with (
-            patch("silvasonic.birdnet.service.sf.read", return_value=(current, MODEL_SR)),
+            patch("silvasonic.birdnet.service.sf.read", return_value=(current, INPUT_SR)),
             patch(
                 "silvasonic.birdnet.service.sf.write",
                 side_effect=lambda p, *_a, **_k: Path(p).touch(),
@@ -190,7 +192,7 @@ class TestSeamWindow:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/current.wav"),
-                _fake_interpreter(),
+                LiteRtEngine(_fake_interpreter(), INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,

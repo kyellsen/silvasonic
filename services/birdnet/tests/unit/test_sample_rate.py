@@ -9,7 +9,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from silvasonic.birdnet.service import BirdNETService, UnsupportedSampleRateError
+from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.service import (
+    INPUT_SR,
+    WINDOW_SAMPLES,
+    BirdNETService,
+    UnsupportedSampleRateError,
+)
 
 
 @pytest.fixture
@@ -67,7 +73,7 @@ class TestUnsupportedSampleRate:
             await service._process_recording(
                 recording,
                 Path("/tmp/cd_rate.wav"),
-                interpreter,
+                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
@@ -105,8 +111,6 @@ class TestUnsupportedSampleRate:
             raise UnsupportedSampleRateError("cd_rate.wav is at 44100 Hz")
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
             patch.object(service, "_refresh_config"),
             patch.object(service, "_claim_next_recording", AsyncMock(return_value=recording)),
@@ -163,7 +167,7 @@ class TestNativeSampleRate:
             detections = await service._process_recording(
                 recording,
                 processed,
-                interpreter,
+                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
@@ -196,7 +200,7 @@ class TestNativeSampleRate:
             await service._process_recording(
                 recording,
                 raw,
-                interpreter,
+                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
