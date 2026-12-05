@@ -241,13 +241,14 @@ async def stall_facts(
 
 async def waiting(
     session: AsyncSession, switched_on: Mapping[str, datetime | None], now: datetime
-) -> tuple[int, dict[str, tuple[datetime | None, int]]]:
+) -> tuple[int, dict[str, tuple[int, datetime | None, int]]]:
     """Recordings on disk waiting for a switched-on analyzer, in one pass.
 
     ``switched_on`` maps each switched-on analyzer to when it was switched on,
     if known.  Returns the count waiting for at least one of them, and per
-    analyzer the oldest recording made since its switching on that has
-    waited longer than ``ANALYSIS_LAG``, and how many have.  A month of five
+    analyzer how many wait for it, the oldest recording made since its
+    switching on that has waited longer than ``ANALYSIS_LAG``, and how many
+    have.  A month of five
     microphones' 10-s segments takes about 1 s on the workstation for two
     analyzers — what the waiting count alone took on every status request
     before; ``OutcomeCache`` reads it once a minute.
@@ -261,15 +262,20 @@ async def waiting(
         lagging = and_(_waiting_for(analyzer), lagging_before >= _STARTED_US)
         if (since := switched_on[analyzer]) is not None:
             lagging = and_(lagging, to_epoch_us(since) <= _STARTED_US)
-        columns += [func.min(case((lagging, _STARTED_US))), func.count(case((lagging, 1)))]
+        columns += [
+            func.count(case((_waiting_for(analyzer), 1))),
+            func.min(case((lagging, _STARTED_US))),
+            func.count(case((lagging, 1))),
+        ]
     row = (await session.execute(select(*columns).where(Recording.deleted_at.is_(None)))).one()
-    per_analyzer = {
-        analyzer: (
-            from_epoch_us(int(row[1 + 2 * n])) if row[1 + 2 * n] is not None else None,
-            int(row[2 + 2 * n]),
+    per_analyzer = {}
+    for n, analyzer in enumerate(analyzers):
+        pending, oldest, lagging_count = row[1 + 3 * n : 4 + 3 * n]
+        per_analyzer[analyzer] = (
+            int(pending),
+            from_epoch_us(int(oldest)) if oldest is not None else None,
+            int(lagging_count),
         )
-        for n, analyzer in enumerate(analyzers)
-    }
     return int(row[0]), per_analyzer
 
 
@@ -314,7 +320,7 @@ async def analysis_reading(
                 failed.append((datetime.fromisoformat(row_finished), row_reason))
         failed.sort(key=lambda item: item[0])
         oldest_waiting, last_finished = await stall_facts(session, analyzer, now)
-        oldest_lagging, lagging_count = lagging[analyzer]
+        _, oldest_lagging, lagging_count = lagging[analyzer]
         outcomes.append(
             AnalyzerOutcomes(
                 analyzer=analyzer,
@@ -329,7 +335,11 @@ async def analysis_reading(
                 lagging_count=lagging_count,
             )
         )
-    return AnalysisReading(outcomes=outcomes, pending_count=pending_count)
+    return AnalysisReading(
+        outcomes=outcomes,
+        pending_count=pending_count,
+        pending_by_analyzer={analyzer: values[0] for analyzer, values in lagging.items()},
+    )
 
 
 async def microphone_rows(session: AsyncSession) -> list[MicrophoneRow]:
@@ -356,8 +366,8 @@ class StationReading:
     station: StationSettings
     enabled: set[str]
     facts: StationFacts
-    #: Recordings on disk waiting for at least one enabled analyzer.
-    pending_count: int
+    #: The analyzers' reading, as cached (``OutcomeCache``).
+    analysis: AnalysisReading
 
 
 async def read_station(
@@ -398,9 +408,7 @@ async def read_station(
         booted_at=now - timedelta(seconds=uptime) if (uptime := host.uptime_s()) else None,
         read_at=now,
     )
-    return StationReading(
-        station=station, enabled=enabled, facts=facts, pending_count=analysis.pending_count
-    )
+    return StationReading(station=station, enabled=enabled, facts=facts, analysis=analysis)
 
 
 @router.get("/station/status", response_model=v1.StationStatus)
@@ -459,7 +467,7 @@ async def get_station_status(
             expected_count=len(expected),
             last_segment_at=last_segment_at,
         ),
-        analysis=v1.AnalysisSummary(pending_count=reading.pending_count),
+        analysis=v1.AnalysisSummary(pending_count=reading.analysis.pending_count),
         sync=v1.SyncSummary(state=sync.state, pending_count=sync.pending_count),
         alerts=counts(alerts_of(conditions(facts), station.id, seen, now)),
         components=components,

@@ -165,10 +165,12 @@ class AnalysisReading:
     Attributes:
         outcomes: Per switched-on analyzer.
         pending_count: Recordings on disk that wait for at least one of them.
+        pending_by_analyzer: Recordings on disk that wait, per analyzer.
     """
 
     outcomes: Sequence[AnalyzerOutcomes]
     pending_count: int
+    pending_by_analyzer: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

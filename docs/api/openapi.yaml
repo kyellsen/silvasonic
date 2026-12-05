@@ -1124,6 +1124,12 @@ paths:
       tags: [Modules]
       operationId: listModules
       summary: Optional features, whether they are wanted and what they are doing
+      description: |-
+        Every module this station can run, by id, in one page. `state` is read from the
+        same components as `GET /station/status`: an analyzer from its worker's heartbeat,
+        `cloud_sync` from the Upload Worker's. A switched-on module without a heartbeat is
+        `starting` for three minutes after it was switched, then `failed`
+        (`message: no_heartbeat`); a switched-off one is `disabled` once it has stopped.
       x-maturity: core
       x-required-role: viewer
       responses:
@@ -2324,7 +2330,7 @@ components:
         category: {type: string, enum: [analysis, sync, environment, audio, network], description: Open enum}
         available: {type: boolean, description: Whether this station can run the module at all}
         enabled: {type: boolean, description: Desired state}
-        state: {type: string, enum: [disabled, starting, running, idle, failed, unavailable], description: Actual state}
+        state: {type: string, enum: [disabled, starting, running, idle, failed, unavailable, unknown], description: 'Actual state; `unknown` while the services'' heartbeats cannot be read. Open enum'}
         message: {type: [string, 'null']}
         activity:
           type: object
