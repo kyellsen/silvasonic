@@ -80,7 +80,7 @@ Every connection gets the same pragmas from `silvasonic.core.database.session`: 
 
 ### Schema Management
 
-**AS-IS** ([ADR-0039](../../docs/adr/0039-schema-migrations.md)). The schema is what the numbered SQL files in [`migrations/`](../../packages/core/src/silvasonic/core/database/migrations/) produce, applied in order. `PRAGMA user_version` counts them: a database at version N has had the files 1 to N applied, and a service accepts only the version of the newest file it ships.
+**AS-IS** ([ADR-0039](../../docs/adr/0039-schema-migrations.md)). The schema is what the numbered SQL files in [`migrations/`](../../packages/core/src/silvasonic/core/database/migrations/) produce, applied in order. `PRAGMA user_version` counts them: a database at version N has had the files 1 to N applied, and a service accepts only the version of the newest file it ships. **`PRAGMA application_id`** says that the file was built from these files at all: building version 1 sets it to `0x5356534E` ("SVSN"), and a file that holds a schema without it is refused by the step and by every service, whatever its version says.
 
 **Changing the schema**
 
@@ -111,10 +111,10 @@ A service refuses it when it connects and at the start of every transaction (`Sc
 | :-- | :-- | :-- |
 | older than the code | The step has not run or has failed. `podman-compose` waits for the step to end but does not read its exit code, so the services start after a failed step and refuse. | Read the log of `silvasonic-database-migrate`, stop the database clients, run the step again. |
 | newer than the code | Images older than the database were started. | Start the release that wrote it, or restore the backup. |
-| from a development version before the v0.9.0 tag | The baseline changed while its number stayed 1; earlier development versions counted up to 4. | Stop the stack and delete `database/` once (below). |
+| not built from the v0.9.0 baseline | The file has no `application_id` of the baseline: a development schema from before it (the first SQLite schema at version 1, later ones up to 4) or a database built from an earlier state of `0001_baseline.sql`. The services refuse it (`ForeignDatabaseError`, a `SchemaVersionError`), the step exits 6 and changes nothing. | Stop the stack, move `silvasonic.db` aside under a dated name with its `-wal` and `-shm` files, and start: the station creates a new database (below). |
 
 > **TO-BE:** the API service, web-mock and db-viewer answer `/healthy` themselves and do not read `database_schema` yet; their requests fail on the refused transaction, and the heartbeat of the API service and web-mock carries the component. The update procedure of v0.14.0 calls the step between its backup and the start of the clients; `deploy/` has no unit for it yet.
-Deleting `database/` keeps the recordings on disk (the Indexer finds them again) but loses detections and upload history. A database from before ADR-0033 and ADR-0037 (TimescaleDB, old table names) cannot be converted: start with an empty `database/`.
+Starting without the old database keeps the recordings on disk (the Indexer finds them again) but loses detections and upload history. A database from before ADR-0033 and ADR-0037 (TimescaleDB, old table names) cannot be converted: start with an empty `database/`.
 
 ### Inspecting and Backing Up
 

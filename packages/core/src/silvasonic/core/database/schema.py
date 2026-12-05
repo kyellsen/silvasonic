@@ -13,6 +13,13 @@ files 1 to N applied.
 *   **A service refuses any other version** than the newest file it ships,
     when it connects and at every ``BEGIN``
     (``silvasonic.core.database.session``).
+*   **A file not built from these files is refused**, by services and the
+    migration step alike: building version 1 sets ``PRAGMA application_id``
+    to :data:`STATION_APPLICATION_ID`, and a database that holds a schema
+    without it (the development schemas before the v0.9.0 baseline, a
+    database built from an earlier state of the baseline, another program's
+    file) raises :class:`ForeignDatabaseError`.  ``user_version`` alone
+    cannot tell them apart: several of them are at version 1.
 
 A migration runs on a connection with foreign keys off, because a table
 rebuild drops a table other rows refer to, and ``PRAGMA foreign_keys`` has no
@@ -33,9 +40,10 @@ change the schema and its rows (``check_statement``): a ``COMMIT`` or a
 
 **Another database** (the fleet server's) uses the same runner with files of
 its own: :func:`load_migrations` reads any directory, and :func:`migrate`
-takes the files and the words of its refusal.  Only :func:`migrations`,
-``SCHEMA_VERSION``, :func:`check_version`, :func:`ensure_schema` and the
-default refusal mean the station database.
+takes the files and the words of its refusal.  It brings its own
+``application_id`` as well.  Only :func:`migrations`, ``SCHEMA_VERSION``,
+``STATION_APPLICATION_ID``, :func:`check_version`, :func:`ensure_schema` and
+the default refusal mean the station database.
 """
 
 from __future__ import annotations
@@ -88,6 +96,45 @@ class SchemaVersionError(RuntimeError):
         super().__init__(refusal_message(found, expected) if message is None else message)
 
 
+#: ``PRAGMA application_id`` of a station database built from the v0.9.0
+#: baseline: "SVSN" in ASCII.  It is part of the baseline's identity: a file
+#: with any other value is not migrated and not opened.
+STATION_APPLICATION_ID = 0x5356534E
+
+
+class ForeignDatabaseError(SchemaVersionError):
+    """The file holds a schema that was not built from these migration files.
+
+    Its ``PRAGMA application_id`` is not the one building version 1 sets.  It
+    is a ``SchemaVersionError``, so every service refuses it the same way.
+
+    Attributes:
+        found: The version of the database file.
+        expected: The newest version this code ships.
+        application_id: The ``application_id`` of the file.
+        expected_application_id: The one the files set.
+    """
+
+    def __init__(
+        self,
+        found: int,
+        expected: int,
+        application_id: int,
+        expected_application_id: int = STATION_APPLICATION_ID,
+        message: str | None = None,
+    ) -> None:
+        """Describe the file, and what to do with it, for the station by default."""
+        self.application_id = application_id
+        self.expected_application_id = expected_application_id
+        super().__init__(
+            found,
+            expected,
+            foreign_message(found, application_id, expected_application_id)
+            if message is None
+            else message,
+        )
+
+
 class MigrationError(RuntimeError):
     """A migration file could not be read or applied; nothing was changed."""
 
@@ -106,6 +153,18 @@ def refusal_message(found: int, expected: int) -> str:
         f"{expected}: start the release that wrote it, or restore the backup the "
         "migration step took before it. A database a development version created "
         "before the v0.9.0 baseline froze is deleted once instead "
+        "(services/database/README.md, Schema Management)"
+    )
+
+
+def foreign_message(found: int, application_id: int, expected_application_id: int) -> str:
+    """Say why a station database file that was not built from the baseline is refused."""
+    return (
+        f"database file at schema version {found} has application_id "
+        f"{application_id:#x}, not {expected_application_id:#x}: it was not built from "
+        "the v0.9.0 baseline (a development schema from before it, an earlier state of "
+        "the baseline, or another program's file). It is neither migrated nor opened: "
+        "move it aside under a dated name and let the station create a new database "
         "(services/database/README.md, Schema Management)"
     )
 
@@ -283,6 +342,37 @@ def user_version(cursor: Any) -> int:
     return int(cursor.fetchone()[0])
 
 
+def application_id(cursor: Any) -> int:
+    """The ``PRAGMA application_id`` the database file records; 0 if none was set."""
+    cursor.execute("PRAGMA application_id")
+    return int(cursor.fetchone()[0])
+
+
+def check_identity(
+    version: int,
+    found_id: int,
+    *,
+    head: int,
+    expected_id: int = STATION_APPLICATION_ID,
+) -> None:
+    """Refuse a file that holds a schema without the files' ``application_id``.
+
+    A new file (version 0, no ``application_id``) passes: building it sets one.
+
+    Raises:
+        ForeignDatabaseError: If the identity does not match.
+    """
+    if found_id == expected_id or (version == 0 and found_id == 0):
+        return
+    if expected_id == STATION_APPLICATION_ID:
+        raise ForeignDatabaseError(version, head, found_id)
+    msg = (
+        f"database file at schema version {version} has application_id {found_id:#x}, "
+        f"not {expected_id:#x}: it was not built from these migration files"
+    )
+    raise ForeignDatabaseError(version, head, found_id, expected_id, msg)
+
+
 def _apply(cursor: Any, pending: Sequence[Migration]) -> None:
     """Run ``pending`` inside the transaction the cursor has open."""
     for migration in pending:
@@ -318,6 +408,7 @@ def migrate(
     only_new: bool = False,
     before_apply: Any = None,
     refusal: Callable[[int, int], str] = refusal_message,
+    identity: int = STATION_APPLICATION_ID,
 ) -> tuple[int, int]:
     """Bring the database to the newest version, in one transaction.
 
@@ -337,11 +428,14 @@ def migrate(
         refusal: Says, from the version found and the newest file, why a
             database newer than the files is refused and what resolves it.
             The station's words by default; another database brings its own.
+        identity: The ``application_id`` building version 1 sets and every
+            later run requires; the station's by default.
 
     Returns:
         The version before and the version after.
 
     Raises:
+        ForeignDatabaseError: If the file holds a schema without ``identity``.
         SchemaVersionError: If the database is newer than the newest file.
         MigrationError: If a file fails or leaves a broken reference.
         sqlite3.OperationalError: If the write lock does not come in time.
@@ -354,6 +448,7 @@ def migrate(
         cursor.execute("BEGIN IMMEDIATE")
         try:
             before = user_version(cursor)
+            check_identity(before, application_id(cursor), head=head, expected_id=identity)
             if before > head:
                 raise SchemaVersionError(before, head, refusal(before, head))
             pending = steps[before:]
@@ -362,6 +457,9 @@ def migrate(
             if pending and before != 0 and before_apply is not None:
                 before_apply(before, pending)
             _apply(cursor, pending)
+            if before == 0 and pending:
+                # In the transaction: a file is new and marked, or neither
+                cursor.execute(f"PRAGMA application_id = {identity}")
             after = user_version(cursor)
             cursor.execute("COMMIT")
         except BaseException:
@@ -376,12 +474,14 @@ def migrate(
 
 
 def check_version(cursor: Any) -> None:
-    """Refuse a database that is not at ``SCHEMA_VERSION``.
+    """Refuse a database that is not at ``SCHEMA_VERSION`` or not built from the baseline.
 
     Raises:
-        SchemaVersionError: On any difference.
+        ForeignDatabaseError: If the file lacks ``STATION_APPLICATION_ID``.
+        SchemaVersionError: On any other difference.
     """
     version = user_version(cursor)
+    check_identity(version, application_id(cursor), head=SCHEMA_VERSION)
     if version != SCHEMA_VERSION:
         raise SchemaVersionError(version, SCHEMA_VERSION)
 
@@ -398,6 +498,7 @@ def ensure_schema(dbapi_connection: Any) -> None:
             engine's connect hook has it before it switches them on.
 
     Raises:
+        ForeignDatabaseError: If the file holds a schema not built from the baseline.
         SchemaVersionError: If the file is at another version than
             ``SCHEMA_VERSION``.
     """

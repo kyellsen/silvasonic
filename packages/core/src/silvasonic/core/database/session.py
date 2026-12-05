@@ -29,7 +29,8 @@ The first connection to a new file creates the schema
 A file that holds a schema is never changed here: the migration step does
 that (:mod:`silvasonic.core.database.migrate`).
 
-**A database at another schema version is refused**, when a connection is
+**A database at another schema version is refused**, and so is a file not
+built from the baseline (its ``application_id``), when a connection is
 opened and at every ``BEGIN``: a service that kept its connection open
 through a migration must not go on writing rows in the old form.  The
 refusal raises :class:`~silvasonic.core.database.schema.SchemaVersionError`
@@ -60,6 +61,7 @@ import structlog
 from silvasonic.core.database.schema import (
     SCHEMA_VERSION,
     SchemaVersionError,
+    check_version,
     enable_wal,
     ensure_schema,
 )
@@ -145,27 +147,30 @@ def _configure_read_only_connection(dbapi_connection: Any, connection_record: An
 
 
 def _refuse_other_version(connection: Connection) -> None:
-    """End the transaction just begun unless the database is at this code's version.
+    """End the transaction just begun unless the database is this code's schema.
 
     Raises:
-        SchemaVersionError: If the file is at another version.  The
+        SchemaVersionError: If the file is at another version, or was not
+            built from the baseline (``ForeignDatabaseError``).  The
             transaction is rolled back first, so the lock is free again.
     """
     # On the driver's cursor: the check belongs to BEGIN and is no statement
     # of the caller, for the statement log as for a test that counts them.
     cursor = connection.connection.cursor()
     try:
-        cursor.execute("PRAGMA user_version")
-        version = int(cursor.fetchall()[0][0])
+        check_version(cursor)
+    except SchemaVersionError as error:
+        refused: SchemaVersionError | None = error
+    else:
+        refused = None
     finally:
         cursor.close()
-    if version == SCHEMA_VERSION:
+    if refused is None:
         _version_accepted()
         return
     connection.exec_driver_sql("ROLLBACK")
-    error = SchemaVersionError(version, SCHEMA_VERSION)
-    _version_refused(error)
-    raise error
+    _version_refused(refused)
+    raise refused
 
 
 def _begin(connection: Connection) -> None:

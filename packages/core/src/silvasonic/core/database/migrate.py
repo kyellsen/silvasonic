@@ -44,6 +44,11 @@ Exit codes, for whoever calls the step:
       it, or restore the backup.
 5     Not enough free space for the backup and a table rebuild.  Nothing
       was changed.
+6     The file was not built from the v0.9.0 baseline (its ``PRAGMA
+      application_id``): a development schema from before it, an earlier
+      state of the baseline, or another program's file.  Nothing was
+      changed; it is never migrated.  Move it aside and let the station
+      create a new database.
 ====  =====================================================================
 """
 
@@ -62,6 +67,8 @@ from pathlib import Path
 
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.database.schema import (
+    STATION_APPLICATION_ID,
+    ForeignDatabaseError,
     Migration,
     MigrationError,
     SchemaVersionError,
@@ -79,6 +86,7 @@ EXIT_USAGE = 2
 EXIT_LOCKED = 3
 EXIT_NEWER = 4
 EXIT_NO_SPACE = 5
+EXIT_FOREIGN = 6
 
 LOCK_TIMEOUT_ENV = "SILVASONIC_DB_MIGRATE_LOCK_TIMEOUT_S"
 DEFAULT_LOCK_TIMEOUT_S = 600.0
@@ -216,6 +224,7 @@ def run(
     available: Sequence[Migration] | None = None,
     refusal: Callable[[int, int], str] = refusal_message,
     on_backup: Callable[[Path, int, Sequence[Migration]], None] | None = None,
+    identity: int = STATION_APPLICATION_ID,
 ) -> MigrationResult:
     """Bring ``database`` to the newest version.
 
@@ -233,9 +242,12 @@ def run(
         on_backup: Called with the backup, the version it holds and the
             pending files, after the backup is written and before the
             first statement.
+        identity: The ``application_id`` of a database built from the
+            files; the station's by default.
 
     Raises:
         DatabaseLockedError: If the write lock did not come in time.
+        ForeignDatabaseError: If the file holds a schema without ``identity``.
         SchemaVersionError: If the database is newer than the newest file.
         NotEnoughSpaceError: If there is no room for backup and rebuild.
         MigrationError: If the backup or a file failed; nothing was changed.
@@ -255,7 +267,9 @@ def run(
         cursor = connection.cursor()
         try:
             enable_wal(cursor, timeout_s=lock_timeout_s)
-            before, after = migrate(connection, steps, before_apply=back_up, refusal=refusal)
+            before, after = migrate(
+                connection, steps, before_apply=back_up, refusal=refusal, identity=identity
+            )
             if after != before:
                 # A rebuild leaves its rows in the log; move them into the file.
                 with contextlib.suppress(sqlite3.Error):
@@ -349,6 +363,14 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
         )
     except DatabaseLockedError as exc:
         return failed("migrate.locked", EXIT_LOCKED, exc)
+    except ForeignDatabaseError as exc:
+        return failed(
+            "migrate.database_foreign",
+            EXIT_FOREIGN,
+            exc,
+            found=exc.found,
+            application_id=exc.application_id,
+        )
     except SchemaVersionError as exc:
         return failed("migrate.database_newer", EXIT_NEWER, exc, found=exc.found)
     except NotEnoughSpaceError as exc:
