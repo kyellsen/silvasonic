@@ -88,6 +88,7 @@ function loadRecordings(): void {
             to,
             microphone_id: chosen.microphone ?? undefined,
             has_detections: chosen.detections ? true : undefined,
+            activity: chosen.ultrasound ? ["bats"] : undefined,
             sort: SORT_PARAM[chosen.sort],
             limit: PAGE_SIZE,
             cursor,
@@ -170,6 +171,16 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
         data-testid="filter-detections"
       />
       {m.timeline_only_detections()}
+    </label>
+    <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
+      <input
+        type="checkbox"
+        class="size-5 accent-primary"
+        checked={filters.ultrasound}
+        onchange={(event) => set({ ultrasound: event.currentTarget.checked })}
+        data-testid="filter-ultrasound"
+      />
+      {m.timeline_only_activity()}
     </label>
   </form>
 

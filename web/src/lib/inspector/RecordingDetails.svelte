@@ -40,16 +40,28 @@ function play(): void {
 }
 
 let analysis = $derived(
-  Object.entries(recording.analysis).map(([analyzer, state]) => ({
-    term: analyzerLabel(analyzer),
-    value:
-      typeof state.detection_count === "number"
-        ? m.recording_analysis_detections({
-            state: analysisStateLabel(state.state),
-            count: formatNumber(state.detection_count, i18n.locale),
-          })
-        : [analysisStateLabel(state.state), state.reason].filter(Boolean).join(" · "),
-  })),
+  Object.entries(recording.analysis).flatMap(([analyzer, state]) => [
+    {
+      term: analyzerLabel(analyzer),
+      value:
+        typeof state.detection_count === "number"
+          ? m.recording_analysis_detections({
+              state: analysisStateLabel(state.state),
+              count: formatNumber(state.detection_count, i18n.locale),
+            })
+          : [analysisStateLabel(state.state), state.reason].filter(Boolean).join(" · "),
+    },
+    // Whether the analyzer's trigger fired; null where it has none or is not done.
+    {
+      term: m.recording_activity_term({ analyzer: analyzerLabel(analyzer) }),
+      value:
+        state.activity === true
+          ? m.recording_activity_fired()
+          : state.activity === false
+            ? m.recording_activity_quiet()
+            : null,
+    },
+  ]),
 );
 </script>
 

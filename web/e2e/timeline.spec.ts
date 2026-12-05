@@ -190,3 +190,43 @@ test("a range without recordings says so", async ({ page }) => {
   // The station this was recorded from does not answer the coverage yet.
   await expect(page.getByText("Recording gaps are not reported yet")).toBeVisible();
 });
+
+test("a recording with ultrasonic activity is marked and found by its filter", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [model] = today;
+  if (!model) throw new Error("the recording holds no recording");
+  // Staged: the recorded station has no bat analysis yet. The trigger fired,
+  // and the model named no species.
+  const active = {
+    ...model,
+    analysis: {
+      ...model.analysis,
+      bats: {
+        state: "done" as const,
+        reason: null,
+        finished_at: model.started_at,
+        detection_count: 0,
+        activity: true,
+      },
+    },
+  };
+  await playBack(page, {
+    "/recordings": { items: [active, ...today.slice(1)], next_cursor: null },
+  });
+  await page.goto("/timeline");
+  await expect(rows(page)).toHaveCount(today.length);
+  await expect(rows(page).first().getByTestId("recording-ultrasound")).toHaveText("Ultrasound");
+  await expect(page.getByTestId("recording-ultrasound")).toHaveCount(1);
+
+  const request = asked(page, "/recordings", { activity: "bats" });
+  await page.getByTestId("filter-ultrasound").check();
+  await request;
+  await expect(page).toHaveURL(/[?&]activity=bats\b/);
+
+  await rows(page).first().click();
+  const shown = details(page, phone).getByTestId("recording-details");
+  await expect(shown).toContainText("BatDetect trigger");
+  await expect(shown).toContainText("Fired");
+});

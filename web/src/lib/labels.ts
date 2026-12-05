@@ -190,6 +190,7 @@ const ALERT: Words = {
   "station.location_missing": () => m.alert_location_missing(),
   "sync.failing": () => m.alert_sync_failing(),
   "analysis.failing": () => m.alert_analysis_failing(),
+  "analysis.stalled": () => m.alert_analysis_stalled(),
 };
 
 /** What an alert says is wrong; the contract sends a code, the wording is the app's. */

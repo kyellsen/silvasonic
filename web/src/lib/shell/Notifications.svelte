@@ -10,15 +10,9 @@ import { Popover } from "bits-ui";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
-import StateDot from "#lib/components/StateDot.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
-import { formatRelative } from "#lib/format/time.ts";
-import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { alertTitle } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { range } from "#lib/range/range.svelte.ts";
-import { alertDetail, alertPath } from "./alerts.ts";
-import { station } from "./station.svelte.ts";
+import AlertList from "./AlertList.svelte";
 
 let { variant = "ghost" }: { variant?: "ghost" } = $props();
 
@@ -83,41 +77,7 @@ $effect(() => {
           {#if page.items.length === 0}
             <p class="text-sm text-muted-foreground">{m.notifications_none()}</p>
           {:else}
-            <ul class="-mx-2 text-sm" data-testid="alerts">
-              {#each page.items as alert (alert.id)}
-                {@const path = alertPath(alert.code)}
-                {@const detail = alertDetail(alert, (id) => station.microphoneName(id), i18n.locale)}
-                {#snippet body()}
-                  <StateDot
-                    tone={alert.severity === "critical" ? "danger" : "warning"}
-                    class="mt-1.5"
-                  />
-                  <span class="min-w-0">
-                    <span class="block font-medium">{alertTitle(alert.code)}</span>
-                    <span class="block text-xs text-muted-foreground">
-                      {#if detail}{detail}{" · "}{/if}{formatRelative(
-                        new Date(alert.raised_at),
-                        range.now,
-                        i18n.locale,
-                      )}
-                    </span>
-                  </span>
-                {/snippet}
-                <li>
-                  {#if path}
-                    <a
-                      href={range.href(path)}
-                      class="flex min-h-11 items-start gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted"
-                      onclick={() => (open = false)}
-                    >
-                      {@render body()}
-                    </a>
-                  {:else}
-                    <div class="flex min-h-11 items-start gap-2.5 px-2 py-1.5">{@render body()}</div>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
+            <AlertList alerts={page.items} onfollow={() => (open = false)} />
           {/if}
         {/snippet}
       </QueryView>

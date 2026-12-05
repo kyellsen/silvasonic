@@ -113,6 +113,15 @@ function listOf(url: URL, name: string): string[] | null {
 }
 
 /**
+ * The category of a detected species, as far as the recording knows it: the
+ * species of the season it holds are the most detected ones, so a rarer
+ * species has none and matches no category.
+ */
+export function categoryOf(speciesId: string): string | null {
+  return recorded.species.season.items.find((item) => item.id === speciesId)?.category ?? null;
+}
+
+/**
  * Applies the filters of a request to a recorded list, as the API does. A
  * request without one gets the recording as it is. The recording holds one
  * page, so whatever is asked for after it is an empty last page.
@@ -128,10 +137,12 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
     if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
     const microphone = url.searchParams.get("microphone_id");
     const found = url.searchParams.get("has_detections") === "true";
+    const activity = listOf(url, "activity");
     const items = (body as Schemas["RecordingPage"]).items.filter(
       (item) =>
         (microphone === null || item.microphone_id === microphone) &&
-        (!found || item.detection_count > 0),
+        (!found || item.detection_count > 0) &&
+        (!activity || activity.some((analyzer) => item.analysis[analyzer]?.activity === true)),
     );
     if (url.searchParams.get("sort") === "started_at") items.reverse();
     return { items, next_cursor: null };
@@ -139,13 +150,17 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
   if (path !== "/detections") return body;
   if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
   const species = listOf(url, "species_id");
+  const categories = listOf(url, "category");
   const microphones = listOf(url, "microphone_id");
   const least = url.searchParams.get("min_confidence");
   const sort = url.searchParams.get("sort") ?? "-started_at";
-  if (!species && !microphones && least === null && sort === "-started_at") return body;
+  if (!species && !categories && !microphones && least === null && sort === "-started_at") {
+    return body;
+  }
   const items = (body as Schemas["DetectionPage"]).items.filter(
     (item) =>
       (!species || species.includes(item.species_id)) &&
+      (!categories || categories.includes(categoryOf(item.species_id) ?? "")) &&
       (!microphones || microphones.includes(item.microphone_id)) &&
       (least === null || item.confidence >= Number(least)),
   );

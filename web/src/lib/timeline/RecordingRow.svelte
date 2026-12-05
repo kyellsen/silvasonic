@@ -34,6 +34,8 @@ let when = $derived(
     : formatTimeExact(started, i18n.locale, range.zone),
 );
 let microphone = $derived(station.microphoneName(recording.microphone_id));
+/** The bat analysis heard ultrasound, whether or not it named a species. */
+let ultrasound = $derived(recording.analysis.bats?.activity === true);
 let selected = $derived(selection.key === `recording:${recording.id}`);
 </script>
 
@@ -58,6 +60,11 @@ let selected = $derived(selection.key === `recording:${recording.id}`);
     </span>
   </span>
   <span class="shrink-0 text-right text-sm">
+    {#if ultrasound}
+      <span class="block text-info-text" data-testid="recording-ultrasound">
+        {m.recording_ultrasound()}
+      </span>
+    {/if}
     {#if recording.detection_count > 0}
       <span class="num block">
         {m.recording_detections({ count: formatNumber(recording.detection_count, i18n.locale) })}

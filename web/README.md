@@ -41,7 +41,7 @@ The app asks for these operations of the [contract](../docs/api/openapi.yaml) on
 | `GET /alerts` | The bell in the header, which is not shown until the operation answers. Once it does, an alert is worded by its code and leads to the page of its cause |
 | Media (`clip_url` of a detection, audio and spectrogram of a recording) | *Play clip* in the details of a detection; *Listen* and the spectrogram in the details of a recording |
 
-An animal group is a species category (`bird`, `bat`). `GET /detections` has no filter for it, so Discover reads the species of the group that were detected in the range (`GET /species?category=…`, at most 500) and asks for the detections of those species.
+An animal group is a species category (`bird`, `bat`), asked for with `category` of `GET /detections`; the species filter offers the species of the group detected in the range (`GET /species?category=…`, at most 500).
 
 A microphone's recording state is `unknown` from the API until the station reports live state; the card says so and does not guess.
 
