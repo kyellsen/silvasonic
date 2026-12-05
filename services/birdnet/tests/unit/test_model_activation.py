@@ -23,7 +23,7 @@ import pytest
 import soundfile as sf
 from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
-from silvasonic.birdnet.service import INPUT_SR, BirdNETService
+from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 
 LABEL_FIXTURES = Path(__file__).parent.parent / "fixtures" / "labels"
@@ -156,7 +156,11 @@ class FakeSessionCtx:
 
 
 async def _run_two_recordings(
-    service: BirdNETService, switch_to: str, recordings: int = 2, process: Any = None
+    service: BirdNETService,
+    switch_to: str,
+    recordings: int = 2,
+    process: Any = None,
+    finish: AsyncMock | None = None,
 ) -> tuple[Any, MagicMock]:
     """Run the loop over ``recordings`` recordings; the setting changes after the first.
 
@@ -191,7 +195,7 @@ async def _run_two_recordings(
         patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
         patch.object(service, "_refresh_config", side_effect=refresh),
         patch.object(service, "_claim_next_recording", side_effect=claim),
-        patch.object(service, "_finish_recording", new=AsyncMock()),
+        patch.object(service, "_finish_recording", new=finish or AsyncMock()),
         patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
         patch.object(service, "_process_recording", new=process),
         patch.object(
@@ -353,6 +357,27 @@ class TestFallbackAtStart:
         assert fallback.kwargs["error"] == "not in the image"
         assert service.health.get_status()["components"]["birdnet"]["healthy"] is True
 
+    async def test_the_failed_model_is_collected_before_v24_loads(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """A half-loaded model in a reference cycle must not sit beside V2.4."""
+        steps: list[str] = []
+
+        def load(*_args: Any) -> MagicMock:
+            steps.append("load")
+            if len(steps) == 1:
+                raise RuntimeError("row differs")
+            return MagicMock()
+
+        model_runtime.load_engine.side_effect = load
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        service._shutdown_event.set()
+
+        with patch("silvasonic.birdnet.service.gc.collect", side_effect=lambda: steps.append("gc")):
+            await service.run()
+
+        assert steps == ["load", "gc", "load"]
+
     async def test_ends_only_when_v24_itself_does_not_load(
         self, service: BirdNETService, model_runtime: SimpleNamespace
     ) -> None:
@@ -402,3 +427,71 @@ class TestTheModelsOwnClasses:
         assert blackbird.common_names["de"] == "Amsel"
         assert gun.record_type == "sound_class"
         assert gun.category == "environment"
+
+    async def test_the_range_model_is_released_once_the_mask_is_built(
+        self, service: BirdNETService
+    ) -> None:
+        """Masks are cached per week: V2.4's range model must not stay, about 45 MB."""
+        service.label_table = read_label_table(BIRDNET_PLUS_V3_0_12K, LABEL_FIXTURES)
+
+        class Range:
+            """A range model nothing else refers to."""
+
+            def probabilities(self, *_args: Any) -> np.ndarray:
+                return np.array([0.5, 0.5, 0.5])
+
+        built: list[weakref.ref[Range]] = []
+
+        def load(*_args: Any) -> Range:
+            model = Range()
+            built.append(weakref.ref(model))
+            return model
+
+        with patch("silvasonic.birdnet.service.load_range_model", side_effect=load):
+            _, active = service._get_allowed_species_mask(service.label_table.names, 20)
+            gc.collect()
+
+        assert active is True
+        assert service.range_model is None
+        assert [ref() for ref in built] == [None]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestNonFiniteScores:
+    """NaN or infinity from the model never ends a recording as analysed."""
+
+    async def test_a_nan_window_raises(self, service: BirdNETService, tmp_path: Path) -> None:
+        """``NaN >= min_confidence`` is false: unchecked, it would read as no detection."""
+        path = tmp_path / "quiet.wav"
+        sf.write(str(path), np.zeros(4 * INPUT_SR, dtype=np.float32), INPUT_SR)
+        engine = RecordingEngine(INPUT_SR, n_classes=2)
+        engine.scores = lambda window, sensitivity: np.array([0.1, np.nan])  # type: ignore[method-assign]
+        recording = MagicMock()
+        recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+
+        with (
+            patch(
+                "silvasonic.birdnet.service.asyncio.get_running_loop",
+                return_value=_inline_loop(),
+            ),
+            pytest.raises(NonFiniteScoresError, match=r"window at 0\.0 s"),
+        ):
+            await service._process_recording(
+                recording, path, engine, ["A_a", "B_b"], np.array([True, True]), False
+            )
+
+    async def test_the_recording_stays_claimed_for_another_try(
+        self, service: BirdNETService
+    ) -> None:
+        """Not ``done``, not ``failed``: the claim stays ``running`` and is taken over later."""
+        finish = AsyncMock()
+        process = AsyncMock(side_effect=NonFiniteScoresError("NaN"))
+
+        await _run_two_recordings(
+            service, "birdnet-2.4", recordings=1, process=process, finish=finish
+        )
+
+        process.assert_awaited_once()
+        finish.assert_not_awaited()
+        assert service.stats.total_errors == 1

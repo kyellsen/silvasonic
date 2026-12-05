@@ -98,6 +98,15 @@ async def register_models(model: BirdnetModel) -> None:
         await session.commit()
 
 
+class NonFiniteScoresError(RuntimeError):
+    """The model gave NaN or infinity for a window.
+
+    ``NaN >= min_confidence`` is false, so without this check the recording
+    would end as ``done`` with no detections and never be analysed again.
+    It is a fault of the run, not of the recording.
+    """
+
+
 class UnsupportedSampleRateError(ValueError):
     """The audio file is not at the 48 kHz the Recorder delivers.
 
@@ -325,6 +334,11 @@ class BirdNETService(SilvaService):
             except Exception as e:
                 log.warning("birdnet.location_filter_failed", error=str(e))
                 loc_filter_active = False
+            finally:
+                # Masks are cached per week: the range model is needed once a
+                # week of recordings, not between.  Kept, V2.4's would hold
+                # about 45 MB for good.
+                self.range_model = None
 
         return allowed_mask, loc_filter_active
 
@@ -412,6 +426,11 @@ class BirdNETService(SilvaService):
                 return engine.scores(c, sensitivity)
 
             scores = await loop.run_in_executor(None, _infer)
+            if not np.isfinite(scores).all():
+                raise NonFiniteScoresError(
+                    f"{self.model.key} gave NaN or infinity for the window at "
+                    f"{(start_idx - offset) / INPUT_SR:.1f} s"
+                )
 
             # Mask and threshold filter
             mask = (scores >= self.birdnet_config.min_confidence) & allowed_mask
@@ -644,6 +663,9 @@ class BirdNETService(SilvaService):
             if key == BIRDNET_V2_4.key:
                 raise
             reason = str(exc)
+        # Outside the except block, like in ``_switch_model``: a model half
+        # loaded must be gone before V2.4 loads.
+        gc.collect()
         log.error("birdnet.model_fallback", model=key, running_on=BIRDNET_V2_4.key, error=reason)
         return await self._activate_model(BIRDNET_V2_4.key)
 
@@ -845,6 +867,11 @@ class BirdNETService(SilvaService):
                     self.stats.record_analyzed(recording.id, elapsed, len(detections))
                     if detections:
                         await self._enrich_species({d.label for d in detections})
+
+                except NonFiniteScoresError as e:
+                    # Not final: the claim stays ``running`` and is taken over
+                    # after CLAIM_LEASE, like the claim of a worker that died.
+                    self.stats.record_error(recording.id, e)
 
                 except UnsupportedSampleRateError as e:
                     log.warning(
