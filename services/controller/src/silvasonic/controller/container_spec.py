@@ -74,7 +74,10 @@ class Tier2ServiceSpec(BaseModel):
     )
     group_add: list[str] = Field(
         default_factory=list,
-        description="Additional groups (e.g., ['audio'])",
+        description=(
+            "Additional groups by name or GID. ['keep-groups'] instead keeps the "
+            "host user's own groups, as the Podman CLI spells it"
+        ),
     )
     privileged: bool = Field(
         default=False,
@@ -103,6 +106,10 @@ class Tier2ServiceSpec(BaseModel):
         payload = json.dumps(data, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
+
+# What `podman run --group-add` takes to keep the host user's supplementary
+# groups in a rootless container. It is not a group name.
+KEEP_HOST_GROUPS = "keep-groups"
 
 # ---------------------------------------------------------------------------
 # Factory: Recorder
@@ -302,7 +309,11 @@ def build_recorder_spec(
             ),
         ],
         devices=["/dev/snd:/dev/snd"],
-        group_add=["audio"],
+        # Rootless, /dev/snd keeps the host's audio group, and no group inside
+        # the container maps to it: the Recorder needs the host user's own
+        # groups. A desktop session hides this behind a seat ACL on the
+        # devices; a headless station has none and records nothing without it.
+        group_add=[KEEP_HOST_GROUPS],
         privileged=True,  # ADR-0007 §6 — Podman rootless is the security boundary
         restart_policy=RestartPolicy(max_retry_count=env.RECORDER_RESTART_MAX_RETRIES),
         memory_limit=memory_limit,

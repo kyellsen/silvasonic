@@ -123,7 +123,7 @@ class TestBuildRecorderSpec:
         assert spec.labels["io.silvasonic.device_id"] == "0869-0389-00000000034F"
         assert spec.oom_score_adj == -999  # Protected
         assert spec.privileged is True
-        assert spec.group_add == ["audio"]
+        assert spec.group_add == ["keep-groups"]
         assert len(spec.devices) == 1
 
     def test_recorder_spec_suppresses_pulse_and_pipewire(self) -> None:
@@ -763,6 +763,27 @@ class TestContainerManager:
         call_kwargs = client.containers.run.call_args.kwargs
         assert call_kwargs["devices"] == ["/dev/snd/pcmC2D0c"]
         assert call_kwargs["group_add"] == ["audio"]
+        assert "annotations" not in call_kwargs
+
+    def test_start_keeps_host_groups_by_annotation(self) -> None:
+        """start() turns ['keep-groups'] into crun's annotation, not a group name.
+
+        Podman's API looks 'keep-groups' up in the container's group file and
+        fails at start; only the CLI knows the word.
+        """
+        from podman.errors import NotFound
+
+        client = MagicMock()
+        client.is_connected = True
+        client.containers.get.side_effect = NotFound("not found")
+        client.containers.run.return_value = MagicMock(id="grp123", status="running", labels={})
+        mgr = ContainerManager(client)
+
+        mgr.start(_make_spec(devices=["/dev/snd:/dev/snd"], group_add=["keep-groups"]))
+
+        call_kwargs = client.containers.run.call_args.kwargs
+        assert call_kwargs["annotations"] == {"run.oci.keep_original_groups": "1"}
+        assert "group_add" not in call_kwargs
 
     def test_start_creates_bind_mount_dirs(self, tmp_path: Any) -> None:
         """start() creates bind-mount source directories that don't exist."""
