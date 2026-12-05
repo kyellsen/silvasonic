@@ -286,9 +286,10 @@ def db_viewer_container(
 # ── Gateway (Caddy) ──────────────────────────────────────────────────────────
 
 
-# Test-only login for the gateway. The Caddyfile reads SILVASONIC_GATEWAY_USER and
-# SILVASONIC_GATEWAY_PASSWORD_HASH (per-installation credentials, see
-# scripts/setup.py). The hash is bcrypt of the plaintext below, generated with
+# Test-only login for the gateway, never one of an installation. The Caddyfile
+# reads SILVASONIC_GATEWAY_USER and SILVASONIC_GATEWAY_PASSWORD_HASH
+# (per-installation credentials, see scripts/setup.py). The hash is bcrypt of
+# the plaintext below, generated with
 # `caddy hash-password --plaintext smoke-test-password`.
 _GATEWAY_TEST_USER = "smoke"
 _GATEWAY_TEST_PASSWORD = "smoke-test-password"
@@ -305,14 +306,15 @@ def gateway_credentials() -> tuple[str, str]:
 def gateway_container(
     smoke_network: Network,
 ) -> Generator[DockerContainer]:
-    """Start an isolated Caddy gateway container with a networked web-mock backend.
+    """Start the built gateway image with a networked web-mock backend.
 
     Function-scoped: fresh container per test.
     Spins up its own web-mock instance on the smoke_network with the alias
     'web-mock' so that Caddy's reverse_proxy directive can resolve it.
-    Mounts the real Caddyfile to validate production routing config.
+    Runs ``silvasonic_gateway`` as built, with the Caddyfile and the Station
+    app inside it: the image a station runs, not Caddy with the file mounted.
     """
-    _require_image("caddy:2-alpine")
+    _require_image("silvasonic_gateway")
     _require_image("silvasonic_web-mock")
 
     # Start a web-mock backend that Caddy can proxy to
@@ -322,19 +324,14 @@ def gateway_container(
         .with_network(smoke_network)
         .with_network_aliases("web-mock")
     )
-    caddyfile = str(Path(__file__).resolve().parents[2] / "services" / "gateway" / "Caddyfile")
     container = (
-        _container("docker.io/library/caddy:2-alpine")
+        _container("silvasonic_gateway")
         .with_exposed_ports(80)
         .with_env("SILVASONIC_DOMAIN_NAME", "localhost")
         .with_env("SILVASONIC_GATEWAY_USER", _GATEWAY_TEST_USER)
         .with_env("SILVASONIC_GATEWAY_PASSWORD_HASH", _GATEWAY_TEST_PASSWORD_HASH)
         .with_network(smoke_network)
         .with_network_aliases("test-gateway")
-        # `z` relabels the file for containers, as the database mounts above do:
-        # under SELinux (Fedora) Caddy is refused the unlabelled file and never
-        # serves; Ubuntu's runner has no SELinux, so CI never showed it.
-        .with_volume_mapping(caddyfile, "/etc/caddy/Caddyfile", "ro,z")
     )
 
     # Stop both containers whatever fails: a Caddy that never comes up used
