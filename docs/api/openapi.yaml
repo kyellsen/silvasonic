@@ -1892,7 +1892,8 @@ components:
             level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
             `station.location_missing` (BirdNET is on and the station has no location),
             `sync.failing` (an archive target is set and the upload fails; `params.pending_count`,
-            `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` or
+            `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak
+            of refusals ended a batch), `upload_failed` (one upload failed for no known reason) or
             `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget
             faster than the pace of the period allows; `params.used_bytes`,
             `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive

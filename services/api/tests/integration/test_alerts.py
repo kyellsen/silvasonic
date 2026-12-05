@@ -101,7 +101,7 @@ class TestAlerts:
         assert before - timedelta(seconds=1) <= _when(location["raised_at"]) <= after
         assert (sync["code"], sync["params"]) == (
             "sync.failing",
-            {"pending_count": 1, "reason": "target_failing"},
+            {"pending_count": 1, "reason": "upload_failed"},
         )
         assert sync["raised_at"] == "2026-11-09T08:00:00Z"  # the first failure after a success
 
@@ -442,7 +442,8 @@ class TestArchiveAlerts:
         [
             ('{"kind": "target_full", "error": "quota"}', None, "target_full"),
             ('{"kind": "connection", "error": "timeout"}', None, "connection_error"),
-            ('{"error": "Failure"}', None, "target_failing"),
+            ('{"kind": "target_failing", "error": "refused"}', None, "target_failing"),
+            ('{"error": "Failure"}', None, "upload_failed"),
             ('{"kind": "target_full"}', "error: connection_error", "connection_error"),
             ('{"kind": "target_full"}', "crash: OSError", "worker_failed"),
         ],

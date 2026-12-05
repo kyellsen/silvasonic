@@ -448,7 +448,8 @@ class TestSyncReading:
             (None, "connection", "connection_error"),
             (None, "target_full", "target_full"),
             (None, "target_failing", "target_failing"),
-            (None, None, "target_failing"),
+            (None, None, "upload_failed"),
+            (None, "checksum", "upload_failed"),
         ],
     )
     def test_failing_reason(self, problem: str | None, kind: str | None, reason: str) -> None:

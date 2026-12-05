@@ -54,7 +54,11 @@ from silvasonic.core.archive import archived_bytes, budget_state, period_bounds
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.cloud_sync import CONNECTION_ERROR_KIND, TARGET_FULL_KIND
+from silvasonic.core.schemas.cloud_sync import (
+    CONNECTION_ERROR_KIND,
+    TARGET_FAILING_KIND,
+    TARGET_FULL_KIND,
+)
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings, TimeWindow
 from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,12 +85,18 @@ URL_KEYS = ("url", "endpoint", "host")
 #: ``target_failing``).
 WORKER_ERROR_PREFIX = "error: "
 
-#: ``sync.failing``'s ``reason`` for the ``kind`` of a failed upload; any
-#: other failure is ``target_failing``.
+#: ``sync.failing``'s ``reason`` for the ``kind`` of a failed upload.
+#: ``target_failing`` is the streak of refusals that ended a batch, which the
+#: Upload Worker marks afterwards (ADR-0040 §2.4.1).
 REASON_OF_KIND: Mapping[str, str] = {
     CONNECTION_ERROR_KIND: "connection_error",
     TARGET_FULL_KIND: "target_full",
+    TARGET_FAILING_KIND: "target_failing",
 }
+
+#: ``sync.failing``'s ``reason`` for a failed upload of no known kind: a
+#: missing file, a checksum mismatch, a refusal of that one file.
+UPLOAD_FAILED_REASON = "upload_failed"
 
 #: ``sync.failing``'s ``reason`` when the Upload Worker reports a problem
 #: other than an ended batch (a crash, a missing encryption key).
@@ -192,13 +202,14 @@ def failing_reason(problem: str | None, last_failure_kind: str | None) -> str:
     The Upload Worker's own word comes first: the reason it ended its last
     batch with, or ``worker_failed`` for any other problem it reports.
     Otherwise the ``kind`` of the newest failed upload: ``connection_error``,
-    ``target_full``, and ``target_failing`` for a refusal of any other kind.
+    ``target_full``, ``target_failing`` for a streak of refusals, and
+    ``upload_failed`` for a failure of no known kind.
     """
     if problem is not None:
         if problem.startswith(WORKER_ERROR_PREFIX):
             return problem.removeprefix(WORKER_ERROR_PREFIX).strip() or WORKER_FAILED_REASON
         return WORKER_FAILED_REASON
-    return REASON_OF_KIND.get(last_failure_kind or "", "target_failing")
+    return REASON_OF_KIND.get(last_failure_kind or "", UPLOAD_FAILED_REASON)
 
 
 async def sync_settings(session: AsyncSession) -> SyncSettings:
