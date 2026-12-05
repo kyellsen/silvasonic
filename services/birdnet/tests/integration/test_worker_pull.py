@@ -136,7 +136,6 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
 
         with (
             patch.object(BirdNETService, "_process_recording", new=mock_process),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch.object(BirdNETService, "_get_allowed_species_mask", return_value=(None, False)),
             patch("builtins.open"),
         ):
@@ -267,7 +266,6 @@ async def test_worker_resolves_relative_db_paths(
 
     with (
         patch.object(BirdNETService, "_process_recording", new=mock_process),
-        patch("silvasonic.birdnet.service.Interpreter"),
         patch.object(BirdNETService, "_get_allowed_species_mask", return_value=(None, False)),
         patch("builtins.open"),
     ):

@@ -3,17 +3,22 @@
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from typing import get_args
 
 import pytest
 from silvasonic.birdnet.models import (
+    BIRDNET_PLUS_V3_0_10K_BNL,
+    BIRDNET_PLUS_V3_0_12K,
     BIRDNET_V2_4,
     MODELS,
+    PINNED,
     BirdnetModel,
     ModelFileError,
     PinnedFile,
     PinnedModel,
     verify_files,
 )
+from silvasonic.core.schemas.settings import BirdnetModelKey
 
 WEIGHTS = b"weights of the acoustic model"
 GEO_WEIGHTS = b"weights of the range model"
@@ -49,6 +54,8 @@ def model() -> BirdnetModel:
         geo=geo,
         runtime="litert",
         labels_format="lines",
+        geo_index="same_order",
+        sigmoid_in_graph=False,
         sample_rate_hz=48_000,
         window_s=3.0,
     )
@@ -129,6 +136,32 @@ class TestCatalogue:
             assert entry.key == key
             assert entry.acoustic.id != entry.geo.id
 
+    def test_the_setting_offers_exactly_the_selectable_models(self) -> None:
+        """A value of ``model`` the worker cannot run is refused by the settings model."""
+        assert set(MODELS) == set(get_args(BirdnetModelKey))
+
+    def test_the_12k_build_is_pinned_but_not_selectable(self) -> None:
+        """About 700 MB at its peak, above the worker's 512 MB: no station may choose it yet."""
+        assert PINNED[BIRDNET_PLUS_V3_0_12K.key] is BIRDNET_PLUS_V3_0_12K
+        assert BIRDNET_PLUS_V3_0_12K.key not in MODELS
+        assert set(MODELS) < set(PINNED)
+
+    @pytest.mark.parametrize("entry", [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL])
+    def test_v30_runs_on_onnx_at_32_khz_under_apache(self, entry: BirdnetModel) -> None:
+        """Both V3.0 builds: probabilities out of the graph, 3 s at 32 kHz, licence pinned."""
+        assert (entry.runtime, entry.labels_format, entry.sigmoid_in_graph) == ("onnx", "csv", True)
+        assert (entry.sample_rate_hz, entry.window_s) == (32_000, 3.0)
+        for pinned in entry.models:
+            assert pinned.info.license == "Apache-2.0"
+            assert [f.role for f in pinned.info.files] == ["weights", "labels", "license"]
+
+    def test_bnl_shares_one_label_table_the_12k_does_not(self) -> None:
+        """BNL's range model is indexed by the table's geo_ix; the 12K's has a table of its own."""
+        assert BIRDNET_PLUS_V3_0_10K_BNL.acoustic.labels == BIRDNET_PLUS_V3_0_10K_BNL.geo.labels
+        assert BIRDNET_PLUS_V3_0_10K_BNL.geo_index == "geo_ix"
+        assert BIRDNET_PLUS_V3_0_12K.acoustic.labels != BIRDNET_PLUS_V3_0_12K.geo.labels
+        assert BIRDNET_PLUS_V3_0_12K.geo_index == "birdnet_id"
+
     def test_no_two_models_share_an_id(self) -> None:
-        ids = [pinned.id for entry in MODELS.values() for pinned in entry.models]
+        ids = [pinned.id for entry in PINNED.values() for pinned in entry.models]
         assert len(ids) == len(set(ids))

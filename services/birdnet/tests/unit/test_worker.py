@@ -1,12 +1,14 @@
 """Unit tests for BirdNET worker loops."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.birdnet.models import ModelFileError
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+from silvasonic.core.schemas.settings import BirdnetSettings
 
 
 @pytest.mark.unit
@@ -25,17 +27,20 @@ class TestBirdNETServiceUnit:
             return BirdNETService()
 
     @pytest.mark.asyncio
-    async def test_graceful_shutdown(self, mock_service: BirdNETService) -> None:
+    async def test_graceful_shutdown(
+        self, mock_service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
         """Service exits gracefully when shutdown event is set without pulling further."""
         # Trick the service into skipping DB init and jumping to loops
-        mock_service.birdnet_config = MagicMock()
+        mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
 
-        # Prevent actually calling TFLite loading by throwing an Exception simulating no model
-        # which will cause hit the fast return logic and exit immediately since shutdown is set
+        # No model loads: the worker takes the fast way out, and the shutdown
+        # is already set
         mock_service._shutdown_event.set()
+        model_runtime.load_engine.side_effect = FileNotFoundError
 
-        with patch("builtins.open", side_effect=FileNotFoundError), patch("asyncio.sleep"):
+        with patch("asyncio.sleep"):
             await mock_service.run()
 
         # Test won't hang if shutdown logic is respected
@@ -47,26 +52,25 @@ class TestBirdNETServiceUnit:
         mock_service: BirdNETService,
         model_files: MagicMock,
         model_registration: AsyncMock,
+        model_runtime: SimpleNamespace,
     ) -> None:
         """A model file that is not the pinned one is never loaded (ADR-0046).
 
         The worker reports itself unhealthy and returns before it loads the
         model, registers it or claims a recording.
         """
-        mock_service.birdnet_config = MagicMock()
+        mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
         model_files.side_effect = ModelFileError("model.tflite has SHA-256 00, pinned is 55")
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter") as interpreter,
             patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
             patch("asyncio.sleep"),
         ):
             await mock_service.run()
 
         model_files.assert_called_once()
-        interpreter.assert_not_called()
+        model_runtime.load_engine.assert_not_called()
         model_registration.assert_not_awaited()
         claim.assert_not_awaited()
         assert mock_service.health._components["birdnet"]["healthy"] is False
@@ -77,13 +81,11 @@ class TestBirdNETServiceUnit:
         self, mock_service: BirdNETService, model_registration: AsyncMock
     ) -> None:
         """A database that describes the model differently gets no results from it."""
-        mock_service.birdnet_config = MagicMock()
+        mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
         model_registration.side_effect = AnalysisModelConflictError("different license")
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim,
             patch("asyncio.sleep"),
         ):
@@ -98,7 +100,7 @@ class TestBirdNETServiceUnit:
         self, mock_service: BirdNETService, model_registration: AsyncMock
     ) -> None:
         """No detection can be stored before its model has a row."""
-        mock_service.birdnet_config = MagicMock()
+        mock_service.birdnet_config = BirdnetSettings()
         mock_service.station_config = MagicMock()
         order: list[str] = []
         model_registration.side_effect = lambda model: order.append("register")
@@ -108,8 +110,6 @@ class TestBirdNETServiceUnit:
             mock_service._shutdown_event.set()
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", side_effect=RuntimeError("no db")),
             patch.object(mock_service, "_refresh_config", new=AsyncMock()),
             patch.object(mock_service, "_claim_next_recording", side_effect=claim),
@@ -183,7 +183,7 @@ class TestBirdNETResilience:
             },
         ):
             svc = BirdNETService()
-            svc.birdnet_config = MagicMock()
+            svc.birdnet_config = BirdnetSettings()
             svc.station_config = MagicMock()
             # The config refresh opens a real session from core; a unit test
             # must not touch a database file.
@@ -203,8 +203,6 @@ class TestBirdNETResilience:
             mock_service._shutdown_event.set()
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", side_effect=RuntimeError("DB Down")),
             patch("asyncio.sleep", side_effect=dummy_sleep) as mock_sleep,
         ):
@@ -222,8 +220,6 @@ class TestBirdNETResilience:
             mock_service._shutdown_event.set()
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", side_effect=RuntimeError("DB Down")),
             patch("asyncio.sleep", side_effect=dummy_sleep),
         ):
@@ -271,8 +267,6 @@ class TestBirdNETResilience:
                 pass
 
         with (
-            patch("builtins.open"),
-            patch("silvasonic.birdnet.service.Interpreter"),
             patch("silvasonic.birdnet.service.get_session", return_value=MockSessionCtx()),
             patch.object(
                 mock_service, "_process_recording", side_effect=ValueError("Inference failed")

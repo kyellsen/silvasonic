@@ -14,11 +14,19 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import structlog
-from ai_edge_litert.interpreter import Interpreter
 from pydantic import BaseModel, ValidationError
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
+from silvasonic.birdnet.engine import (
+    AcousticEngine,
+    RangeModel,
+    allowed_classes,
+    load_engine,
+    load_range_model,
+    resample,
+)
 from silvasonic.birdnet.enrichment_task import EnrichmentTask
-from silvasonic.birdnet.models import BIRDNET_V2_4, BirdnetModel, verify_files
+from silvasonic.birdnet.labels import LabelTable, read_label_table
+from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
 from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
@@ -40,12 +48,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 
-# Constants
-MODEL_SR = 48000
+# Windows, timestamps and clips are counted at the rate the Recorder
+# delivers (ADR-0011); a model that hears another rate gets resampled audio.
+INPUT_SR = 48000
 WINDOW_SECS = 3.0
-WINDOW_SAMPLES = int(WINDOW_SECS * MODEL_SR)
+WINDOW_SAMPLES = int(WINDOW_SECS * INPUT_SR)
 # A recording shorter than this is not worth one zero-padded window.
-MIN_CHUNK_SAMPLES = int(1.5 * MODEL_SR)
+MIN_CHUNK_SAMPLES = int(1.5 * INPUT_SR)
 # The seam window spans a segment boundary: this much audio on either side.
 SEAM_SAMPLES = WINDOW_SAMPLES // 2
 # Segment names are rounded to the second, so consecutive segments of one
@@ -53,9 +62,6 @@ SEAM_SAMPLES = WINDOW_SAMPLES // 2
 CONTIGUITY_TOLERANCE_S = 1.0
 
 MODEL_DIR = Path(os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/app/models"))
-MODEL_PATH = MODEL_DIR / BIRDNET_V2_4.acoustic.weights.name
-META_MODEL_PATH = MODEL_DIR / BIRDNET_V2_4.geo.weights.name
-LABELS_PATH = MODEL_DIR / BIRDNET_V2_4.acoustic.labels.name
 
 
 def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
@@ -92,11 +98,22 @@ async def register_models(model: BirdnetModel) -> None:
         await session.commit()
 
 
-class UnsupportedSampleRateError(ValueError):
-    """The audio file is not at the model's 48 kHz.
+class NonFiniteScoresError(RuntimeError):
+    """The model gave NaN or infinity for a window.
 
-    BirdNET does not resample (ADR-0011): the Recorder's processed stream is
-    48 kHz, and a raw-only profile is valid only for a 48 kHz microphone.
+    ``NaN >= min_confidence`` is false, so without this check the recording
+    would end as ``done`` with no detections and never be analysed again.
+    It is a fault of the run, not of the recording.
+    """
+
+
+class UnsupportedSampleRateError(ValueError):
+    """The audio file is not at the 48 kHz the Recorder delivers.
+
+    Windows and timestamps are counted at 48 kHz (ADR-0011): the Recorder's
+    processed stream is 48 kHz, and a raw-only profile is valid only for a
+    48 kHz microphone.  The worker resamples from there for a model that
+    hears another rate, never from an arbitrary file rate.
     """
 
 
@@ -140,7 +157,7 @@ def read_tail(path: Path, n_samples: int) -> np.ndarray | None:
     Returns ``None`` when the file is shorter or not at the model's rate.
     """
     info = sf.info(str(path))
-    if info.samplerate != MODEL_SR or info.frames < n_samples:
+    if info.samplerate != INPUT_SR or info.frames < n_samples:
         return None
     tail, _ = sf.read(str(path), start=info.frames - n_samples, dtype="float32")
     if tail.ndim > 1:
@@ -192,17 +209,12 @@ def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_u
         return in_use if in_use is not None else model()
 
 
-def _flat_sigmoid(x: np.ndarray, sensitivity: float = 1.0) -> np.ndarray:
-    """BirdNET sigmoid calculation (negative sensitivity matches birdnetlib/analyzer)."""
-    res = 1.0 / (1.0 + np.exp(sensitivity * np.clip(x, -15, 15)))
-    return res
-
-
 class BirdNETService(SilvaService):
     """BirdNET singleton background worker.
 
-    Pulls unanalyzed audio segments from the database, runs the native
-    ai-edge-litert model, and stores detections.
+    Pulls unanalyzed audio segments from the database, runs the model the
+    ``model`` setting selects (LiteRT for V2.4, ONNX Runtime for V3.0), and
+    stores detections.
     """
 
     service_name = "birdnet"
@@ -224,10 +236,16 @@ class BirdNETService(SilvaService):
         self.birdnet_config: BirdnetSettings | None = None
         self.station_config: StationSettings | None = None
         # The model whose files are pinned in ``silvasonic.birdnet.models``;
-        # every detection names its row in ``analysis_models`` (ADR-0046)
+        # every detection names its row in ``analysis_models`` (ADR-0046).
+        # The ``model`` setting replaces it when the worker loads one.
         self.model = BIRDNET_V2_4
         self.model_id = self.model.acoustic.id
         self.geo_model_id = self.model.geo.id
+        self.label_table: LabelTable | None = None
+        self.range_model: RangeModel | None = None
+        # A ``model`` value that could not be loaded: not tried again until
+        # the setting changes, since every try reads and hashes the files.
+        self.failed_model: str | None = None
         self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / "clips"
@@ -282,6 +300,9 @@ class BirdNETService(SilvaService):
     def _get_allowed_species_mask(self, labels: list[str], week: int) -> tuple[np.ndarray, bool]:
         """Build the boolean mask of species plausible at the location in ``week``.
 
+        The range model of the model in use decides, at BirdNET's threshold
+        of 0.03; a class it does not know (a sound class) is always allowed.
+
         Args:
             labels: Model labels, one per output class.
             week: BirdNET week (1-48) of the recordings the mask applies to.
@@ -295,24 +316,16 @@ class BirdNETService(SilvaService):
         allowed_mask = np.ones(len(labels), dtype=bool)
 
         if self.station_config.latitude is not None and self.station_config.longitude is not None:
-            # We must run the meta-model to determine allowed species
             loc_filter_active = True
             try:
-                meta_interp = Interpreter(model_path=str(META_MODEL_PATH), num_threads=1)
-                meta_interp.allocate_tensors()
-                meta_in = meta_interp.get_input_details()[0]["index"]
-                meta_out = meta_interp.get_output_details()[0]["index"]
-
-                meta_input = np.array(
-                    [[self.station_config.latitude, self.station_config.longitude, week]],
-                    dtype=np.float32,
+                if self.range_model is None:
+                    self.range_model = load_range_model(self.model, MODEL_DIR)
+                if self.label_table is None:
+                    self.label_table = read_label_table(self.model, MODEL_DIR)
+                probabilities = self.range_model.probabilities(
+                    self.station_config.latitude, self.station_config.longitude, week
                 )
-                meta_interp.set_tensor(meta_in, meta_input)
-                meta_interp.invoke()
-
-                # Threshold >= 0.03 according to spike finding
-                loc_filter = meta_interp.get_tensor(meta_out)[0]
-                allowed_mask = loc_filter >= 0.03
+                allowed_mask = allowed_classes(probabilities, self.label_table.geo_index)
                 log.info(
                     "birdnet.location_filter_active",
                     species_allowed=int(np.sum(allowed_mask)),
@@ -321,6 +334,11 @@ class BirdNETService(SilvaService):
             except Exception as e:
                 log.warning("birdnet.location_filter_failed", error=str(e))
                 loc_filter_active = False
+            finally:
+                # Masks are cached per week: the range model is needed once a
+                # week of recordings, not between.  Kept, V2.4's would hold
+                # about 45 MB for good.
+                self.range_model = None
 
         return allowed_mask, loc_filter_active
 
@@ -328,7 +346,7 @@ class BirdNETService(SilvaService):
         self,
         recording: Recording,
         audio_path: Path,
-        interpreter: Interpreter,
+        engine: AcousticEngine,
         labels: list[str],
         allowed_mask: np.ndarray,
         loc_filter_active: bool,
@@ -354,11 +372,11 @@ class BirdNETService(SilvaService):
         # Load audio blocking call bound to executor
         def _load() -> tuple[np.ndarray, np.ndarray]:
             audio, sr = sf.read(str(audio_path), dtype="float32")
-            if sr != MODEL_SR:
+            if sr != INPUT_SR:
                 # Windows and timestamps would be scaled wrongly, the
                 # detections meaningless
                 raise UnsupportedSampleRateError(
-                    f"{audio_path.name} is at {sr} Hz, the model expects {MODEL_SR} Hz"
+                    f"{audio_path.name} is at {sr} Hz, the worker expects {INPUT_SR} Hz"
                 )
             if audio.ndim > 1:
                 audio = audio.mean(axis=1)
@@ -375,14 +393,10 @@ class BirdNETService(SilvaService):
 
         # Slice segments
         overlap = self.birdnet_config.overlap_s
-        step = int((WINDOW_SECS - overlap) * MODEL_SR)
+        step = int((WINDOW_SECS - overlap) * INPUT_SR)
 
         detections: list[Detection] = []
-        input_idx = interpreter.get_input_details()[0]["index"]
-        output_idx = interpreter.get_output_details()[0]["index"]
-
-        # Fast inversion for sigmoid according to spike v3
-        adj_sens = max(0.5, min(1.0 - (self.birdnet_config.sensitivity - 1.0), 1.5))
+        sensitivity = self.birdnet_config.sensitivity
 
         # Window offsets index the buffer: lead-in (if any) + the recording
         offset = len(lead)
@@ -391,30 +405,38 @@ class BirdNETService(SilvaService):
             starts.insert(0, 0)  # the seam window, centred on the boundary
             audio = np.concatenate([lead, audio])
 
+        # The model's view of the same buffer: resampled once, not per window,
+        # so no window starts with the resampler's warm-up
+        rate = engine.sample_rate_hz
+        heard = await loop.run_in_executor(None, resample, audio, INPUT_SR, rate)
+        model_window = engine.window_samples
+
         for start_idx in starts:
             if self._shutdown_event.is_set():
                 break
 
-            chunk = audio[start_idx : start_idx + WINDOW_SAMPLES]
-            if len(chunk) < WINDOW_SAMPLES:
-                padded = np.zeros(WINDOW_SAMPLES, dtype=np.float32)
+            model_start = round(start_idx * rate / INPUT_SR)
+            chunk = heard[model_start : model_start + model_window]
+            if len(chunk) < model_window:
+                padded = np.zeros(model_window, dtype=np.float32)
                 padded[: len(chunk)] = chunk
                 chunk = padded
 
-            # Inference
             def _infer(c: np.ndarray = chunk) -> np.ndarray:
-                interpreter.set_tensor(input_idx, c.reshape(1, WINDOW_SAMPLES))
-                interpreter.invoke()
-                return interpreter.get_tensor(output_idx)[0]
+                return engine.scores(c, sensitivity)
 
-            raw = await loop.run_in_executor(None, _infer)
-            scores = _flat_sigmoid(raw, sensitivity=-adj_sens)
+            scores = await loop.run_in_executor(None, _infer)
+            if not np.isfinite(scores).all():
+                raise NonFiniteScoresError(
+                    f"{self.model.key} gave NaN or infinity for the window at "
+                    f"{(start_idx - offset) / INPUT_SR:.1f} s"
+                )
 
             # Mask and threshold filter
             mask = (scores >= self.birdnet_config.min_confidence) & allowed_mask
             hits = np.where(mask)[0]
 
-            w_start_td = timedelta(seconds=(start_idx - offset) / MODEL_SR)
+            w_start_td = timedelta(seconds=(start_idx - offset) / INPUT_SR)
             w_end_td = w_start_td + timedelta(seconds=WINDOW_SECS)
 
             for i in hits:
@@ -444,7 +466,7 @@ class BirdNETService(SilvaService):
                 clip_path = self.clips_dir / clip_filename
 
                 # Audio slicing logic: ± clip_padding_s
-                pad_samples = int(self.birdnet_config.clip_padding_s * MODEL_SR)
+                pad_samples = int(self.birdnet_config.clip_padding_s * INPUT_SR)
                 slice_start = max(0, start_idx - pad_samples)
                 slice_end = min(len(audio), start_idx + WINDOW_SAMPLES + pad_samples)
 
@@ -455,7 +477,7 @@ class BirdNETService(SilvaService):
                     dest: Path = clip_path,
                     aud: np.ndarray = audio,
                 ) -> bool:
-                    return write_clip(dest, aud[s_start:s_end], MODEL_SR)
+                    return write_clip(dest, aud[s_start:s_end], INPUT_SR)
 
                 written = await loop.run_in_executor(None, _write_clip)
                 det_clip_path = f"clips/{clip_filename}" if written else None
@@ -475,7 +497,7 @@ class BirdNETService(SilvaService):
                 detections.append(det)
 
         # Explicit memory cleanup
-        del audio
+        del audio, heard
         gc.collect()
 
         return detections
@@ -588,7 +610,100 @@ class BirdNETService(SilvaService):
 
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
         """Describe detected labels as classes of the model's label set."""
-        return [v24_label(label) for label in sorted(set(labels))]
+        known = self.label_table.by_name() if self.label_table is not None else {}
+        return [known.get(label) or v24_label(label) for label in sorted(set(labels))]
+
+    async def _activate_model(self, key: str) -> tuple[AcousticEngine, list[str]]:
+        """Load the model the ``model`` setting names; the one in use until then stays.
+
+        Only the pinned files are run, and only under a row that describes
+        them (ADR-0046).  Loading reads hundreds of megabytes, so it runs
+        beside the event loop.
+
+        Returns:
+            The engine and the label of each output class.
+
+        Raises:
+            KeyError: For a key no model is pinned under.
+            Exception: Whatever verifying, reading, loading or registering raises.
+        """
+        assert self.birdnet_config is not None
+        model = MODELS[key]
+        threads = self.birdnet_config.thread_count
+
+        def _load() -> tuple[AcousticEngine, LabelTable]:
+            verify_files(model, MODEL_DIR)
+            table = read_label_table(model, MODEL_DIR)
+            return load_engine(model, MODEL_DIR, threads), table
+
+        engine, table = await asyncio.get_running_loop().run_in_executor(None, _load)
+        await register_models(model)
+        self.model = model
+        self.model_id = model.acoustic.id
+        self.geo_model_id = model.geo.id
+        self.label_table = table
+        self.range_model = None  # loaded with the first species mask
+        log.info("birdnet.model_loaded", model=key, classes=len(table.labels))
+        return engine, table.names
+
+    async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
+        """Load ``key``; V2.4 when it cannot be loaded, so the analysis never stands.
+
+        A value the settings accept can still fail to load: its files are
+        not in the image, or its row in ``analysis_models`` differs.  Ending
+        the worker would only make the Controller start it into the same
+        failure.  The fallback is logged once, as an error, with the reason.
+
+        Raises:
+            Exception: Only when V2.4 itself cannot be loaded.
+        """
+        try:
+            return await self._activate_model(key)
+        except Exception as exc:
+            if key == BIRDNET_V2_4.key:
+                raise
+            reason = str(exc)
+        # Outside the except block, like in ``_switch_model``: a model half
+        # loaded must be gone before V2.4 loads.
+        gc.collect()
+        log.error("birdnet.model_fallback", model=key, running_on=BIRDNET_V2_4.key, error=reason)
+        return await self._activate_model(BIRDNET_V2_4.key)
+
+    def _release_model(self) -> None:
+        """Drop this object's references to the model in use before another one loads.
+
+        Old and new together would exceed the worker's memory limit.  The
+        engine itself is held by ``run()``, which drops it as well.
+        """
+        self.label_table = None
+        self.range_model = None
+        gc.collect()
+
+    async def _switch_model(
+        self, wanted: str, previous: str
+    ) -> tuple[AcousticEngine, list[str]] | None:
+        """Load ``wanted`` after the model in use was released; ``previous`` if that fails.
+
+        A failed value is kept in ``failed_model`` until the setting changes.
+
+        Returns:
+            The engine and its labels, or None when not even V2.4 loads.
+        """
+        error: str | None = None
+        try:
+            return await self._activate_model(wanted)
+        except Exception as exc:
+            error = str(exc)
+        # Outside the except block: its traceback would keep a half-loaded
+        # model alive while the previous one loads again.
+        gc.collect()
+        self.failed_model = wanted
+        log.error("birdnet.model_change_failed", model=wanted, running_on=previous, error=error)
+        try:
+            return await self._activate_or_fall_back(previous)
+        except Exception as exc:
+            log.error("birdnet.init_failed", error=str(exc))
+            return None
 
     async def _enrich_species(self, labels: set[str]) -> None:
         """Queue the detected labels for the Wikipedia lookup and return at once.
@@ -631,20 +746,7 @@ class BirdNETService(SilvaService):
         self.health.update_status("birdnet", True, "initializing native engine")
 
         try:
-            # Only the pinned files are run, and only under a row that
-            # describes them (ADR-0046)
-            verify_files(self.model, MODEL_DIR)
-
-            with open(LABELS_PATH) as f:
-                labels = [line.strip() for line in f.readlines()]
-
-            interpreter = Interpreter(
-                model_path=str(MODEL_PATH), num_threads=self.birdnet_config.thread_count
-            )
-            interpreter.allocate_tensors()
-
-            await register_models(self.model)
-
+            engine, labels = await self._activate_or_fall_back(self.birdnet_config.model)
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
             self.health.update_status("birdnet", False, str(e))
@@ -652,6 +754,8 @@ class BirdNETService(SilvaService):
             # Crash fast
             return
 
+        if self.model.key != self.birdnet_config.model:
+            self.failed_model = self.birdnet_config.model
         self.health.update_status("birdnet", True, "idle")
         self.enrichment.start()
 
@@ -666,6 +770,23 @@ class BirdNETService(SilvaService):
             prev_lat = self.station_config.latitude if self.station_config else None
             prev_lon = self.station_config.longitude if self.station_config else None
             await self._refresh_config()
+            # Another model: free the one in use, load the new one, and go back
+            # to the old one if that fails.  A failed value waits for the next
+            # change of the setting.
+            wanted = self.birdnet_config.model if self.birdnet_config else self.model.key
+            if wanted != self.failed_model:
+                self.failed_model = None
+            if wanted not in (self.model.key, self.failed_model):
+                previous = self.model.key
+                species_masks.clear()
+                del engine, labels
+                self._release_model()
+                switched = await self._switch_model(wanted, previous)
+                if switched is None:
+                    self.health.update_status("birdnet", False, "no model could be loaded")
+                    await asyncio.sleep(5)
+                    return
+                engine, labels = switched
             # A new location invalidates every cached species mask
             if self.station_config and (
                 self.station_config.latitude != prev_lat
@@ -726,7 +847,7 @@ class BirdNETService(SilvaService):
                     detections = await self._process_recording(
                         recording,
                         audio_path,
-                        interpreter,
+                        engine,
                         labels,
                         allowed_mask,
                         loc_filter_active,
@@ -746,6 +867,11 @@ class BirdNETService(SilvaService):
                     self.stats.record_analyzed(recording.id, elapsed, len(detections))
                     if detections:
                         await self._enrich_species({d.label for d in detections})
+
+                except NonFiniteScoresError as e:
+                    # Not final: the claim stays ``running`` and is taken over
+                    # after CLAIM_LEASE, like the claim of a worker that died.
+                    self.stats.record_error(recording.id, e)
 
                 except UnsupportedSampleRateError as e:
                     log.warning(
