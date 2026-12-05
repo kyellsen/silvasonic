@@ -1,0 +1,183 @@
+# ADR-0047: Fleet Stage 1 — Stations Report Their Status
+
+> **Status:** Proposed • **Date:** 2026-12-05 • **Decides what [ADR-0034](0034-authentication-and-authorization.md) and [ADR-0038](0038-connection-classes-and-upload-path.md) left open:** how a station proves its identity to a fleet server
+
+## 1. Context & Problem
+
+From 2027-01-01 two stations run continuously at one house, and the year of data counts from that day. A station that stops recording, fills its disk or loses its clock has to be noticed within the hour, not at the next look. Today nothing outside a station knows how it is doing: [ADR-0032](0032-api-first-station-contract.md) and [ADR-0036](0036-svelte-spa-frontend.md) reserve a place for a fleet server and its Console, and nothing of either exists.
+
+Kyell fixed the first stage on 2026-12-05: **overview and alarm for his own stations.** Collecting results centrally is the second stage; other users and remote control come after v1.0.
+
+Four things bound the design:
+
+*   A station sits behind a home router, later behind a mobile carrier. Nothing reaches it from outside.
+*   Recording never depends on anything decided here (AGENTS.md §1).
+*   Every client reads a station through `/api/v1` and nothing else (ADR-0032).
+*   How people sign in is not decided (ADR-0034 is *Proposed*), and the Station API has no authentication of its own yet.
+
+## 2. Decision
+
+**We chose:** each station pushes a status report to one fleet server over HTTPS, once a minute, in the representations of the Station API. The fleet server keeps the last report, a thin history and the daily detection counts, shows them in the Console, and raises an alarm when a station falls silent or a microphone stops recording. Nothing flows from the server to a station.
+
+The contract is [`docs/api/fleet-openapi.yaml`](../api/fleet-openapi.yaml); the shapes are proposed in `silvasonic.core.schemas.fleet` (AGENTS.md §8).
+
+### 2.1 What a station reports
+
+A report is an envelope around documents the Station API already serves:
+
+| Part | Representation | What it answers |
+| --- | --- | --- |
+| `station` | `Station` (`GET /station`) | Identity, name, software and contract version, hardware model, time zone; the location coarsened (§2.5) |
+| `status` | `StationStatus` (`GET /station/status`) | Clock state, uptime, microphones recording against expected, analysis and upload backlog, state of every component |
+| `microphones` | `Microphone[]` (`GET /microphones`) | Per microphone: enabled, enrolled, connected, recording state, time of the last segment |
+| `storage` | `Storage` (`GET /storage`) | Disk use, retention level, days until cleanup |
+| `detection_timeline` | `DetectionTimeline` with `bucket=day` | Detections and species per day: today and the seven days before, in the station's time zone |
+
+The envelope adds three fields of its own: `id` (a UUIDv7, so a repeated delivery has no second effect), `sent_at` (the station's clock) and `dropped_count` (§2.2).
+
+*   **No audio, no clips, no detections, no species, no log lines.** Counts per day are the only trace of what was heard.
+*   **The same representations, not a summary of them.** ADR-0032 says a station reports "in the same representations". A field the Station API gains then reaches the fleet without a change to the reporter, the Console draws a reported microphone with the component that draws a local one, and stage 2 adds collections instead of replacing a format.
+*   **A part the station could not produce is `null`.** A station whose database is locked still reports that it is alive and which part is missing. The reporter remembers the last `station` document it read, so an identity is always there.
+*   **Last contact is not reported; it is measured.** The server notes when a report arrives, by its own clock. The difference to `sent_at` is an independent check of the station's clock: a station that believes itself synchronised and is an hour off shows here and nowhere else.
+*   A report is about 5 KB. At one a minute that is some 7 MB a day, uncompressed. Request compression arrives with the metered uplinks of ADR-0038.
+
+### 2.2 Direction, cadence and loss
+
+*   **The station calls; the server never does.** One `POST /api/v1/reports` over HTTPS with the certificate checked against the system's trust store. The answer is `204` and carries nothing the station acts on. Plain HTTP is accepted only for a loopback or private address and only with `SILVASONIC_FLEET_ALLOW_HTTP=true`, which the desk test uses.
+*   **Once a minute,** with ±10 % jitter so that a fleet does not answer a server restart in one wave. This is the interval ADR-0038 gives unmetered connections; the interval of a metered one is that ADR's business.
+*   **One attempt per interval, no queue.** A report that cannot be delivered is dropped. The next interval sends a newer one and says in `dropped_count` how many were dropped since the last delivery.
+    *   A status loses its value as it ages. Replaying three hours of stale minutes tells nobody anything the gap does not.
+    *   The gap is the message, and the server sees it without help.
+    *   The daily counts repeat for eight days, so an outage of up to a week loses none of them.
+    *   Nothing is written to the station's disk: no file can grow, wear the medium or be left half-written. The reporter holds one report in memory.
+    *   `dropped_count` separates the two causes of a gap: a station that kept running and could not get through reports a count that fits the gap; one that was off reports a small count and a short uptime.
+*   **A refusal slows the reporter down, never stops it.** `429` and `503` are obeyed by their `Retry-After`. After `401` (token unknown or revoked) it tries every 15 minutes. It never exits on its own.
+
+### 2.3 Station token
+
+*   **One token per station:** `sft_` followed by 32 random bytes, sent as `Authorization: Bearer`. The server stores its SHA-256 hash, a recognisable prefix, a name and the times of creation and last use, and shows the secret once.
+*   **It is the token of ADR-0034 with another issuer.** `sst_` is issued by a station and lets a client into that station. `sft_` is issued by a fleet server and lets one station report to it. Same construction, so one implementation serves both; another prefix, so neither a person nor a secret scanner confuses them.
+*   **It grants one thing:** `POST /reports` for its own station. It reads nothing. The roles of ADR-0034 do not apply to it.
+*   **How a station gets it.** The operator creates the token on the server, by command line or in the Console, and puts it into the station's `.env` beside the server's address (`SILVASONIC_FLEET_URL`, `SILVASONIC_FLEET_TOKEN`). It is a credential of the device: it lives on the device, is named after it on the server and is revoked there.
+*   **The first report binds it.** A station has had its own UUIDv7 since first boot ([ADR-0033](0033-unified-naming-and-global-identifiers.md)); the token is bound to the station id of the first report it delivers. The same token arriving with another id is refused (`409 station_mismatch`). To rotate, the operator issues a second token for the station and revokes the first.
+*   **People** read the Console behind one login at the server's reverse proxy, the temporary arrangement the station's own Gateway uses today. When ADR-0034 is implemented its sessions replace that login on both.
+
+### 2.4 Who reports: a `fleet-agent` service on the station
+
+A new Tier 1 service, optional, started only on a station that has a fleet server (compose profile `fleet`). It is a client of the Station API like any other: it reads `http://api:8000/api/v1` and posts to the fleet server. Specified in [`docs/services/fleet_agent.md`](../services/fleet_agent.md).
+
+*   **It can fail in every way without touching recording.** It has no database access, no recordings mount, no Podman socket and no writable volume. It runs under its own limits (`128m`, `0.1` CPU, `oom_score_adj=500`): the kernel takes it before any service the station needs.
+*   **The component that talks to the internet knows the least.** It holds one secret, the station token, and sees only what the API shows.
+*   **It proves the contract.** It is the first client of `/api/v1` that is not a browser, and it survives every change behind that contract.
+*   **A station without a fleet runs nothing extra.**
+*   When the Station app can write settings, the address and the token move from `.env` into a `fleet` settings section and the service becomes a module the Controller manages (ADR-0013). Until then it is configured by environment, like the API.
+
+### 2.5 What the server stores
+
+| Data | Kept |
+| --- | --- |
+| The station: id, name, time of the first and the last report | until the station is deleted |
+| The last report, whole | until the next one replaces it |
+| History: one row of numbers per report (state, microphones recording and expected, disk use, days until cleanup, clock state and offset, uptime, dropped count, software version) | 90 days |
+| Detections and species per day | until the station is deleted |
+| Alerts: raised, resolved | until the station is deleted |
+| Station tokens: hash, prefix, name, times | until revoked |
+
+*   **Never stored:** audio, detections, species, and the address a report came from. The reverse proxy's access log is kept for at most seven days.
+*   **Deleting a station** removes all of the above and revokes its tokens.
+*   **The location is coarse.** The reporter rounds latitude and longitude to two decimals (about 1.1 km by 0.65 km at 54° N) and drops the elevation before it sends. The exact position stays on the station, where the species filter needs it. Stage 1 has no function that needs more than a region, the Console sits on the public internet behind one shared login, and a finer value can be sent later while a sent one cannot be recalled.
+*   **The engine is SQLite in WAL mode,** one file on a volume, with the station's own database code (ADR-0037 leaves the choice to the fleet server). Two stations fill about 40 MB in 90 days (estimate). Stage 2 decides whether collected results need another engine.
+
+### 2.6 Alarms
+
+| Code | Raised when | Resolved by |
+| --- | --- | --- |
+| `station.silent` | no report has arrived for 15 minutes | the next report |
+| `recording.stalled` | a report shows an enrolled, enabled microphone without a segment for 15 minutes, both times by the station's clock | a report with a newer segment |
+
+*   **One message when an alarm is raised and one when it is resolved.** The second says how long it lasted and, from `dropped_count` and the uptime, whether the station kept running.
+*   **The server's own outage is not a station's silence.** After a start it waits one full silence period before it judges anyone.
+*   **Everything else is shown, not sent:** an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station `degraded` in the Console. Stage 1 sends no message for them.
+*   **Channel.** Messages leave through one interface whose channels are configured, not coded. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.
+*   **A server that is down raises no alarm.** Something outside the VM has to poll `GET /api/v1/health`. Home Assistant on the house's `brain` is at hand: the house watches the server, the server watches the house.
+
+### 2.7 Server and Console
+
+*   **The server is a service of this repository,** `services/fleet` ([`docs/services/fleet.md`](../services/fleet.md)): FastAPI on the stack of the `api` service, one container, built to run on a VM behind a stock reverse proxy that terminates TLS. What the VM has to provide is listed in [`docs/deployment/fleet_server.md`](../deployment/fleet_server.md); the VM itself belongs to the infrastructure repositories.
+*   **The Console is the Station app,** not a second application. The SvelteKit code base in `web/` gains two routes, the list of stations and one station, and decides at start from `GET /info` whether it faces a station or a fleet server. The static build is served by the fleet server's image as it is by the station's Gateway. Reported documents have the station's schemas, so cards, state dots, charts and formats are used as they are.
+*   A second application becomes right when the Console has its own navigation, accounts and release rhythm. `web/` then turns into a workspace with two applications over shared packages, which moves files and rewrites none.
+
+## 3. Options Considered
+
+**Transport**
+
+*   **A push monitor as the whole solution** (Healthchecks, Uptime Kuma; item 13 of the [prior-art survey](../development/research/prior_art_2026_11.md)): Rejected as the solution. It yields the silence alarm in an afternoon, and no overview, no state of a microphone and no place for stage 2. It stays the fallback should the build slip past 2027-01-01.
+*   **MQTT:** Rejected. It needs a broker on the server and a second protocol beside HTTP; the survey notes that BirdNET-Go's MQTT uplink drops out with its broker.
+*   **The server polls the stations over a tailnet:** Rejected. It needs a way in, ties the fleet to one VPN (rejected as the only method in ADR-0034), and Tailscale reaches the station only with v0.12.0.
+*   **A metrics stack** (Prometheus remote write, node exporter): Rejected. Its labels and series are a second vocabulary beside the contract, and the Console could not reuse a single view.
+
+**Report format**
+
+*   **A summary schema of its own** with only the fields stage 1 shows: Rejected. It is a second vocabulary to keep in step with the first, every new field needs a change on both sides, and stage 2 would replace it.
+
+**Loss**
+
+*   **Buffer on disk and replay:** Rejected. It needs a writable volume, a bound and a cleanup on the device whose first rule is not to risk recording, to deliver data nobody reads.
+
+**Where the reporter lives**
+
+*   **Inside the `api` service:** Rejected. It costs no container, and it turns the most exposed process of the station into one that holds a credential for another system and opens connections outwards.
+*   **Inside the Processor, beside the Cloud-Sync-Worker:** Rejected. It would read the database and compute again what the API computes, and it puts more network code into the service whose Janitor the station needs to survive. ADR-0038 separates the control plane from the data plane; the Cloud-Sync-Worker stays the data plane.
+
+**Identity**
+
+*   **A claim code:** the station shows a code, the operator enters it in the Console, the station fetches its token. Deferred. It is the right flow for strangers, with an endpoint that anyone can call and that must be rate-limited; for two stations of one owner it replaces one line in a file.
+*   **A client certificate per station:** Deferred. Stronger than a bearer token, at the price of an authority to run and certificates to renew on unattended devices.
+
+**Alarm channel**
+
+| Channel | For | Against |
+| --- | --- | --- |
+| ntfy, self-hosted on the VM or `ntfy.sh` | Push within seconds; free software; one HTTP request | An app on the phone; self-hosted it is one more service on the VM, and instant delivery to an iPhone passes a wake-up through `ntfy.sh` |
+| E-mail | Every device, no app, a written record | No push, minutes of delay; a mailbox credential on the VM |
+| Webhook to Home Assistant on `brain` | Uses what the house has | It sits behind the same connection as the stations and cannot be reached when the house is offline |
+| Signal through `signal-cli` | The messenger Kyell uses | A linked device with the whole account on a public server |
+| Web Push from the Console | No third party, no app | A service worker, stored subscriptions and a trusted certificate; more than this stage has time for |
+
+## 4. Consequences
+
+*   **Positive:**
+    *   A silent station or a silent microphone is noticed within about a quarter of an hour, from anywhere.
+    *   Station, fleet server and Console share one vocabulary and one web code base; stage 2 extends both.
+    *   The open question of ADR-0034 and ADR-0038, how a station proves its identity to a fleet, is answered with the mechanism ADR-0034 already describes.
+    *   A station depends on the server for nothing. With the server gone it loses a watcher and no data.
+*   **Negative:**
+    *   One more container on a reporting station, about 50 MB of memory (estimate).
+    *   The fleet server validates reports with the station's schemas, so a field added to `Station`, `StationStatus`, `Microphone`, `Storage` or `DetectionTimeline` must be optional on input. A test replays one recorded report of every released version.
+    *   A public endpoint has to be run, patched, backed up and watched.
+    *   Until ADR-0034 is implemented the Console has one shared login and no roles.
+    *   The status history of an outage is lost by design.
+    *   When the house loses its connection, every station there raises an alarm at once.
+    *   `compose.yml` passes the whole `.env` to every service, so the station token is readable by the station's other containers until services get secrets of their own (v0.13.0).
+    *   When the Station API authenticates (ADR-0034), the fleet-agent needs a `viewer` token that no person had to create. ADR-0034 says only a signed-in person creates one; it needs a provision for the station's own services.
+*   **Not in this stage:** results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain ([ADR-0035](0035-https-and-certificates.md)); repeated reminders and acknowledging an alert.
+
+### Open: Kyell decides
+
+| Question | Recommended | Alternatives |
+| --- | --- | --- |
+| Alarm channel | ntfy for push, e-mail as the second channel | one of the two alone; the others of §3 |
+| Silence period | 15 minutes, for the station and for a microphone | 5 minutes (more false alarms from router restarts), 60 minutes |
+| Location on the server | two decimals | none; one decimal (about 11 km); exact |
+| Access to the Console in stage 1 | the proxy's login on the public name | reachable in the tailnet only, which leaves `POST /reports` as the server's one public path |
+| Report interval | 60 s | 5 minutes: a twelfth of the traffic, and "last contact" goes stale |
+| History | 90 days of rows, daily counts and alerts without limit | 30 days; thinning to hourly rows and keeping a year |
+| Name of the station's service | `fleet-agent` | `reporter` (says the one direction, misfits stage 2 and later) |
+
+### On acceptance these documents change
+
+*   `VISION.md`: Deployment & Fleet Management, and the service tables (`fleet-agent`; the fleet server beside them).
+*   `docs/glossary.md`: Fleet server, Console, fleet-agent, station report, station token.
+*   ADR-0034 (the sentence deferring a station's identity, and the token for the station's own services) and ADR-0038 (its first open point).
+*   `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` (the `fleet` profile and its variables).
+*   `ROADMAP.md`: the version this stage gets; the plan is [Milestone: Fleet Stage 1](../development/milestones/milestone_fleet_stage_1.md).
