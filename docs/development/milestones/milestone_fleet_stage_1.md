@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 2 to 4 are built: the fleet server accepts reports, serves them, judges and sends messages. It has no image yet and no station reports to it (Phase 5). ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
+> **Status:** 🚧 In progress — Phases 2 to 4 are built: the fleet server accepts reports, serves them, judges and sends messages. Phase 5's Fleet-Agent is built and delivers to the server in tests; its system tests are open, and the server has no image yet. ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -117,15 +117,15 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] Scaffold `services/fleet-agent` following the Service Blueprint
-- [ ] Build a report from the Station API; round the location; `null` for a part that cannot be read; the remembered `station`
-- [ ] The loop: interval with jitter, one attempt, drop and count, `Retry-After`, slow retry after `401`, refusal of `http://` outside the desk test
-- [ ] `compose.yml`: service under the profile `fleet` with `mem_limit`, `cpus` and `oom_score_adj`; `.env.example`; port in `docs/arch/port_allocation.md`
+- [x] Scaffold `services/fleet-agent` following the Service Blueprint
+- [x] Build a report from the Station API; round the location; `null` for a part that cannot be read; the remembered `station`
+- [x] The loop: interval with jitter, one attempt, drop and count, `Retry-After`, slow retry after `401`, refusal of `http://` outside the desk test
+- [x] `compose.yml`: service under the profile `fleet` with `mem_limit`, `cpus` and `oom_score_adj`; `.env.example`; port in `docs/arch/port_allocation.md`
 
 ### Test
 
-- [ ] Unit (`httpx.MockTransport`): each part becomes `null` when its request fails; the location leaves with two decimals and no elevation; `dropped_count` rises with failures and returns to zero; a `401` slows the loop; no failure ends it; one report is held, never a list
-- [ ] Integration: the agent, in front of a stand-in Station API, delivers to the fleet server's application in one process; the station appears with the right state
+- [x] Unit (`httpx.MockTransport`): each part becomes `null` when its request fails; the location leaves with two decimals and no elevation; `dropped_count` rises with failures and returns to zero; a `401` slows the loop; no failure ends it; one report is held, never a list
+- [x] Integration: the agent, in front of a stand-in Station API, delivers to the fleet server's application in one process; the station appears with the right state
 - [ ] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged
 - [ ] System: the agent's container has written no file after an hour of failed deliveries (`podman diff`)
 
@@ -177,7 +177,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [ ] `deploy/fleet/`: compose file, Caddyfile, `.env.example`
 - [ ] `services/fleet/Containerfile` with its resource limits; the image serves the Console's build
-- [ ] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
+- [x] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
 - [ ] The documents ADR-0047 names under "On acceptance"
 - [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs
 

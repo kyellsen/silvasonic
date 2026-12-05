@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a Python process; no station reports yet, because the [Fleet-Agent](../../docs/services/fleet_agent.md) is not built.
+**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a Python process; the [Fleet-Agent](../fleet-agent/README.md) reports to it, so far in tests only.
 **Target:** The container image with the Console's static build in it, and the example to run it behind a reverse proxy. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 > [!WARNING]
@@ -123,5 +123,5 @@ None. The server has no settings table; everything is in the variables above.
 *   [ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md) — Fleet Stage 1: Stations Report Their Status
 *   [Fleet API contract](../../docs/api/index.md#fleet-api) · [`fleet-openapi.yaml`](../../docs/api/fleet-openapi.yaml)
 *   [Fleet Server Deployment](../../docs/deployment/fleet_server.md) — what a server has to provide
-*   [Fleet-Agent](../../docs/services/fleet_agent.md) — the service that reports (planned)
+*   [Fleet-Agent](../fleet-agent/README.md) — the service that reports
 *   [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md)

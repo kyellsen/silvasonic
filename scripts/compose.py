@@ -26,6 +26,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TIER1_OOM_SCORE_ADJ = 300
 
 
+def fleet_agent_runs() -> bool:
+    """Whether this station reports to a fleet server (ADR-0047).
+
+    The Fleet-Agent runs where ``SILVASONIC_FLEET_URL`` is set, in the
+    environment or in ``.env``; a station without a fleet does not run it.
+    """
+    return bool(os.environ.get("SILVASONIC_FLEET_URL") or load_env_value("SILVASONIC_FLEET_URL"))
+
+
 def compose(*args: str, check: bool = True, quiet: bool = False) -> None:
     """Run a podman-compose command.
 
@@ -65,6 +74,8 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> None:
     profiles = []
     if db_viewer_run:
         profiles.extend(["--profile", "db-viewer"])
+    if fleet_agent_runs():
+        profiles.extend(["--profile", "fleet"])
 
     oom_args = [f"--podman-run-args=--oom-score-adj={TIER1_OOM_SCORE_ADJ}"]
     cmd = [binary, *oom_args, *compose_files, *profiles, *args]
