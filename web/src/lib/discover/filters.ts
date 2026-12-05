@@ -2,6 +2,7 @@
 // species, a microphone, a least confidence and the order. The address holds
 // them beside the time range, so a link reproduces the list and both shells
 // show the same one.
+import { oneOf, put, uuidOf } from "#lib/api/address.ts";
 import type { Params } from "#lib/range/range.ts";
 
 /** The group switch: all detections, or those of one animal group. */
@@ -48,21 +49,14 @@ export const NO_FILTERS: Filters = {
 };
 
 const SLUG = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function oneOf<T extends string>(values: readonly T[], value: string | null, otherwise: T): T {
-  return (values as readonly string[]).includes(value ?? "") ? (value as T) : otherwise;
-}
-
 /** The filters an address names; anything unreadable is no filter. */
 export function parseFilters(params: Params): Filters {
   const species = params.get("species");
-  const microphone = params.get("microphone");
   const confidence = Number(params.get("confidence"));
   return {
     group: oneOf(GROUPS, params.get("group"), NO_FILTERS.group),
     species: species !== null && species.length <= 100 && SLUG.test(species) ? species : null,
-    microphone: microphone !== null && UUID.test(microphone) ? microphone : null,
+    microphone: uuidOf(params.get("microphone")),
     confidence: (CONFIDENCE_STEPS as readonly number[]).includes(confidence) ? confidence : null,
     sort: oneOf(SORTS, params.get("sort"), NO_FILTERS.sort),
   };
@@ -71,15 +65,11 @@ export function parseFilters(params: Params): Filters {
 /** The address parameters with the filters set and every other parameter kept. */
 export function withFilters(params: Params, filters: Filters): URLSearchParams {
   const next = new URLSearchParams(params.toString());
-  const put = (name: string, value: string | null): void => {
-    if (value === null) next.delete(name);
-    else next.set(name, value);
-  };
-  put("group", filters.group === NO_FILTERS.group ? null : filters.group);
-  put("species", filters.species);
-  put("microphone", filters.microphone);
-  put("confidence", filters.confidence === null ? null : String(filters.confidence));
-  put("sort", filters.sort === NO_FILTERS.sort ? null : filters.sort);
+  put(next, "group", filters.group === NO_FILTERS.group ? null : filters.group);
+  put(next, "species", filters.species);
+  put(next, "microphone", filters.microphone);
+  put(next, "confidence", filters.confidence === null ? null : String(filters.confidence));
+  put(next, "sort", filters.sort === NO_FILTERS.sort ? null : filters.sort);
   return next;
 }
 

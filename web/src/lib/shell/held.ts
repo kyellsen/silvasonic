@@ -6,6 +6,7 @@
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { player, type Track } from "./player.svelte.ts";
 import { selection } from "./selection.svelte.ts";
@@ -20,6 +21,16 @@ export function detectionCaption(
   return {
     title: detection.common_name,
     subtitle: [when, microphone].filter(Boolean).join(" · "),
+  };
+}
+
+/** What the player bar says about a recording that plays, in the active language. */
+export function recordingCaption(
+  recording: Schemas["Recording"],
+): Pick<Track, "title" | "subtitle"> {
+  return {
+    title: station.microphoneName(recording.microphone_id) ?? m.recording_title(),
+    subtitle: formatDateTimeFull(new Date(recording.started_at), i18n.locale, range.zone),
   };
 }
 
@@ -42,6 +53,11 @@ function put(detection: Schemas["Detection"]): void {
  */
 export async function rereadHeld(): Promise<void> {
   const locale = i18n.locale;
+  // A recording has no name of the API's; its caption is the app's own words.
+  const playing = player.track;
+  if (playing?.recording) {
+    player.track = { ...playing, ...recordingCaption(playing.recording) };
+  }
   const ids = new Set<string>();
   if (selection.current?.kind === "detection") ids.add(selection.current.detection.id);
   if (player.track?.detection) ids.add(player.track.detection.id);

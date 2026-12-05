@@ -9,7 +9,9 @@
 // expectations from the recorded files, so recording again needs no new
 // numbers in a test. The descriptions of the species are dropped: no view
 // tested here shows them, and they are third-party text with a licence of its
-// own.
+// own. The recordings of a range are its newest ones and its newest ones with
+// detections, so that the filter for those has something to show. One small
+// spectrogram stands for every recording.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 const ORIGIN = process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000";
@@ -27,6 +29,21 @@ async function get(path, query = {}) {
 async function save(name, body) {
   await writeFile(new URL(`${name}.json`, DIR), `${JSON.stringify(body, null, 2)}\n`);
   console.log(`record: ${name}.json`);
+}
+
+async function getBytes(path, query = {}) {
+  const url = new URL(`/api/v1${path}`, ORIGIN);
+  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+/** Two pages of recordings as one, newest first, each recording once. */
+function merged(...pages) {
+  const byId = new Map(pages.flatMap((page) => page.items).map((item) => [item.id, item]));
+  const items = [...byId.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+  return { items, next_cursor: null };
 }
 
 function withoutDescriptions(page) {
@@ -58,4 +75,36 @@ for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
     await get("/stats/detections/timeline", { bucket, from, to, timezone }),
   );
   await save(`heatmap.${name}`, await get("/stats/detections/heatmap", { from, to, timezone }));
+  await save(
+    `recordings.${name}`,
+    merged(
+      await get("/recordings", { from, to, limit: 6, sort: "-started_at" }),
+      await get("/recordings", {
+        from,
+        to,
+        limit: 4,
+        sort: "-started_at",
+        has_detections: true,
+      }),
+    ),
+  );
+  await save(
+    `coverage.${name}`,
+    await get("/stats/recordings/coverage", {
+      bucket: bucket === "hour" ? "hour" : "day",
+      from,
+      to,
+      timezone,
+    }),
+  );
+}
+
+const { from, to } = clock.ranges.season;
+const audible = (await get("/recordings", { from, to, limit: 1, deleted: "exclude" })).items[0];
+if (audible) {
+  await writeFile(
+    new URL("spectrogram.png", DIR),
+    await getBytes(`/recordings/${audible.id}/spectrogram`, { width: 300, height: 100 }),
+  );
+  console.log("record: spectrogram.png");
 }

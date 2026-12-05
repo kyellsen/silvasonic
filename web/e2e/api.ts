@@ -4,9 +4,11 @@
 // "season" are the ranges the answers were recorded for. What the recording
 // does not hold is answered as the API answers it today: 404 with a problem
 // document. A test passes `also` to add or replace an answer, for the
-// endpoints the API does not serve yet (e2e/reported.ts).
+// endpoints the API does not serve yet (e2e/reported.ts). The recording
+// coverage is recorded but passed the same way until the Overview's tests
+// follow an API that answers it.
 import { readFileSync } from "node:fs";
-import type { Page, Route } from "@playwright/test";
+import type { Page, Request, Route } from "@playwright/test";
 import type { components } from "../src/lib/api/schema.d.ts";
 
 export type Schemas = components["schemas"];
@@ -41,7 +43,12 @@ export const recorded = {
   species: ranged<Schemas["SpeciesPage"]>("species"),
   timeline: ranged<Schemas["DetectionTimeline"]>("timeline"),
   heatmap: ranged<Schemas["DetectionHeatmap"]>("heatmap"),
+  recordings: ranged<Schemas["RecordingPage"]>("recordings"),
+  coverage: ranged<Schemas["RecordingCoverage"]>("coverage"),
 };
+
+/** The spectrogram of one recording, played back for every one. */
+const SPECTROGRAM = readFileSync(new URL("./recorded/spectrogram.png", import.meta.url));
 
 const FIXED: Record<string, unknown> = {
   "/info": recorded.info,
@@ -56,6 +63,7 @@ const RANGED: Record<string, Record<RangeName, unknown>> = {
   "/species": recorded.species,
   "/stats/detections/timeline": recorded.timeline,
   "/stats/detections/heatmap": recorded.heatmap,
+  "/recordings": recorded.recordings,
 };
 
 /** What the API answers for a range with nothing in it. */
@@ -113,6 +121,18 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
     const { items } = body as Schemas["SpeciesPage"];
     return { items: items.filter((item) => categories.includes(item.category)), next_cursor: null };
   }
+  if (path === "/recordings") {
+    if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
+    const microphone = url.searchParams.get("microphone_id");
+    const found = url.searchParams.get("has_detections") === "true";
+    const items = (body as Schemas["RecordingPage"]).items.filter(
+      (item) =>
+        (microphone === null || item.microphone_id === microphone) &&
+        (!found || item.detection_count > 0),
+    );
+    if (url.searchParams.get("sort") === "started_at") items.reverse();
+    return { items, next_cursor: null };
+  }
   if (path !== "/detections") return body;
   if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
   const species = listOf(url, "species_id");
@@ -134,6 +154,10 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
 async function answer(route: Route, also: Record<string, unknown>): Promise<void> {
   const url = new URL(route.request().url());
   const path = url.pathname.replace(/^\/api\/v1/, "");
+  if (/^\/recordings\/[^/]+\/spectrogram$/.test(path) && !(path in also)) {
+    await route.fulfill({ status: 200, contentType: "image/png", body: SPECTROGRAM });
+    return;
+  }
   let body: unknown;
   if (path in also) {
     body = also[path];
@@ -170,4 +194,15 @@ export async function playBack(page: Page, also: Record<string, unknown> = {}): 
 /** Whether a test runs in the phone shell. */
 export function onPhone(projectName: string): boolean {
   return projectName === "phone";
+}
+
+/** The next request of a path whose query holds every one of `wanted`. */
+export function asked(page: Page, path: string, wanted: Record<string, string>): Promise<Request> {
+  return page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname === `/api/v1${path}` &&
+      Object.entries(wanted).every(([name, value]) => url.searchParams.get(name) === value)
+    );
+  });
 }

@@ -52,7 +52,7 @@ const timeline: NavEntry = {
   label: () => m.nav_timeline(),
   icon: Activity,
   area: "silvasonic",
-  timeAxis: false,
+  timeAxis: true,
 };
 const live: NavEntry = {
   id: "live",
@@ -174,6 +174,7 @@ export function selectables(pathname: string): string[] {
     return [m.inspector_hint_detection(), m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
   }
   if (pathname === "/discover") return [m.inspector_hint_discover()];
+  if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];
   return [];
 }

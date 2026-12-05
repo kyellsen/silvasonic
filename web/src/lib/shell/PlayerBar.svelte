@@ -1,7 +1,8 @@
 <script lang="ts">
 // The player bar (web_interface_shell.md §7): what is sounding, its progress,
-// stop. It appears only while a clip plays; selecting it opens the detection
-// in the inspector. On a phone it is the mini player above the tab bar.
+// stop. It appears only while a clip or a recording plays; selecting it opens
+// the detection or the recording in the inspector. On a phone it is the mini
+// player above the tab bar.
 import Pause from "@lucide/svelte/icons/pause";
 import Play from "@lucide/svelte/icons/play";
 import X from "@lucide/svelte/icons/x";
@@ -12,8 +13,11 @@ import { selection } from "./selection.svelte.ts";
 
 function show(): void {
   const detection = player.track?.detection;
+  const recording = player.track?.recording;
   if (detection && selection.key !== `detection:${detection.id}`) {
     selection.select({ kind: "detection", detection });
+  } else if (recording && selection.key !== `recording:${recording.id}`) {
+    selection.select({ kind: "recording", recording });
   }
 }
 </script>
