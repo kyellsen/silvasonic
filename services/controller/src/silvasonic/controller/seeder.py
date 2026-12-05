@@ -9,7 +9,7 @@ All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwri
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from functools import cache
 from pathlib import Path
 from typing import Any, Protocol
@@ -24,7 +24,12 @@ from silvasonic.core.database.models.system import Module, SettingsSection, User
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.cloud_sync import validate_rclone_config
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
-from silvasonic.core.schemas.settings import SETTINGS_SECTIONS, AuthDefaults, SyncSettings
+from silvasonic.core.schemas.settings import (
+    SETTINGS_SECTIONS,
+    ArchiveSettings,
+    AuthDefaults,
+    SyncSettings,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -344,6 +349,23 @@ class AuthSeeder:
         log.info("seeder.auth.created", username=username)
 
 
+def _sftp_address(url: str) -> dict[str, str] | None:
+    """``host`` and, if given, ``port`` of an ``sftp://host[:port]`` URL; ``None`` if invalid."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "sftp" or not parts.hostname:
+        return None
+    address = {"host": parts.hostname}
+    if port is not None:
+        address["port"] = str(port)
+    return address
+
+
 class CloudSyncSeeder:
     """Seed cloud sync credentials from environment variables (v0.6.0).
 
@@ -352,11 +374,19 @@ class CloudSyncSeeder:
     Fernet, UPSERTs them into the ``sync`` settings section and switches the
     ``cloud_sync`` module on.
 
-    The four variables only describe a WebDAV remote (``url``, ``user``,
-    ``pass``), so ``webdav`` is the one remote type this path accepts.  Any
-    other type, or a config ``validate_rclone_config`` rejects, is logged and
-    leaves both the ``sync`` section and the ``cloud_sync`` module untouched:
-    an enabled upload that can never succeed would block the Janitor.
+    The four variables describe a remote with an address, a user and a
+    password, which fits two types:
+
+    * ``webdav``: ``_URL`` is the WebDAV URL.
+    * ``sftp``: ``_URL`` is ``sftp://host`` or ``sftp://host:port``, the NAS
+      target of ADR-0040 §2.7.  The remote gets ``shell_type = none``: a NAS
+      user without shell access cannot run ``md5sum``, and rclone would
+      otherwise probe for it.
+
+    Any other type, an SFTP URL without a host, or a config
+    ``validate_rclone_config`` rejects, is logged and leaves both the
+    ``sync`` section and the ``cloud_sync`` module untouched: an enabled
+    upload that can never succeed would block the Janitor.
 
     **UPSERT semantics:** ``.env`` is infrastructure — always overwrites
     DB values.  If env vars are absent, the seeder does nothing (existing
@@ -373,7 +403,7 @@ class CloudSyncSeeder:
     )
 
     #: Remote types the ``.env`` variables can build a complete config for.
-    _SUPPORTED_REMOTE_TYPES = ("webdav",)
+    _SUPPORTED_REMOTE_TYPES = ("webdav", "sftp")
 
     async def seed(self, session: AsyncSession) -> None:
         """Read env vars and UPSERT the sync target if all are present."""
@@ -401,7 +431,7 @@ class CloudSyncSeeder:
                 "seeder.cloud_sync.unsupported_remote_type",
                 remote_type=remote_type,
                 supported=list(self._SUPPORTED_REMOTE_TYPES),
-                hint="SILVASONIC_CLOUD_REMOTE_* configures a WebDAV remote only.",
+                hint="SILVASONIC_CLOUD_REMOTE_* configures a WebDAV or SFTP remote only.",
             )
             return
 
@@ -426,10 +456,21 @@ class CloudSyncSeeder:
 
         # Build remote_config with encrypted credentials
         remote_config: dict[str, Any] = {
-            "url": remote_url,
             "user": encrypt_value(remote_user, encryption_key),
             "pass": encrypt_value(remote_pass, encryption_key),
         }
+        if remote_type == "sftp":
+            address = _sftp_address(remote_url)
+            if address is None:
+                log.error(
+                    "seeder.cloud_sync.invalid_sftp_url",
+                    hint="SILVASONIC_CLOUD_REMOTE_URL must be sftp://host or sftp://host:port.",
+                )
+                return
+            remote_config.update(address)
+            remote_config["shell_type"] = "none"
+        else:
+            remote_config["url"] = remote_url
 
         # Auto-detect Nextcloud vendor for WebDAV
         if remote_type == "webdav" and (
@@ -495,6 +536,81 @@ class CloudSyncSeeder:
         log.info("seeder.cloud_sync.module_enabled")
 
 
+class ArchiveBudgetSeeder:
+    """Seed the archive budget (ADR-0040 §2.4) from environment variables.
+
+    Reads ``SILVASONIC_ARCHIVE_BUDGET_BYTES`` (an integer), ``_START`` and
+    ``_END`` (ISO dates, both inclusive).  If ALL three are set and valid,
+    they replace ``budget_bytes``, ``budget_start`` and ``budget_end`` in the
+    ``archive`` object of the ``sync`` section; every other setting stays.
+
+    The budget is no secret: the variables may come from the provisioning
+    inventory.  Same rule as the Cloud-Sync target: while the variables are
+    present they win at every start; absent, the seeder does nothing, so a
+    budget set another way (the Station API, later) is kept.  Partial or
+    invalid values are logged and change nothing.
+    """
+
+    name = "archive_budget"
+
+    _BYTES = "SILVASONIC_ARCHIVE_BUDGET_BYTES"
+    _START = "SILVASONIC_ARCHIVE_BUDGET_START"
+    _END = "SILVASONIC_ARCHIVE_BUDGET_END"
+    _ENV_VARS = (_BYTES, _START, _END)
+
+    async def seed(self, session: AsyncSession) -> None:
+        """Read env vars and write the budget if all three are present and valid."""
+        import os
+
+        values = {v: os.environ.get(v, "").strip() for v in self._ENV_VARS}
+        present = {k for k, v in values.items() if v}
+        if not present:
+            log.debug("seeder.archive_budget.no_env_vars")
+            return
+        if present != set(self._ENV_VARS):
+            log.warning(
+                "seeder.archive_budget.partial_env_vars",
+                missing=sorted(set(self._ENV_VARS) - present),
+                hint="Set ALL three SILVASONIC_ARCHIVE_BUDGET_* variables or none.",
+            )
+            return
+
+        try:
+            budget = {
+                "budget_bytes": int(values[self._BYTES]),
+                "budget_start": date.fromisoformat(values[self._START]),
+                "budget_end": date.fromisoformat(values[self._END]),
+            }
+        except ValueError:
+            log.error(
+                "seeder.archive_budget.invalid_value",
+                hint="_BYTES is an integer, _START and _END are dates (YYYY-MM-DD).",
+            )
+            return
+
+        existing = await session.get(SettingsSection, "sync")
+        value = (
+            dict(existing.value) if existing is not None else SyncSettings().model_dump(mode="json")
+        )
+        try:
+            archive = ArchiveSettings.model_validate({**(value.get("archive") or {}), **budget})
+        except ValidationError as exc:
+            log.error("seeder.archive_budget.validation_failed", fields=_error_fields(exc))
+            return
+
+        value["archive"] = archive.model_dump(mode="json")
+        if existing is not None:
+            existing.value = value
+        else:
+            session.add(SettingsSection(section="sync", value=value))
+        log.info(
+            "seeder.archive_budget.upserted",
+            budget_bytes=archive.budget_bytes,
+            budget_start=str(archive.budget_start),
+            budget_end=str(archive.budget_end),
+        )
+
+
 class ModuleSeeder:
     """Seed ``modules`` with the switch of every optional feature (ADR-0029).
 
@@ -540,6 +656,7 @@ async def run_all_seeders(
         ProfileBootstrapper(),
         ModuleSeeder(),
         CloudSyncSeeder(),
+        ArchiveBudgetSeeder(),
         AuthSeeder(defaults=defaults),
     ]
 
