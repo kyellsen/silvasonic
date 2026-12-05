@@ -122,7 +122,8 @@ async def accept_report(
 
     Raises:
         ApiError: 409 ``station_mismatch`` if the token belongs to another
-            station; 429 ``rate_limited`` if the token reported less than
+            station, or is unbound and the station is known; 429
+            ``rate_limited`` if the token reported less than
             ``MIN_REPORT_INTERVAL`` ago.
     """
     station_id = report.station.id
@@ -131,6 +132,15 @@ async def accept_report(
             409,
             "station_mismatch",
             "This token is bound to another station; a station needs a token of its own.",
+        )
+    station = await session.get(models.Station, station_id)
+    if token.station_id is None and station is not None:
+        # An unbound token that leaked before its use must not take over a
+        # station that reports with a token of its own (review finding 6).
+        raise ApiError(
+            409,
+            "station_mismatch",
+            "This station is known to the server; a token for it is created with its id.",
         )
     replay = await session.execute(
         select(models.Sample.id).where(
@@ -156,7 +166,6 @@ async def accept_report(
 
     clock_offset_s = (now - report.sent_at).total_seconds()
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)
-    station = await session.get(models.Station, station_id)
     if station is None:
         station = models.Station(id=station_id, first_report_at=now)
         session.add(station)

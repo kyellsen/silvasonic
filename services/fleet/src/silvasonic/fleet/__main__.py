@@ -13,6 +13,7 @@ they work beside a running server and before its first start.
 import argparse
 import asyncio
 import signal
+import sys
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -37,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     actions = token.add_subparsers(dest="action", required=True)
     create = actions.add_parser("create", help="create a token and print its secret once")
     create.add_argument("--name", required=True, help="the station the token is meant for")
+    create.add_argument(
+        "--station",
+        type=uuid.UUID,
+        help="a station the server knows, to bind the token to at once (a second token "
+        "for it, before the first is revoked); without it, only a new station can use it",
+    )
     actions.add_parser("list", help="list the tokens, without their secrets")
     revoke = actions.add_parser("revoke", help="revoke a token; its station's data stays")
     revoke.add_argument("id", type=uuid.UUID, help="the token's id, as `token list` shows it")
@@ -65,7 +72,13 @@ async def run_token_command(args: argparse.Namespace, settings: FleetServerSetti
     try:
         async with sessions() as session:
             if args.action == "create":
-                token, secret = await create_token(session, args.name, now=datetime.now(UTC))
+                try:
+                    token, secret = await create_token(
+                        session, args.name, now=datetime.now(UTC), station_id=args.station
+                    )
+                except LookupError:
+                    print(f"no station with id {args.station}", file=sys.stderr)
+                    return 1
                 await session.commit()
                 print(f"id:     {token.id}")
                 print(f"name:   {token.name}")
