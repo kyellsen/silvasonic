@@ -37,7 +37,17 @@ services:
       - ./data:/data/fleet:z
     healthcheck:
       # 503 when the watch has stopped or alarms have not left for 15 minutes.
-      test: [ "CMD", "curl", "-fsS", "http://127.0.0.1:${SILVASONIC_FLEET_SERVER_PORT:-8000}/api/v1/health" ]
+      # Asks the address the public listener binds to, as the server reads it
+      # from .env: a listener on a LAN or tailnet address does not answer on
+      # loopback. Unset, the server binds every address, loopback included.
+      # An IPv6 address goes in brackets. ($$ is a $ for the container's
+      # shell, not for compose.)
+      test:
+        - CMD-SHELL
+        - >-
+          h="$${SILVASONIC_FLEET_SERVER_HOST:-127.0.0.1}";
+          case "$$h" in *:*) h="[$$h]" ;; esac;
+          curl -fsS "http://$$h:$${SILVASONIC_FLEET_SERVER_PORT:-8000}/api/v1/health"
       interval: 30s
       timeout: 5s
       retries: 3
