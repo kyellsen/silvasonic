@@ -153,6 +153,11 @@ class TestTailDetection:
         assert det.started_at == datetime(2026, 6, 15, 6, 0, 7, tzinfo=UTC)
         assert det.ended_at == datetime(2026, 6, 15, 6, 0, 10, tzinfo=UTC)
         assert det.details["week"] == 23
+        # Provenance: the model in its own column, the range model that
+        # filtered by location in the details (ADR-0046)
+        assert det.model_id == "birdnet-2-4-55f3e405"
+        assert det.details["geo_model_id"] == "birdnet-meta-model-2-4-2-1226f23f"
+        assert "model_version" not in det.details
         assert det.analyzer == "birdnet"
         assert det.label == "Turdus merula_Eurasian Blackbird"
         assert det.species_id == "turdus-merula"

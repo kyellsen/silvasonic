@@ -137,10 +137,13 @@ class TestAnalysisState:
         _assert_entry(recording.analysis_state["birdnet"], "done", None, 2)
         add_all.assert_called_once_with([det_a, det_b])
         add_all.ensure.assert_awaited_once()
-        assert add_all.ensure.await_args.args[0] == {
+        classes, label_set = add_all.ensure.await_args.args
+        assert {model_label.label for model_label in classes} == {
             "Turdus merula_Eurasian Blackbird",
             "Erithacus rubecula_European Robin",
         }
+        # The species rows name the label set of the model that reported them
+        assert label_set == service.model.acoustic.label_set
 
     async def test_done_without_detections(self, service: BirdNETService) -> None:
         recording = _recording()

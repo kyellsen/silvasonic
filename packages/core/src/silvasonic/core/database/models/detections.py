@@ -24,6 +24,8 @@ class Detection(Base):
     )
 
     analyzer: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    # Which model produced the result: name, version, weights and licence (ADR-0046)
+    model_id: Mapped[str] = mapped_column(Text, ForeignKey("analysis_models.id"), nullable=False)
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
     # The label as the analyzer reported it; species_id is what it means
     label: Mapped[str] = mapped_column(Text, nullable=False, index=True)
@@ -49,11 +51,13 @@ class Detection(Base):
 
 
 class DetectionRollup(Base):
-    """Number of detections in one hour, per microphone and species (ADR-0037).
+    """Number of detections in one hour, per microphone, species and model (ADR-0037).
 
     The station's long-term statistics.  ``silvasonic.core.database.rollups``
     writes a row in the transaction that inserts the detections it counts;
-    the row stays when those detections are deleted.
+    the row stays when those detections are deleted.  The model is part of
+    the key, so counts of two models are told apart for good, and it names
+    the label set the species comes from (ADR-0046).
     """
 
     __tablename__ = "detection_rollups"
@@ -65,5 +69,6 @@ class DetectionRollup(Base):
         Uuid, ForeignKey("microphones.id"), primary_key=True
     )
     species_id: Mapped[str] = mapped_column(Text, ForeignKey("species.id"), primary_key=True)
+    model_id: Mapped[str] = mapped_column(Text, ForeignKey("analysis_models.id"), primary_key=True)
 
     detection_count: Mapped[int] = mapped_column(Integer, nullable=False)

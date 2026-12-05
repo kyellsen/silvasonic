@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.birdnet.wiki_enricher import WikiEnrichmentResult
@@ -31,3 +31,13 @@ def enrichment_io() -> Iterator[SimpleNamespace]:
         ) as lookup,
     ):
         yield SimpleNamespace(seed=seed, lookup=lookup)
+
+
+@pytest.fixture(autouse=True)
+def model_files() -> Iterator[MagicMock]:
+    """No test has the model files: the check of their pins passes unseen.
+
+    ``tests/unit/test_models.py`` tests the check itself, on files of its own.
+    """
+    with patch("silvasonic.birdnet.service.verify_files") as verify:
+        yield verify

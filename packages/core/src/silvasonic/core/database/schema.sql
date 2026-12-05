@@ -1,5 +1,5 @@
 -- Silvasonic station schema (SQLite, ADR-0037), names per ADR-0033.
--- Schema version 3 (SCHEMA_VERSION in schema.py; raise both with every change).
+-- Schema version 4 (SCHEMA_VERSION in schema.py; raise both with every change).
 --
 -- Applied by silvasonic.core.database.schema when a connection finds
 -- PRAGMA user_version = 0. The ORM models in silvasonic.core.database.models
@@ -85,9 +85,38 @@ CREATE TABLE users (
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
 ) STRICT;
 
+-- The models whose output decides what a detection says (ADR-0046): one row
+-- per set of weights. The id is built from the model's name, its version and
+-- its weights (silvasonic.core.schemas.analysis_models.analysis_model_id), so
+-- the same file has the same id on every station.
+CREATE TABLE analysis_models (
+    id TEXT NOT NULL PRIMARY KEY,
+    -- The module that runs the model: detections.analyzer
+    analyzer TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    -- SHA-256 of the weights file, 64 lower-case hex digits
+    weights_sha256 TEXT NOT NULL UNIQUE CHECK (
+        length(weights_sha256) = 64 AND weights_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    -- SPDX identifier of the licence the weights are published under
+    license TEXT NOT NULL,
+    -- The list of classes the model reports; species and rollups name it too
+    label_set TEXT NOT NULL,
+    source_url TEXT,
+    -- Every file the results depend on: [{"role", "name", "sha256", "size_bytes"}]
+    files TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(files)),
+    -- When this station first ran the model
+    created_at INTEGER NOT NULL
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
+) STRICT;
+
 CREATE TABLE species (
     id TEXT NOT NULL PRIMARY KEY,
     analyzer TEXT NOT NULL,
+    -- The label set whose class created the row: its names and category
+    -- follow that set's taxonomy (analysis_models.label_set)
+    label_set TEXT NOT NULL,
     label TEXT NOT NULL,
     scientific_name TEXT NOT NULL,
     common_names TEXT NOT NULL CHECK (json_valid(common_names)),
@@ -104,7 +133,7 @@ CREATE TABLE species (
     image_license TEXT,
     image_license_url TEXT,
     conservation_status TEXT,
-    UNIQUE (analyzer, label)
+    UNIQUE (label_set, label)
 ) STRICT;
 
 CREATE TABLE weather_observations (
@@ -175,6 +204,8 @@ CREATE TABLE detections (
     ended_at INTEGER NOT NULL,
     recording_id TEXT NOT NULL REFERENCES recordings (id),
     analyzer TEXT NOT NULL,
+    -- Which model produced the result: name, version, weights and licence
+    model_id TEXT NOT NULL REFERENCES analysis_models (id),
     confidence REAL NOT NULL,
     label TEXT NOT NULL,
     species_id TEXT REFERENCES species (id),
@@ -194,18 +225,21 @@ CREATE INDEX ix_detections_species_id ON detections (species_id);
 CREATE INDEX ix_detections_recording_id ON detections (recording_id);
 CREATE INDEX ix_detections_analyzer ON detections (analyzer);
 
--- Detections per hour, microphone and species: the station's long-term
--- statistics (ADR-0037). Whoever inserts detections adds them here in the
--- same transaction (silvasonic.core.database.rollups). No row refers to a
--- detection or a recording, so the counts stay when old detections go.
+-- Detections per hour, microphone, species and model: the station's
+-- long-term statistics (ADR-0037). Whoever inserts detections adds them here
+-- in the same transaction (silvasonic.core.database.rollups). No row refers
+-- to a detection or a recording, so the counts stay when old detections go.
+-- The model is part of the key: counts of two models are never added up
+-- unasked, and the model names the label set the species comes from.
 -- The primary key is the table (WITHOUT ROWID): a time range reads it in order.
 CREATE TABLE detection_rollups (
     -- Start of the UTC hour that holds the detections' started_at
     hour_started_at INTEGER NOT NULL CHECK (hour_started_at % 3600000000 = 0),
     microphone_id TEXT NOT NULL REFERENCES microphones (id),
     species_id TEXT NOT NULL REFERENCES species (id),
+    model_id TEXT NOT NULL REFERENCES analysis_models (id),
     detection_count INTEGER NOT NULL CHECK (detection_count > 0),
-    PRIMARY KEY (hour_started_at, microphone_id, species_id)
+    PRIMARY KEY (hour_started_at, microphone_id, species_id, model_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE uploads (

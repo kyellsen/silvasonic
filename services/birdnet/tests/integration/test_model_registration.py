@@ -1,0 +1,65 @@
+"""BirdNET records the models it runs in ``analysis_models`` (ADR-0046)."""
+
+from pathlib import Path
+
+import pytest
+from silvasonic.birdnet.models import BIRDNET_V2_4
+from silvasonic.birdnet.service import register_models
+from silvasonic.core.database.analysis_models import AnalysisModelConflictError, model_row
+from silvasonic.core.database.check import check_database_connection
+from silvasonic.core.database.models.analysis import AnalysisModel
+from silvasonic.core.database.session import get_session
+from sqlalchemy import select
+
+
+async def _models() -> dict[str, AnalysisModel]:
+    async with get_session() as session:
+        rows = (await session.execute(select(AnalysisModel))).scalars()
+        return {row.id: row for row in rows}
+
+
+@pytest.mark.integration
+class TestRegisterModels:
+    """The acoustic model and its range model each get one row."""
+
+    async def test_writes_both_models(self, station_db: Path) -> None:
+        await check_database_connection()
+
+        await register_models(BIRDNET_V2_4)
+
+        models = await _models()
+        assert set(models) == {"birdnet-2-4-55f3e405", "birdnet-meta-model-2-4-2-1226f23f"}
+        acoustic = models["birdnet-2-4-55f3e405"]
+        assert acoustic.analyzer == "birdnet"
+        assert acoustic.name == "BirdNET"
+        assert acoustic.version == "2.4"
+        assert acoustic.weights_sha256 == BIRDNET_V2_4.acoustic.weights.sha256
+        assert acoustic.license == "CC-BY-NC-SA-4.0"
+        assert acoustic.label_set == "birdnet-2-4"
+        assert [file["role"] for file in acoustic.files] == ["weights", "labels"]
+
+    async def test_restart_changes_nothing(self, station_db: Path) -> None:
+        """Every start registers again; the rows of the first start stay as they are."""
+        await check_database_connection()
+        await register_models(BIRDNET_V2_4)
+        first = {model_id: row.created_at for model_id, row in (await _models()).items()}
+
+        await register_models(BIRDNET_V2_4)
+
+        second = {model_id: row.created_at for model_id, row in (await _models()).items()}
+        assert second == first
+
+    async def test_conflicting_row_stops_the_registration(self, station_db: Path) -> None:
+        """A station whose row says another licence gets neither model written anew."""
+        await check_database_connection()
+        stored = {**model_row(BIRDNET_V2_4.acoustic.info), "license": "Apache-2.0"}
+        async with get_session() as session:
+            session.add(AnalysisModel(**stored))
+            await session.commit()
+
+        with pytest.raises(AnalysisModelConflictError, match="license"):
+            await register_models(BIRDNET_V2_4)
+
+        models = await _models()
+        assert set(models) == {"birdnet-2-4-55f3e405"}
+        assert models["birdnet-2-4-55f3e405"].license == "Apache-2.0"

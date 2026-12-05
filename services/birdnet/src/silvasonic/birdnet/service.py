@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,9 @@ import structlog
 from ai_edge_litert.interpreter import Interpreter
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
 from silvasonic.birdnet.enrichment_task import EnrichmentTask
-from silvasonic.birdnet.species import label_species_id, register_species
+from silvasonic.birdnet.models import BIRDNET_V2_4, BirdnetModel, verify_files
+from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
+from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
@@ -49,9 +52,9 @@ SEAM_SAMPLES = WINDOW_SAMPLES // 2
 CONTIGUITY_TOLERANCE_S = 1.0
 
 MODEL_DIR = Path(os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/app/models"))
-MODEL_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite"
-META_MODEL_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite"
-LABELS_PATH = MODEL_DIR / "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
+MODEL_PATH = MODEL_DIR / BIRDNET_V2_4.acoustic.weights.name
+META_MODEL_PATH = MODEL_DIR / BIRDNET_V2_4.geo.weights.name
+LABELS_PATH = MODEL_DIR / BIRDNET_V2_4.acoustic.labels.name
 
 
 def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
@@ -75,13 +78,17 @@ def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
         return False
 
 
-def _derive_model_version(filename: str) -> str:
-    """Extract model version dynamically from the filename to satisfy data contract."""
-    # Example: "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite" -> "v2.4"
-    match = re.search(r"V(\d+\.\d+)", filename, re.IGNORECASE)
-    if match:
-        return f"v{match.group(1)}"
-    return "v0.0-unknown"
+async def register_models(model: BirdnetModel) -> None:
+    """Record both sets of weights in ``analysis_models``, in one short transaction.
+
+    Raises:
+        AnalysisModelConflictError: If the database describes one of them
+            differently; the worker must not store results under that row.
+    """
+    async with get_session() as session:
+        for pinned in model.models:
+            await register_analysis_model(session, pinned.info)
+        await session.commit()
 
 
 class UnsupportedSampleRateError(ValueError):
@@ -193,7 +200,11 @@ class BirdNETService(SilvaService):
         self.env_settings = env_settings
         self.birdnet_config: BirdnetSettings | None = None
         self.station_config: StationSettings | None = None
-        self.model_version = _derive_model_version(MODEL_PATH.name)
+        # The model whose files are pinned in ``silvasonic.birdnet.models``;
+        # every detection names its row in ``analysis_models`` (ADR-0046)
+        self.model = BIRDNET_V2_4
+        self.model_id = self.model.acoustic.id
+        self.geo_model_id = self.model.geo.id
         self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / "clips"
@@ -383,11 +394,11 @@ class BirdNETService(SilvaService):
                 label_basename = f"{parts[0]}_{parts[1]}" if len(parts) > 1 else parts[0]
 
                 details = BirdnetDetectionDetails(
-                    model_version=self.model_version,
                     sensitivity=self.birdnet_config.sensitivity,
                     overlap_s=self.birdnet_config.overlap_s,
                     min_confidence=self.birdnet_config.min_confidence,
                     location_filter_active=loc_filter_active,
+                    geo_model_id=self.geo_model_id if loc_filter_active else None,
                     lat=self.station_config.latitude,
                     lon=self.station_config.longitude,
                     week=week if loc_filter_active else None,
@@ -422,6 +433,7 @@ class BirdNETService(SilvaService):
                 det = Detection(
                     recording_id=recording.id,
                     analyzer="birdnet",
+                    model_id=self.model_id,
                     started_at=recording.started_at + w_start_td,
                     ended_at=recording.started_at + w_end_td,
                     label=label_basename,
@@ -544,6 +556,10 @@ class BirdNETService(SilvaService):
             )
             await session.commit()
 
+    def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
+        """Describe detected labels as classes of the model's label set."""
+        return [v24_label(label) for label in sorted(set(labels))]
+
     async def _enrich_species(self, labels: set[str]) -> None:
         """Queue the detected labels for the Wikipedia lookup and return at once.
 
@@ -569,6 +585,10 @@ class BirdNETService(SilvaService):
         self.health.update_status("birdnet", True, "initializing native engine")
 
         try:
+            # Only the pinned files are run, and only under a row that
+            # describes them (ADR-0046)
+            verify_files(self.model, MODEL_DIR)
+
             with open(LABELS_PATH) as f:
                 labels = [line.strip() for line in f.readlines()]
 
@@ -576,6 +596,8 @@ class BirdNETService(SilvaService):
                 model_path=str(MODEL_PATH), num_threads=self.birdnet_config.thread_count
             )
             interpreter.allocate_tensors()
+
+            await register_models(self.model)
 
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
@@ -667,7 +689,10 @@ class BirdNETService(SilvaService):
                     )
 
                     if detections:
-                        await register_species({d.label for d in detections})
+                        await register_species(
+                            self._model_labels(d.label for d in detections),
+                            self.model.acoustic.label_set,
+                        )
                     await self._finish_recording(
                         recording.id, AnalysisState.done(len(detections)), detections
                     )
