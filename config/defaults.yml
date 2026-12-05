@@ -31,6 +31,9 @@ station:
   # without committing, create a config/defaults.override.yml file.
   latitude: null
   longitude: null
+  # IANA time zone for local days and hours in the app (e.g. "Europe/Berlin").
+  # Default is null (local views use UTC). Stored times are always UTC.
+  timezone: null
 
 # --- Recording Behaviour (section: "recording") ---
 recording:

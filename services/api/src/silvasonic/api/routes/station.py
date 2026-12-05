@@ -5,7 +5,9 @@ import uuid
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import structlog
 from fastapi import APIRouter, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.deps import Host, LiveStatus, Session, Settings
@@ -32,9 +34,10 @@ from sqlalchemy import ColumnElement, Integer, String, func, or_, select, type_c
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Station"])
+logger = structlog.get_logger()
 
-#: The station keeps every time in UTC; it has no time zone setting yet.
-STATION_TIMEZONE = "UTC"
+#: The time zone of local days and hours while the station has none set.
+FALLBACK_TIMEZONE = "UTC"
 
 _DEVICE_TREE = Path("/proc/device-tree")
 
@@ -88,6 +91,23 @@ async def station_settings(session: AsyncSession) -> StationSettings:
     return StationSettings.model_validate(row.value) if row is not None else StationSettings()
 
 
+async def station_timezone(session: AsyncSession) -> str:
+    """The IANA time zone of local days and hours: the station's, else UTC.
+
+    A stored name the time zone database does not know is logged and
+    replaced by UTC, so a request that names no time zone never fails on it.
+    """
+    name = (await station_settings(session)).timezone
+    if name is None:
+        return FALLBACK_TIMEZONE
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError, ValueError:
+        logger.warning("api.station_timezone_unknown", timezone=name)
+        return FALLBACK_TIMEZONE
+    return name
+
+
 @router.get("/station", response_model=v1.Station)
 async def get_station(session: Session, response: Response) -> v1.Station:
     """Identity, location and software of the station, with its ``ETag``."""
@@ -108,7 +128,7 @@ async def get_station(session: Session, response: Response) -> v1.Station:
         id=settings.id,
         name=settings.name,
         location=location,
-        timezone=STATION_TIMEZONE,
+        timezone=settings.timezone,
         language=STATION_LANGUAGE,
         software=v1.StationSoftware(version=__version__, api_version=v1.API_VERSION),
         hardware=read_hardware(),
