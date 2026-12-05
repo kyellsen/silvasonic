@@ -256,6 +256,13 @@ class TestSync:
         assert body["last_connection_error_at"] == "2026-11-09T06:03:00Z"
         status = (await client.get("/api/v1/station/status")).json()
         assert status["sync"]["pending_count"] == 2
+        assert body["last_error"] == {"time": "2026-11-09T06:04:00Z", "message": "plain text"}
+        uploads = (await client.get("/api/v1/sync/uploads", params={"success": "false"})).json()
+        assert [item["error_message"] for item in uploads["items"]] == [
+            "plain text",
+            "dial tcp: i/o timeout",
+            "permission denied",
+        ]
 
     async def test_target_without_secrets(
         self, client: httpx.AsyncClient, station: Station

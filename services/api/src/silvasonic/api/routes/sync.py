@@ -31,6 +31,7 @@ stored encrypted (``enc:``) and stay so; only an allow-list of plain options
 is passed on.
 """
 
+import json
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, time
@@ -87,6 +88,25 @@ def _plain(value: object) -> str | None:
     if isinstance(value, str) and value and not value.startswith(ENCRYPTED_PREFIX):
         return value
     return None
+
+
+def error_text(stored: str | None) -> str | None:
+    """The error of an attempt as text.
+
+    The Upload Worker stores a JSON object (``error``, ``duration_s``, and
+    ``kind`` for a connection error); its ``error`` is the text.  Anything
+    else is passed on as it is.
+    """
+    if stored is None:
+        return None
+    try:
+        meta = json.loads(stored)
+    except ValueError:
+        return stored
+    if isinstance(meta, dict):
+        error = meta.get("error")
+        return error if isinstance(error, str) and error else None
+    return stored
 
 
 def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
@@ -225,7 +245,7 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
         last_error=(
             v1.SyncError(
                 time=last_failure.attempted_at,
-                message=last_failure.error_message or "upload failed",
+                message=error_text(last_failure.error_message) or "upload failed",
             )
             if last_failure is not None
             else None
@@ -243,7 +263,7 @@ def upload_of(upload: Upload) -> v1.Upload:
         remote_path=upload.remote_path,
         size_bytes=upload.size_bytes,
         success=upload.success,
-        error_message=upload.error_message,
+        error_message=error_text(upload.error_message),
     )
 
 
