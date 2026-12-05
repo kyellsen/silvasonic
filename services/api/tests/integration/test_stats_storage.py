@@ -11,6 +11,9 @@ from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import Microphone, SettingsSection
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
+from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model, other_test_model
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._factories import T0, Station, detection, microphone, recording, species
 
@@ -306,6 +309,72 @@ class TestMinConfidence:
             response = await client.get(path, params=params)
             assert response.status_code == 422, path
             assert response.json()["errors"][0]["code"] == "not_supported"
+
+
+async def _register(station: Station, *models: AnalysisModelInfo) -> list[str]:
+    """Register further analysis models; the test model comes with ``detect``."""
+    async with AsyncSession(station.engine) as session:
+        ids = [await add_test_model(session, info) for info in models]
+        await session.commit()
+    return ids
+
+
+@pytest.mark.integration
+class TestModels:
+    """Counts by the model that made them; species without sound classes."""
+
+    async def test_shared_species_and_sound_class(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A species both analyzers report counts for each; an engine is no species."""
+        (bats_model,) = await _register(
+            station, other_test_model("bats-1").model_copy(update={"analyzer": "bats"})
+        )
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        engine.record_type = "sound_class"
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, engine)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0),
+            detection(rec, blackbird, 2.0, analyzer="bats", model_id=bats_model),
+            detection(rec, engine, 3.0),
+        )
+        summary = await _get(client, SUMMARY)
+        assert (summary["detection_count"], summary["species_count"]) == (3, 1)
+        assert summary["new_species_count"] == 1
+        for analyzer, detections, species_count in (("bats", 1, 1), ("birdnet", 2, 1)):
+            body = await _get(client, TIMELINE, bucket="day", analyzer=analyzer)
+            [item] = body["items"]
+            assert (item["detection_count"], item["species_count"]) == (detections, species_count)
+
+    async def test_two_models_of_one_analyzer(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Two BirdNET versions on the same recording are not added up: 422 until chosen."""
+        (newer,) = await _register(station, other_test_model("2.0"))
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0),
+            detection(rec, blackbird, 1.0, model_id=newer),
+        )
+        for path in (SUMMARY, TIMELINE, HEATMAP):
+            response = await client.get(path, params={"bucket": "day"})
+            assert response.status_code == 422, path
+            error = response.json()["errors"][0]
+            assert (error["pointer"], error["code"]) == ("model_id", "not_supported")
+            assert newer in error["detail"]
+        for model in (TEST_MODEL_ID, newer):
+            summary = await _get(client, SUMMARY, model_id=model)
+            assert (summary["detection_count"], summary["new_species_count"]) == (1, 1)
+            body = await _get(client, HEATMAP, model_id=model)
+            assert [cell["detection_count"] for cell in body["items"]] == [1]
 
 
 @pytest.mark.integration
