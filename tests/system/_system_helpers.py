@@ -120,6 +120,11 @@ def require_bats_image() -> None:
 # ---------------------------------------------------------------------------
 
 
+# The log driver of every container the tests start themselves. The Controller
+# chooses its own for the Tier 2 containers it starts; that stays as on a station.
+CONTAINER_LOG_DRIVER = "k8s-file"
+
+
 def podman_run(
     name: str,
     image: str,
@@ -154,6 +159,11 @@ def podman_run(
         name,
         "--network",
         network,
+        # Logs to a file, not the host's default journald: journald rate-limits
+        # user@1000.service across all containers of the session, and the
+        # tests' `podman logs` then read nothing.
+        "--log-driver",
+        CONTAINER_LOG_DRIVER,
     ]
     if network_aliases:
         for alias in network_aliases:
