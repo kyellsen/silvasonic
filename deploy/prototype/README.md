@@ -34,7 +34,7 @@ A ref from before ADR-0039 has no migration step; the playbook skips step 2 for 
 
 ### Start With an Empty Database
 
-A database the new ref cannot migrate, such as one a development version wrote before the schema baseline, makes step 2 fail with exit code 4. To start the ref with an empty database instead:
+A database the new ref cannot migrate, such as one a development version wrote before the schema baseline, makes step 2 fail with exit code 6 (exit code 4 is a database newer than the ref). To start the ref with an empty database instead:
 
 ```bash
 ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=<ref> -e silvasonic_fresh_database=true
