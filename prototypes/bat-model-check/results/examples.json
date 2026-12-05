@@ -1,0 +1,28 @@
+{
+  "published_decimals": 2,
+  "files": [
+    {
+      "file": "example1.wav",
+      "windows_published": 8,
+      "windows_worker": 9,
+      "max_abs_logit_diff": 0.005,
+      "decisions_equal": true
+    },
+    {
+      "file": "example2.wav",
+      "windows_published": 8,
+      "windows_worker": 9,
+      "max_abs_logit_diff": 0.0049,
+      "decisions_equal": true
+    },
+    {
+      "file": "example3.wav",
+      "windows_published": 8,
+      "windows_worker": 9,
+      "max_abs_logit_diff": 0.005,
+      "decisions_equal": true
+    }
+  ],
+  "max_abs_logit_diff_overall": 0.005,
+  "decisions_equal_overall": true
+}

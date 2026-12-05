@@ -1,0 +1,76 @@
+{
+  "machine": "x86_64",
+  "processor": null,
+  "cpu_count": 16,
+  "python": "3.14.10",
+  "numpy": "2.5.5",
+  "onnxruntime": "1.32.0",
+  "recording_s": 10.0,
+  "configurations": [
+    {
+      "members": 0,
+      "threads": 1,
+      "batch": 1,
+      "windows": 19,
+      "windows_triggered": 19,
+      "front_end_s": 0.0423,
+      "peak_rss_mb": 107.6
+    },
+    {
+      "members": 1,
+      "threads": 1,
+      "batch": 1,
+      "windows": 19,
+      "windows_triggered": 19,
+      "front_end_s": 0.0412,
+      "load_s": 0.151,
+      "inference_s_per_recording": 0.457,
+      "inference_ms_per_window": 24.1,
+      "inference_cpu_share": 1.0,
+      "real_time_factor": 0.05,
+      "peak_rss_mb": 292.7
+    },
+    {
+      "members": 1,
+      "threads": 1,
+      "batch": 4,
+      "windows": 19,
+      "windows_triggered": 19,
+      "front_end_s": 0.0411,
+      "load_s": 0.15,
+      "inference_s_per_recording": 0.42,
+      "inference_ms_per_window": 22.1,
+      "inference_cpu_share": 1.0,
+      "real_time_factor": 0.046,
+      "peak_rss_mb": 331.7
+    },
+    {
+      "members": 6,
+      "threads": 1,
+      "batch": 1,
+      "windows": 19,
+      "windows_triggered": 19,
+      "front_end_s": 0.0457,
+      "load_s": 0.894,
+      "inference_s_per_recording": 2.755,
+      "inference_ms_per_window": 145.0,
+      "inference_cpu_share": 1.0,
+      "real_time_factor": 0.28,
+      "peak_rss_mb": 767.5
+    },
+    {
+      "members": 6,
+      "threads": 1,
+      "batch": 4,
+      "windows": 19,
+      "windows_triggered": 19,
+      "front_end_s": 0.0413,
+      "load_s": 0.872,
+      "inference_s_per_recording": 2.709,
+      "inference_ms_per_window": 142.6,
+      "inference_cpu_share": 1.0,
+      "real_time_factor": 0.275,
+      "peak_rss_mb": 1271.6
+    }
+  ]
+}
