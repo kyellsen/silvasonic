@@ -1,0 +1,27 @@
+{
+  "id": "luscinia-megarhynchos",
+  "scientific_name": "Luscinia megarhynchos",
+  "common_name": "Common Nightingale",
+  "common_names": {
+    "en": "Common Nightingale"
+  },
+  "category": "bird",
+  "analyzers": [
+    "birdnet"
+  ],
+  "description": null,
+  "descriptions": {},
+  "description_attribution": "CC BY-SA 4.0, https://en.wikipedia.org/wiki/Common_nightingale",
+  "image_url": null,
+  "image_attribution": null,
+  "reference_url": "https://en.wikipedia.org/wiki/Common_nightingale",
+  "conservation_status": null,
+  "watched": false,
+  "stats": {
+    "detection_count": 94,
+    "first_detected_at": "2026-05-06T08:45:18Z",
+    "last_detected_at": "2026-05-06T09:20:49.002000Z",
+    "max_confidence": 0.9996798038482666,
+    "first_ever_detected_at": "2026-05-06T08:45:18Z"
+  }
+}

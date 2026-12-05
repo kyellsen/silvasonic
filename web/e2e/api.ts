@@ -43,6 +43,8 @@ export const recorded = {
   species: ranged<Schemas["SpeciesPage"]>("species"),
   timeline: ranged<Schemas["DetectionTimeline"]>("timeline"),
   heatmap: ranged<Schemas["DetectionHeatmap"]>("heatmap"),
+  /** The species heard most in the season, as its own page reads it. */
+  portrait: read<Schemas["Species"]>("recorded/species.portrait"),
   recordings: ranged<Schemas["RecordingPage"]>("recordings"),
   coverage: ranged<Schemas["RecordingCoverage"]>("coverage"),
 };
@@ -55,6 +57,7 @@ const FIXED: Record<string, unknown> = {
   "/station": recorded.station,
   "/microphones": recorded.microphones,
   "/storage": recorded.storage,
+  [`/species/${recorded.portrait.id}`]: recorded.portrait,
 };
 
 const RANGED: Record<string, Record<RangeName, unknown>> = {

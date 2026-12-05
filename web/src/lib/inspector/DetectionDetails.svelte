@@ -4,6 +4,7 @@
 // spectrogram is drawn in the browser from the clip (ADR-0036), so both wait
 // for the station to serve media.
 import AudioLines from "@lucide/svelte/icons/audio-lines";
+import Bird from "@lucide/svelte/icons/bird";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import type { Schemas } from "#lib/api/client.ts";
@@ -18,8 +19,10 @@ import { analyzerLabel, reviewLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { detectionCaption } from "#lib/shell/held.ts";
+import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { page } from "$app/state";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
 
@@ -87,4 +90,11 @@ function play(): void {
       },
     ]}
   />
+
+  <!-- A species is a place: its page; not offered on that page itself. -->
+  {#if !page.url.pathname.startsWith(`${SPECIES_PATH}/`)}
+    <Button variant="outline" class="w-full" href={range.href(speciesPath(detection.species_id))}>
+      <Bird aria-hidden="true" />{m.species_page_link()}
+    </Button>
+  {/if}
 </div>

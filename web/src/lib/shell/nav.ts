@@ -165,6 +165,14 @@ export const STATION_TABS = [
   { path: "/station/diagnostics", label: () => m.station_tab_diagnostics() },
 ] as const;
 
+/** Where the page of a species is: a place inside Discover (§4). */
+export const SPECIES_PATH = "/discover/species";
+
+/** The address of a species' page, without the time range. */
+export function speciesPath(id: string): string {
+  return `${SPECIES_PATH}/${encodeURIComponent(id)}`;
+}
+
 /**
  * What a page lets the user select, for the inspector with nothing selected
  * (§4): it says so and never shows filler. An empty list means nothing.
@@ -173,7 +181,9 @@ export function selectables(pathname: string): string[] {
   if (pathname === "/") {
     return [m.inspector_hint_detection(), m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
   }
-  if (pathname === "/discover") return [m.inspector_hint_discover()];
+  if (pathname === "/discover" || pathname.startsWith(`${SPECIES_PATH}/`)) {
+    return [m.inspector_hint_discover()];
+  }
   if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];
   if (pathname === "/station/storage") {

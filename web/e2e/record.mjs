@@ -46,11 +46,12 @@ function merged(...pages) {
   return { items, next_cursor: null };
 }
 
+function withoutDescription(species) {
+  return { ...species, description: null, descriptions: {} };
+}
+
 function withoutDescriptions(page) {
-  return {
-    ...page,
-    items: page.items.map((species) => ({ ...species, description: null, descriptions: {} })),
-  };
+  return { ...page, items: page.items.map(withoutDescription) };
 }
 
 await mkdir(DIR, { recursive: true });
@@ -100,6 +101,8 @@ for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
 }
 
 const { from, to } = clock.ranges.season;
+const most = (await get("/species", { from, to, limit: 1, sort: "-detection_count" })).items[0];
+if (most) await save("species.portrait", withoutDescription(await get(`/species/${most.id}`)));
 const audible = (await get("/recordings", { from, to, limit: 1, deleted: "exclude" })).items[0];
 if (audible) {
   await writeFile(
