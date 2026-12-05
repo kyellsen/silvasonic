@@ -489,7 +489,10 @@ class Storage(StorageUsage):
     days_until_cleanup: float | None
     oldest_recording_at: AwareDatetime | None
     #: Raw and processed bytes on disk the archive still owes; 0 without an archive.
-    held_for_archive_bytes: int
+    #: The Station API always sets it.  The default is for the fleet server: a
+    #: station whose API predates the field reports without it, and none of
+    #: those has an archive switched on.
+    held_for_archive_bytes: int = 0
 
 
 # --- Sync ----------------------------------------------------------------------
