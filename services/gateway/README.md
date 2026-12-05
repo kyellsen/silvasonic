@@ -24,7 +24,7 @@
 *   HTTP/HTTPS Internet traffic from users.
 
 ### Processing
-*   Reverse proxying rules (`Caddyfile`) based on path prefixes (`/web-mock`, `/db-viewer`, `/docs`).
+*   Reverse proxying rules (`Caddyfile`) based on path prefixes (`/web-mock`, `/db-viewer`, `/docs`, `/api`).
 *   Path stripping and traffic direction to the internal Podman bridge network (`silvasonic-net`).
 
 ### Outputs
@@ -68,7 +68,7 @@
 ## 8. Implementation Details (Domain Specific)
 
 *   Gateway enforces Basic Authentication for every route. The credentials come from `.env`, not the `Caddyfile`, and there is no shared default: `just setup` (also `just start`, for an older `.env`) generates a random password, hashes it with the Gateway's own `caddy hash-password`, prints it once and stores only the hash. Without a hash the Gateway refuses to start. To set a new password, delete `SILVASONIC_GATEWAY_PASSWORD_HASH` from `.env` and run `just setup`.
-*   Uses `handle_path` internally to strip prefixes like `/web-mock` before forwarding the requests.
+*   Uses `handle_path` internally to strip prefixes like `/web-mock` before forwarding the requests; `/api/` keeps its prefix (`handle`), because the API serves `/api/v1` itself.
 
 ## 9. References
 

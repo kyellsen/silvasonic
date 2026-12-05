@@ -1,0 +1,18 @@
+"""The routes of ``/api/v1``, one module per tag of the contract."""
+
+from fastapi import APIRouter
+from silvasonic.api.deps import API_PREFIX
+from silvasonic.api.routes import (
+    detections,
+    meta,
+    microphones,
+    recordings,
+    species,
+    station,
+    stats,
+    storage,
+)
+
+router = APIRouter(prefix=API_PREFIX)
+for _module in (meta, station, microphones, recordings, detections, species, stats, storage):
+    router.include_router(_module.router)

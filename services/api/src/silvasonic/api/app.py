@@ -1,0 +1,88 @@
+"""The FastAPI application of the Station API (ADR-0032).
+
+An HTTP service runs under Uvicorn, which owns the event loop, so the API
+does not subclass ``SilvaService``: it gets the same infrastructure
+(logging, heartbeat, resource metrics) from ``ServiceContext`` in its
+``lifespan`` (ADR-0019, as the Web-Mock does).
+
+The database is opened read-only (``create_station_engine(read_only=True)``):
+this step of the API only reads, and its reads never take the station's
+single write lock.
+"""
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI
+from silvasonic.api.problems import register_problem_handlers
+from silvasonic.api.request_id import RequestIdMiddleware
+from silvasonic.api.routes import router
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.schemas.api import API_VERSION
+from silvasonic.core.service_context import ServiceContext
+from silvasonic.core.settings import DatabaseSettings
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+logger = structlog.get_logger()
+
+SERVICE_NAME = "api"
+
+
+async def healthy() -> dict[str, str]:
+    """Liveness probe for Podman and the compose healthcheck."""
+    return {"status": "ok", "service": SERVICE_NAME}
+
+
+def create_app(
+    settings: ApiSettings | None = None, *, engine: AsyncEngine | None = None
+) -> FastAPI:
+    """Build the application.
+
+    Args:
+        settings: Infrastructure settings; read from the environment if omitted.
+        engine: The database engine; a read-only engine on ``SILVASONIC_DB_PATH``
+            if omitted.  Tests pass one on a temporary file.
+    """
+    settings = settings or ApiSettings()
+    owns_engine = engine is None
+    engine = engine or create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH, read_only=True)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        async with ServiceContext(
+            service_name=SERVICE_NAME,
+            service_port=settings.API_PORT,
+            redis_url=settings.REDIS_URL,
+            heartbeat_interval=settings.HEARTBEAT_INTERVAL_S,
+            skip_health_server=True,  # Uvicorn serves /healthy on the API port
+        ) as ctx:
+            app.state.ctx = ctx
+            ctx.health.update_status("main", True, "serving")
+            logger.info("api.ready", port=settings.API_PORT, api_version=API_VERSION)
+            try:
+                yield
+            finally:
+                if owns_engine:
+                    await engine.dispose()
+
+    app = FastAPI(
+        title="Silvasonic Station API",
+        version=API_VERSION,
+        lifespan=lifespan,
+        # The contract is docs/api/openapi.yaml; a generated document that
+        # differs from it would be a second, wrong one (ADR-0032).
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.settings = settings
+    app.state.sessions = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    app.add_middleware(RequestIdMiddleware)
+    register_problem_handlers(app)
+    app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)
+    app.include_router(router)
+    return app

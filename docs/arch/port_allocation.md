@@ -12,7 +12,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 | **Redis**              | 6379          | 6379            | `SILVASONIC_REDIS_PORT`         | ✅ Implemented |
 | **Controller**         | 9100          | 9100            | `SILVASONIC_CONTROLLER_PORT`    | ✅ Implemented      |
 | **Web-Mock** (Dev UI)  | 8001          | 8001            | `SILVASONIC_WEB_MOCK_PORT`      | ✅ Implemented |
-| **Web-Interface**      | 8000          | 8000            | `SILVASONIC_WEBUI_PORT`         | 📋 Planned     |
+| **API** (Station API)  | 8000          | 8000            | `SILVASONIC_API_PORT`           | 🚧 Partial (v0.10.0) |
 | **Processor**          | 9200          | 9200            | `SILVASONIC_PROCESSOR_PORT`     | ✅ Implemented  |
 | **Recorder** (Health)  | 9500          | —               | — (internal only)               | ✅ Scaffold         |
 | **BirdNET** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
@@ -24,12 +24,14 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 
 > **Note:** Tailscale creates a VPN overlay — no dedicated ports needed.
 
-> **Note (AS-IS):** A `.env` variable chooses only the host port. The Controller, the Processor and the Web-Mock also read their `SILVASONIC_*_PORT` variable as their own listen port (pydantic-settings) and load `.env` through `env_file:`, so `compose.yml` pins the internal port under `environment:` (Controller `9100`, Processor `9200`, Web-Mock `8001`), which wins over `env_file:`. The port mapping, the healthcheck and the Gateway address that fixed port; `tests/unit/test_compose_ports.py` keeps the pin, the mapping and the healthcheck in step.
+> **Note:** Port `8000` was reserved for the Web-Interface, which no longer runs a process of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md)); the API took it. Until the API authenticates ([ADR-0034](../adr/0034-authentication-and-authorization.md)) its host port must stay on the internal bind address; the network reaches it through the Gateway (`/api/`).
+
+> **Note (AS-IS):** A `.env` variable chooses only the host port. The Controller, the Processor, the Web-Mock and the API also read their `SILVASONIC_*_PORT` variable as their own listen port (pydantic-settings) and load `.env` through `env_file:`, so `compose.yml` pins the internal port under `environment:` (Controller `9100`, Processor `9200`, Web-Mock `8001`, API `8000`), which wins over `env_file:`. The port mapping, the healthcheck and the Gateway address that fixed port; `tests/unit/test_compose_ports.py` keeps the pin, the mapping and the healthcheck in step.
 
 ## Principles
 
 1. **Standard ports** for well-known services (Redis 6379, HTTP 80/443)
-2. **`80XX` range** for web-facing UIs (Web-Interface 8000, Web-Mock 8001, Icecast 8080)
+2. **`80XX` range** for web-facing services (API 8000, Web-Mock 8001, Icecast 8080)
 3. **`91XX` range** for Silvasonic service APIs (Controller 9100, Processor 9200)
 4. **`9500`** unified internal health port for services without their own API
 5. All host-exposed ports configurable via `.env`; internal ports are fixed in `compose.yml`
@@ -38,7 +40,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 
 ## Health Port Convention
 
-- Services **with an API** (Controller, Web-Interface): Health is a route on the API port (`/healthy` on `9100`)
+- Services **with an API** (Controller, API): Health is a route on the API port (`/healthy` on `9100`, `8000`)
 - Services **without an API** (Recorder, BirdNET, BatDetect, Weather): Use `silvasonic.core.health` on default port `9500`
 - Compose health checks run **inside** the container — no host port needed
 - Multiple recorder instances can all use `9500` internally (container isolation)

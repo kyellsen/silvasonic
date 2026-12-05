@@ -1,0 +1,283 @@
+"""Species: ``GET /species`` and ``GET /species/{species_id}``.
+
+The statistics of a species (``SpeciesStats``) come from the ``detections``
+table, because they need what the hourly rollups do not keep: exact times,
+confidence and the review.  Rejected detections do not count (contract).
+Once detection retention has deleted old detections, the statistics cover
+only those that remain; see the service README.
+"""
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Path, Query
+from silvasonic.api.deps import Session, species_image_url
+from silvasonic.api.localization import (
+    language_candidates,
+    localized_texts,
+    parse_accept_language,
+    pick,
+)
+from silvasonic.api.pagination import SortOrder, fetch_page
+from silvasonic.api.params import (
+    DEFAULT_LIMIT,
+    AcceptLanguage,
+    Cursor,
+    From,
+    Limit,
+    ListParam,
+    MinConfidence,
+    To,
+    check_range,
+    split_list,
+)
+from silvasonic.api.problems import not_found
+from silvasonic.core.database.models import Detection, Species
+from silvasonic.core.database.types import from_epoch_us
+from silvasonic.core.schemas import api as v1
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    Select,
+    String,
+    Subquery,
+    func,
+    literal,
+    or_,
+    select,
+    type_coerce,
+)
+
+router = APIRouter(tags=["Species"])
+
+SpeciesSort = Literal["-detection_count", "-last_detected_at", "-first_detected_at", "name"]
+
+#: ``Slug`` in the contract.
+SLUG_PATTERN = r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+
+_STARTED_US = type_coerce(Detection.started_at, Integer)
+
+
+def _counted(min_confidence: float | None) -> list[ColumnElement[bool]]:
+    """The detections that count: with a species, not rejected, confident enough."""
+    conditions: list[ColumnElement[bool]] = [
+        Detection.species_id.is_not(None),
+        Detection.review_state != "rejected",
+    ]
+    if min_confidence is not None:
+        conditions.append(Detection.confidence >= min_confidence)
+    return conditions
+
+
+def window_stats(
+    start: datetime | None, end: datetime | None, min_confidence: float | None
+) -> Subquery:
+    """Per species: count, first, last (epoch µs) and best confidence in the window."""
+    conditions = _counted(min_confidence)
+    if start is not None:
+        conditions.append(Detection.started_at >= start)
+    if end is not None:
+        conditions.append(Detection.started_at < end)
+    return (
+        select(
+            Detection.species_id.label("species_id"),
+            func.count().label("detection_count"),
+            func.min(_STARTED_US).label("first_us"),
+            func.max(_STARTED_US).label("last_us"),
+            func.max(Detection.confidence).label("max_confidence"),
+        )
+        .where(*conditions)
+        .group_by(Detection.species_id)
+        .subquery("window_stats")
+    )
+
+
+def first_ever(min_confidence: float | None) -> Subquery:
+    """Per species: the first detection ever (epoch µs), whatever the window."""
+    return (
+        select(
+            Detection.species_id.label("species_id"),
+            func.min(_STARTED_US).label("first_ever_us"),
+        )
+        .where(*_counted(min_confidence))
+        .group_by(Detection.species_id)
+        .subquery("first_ever")
+    )
+
+
+def name_expression(languages: Sequence[str]) -> ColumnElement[str]:
+    """The common name in the first of ``languages`` that has one, else the scientific name."""
+    names = [
+        func.json_extract(Species.common_names, f'$."{tag}"', type_=String)
+        for tag in language_candidates(languages)
+    ]
+    return func.coalesce(*names, Species.scientific_name, type_=String)
+
+
+def sort_order(sort: str, stats: Subquery, languages: Sequence[str]) -> SortOrder:
+    """The order of the list; species never detected in the window come last."""
+    if sort == "name":
+        candidates = language_candidates(languages)
+        return SortOrder(
+            "name:" + ",".join(candidates),
+            (name_expression(languages), Species.id),
+            (False, False),
+            (str, str),
+        )
+    column = {
+        "-detection_count": func.coalesce(stats.c.detection_count, 0),
+        "-last_detected_at": func.coalesce(stats.c.last_us, -1),
+        "-first_detected_at": func.coalesce(stats.c.first_us, -1),
+    }[sort]
+    return SortOrder(sort, (column, Species.id), (True, False), (int, str))
+
+
+def sort_key(sort: str, row: Any, languages: Sequence[str]) -> tuple[int | str, str]:
+    """The position of a result row in the order ``sort``, for the cursor."""
+    species: Species = row.Species
+    if sort == "name":
+        name = next(
+            (
+                text
+                for tag in language_candidates(languages)
+                if isinstance(text := (species.common_names or {}).get(tag), str)
+            ),
+            species.scientific_name,
+        )
+        return (name, species.id)
+    value = {
+        "-detection_count": row.detection_count or 0,
+        "-last_detected_at": row.last_us if row.last_us is not None else -1,
+        "-first_detected_at": row.first_us if row.first_us is not None else -1,
+    }[sort]
+    return (int(value), species.id)
+
+
+def statement(stats: Subquery, ever: Subquery) -> Select[Any]:
+    """Every species with its statistics; ``None`` where it was not detected."""
+    return (
+        select(
+            Species,
+            stats.c.detection_count,
+            stats.c.first_us,
+            stats.c.last_us,
+            stats.c.max_confidence,
+            ever.c.first_ever_us,
+        )
+        .outerjoin(stats, stats.c.species_id == Species.id)
+        .outerjoin(ever, ever.c.species_id == Species.id)
+    )
+
+
+def _time(epoch_us: int | None) -> datetime | None:
+    return from_epoch_us(int(epoch_us)) if epoch_us is not None else None
+
+
+def _attribution(*parts: object) -> str | None:
+    """Join the stored parts of an attribution; the contract has one text for it."""
+    text = ", ".join(str(part) for part in parts if isinstance(part, str) and part.strip())
+    return text or None
+
+
+def species_of(row: Any, languages: Sequence[str]) -> v1.Species:
+    """The contract's representation of one species with its statistics."""
+    species: Species = row.Species
+    name = pick(species.common_names or {}, languages)
+    description = pick(species.descriptions or {}, languages)
+    sources: Mapping[str, Any] = species.description_sources or {}
+    source = sources.get(description[0], {}) if description is not None else {}
+    if not isinstance(source, Mapping):
+        source = {}
+    reference = source.get("url")
+    return v1.Species(
+        id=species.id,
+        scientific_name=species.scientific_name,
+        common_name=name[1] if name is not None else species.scientific_name,
+        common_names=localized_texts(species.common_names or {}),
+        category=species.category,
+        analyzers=[species.analyzer],
+        description=description[1] if description is not None else None,
+        descriptions=localized_texts(species.descriptions or {}),
+        description_attribution=_attribution(source.get("license"), reference),
+        image_url=species_image_url(species.id) if species.image_path else None,
+        image_attribution=_attribution(
+            species.image_author, species.image_license, species.image_source
+        ),
+        reference_url=reference if isinstance(reference, str) and reference else None,
+        conservation_status=species.conservation_status,
+        watched=species.watched,
+        stats=v1.SpeciesStats(
+            detection_count=row.detection_count or 0,
+            first_detected_at=_time(row.first_us),
+            last_detected_at=_time(row.last_us),
+            max_confidence=row.max_confidence,
+            first_ever_detected_at=_time(row.first_ever_us),
+        ),
+    )
+
+
+@router.get("/species", response_model=v1.Page[v1.Species])
+async def list_species(
+    session: Session,
+    detected: Annotated[bool, Query()] = True,
+    q: Annotated[str | None, Query(max_length=100)] = None,
+    category: ListParam = None,
+    analyzer: ListParam = None,
+    watched: Annotated[bool | None, Query()] = None,
+    from_: From = None,
+    to: To = None,
+    min_confidence: MinConfidence = None,
+    sort: Annotated[SpeciesSort, Query()] = "-last_detected_at",
+    limit: Limit = DEFAULT_LIMIT,
+    cursor: Cursor = None,
+    accept_language: AcceptLanguage = None,
+) -> v1.Page[v1.Species]:
+    """Species with their detection statistics over the window (or all history)."""
+    check_range(from_, to)
+    stats = window_stats(from_, to, min_confidence)
+    query = statement(stats, first_ever(min_confidence))
+    if detected:
+        query = query.where(stats.c.detection_count.is_not(None))
+    if q:
+        pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        names = func.json_each(Species.common_names).table_valued("value").alias("names")
+        in_names = (
+            select(literal(1)).select_from(names).where(names.c.value.like(pattern, escape="\\"))
+        ).exists()
+        query = query.where(or_(Species.scientific_name.like(pattern, escape="\\"), in_names))
+    categories = split_list(category)  # open enums: an unknown value matches nothing
+    if categories:
+        query = query.where(Species.category.in_(categories))
+    analyzers = split_list(analyzer)
+    if analyzers:
+        query = query.where(Species.analyzer.in_(analyzers))
+    if watched is not None:
+        query = query.where(Species.watched.is_(watched))
+
+    languages = parse_accept_language(accept_language)
+    items, next_cursor = await fetch_page(
+        session,
+        query,
+        sort_order(sort, stats, languages),
+        limit=limit,
+        cursor=cursor,
+        key_of=lambda row: sort_key(sort, row, languages),
+        item_of=lambda row: species_of(row, languages),
+    )
+    return v1.Page[v1.Species](items=items, next_cursor=next_cursor)
+
+
+@router.get("/species/{species_id}", response_model=v1.Species)
+async def get_species(
+    session: Session,
+    species_id: Annotated[str, Path(pattern=SLUG_PATTERN, max_length=100)],
+    accept_language: AcceptLanguage = None,
+) -> v1.Species:
+    """Portrait of one species, with its statistics over the whole history."""
+    stats = window_stats(None, None, None)
+    query = statement(stats, first_ever(None)).where(Species.id == species_id)
+    row = (await session.execute(query)).first()
+    if row is None:
+        raise not_found("species", species_id)
+    return species_of(row, parse_accept_language(accept_language))

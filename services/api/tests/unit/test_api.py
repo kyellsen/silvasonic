@@ -1,0 +1,127 @@
+"""Unit tests for the silvasonic-api package: settings, app factory, entry point."""
+
+import runpy
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.session import create_station_engine
+
+
+@pytest.mark.unit
+class TestPackage:
+    """Basic package-level tests."""
+
+    def test_package_importable(self) -> None:
+        """Package is importable."""
+        import silvasonic.api
+
+        assert silvasonic.api is not None
+
+
+@pytest.mark.unit
+class TestSettings:
+    """Infrastructure settings come from SILVASONIC_* variables."""
+
+    def test_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without variables the API listens on 8000 and measures /data/recorder."""
+        for name in ("SILVASONIC_API_PORT", "SILVASONIC_API_STORAGE_PATH"):
+            monkeypatch.delenv(name, raising=False)
+        settings = ApiSettings()
+        assert settings.API_PORT == 8000
+        assert str(settings.API_STORAGE_PATH) == "/data/recorder"
+
+    def test_environment_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The compose pin and the mount path arrive through the environment."""
+        monkeypatch.setenv("SILVASONIC_API_PORT", "8123")
+        monkeypatch.setenv("SILVASONIC_API_STORAGE_PATH", "/mnt/recordings")
+        settings = ApiSettings()
+        assert settings.API_PORT == 8123
+        assert str(settings.API_STORAGE_PATH) == "/mnt/recordings"
+
+
+@pytest.mark.unit
+class TestApp:
+    """The application factory and its lifespan."""
+
+    def test_no_generated_openapi_document(self, tmp_path: Path) -> None:
+        """The contract is the hand-written document; FastAPI publishes none of its own."""
+        app = create_app(engine=create_station_engine(tmp_path / "x.db", read_only=True))
+        assert app.openapi_url is None
+        assert app.docs_url is None
+
+    async def test_healthy_answers_without_database(self, tmp_path: Path) -> None:
+        """The container probe does not touch the database."""
+        app = create_app(engine=create_station_engine(tmp_path / "missing" / "x.db"))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/healthy")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok", "service": "api"}
+
+    async def test_lifespan_runs_service_context_and_closes_its_engine(self) -> None:
+        """Startup enters ServiceContext; shutdown disposes the engine the app created."""
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=context)
+        context.__aexit__ = AsyncMock(return_value=None)
+        engine = MagicMock()
+        engine.dispose = AsyncMock()
+        settings = ApiSettings(API_PORT=8999, REDIS_URL="redis://nowhere:1/0")
+        with (
+            patch("silvasonic.api.app.ServiceContext", return_value=context) as factory,
+            patch("silvasonic.api.app.create_station_engine", return_value=engine),
+        ):
+            app = create_app(settings)
+            async with app.router.lifespan_context(app):
+                assert app.state.ctx is context
+        factory.assert_called_once()
+        assert factory.call_args.kwargs["service_name"] == "api"
+        assert factory.call_args.kwargs["service_port"] == 8999
+        assert factory.call_args.kwargs["skip_health_server"] is True
+        context.health.update_status.assert_called_once_with("main", True, "serving")
+        engine.dispose.assert_awaited_once()
+
+    async def test_lifespan_leaves_a_passed_engine_open(self) -> None:
+        """An engine handed in (tests) belongs to the caller."""
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=context)
+        context.__aexit__ = AsyncMock(return_value=None)
+        engine = MagicMock()
+        engine.dispose = AsyncMock()
+        with patch("silvasonic.api.app.ServiceContext", return_value=context):
+            app = create_app(engine=engine)
+            async with app.router.lifespan_context(app):
+                pass
+        engine.dispose.assert_not_awaited()
+
+
+@pytest.mark.unit
+class TestMain:
+    """The entry point serves the app with Uvicorn."""
+
+    def test_main_runs_uvicorn_on_the_configured_port(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``main()`` builds the app and serves it on SILVASONIC_API_PORT."""
+        from silvasonic.api import __main__ as entry
+
+        monkeypatch.setenv("SILVASONIC_API_PORT", "8124")
+        with (
+            patch.object(entry.uvicorn, "run") as run,
+            patch.object(entry, "create_app", return_value="app") as factory,
+        ):
+            entry.main()
+        factory.assert_called_once()
+        run.assert_called_once()
+        assert run.call_args.args == ("app",)
+        assert run.call_args.kwargs["port"] == 8124
+        assert run.call_args.kwargs["host"] == "0.0.0.0"
+
+    def test_main_guard(self) -> None:
+        """``python -m silvasonic.api`` calls ``main()``."""
+        with patch("uvicorn.run") as run, patch("silvasonic.api.app.create_station_engine"):
+            runpy.run_module("silvasonic.api", run_name="__main__")
+        run.assert_called_once()

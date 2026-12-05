@@ -1,0 +1,34 @@
+"""Meta: ``GET /info`` and ``GET /health``."""
+
+from fastapi import APIRouter
+from silvasonic.api.deps import Session
+from silvasonic.core import __version__
+from silvasonic.core.database.models import Module
+from silvasonic.core.schemas import api as v1
+from sqlalchemy import select
+
+router = APIRouter(tags=["Meta"])
+
+
+@router.get("/info", response_model=v1.Info)
+async def get_info(session: Session) -> v1.Info:
+    """What this station speaks.
+
+    ``capabilities`` lists the station's modules (``modules`` table).  No
+    sign-in exists yet (ADR-0034 is open), so ``auth_methods`` is empty and
+    ``setup_required`` is ``false``: there is no ``POST /setup`` to call.
+    """
+    modules = (await session.execute(select(Module.id).order_by(Module.id))).scalars().all()
+    return v1.Info(
+        api_version=v1.API_VERSION,
+        software_version=__version__,
+        setup_required=False,
+        auth_methods=[],
+        capabilities=list(modules),
+    )
+
+
+@router.get("/health", response_model=v1.Health)
+async def get_health() -> v1.Health:
+    """``200`` while the API process serves requests; nothing about recording."""
+    return v1.Health()
