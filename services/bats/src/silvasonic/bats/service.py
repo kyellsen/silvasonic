@@ -31,6 +31,7 @@ from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
     REASON_ATTEMPTS_EXHAUSTED,
+    REASON_ERROR,
     REASON_FILE_MISSING,
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
@@ -224,7 +225,13 @@ class BatsService(SilvaService):
         return analysis, detections
 
     async def _handle(self, recording: Recording, model: Classifier) -> None:
-        """Analyse a claimed recording and store its result."""
+        """Analyse a claimed recording and store its result.
+
+        Only a failure of the analysis itself is stored as ``failed``. A
+        database error while the result is stored reaches the loop, which
+        retries soft (ADR-0030): the claim stays, runs out, and the next
+        attempt analyses the recording again and counts as one.
+        """
         attempt = claim_attempt(recording.analysis_state, ANALYZER)
         if attempt > MAX_ATTEMPTS:
             # Workers died on it again and again: give up instead of dying once more
@@ -246,23 +253,6 @@ class BatsService(SilvaService):
         started = time.perf_counter()
         try:
             analysis, detections = await self._analyse(recording, audio_path, model)
-            if detections:
-                await register_species({detection.label for detection in detections})
-            state = BatsAnalysisState.analysed(
-                detection_count=len(detections),
-                activity_db=analysis.activity_db,
-                windows=analysis.windows,
-                windows_active=analysis.windows_active,
-                trigger_min_frequency_hz=analysis.trigger_min_frequency_hz,
-            )
-            await finish(ANALYZER, recording.id, state, detections)
-            self.stats.record_analyzed(
-                recording.id,
-                time.perf_counter() - started,
-                len(detections),
-                analysis.windows,
-                analysis.windows_active,
-            )
 
         except UnsupportedSampleRateError as e:
             # The file is not at the rate its database row names
@@ -271,11 +261,34 @@ class BatsService(SilvaService):
                 ANALYZER, recording.id, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
             )
             self.stats.record_skipped(1, REASON_SAMPLE_RATE_UNSUPPORTED)
+            return
 
         except Exception as e:
             self.stats.record_error(recording.id, e)
+            # Deleted while it was read (the Janitor's Panic level) is no analysis error
+            reason = REASON_FILE_MISSING if not audio_path.exists() else REASON_ERROR
             # Store the failure in state; the error text is in the log
-            await finish(ANALYZER, recording.id, AnalysisState.failed())
+            await finish(ANALYZER, recording.id, AnalysisState.failed(reason))
+            return
+
+        # From here on every error is the database's: it is not caught here
+        if detections:
+            await register_species({detection.label for detection in detections})
+        state = BatsAnalysisState.analysed(
+            detection_count=len(detections),
+            activity_db=analysis.activity_db,
+            windows=analysis.windows,
+            windows_active=analysis.windows_active,
+            trigger_min_frequency_hz=analysis.trigger_min_frequency_hz,
+        )
+        await finish(ANALYZER, recording.id, state, detections)
+        self.stats.record_analyzed(
+            recording.id,
+            time.perf_counter() - started,
+            len(detections),
+            analysis.windows,
+            analysis.windows_active,
+        )
 
     async def run(self) -> None:
         """Open the model, then analyse recordings until shutdown."""
