@@ -33,8 +33,9 @@
       1: the migration failed and the database is at its previous version
       2: wrong arguments
       3: the database stayed locked, run the play again
-      4: the database is not one this code can migrate, it is newer or from before the schema baseline
+      4: the database is newer than this code
       5: not enough free space for the backup and a table rebuild
+      6: the file was not built from the v0.9.0 baseline; it is never migrated, set it aside with -e silvasonic_fresh_database=true
     silvasonic_control_checkout: "{{ playbook_dir }}/../.."
     # Same address and user as Ansible's own connection; key and port come
     # from the control machine's SSH configuration, as for the git push.
