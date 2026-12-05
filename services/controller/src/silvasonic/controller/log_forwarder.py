@@ -237,6 +237,7 @@ class _LogStream:
         self._lock = threading.Lock()
         self._closed = False
         self._woken = False
+        self._done = False
         self._response: Any = None
         self.name = name
         self.thread = threading.Thread(target=self._read, name=f"logfwd-{name}", daemon=True)
@@ -248,22 +249,28 @@ class _LogStream:
     def close(self) -> None:
         """Stop reading: wake a blocked read so the thread ends (non-blocking).
 
-        A reader that cannot be woken is reported once at warning; it ends
-        with its container's next line or stop.
+        A reader that has finished needs no wake-up: after a normal end of
+        stream it has closed the response itself, and urllib3 then refuses
+        ``shutdown()`` with ``ValueError``.  A reader that is still running and
+        cannot be woken is reported once at warning; it ends with its
+        container's next line or stop.
         """
         with self._lock:
-            already = self._woken
+            skip = self._woken or self._done
             self._closed = True
             self._woken = True
             response = self._response
-        if response is None or already:
+        if response is None or skip:
             return
         try:
             response.raw.shutdown()
         except RuntimeError, OSError:
             pass  # released to the pool or closed: the reader is past reading
         except Exception as exc:
-            log.warning("log_forwarder.reader_not_woken", name=self.name, error=repr(exc))
+            with self._lock:
+                done = self._done  # finished meanwhile: nothing to wake
+            if not done:
+                log.warning("log_forwarder.reader_not_woken", name=self.name, error=repr(exc))
 
     def _read(self) -> None:
         """Thread body: request, read frames, hand over lines, close."""
@@ -293,6 +300,8 @@ class _LogStream:
             if not self._closed:
                 error = exc
         finally:
+            with self._lock:
+                self._done = True
             if response is not None:
                 with contextlib.suppress(Exception):
                     response.close()
