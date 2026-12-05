@@ -17,7 +17,7 @@ That step has to fit this engine, this schema and this device:
 *   **A Tier 2 database client outlives the Controller.** BirdNET is started by the Controller, keeps running when the Controller stops and is adopted without a restart ([ADR-0013](0013-tier2-container-management.md) §2.4). Stopping the compose services therefore does not stop every database client.
 *   **Nobody is at the device,** and it may have no network.
 *   **Settings are JSON, one row per section,** validated by Pydantic models; the seeder inserts a section only when its row is missing ([ADR-0023](0023-configuration-management.md)), and then writes it complete. A field added later is read with its default, but no existing row holds it. A renamed field is worse: the model ignores the old key and fills the new one with its default, so the user's value is lost without an error.
-*   **Development and station run different SQLite versions.** The interpreter uv installs brings 3.53; the images bring 3.40 ([ADR-0043](0043-python-3-14.md)). SQLite 3.53 accepts `ALTER TABLE` forms that 3.40 does not have, so a migration can pass every local test and fail on a station.
+*   **Development and station run different SQLite versions.** The interpreter uv installs brings 3.53; the images brought 3.40 when this was written and bring 3.46 since the move to Debian trixie ([ADR-0043](0043-python-3-14.md) §5). SQLite 3.53 accepts `ALTER TABLE` forms that the images' version does not have, so a migration can pass every local test and fail on a station.
 
 ## 2. Decision
 
