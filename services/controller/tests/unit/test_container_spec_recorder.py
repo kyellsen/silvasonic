@@ -55,11 +55,11 @@ class TestBuildRecorderSpecPrivileged:
         assert spec.privileged is True
 
     @patch.dict("os.environ", _RECORDER_ENV)
-    def test_spec_uses_symbolic_audio_group(self) -> None:
-        """group_add uses symbolic 'audio' — works with privileged mode."""
+    def test_spec_keeps_host_groups(self) -> None:
+        """The Recorder keeps the host user's groups; rootless, /dev/snd has the host's."""
         spec = build_recorder_spec(_make_microphone(), _make_profile())
 
-        assert spec.group_add == ["audio"]
+        assert spec.group_add == ["keep-groups"]
 
     @patch.dict("os.environ", _RECORDER_ENV)
     def test_spec_always_has_dev_snd(self) -> None:

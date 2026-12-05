@@ -143,8 +143,9 @@ services:
     privileged: true
     devices:
       - /dev/snd:/dev/snd
+    # Not the container's audio group: rootless, /dev/snd keeps the host's.
     group_add:
-      - audio
+      - keep-groups
     # Resource Limits & QoS (ADR-0020) — template values, enforced by Controller at runtime
     mem_limit: 512m
     cpus: 1.0

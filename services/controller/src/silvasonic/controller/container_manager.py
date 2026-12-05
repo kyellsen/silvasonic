@@ -14,7 +14,7 @@ from pathlib import Path
 import structlog
 from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
-from silvasonic.controller.container_spec import Tier2ServiceSpec
+from silvasonic.controller.container_spec import KEEP_HOST_GROUPS, Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient, container_info
 
 log = structlog.get_logger()
@@ -143,7 +143,11 @@ class ContainerManager:
         # crashes with TypeError if either is None.
         if spec.devices:
             kwargs["devices"] = spec.devices
-        if spec.group_add:
+        if spec.group_add == [KEEP_HOST_GROUPS]:
+            # The CLI turns `--group-add keep-groups` into this annotation for
+            # crun. The API takes the word for a group name and fails at start.
+            kwargs["annotations"] = {"run.oci.keep_original_groups": "1"}
+        elif spec.group_add:
             kwargs["group_add"] = spec.group_add
 
         return kwargs
