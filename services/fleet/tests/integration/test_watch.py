@@ -20,6 +20,7 @@ from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from ._support import PREFIX, T0, Contract, FakeClock, Fleet, Outbox, iso, restarted
 
@@ -547,6 +548,43 @@ class TestAMessageThatDoesNotLeave:
         [message] = outbox.take()
         assert message.title == "Garten Nord reports again"
         assert "It was silent for 40 min" in message.body
+
+    async def test_health_says_when_alarms_have_not_left_for_a_quarter_of_an_hour(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        """Without a network the server keeps judging, and says that nobody hears it."""
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        outbox.down = True
+        with capture_logs() as logs:
+            await watch.run_once()
+            clock.advance(minutes=14, seconds=59)
+            await watch.run_once()
+            waiting = await client.get(HEALTH)
+            clock.advance(seconds=1)
+            undelivered = await client.get(HEALTH)
+            outbox.down = False
+            await watch.run_once()
+        delivered = await client.get(HEALTH)
+
+        assert waiting.status_code == 200
+        assert undelivered.status_code == 503
+        contract.assert_conforms(undelivered)
+        assert undelivered.json()["code"] == "messages_undelivered"
+        assert delivered.status_code == 200
+        assert [
+            entry["event"] for entry in logs if entry["event"].startswith("fleet.messages")
+        ] == [
+            "fleet.messages_undelivered",
+            "fleet.messages_delivered_again",
+        ]
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
 
     async def test_a_forgotten_station_sends_nothing_any_more(
         self,

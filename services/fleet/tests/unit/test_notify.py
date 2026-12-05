@@ -1,9 +1,11 @@
 """The channels: configured as URLs, never logged with their secrets."""
 
+import asyncio
 from typing import Any
 
 import apprise
 import pytest
+from silvasonic.fleet import notify as notify_module
 from silvasonic.fleet.messages import Message
 from silvasonic.fleet.notify import (
     AppriseNotifier,
@@ -32,6 +34,22 @@ class _Channel:
     async def async_notify(self, **message: Any) -> bool:
         self.calls.append(message)
         return self.takes
+
+
+class _SilentChannel(_Channel):
+    """A channel behind a network that never answers."""
+
+    async def async_notify(self, **message: Any) -> bool:
+        self.calls.append(message)
+        await asyncio.sleep(3600)
+        return True
+
+
+class _BrokenChannel(_Channel):
+    """A channel whose plugin raises."""
+
+    async def async_notify(self, **message: Any) -> bool:
+        raise OSError("Name or service not known")
 
 
 def _notifier(monkeypatch: pytest.MonkeyPatch, *channels: _Channel) -> AppriseNotifier:
@@ -133,3 +151,26 @@ class TestAppriseNotifier:
 
         with pytest.raises(NotifyError, match="none of 2 channels"):
             await notifier.send(RAISED)
+
+    async def test_a_channel_that_does_not_answer_fails_after_its_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a network a request may hang; the watch must not hang with it."""
+        monkeypatch.setattr(notify_module, "SEND_TIMEOUT_S", 0.05)
+        mail = _Channel(takes=True)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(
+                _notifier(monkeypatch, _SilentChannel(True), mail).send(RAISED), 5
+            )
+
+        assert len(mail.calls) == 1
+        assert [(entry["channel"], entry["reason"]) for entry in logs] == [("1:test", "timeout")]
+
+    async def test_a_channel_that_raises_is_a_channel_that_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with capture_logs() as logs, pytest.raises(NotifyError):
+            await _notifier(monkeypatch, _BrokenChannel(True)).send(RAISED)
+
+        assert [entry["reason"] for entry in logs] == ["OSError"]

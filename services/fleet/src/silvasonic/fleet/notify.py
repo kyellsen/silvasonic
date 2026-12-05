@@ -13,10 +13,15 @@ not tried again for that message: trying again would repeat the message on
 the channel that worked.  When every channel fails the message stays due
 and the next pass tries again.
 
+A channel has :data:`SEND_TIMEOUT_S` seconds to take a message.  Without a
+network a request may wait for a long time; the watch must not wait with
+it, or it would judge no station meanwhile.
+
 A URL carries its channel's secret.  It is never logged: a channel is named
 by its position and its scheme.
 """
 
+import asyncio
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -25,6 +30,9 @@ import structlog
 from silvasonic.fleet.messages import Message
 
 logger = structlog.get_logger()
+
+#: Seconds one channel may take for one message before it counts as failed.
+SEND_TIMEOUT_S = 30.0
 
 
 class NotifyError(Exception):
@@ -90,10 +98,24 @@ class AppriseNotifier:
         kind = apprise.NotifyType.FAILURE if message.urgent else apprise.NotifyType.SUCCESS
         taken = 0
         for name, channel in self._channels:
-            if await channel.async_notify(title=message.title, body=message.body, notify_type=kind):
+            try:
+                took = await asyncio.wait_for(
+                    channel.async_notify(title=message.title, body=message.body, notify_type=kind),
+                    SEND_TIMEOUT_S,
+                )
+            except TimeoutError:
+                took, reason = False, "timeout"
+            except Exception as exc:
+                # A plugin that raises is a channel that failed, not a watch that stops.
+                took, reason = False, type(exc).__name__
+            else:
+                reason = "refused"
+            if took:
                 taken += 1
             else:
-                logger.warning("fleet.channel_failed", channel=name, title=message.title)
+                logger.warning(
+                    "fleet.channel_failed", channel=name, reason=reason, title=message.title
+                )
         if not taken:
             raise NotifyError(f"none of {len(self._channels)} channels took the message")
 

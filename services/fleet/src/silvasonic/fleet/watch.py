@@ -14,6 +14,11 @@ Every pass does three things in this order:
 A pass runs every :data:`INTERVAL_S` seconds, and at once when a report
 arrives, so the end of a silence is told within seconds.
 
+A message that no channel takes, because the server has no network or the
+channel is down, waits and does not stop the watch.  Once one has waited
+:data:`UNDELIVERED_AFTER_S` seconds, ``GET /health`` answers ``503`` with
+``messages_undelivered``: alarms are raised, but nobody hears them.
+
 The database is written in short transactions and never while a message
 travels: a slow channel must not make a station's report wait.
 """
@@ -45,6 +50,9 @@ INTERVAL_S = 30.0
 
 #: Seconds without a finished pass after which the watch counts as stalled.
 STALLED_AFTER_S = 300.0
+
+#: Seconds a message may wait for a channel before health says alarms do not leave.
+UNDELIVERED_AFTER_S = 900.0
 
 #: How often old history rows are deleted.
 PRUNE_EVERY = timedelta(days=1)
@@ -136,6 +144,8 @@ class Watch:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._last_pass = time.monotonic()
+        #: Server time at which the first message no channel took was due.
+        self._undelivered_since: datetime | None = None
 
     async def run_once(self) -> None:
         """One pass: judge, send what is due, delete what is too old."""
@@ -170,11 +180,17 @@ class Watch:
                 await self._notifier.send(item.message)
             except NotifyError as exc:
                 # Every channel is down; the rest would fail the same way.
-                logger.warning("fleet.message_failed", waiting=len(due), error=str(exc))
+                if self._undelivered_since is None:
+                    self._undelivered_since = now
+                    logger.warning("fleet.messages_undelivered", waiting=len(due), error=str(exc))
                 return
             async with self._write_sessions() as session:
                 await mark_sent(session, item, now=now)
                 await session.commit()
+        if self._undelivered_since is not None:
+            waited_s = round((now - self._undelivered_since).total_seconds())
+            logger.info("fleet.messages_delivered_again", sent=len(due), waited_s=waited_s)
+            self._undelivered_since = None
 
     async def run(self) -> None:
         """Pass after pass until cancelled; a pass that fails does not end the watch."""
@@ -208,6 +224,11 @@ class Watch:
     def wake(self) -> None:
         """Ask for a pass now: a report has arrived."""
         self._wake.set()
+
+    def undelivered(self) -> bool:
+        """Whether a message has waited too long for a channel: alarms do not leave."""
+        since = self._undelivered_since
+        return since is not None and (self._clock() - since).total_seconds() >= UNDELIVERED_AFTER_S
 
     def stalled(self) -> bool:
         """Whether the started watch has stopped passing: then nobody judges silence."""

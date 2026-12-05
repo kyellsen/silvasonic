@@ -32,13 +32,20 @@ async def get_info() -> v1.Info:
 
 @router.get("/health", response_model=v1.Health)
 async def get_health(request: Request, session: Session) -> v1.Health:
-    """``200`` while the server can accept reports and judge silence.
+    """``200`` while the server can accept reports, judge silence and tell it.
 
     A database that cannot be read answers ``503`` through the problem
     handler, and so does a watch that has stopped passing: either way no
-    alarm would be raised, which is what an outside monitor waits for.
+    alarm would be raised, which is what an outside monitor waits for.  A
+    message that no channel has taken for a quarter of an hour answers
+    ``503`` too: the alarm is raised, but it does not reach anyone.
     """
     await session.execute(text("SELECT 1"))
-    if request.app.state.watch.stalled():
+    watch = request.app.state.watch
+    if watch.stalled():
         raise ApiError(503, "watch_stalled", "The server no longer judges its stations.")
+    if watch.undelivered():
+        raise ApiError(
+            503, "messages_undelivered", "Alarms are raised, but no channel takes their messages."
+        )
     return v1.Health()

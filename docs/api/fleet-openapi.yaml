@@ -88,7 +88,7 @@ paths:
       tags: [Meta]
       operationId: getFleetHealth
       summary: Liveness of the fleet server
-      description: Answers `200` while the server can accept reports and judge silence, and `503` otherwise, with the code `watch_stalled` when it runs and its judgement has stopped. An outside monitor polls it, because a server that is down raises no alarm.
+      description: Answers `200` while the server can accept reports, judge silence and send its messages, and `503` otherwise, with the code `watch_stalled` when it runs and its judgement has stopped, and `messages_undelivered` when a message has waited 15 minutes for a channel that takes it (no network, or every channel down). An outside monitor polls it, because a server that is down, or cut off, raises no alarm anyone hears.
       x-maturity: core
       x-required-role: public
       security: []
