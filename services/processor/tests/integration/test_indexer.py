@@ -541,3 +541,44 @@ class TestTransientDatabaseErrors:
         assert state.broken == set()
         assert (second.new, second.errors) == (1, 0)
         await engine.dispose()
+
+    async def test_schema_refusal_blocks_no_file(
+        self, station_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A database migrated mid-cycle is refused (ADR-0039): no file is marked broken.
+
+        ``SchemaVersionError`` is a ``RuntimeError``, not a SQLAlchemy error;
+        caught as a broken file it would keep the segment out until a restart.
+        """
+        from silvasonic.core.database.schema import SchemaVersionError
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            await _seed_microphone(session, "rode-01")
+        for second in ("00", "10"):
+            _create_wav(
+                tmp_path / f"rode-01/data/raw/2026-01-01T05-00-{second}Z_10s_1a2b3c4d_00000000.wav"
+            )
+        real_insert = indexer._insert
+        calls = 0
+
+        async def refused_once(*args: Any, **kwargs: Any) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise SchemaVersionError(2, 1)
+            return await real_insert(*args, **kwargs)
+
+        monkeypatch.setattr(indexer, "_insert", refused_once)
+        state = indexer.IndexerState()
+        async with factory() as session:
+            first = await indexer.index_recordings(session, tmp_path, state=state)
+        async with factory() as session:
+            second = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert (first.new, first.errors, first.database_error) == (0, 1, "SchemaVersionError")
+        assert first.error_details == []
+        assert state.broken == set()
+        assert (second.new, second.errors) == (2, 0)
+        await engine.dispose()
