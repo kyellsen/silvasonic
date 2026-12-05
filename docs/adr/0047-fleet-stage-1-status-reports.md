@@ -53,7 +53,7 @@ The envelope adds three fields of its own: `id` (a UUIDv7, so a repeated deliver
     *   The daily counts repeat for eight days, so an outage of up to a week loses none of them.
     *   Nothing is written to the station's disk: no file can grow, wear the medium or be left half-written. The reporter holds one report in memory.
     *   `dropped_count` separates the two causes of a gap: a station that kept running and could not get through reports a count that fits the gap; one that was off reports a small count and a short uptime.
-*   **A refusal slows the reporter down, never stops it.** `429` and `503` are obeyed by their `Retry-After`. After `401` (token unknown or revoked) it tries every 15 minutes. It never exits on its own.
+*   **A refusal slows the reporter down, never stops it.** `429` and `503` are obeyed by their `Retry-After`, which lengthens the wait and never shortens it below the interval: each turn reads the station's own API. After `401` (token unknown or revoked) it tries every 15 minutes. It never exits on its own.
 
 ### 2.3 Station token
 
@@ -189,7 +189,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
     *   Until ADR-0034 is implemented the Console has one shared login and no roles.
     *   The status history of an outage is lost by design.
     *   When the house loses its connection, every station there raises an alarm at once.
-    *   `compose.yml` passes the whole `.env` to every service, so the station token is readable by the station's other containers until services get secrets of their own (v0.13.0).
+    *   `compose.yml` passes the whole `.env` to every other service, so the station token is readable by the station's other containers until services get secrets of their own (v0.13.0). The fleet-agent itself gets only its own variables.
     *   When the Station API authenticates (ADR-0034), the fleet-agent needs a `viewer` token that no person had to create. ADR-0034 says only a signed-in person creates one; it needs a provision for the station's own services.
 *   **Not in this stage:** results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain ([ADR-0035](0035-https-and-certificates.md)); repeated reminders and acknowledging an alert.
 

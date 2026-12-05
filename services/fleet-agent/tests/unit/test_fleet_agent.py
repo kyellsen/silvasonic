@@ -8,7 +8,8 @@ import silvasonic.fleet_agent
 from silvasonic.fleet_agent.__main__ import FleetAgentService
 from silvasonic.fleet_agent.agent import Agent
 from silvasonic.fleet_agent.deliver import Outcome
-from silvasonic.fleet_agent.settings import FleetAgentSettings
+from silvasonic.fleet_agent.settings import FleetAgentSettings, load_settings
+from structlog.testing import capture_logs
 
 SETTINGS = FleetAgentSettings.model_validate(
     {"URL": "https://fleet.example.org", "TOKEN": "sft_" + "d" * 43}
@@ -83,3 +84,45 @@ class TestService:
             "dropped_count": 4,
             "last_outcome": "busy",
         }
+
+
+@pytest.mark.unit
+class TestNotConfigured:
+    async def test_without_a_token_it_stays_up_says_why_once_and_sends_nothing(
+        self, clear_fleet_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An exiting container would be restarted without pause."""
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_AGENT_PORT", "9399")
+        service = FleetAgentService()
+        sleeps: list[float] = []
+
+        async def until_shutdown(seconds: float) -> None:
+            sleeps.append(seconds)
+            service._shutdown_event.set()
+
+        monkeypatch.setattr(service, "_sleep", until_shutdown)
+        with capture_logs() as logs:
+            await asyncio.wait_for(service.run(), timeout=5)
+
+        assert service.service_port == 9399
+        assert service._agent is None
+        assert [entry["event"] for entry in logs] == ["fleet_agent.not_configured"]
+        assert "TOKEN" in logs[0]["reason"]
+        fleet = service.health.get_status()["components"]["fleet"]
+        assert fleet["healthy"] is False
+        assert fleet["details"].startswith("not configured: TOKEN")
+        assert service.health.get_status()["status"] == "ok"
+
+    def test_a_refused_token_stays_out_of_the_reason(
+        self, clear_fleet_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        secret = "ghp_" + "s" * 36
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", secret)
+
+        _, settings, reason = load_settings()
+
+        assert settings is None
+        assert reason is not None and "TOKEN" in reason
+        assert secret not in reason

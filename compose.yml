@@ -329,11 +329,18 @@ services:
       context: .
       dockerfile: services/fleet-agent/Containerfile
     restart: unless-stopped
-    env_file: .env
+    # No env_file: the one container that connects to the internet gets its
+    # own variables, not the station's keys and passwords in .env.
     environment:
-      SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_FLEET_URL: ${SILVASONIC_FLEET_URL:-}
+      SILVASONIC_FLEET_TOKEN: ${SILVASONIC_FLEET_TOKEN:-}
+      SILVASONIC_FLEET_REPORT_INTERVAL_S: ${SILVASONIC_FLEET_REPORT_INTERVAL_S:-60}
+      SILVASONIC_FLEET_ALLOW_HTTP: ${SILVASONIC_FLEET_ALLOW_HTTP:-false}
       SILVASONIC_FLEET_STATION_API_URL: http://api:8000
       SILVASONIC_FLEET_AGENT_PORT: "9300"  # Container port of the health endpoint
+      SILVASONIC_REDIS_URL: redis://redis:6379/0
+      SILVASONIC_HEARTBEAT_INTERVAL_S: ${SILVASONIC_HEARTBEAT_INTERVAL_S:-10}
+      SILVASONIC_DEVELOPMENT_MODE: ${SILVASONIC_DEVELOPMENT_MODE:-false}
     depends_on:
       api:
         condition: service_healthy
