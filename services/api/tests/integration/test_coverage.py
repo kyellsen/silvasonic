@@ -82,6 +82,25 @@ class TestRecordingCoverage:
         assert item["expected_s"] == 17 * 3600.0
         assert item["gap_count"] == 1
 
+    async def test_station_off_is_a_gap(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Days the station was off count as expected, connected or not: one gap each.
+
+        Nothing is expected before the microphone was first seen.
+        """
+        mic = microphone(first_seen_at=T0 - timedelta(days=1), connection_state="disconnected")
+        await station.add(mic)
+        await station.add(*segments(mic, T0 - timedelta(days=1), T0 - timedelta(hours=23)))
+        params = {"bucket": "day", "from": "2026-11-07T00:00:00Z", "to": "2026-11-10T00:00:00Z"}
+        body = (await client.get(URL, params=params)).json()
+        assert [
+            (item["start"], item["recorded_s"], item["expected_s"], item["gap_count"])
+            for item in body["items"]
+        ] == [
+            # First seen at 06:00, recorded one hour, then the station was off.
+            ("2026-11-08T00:00:00Z", 3600.0, 18 * 3600.0, 1),
+            ("2026-11-09T00:00:00Z", 0.0, 86400.0, 1),
+        ]
+
     async def test_who_is_expected(self, client: httpx.AsyncClient, station: Station) -> None:
         """A switched-off or pending microphone is not expected; its recordings still count."""
         off = microphone(enabled=False)

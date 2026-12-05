@@ -435,7 +435,13 @@ class DetectionHeatmap(BaseModel):
 
 
 class CoverageBucket(BaseModel):
-    """What one microphone recorded in one bucket (``RecordingCoverage.items[]``)."""
+    """What one microphone recorded in one bucket (``RecordingCoverage.items[]``).
+
+    ``expected_s`` counts the time the microphone was enrolled and switched on,
+    whether the station ran or not, so a station that was off is a gap.  It
+    begins no earlier than enrollment and ends at unenrollment or switch-off,
+    as far as the database records them (``getRecordingCoverage`` says how far).
+    """
 
     start: AwareDatetime
     microphone_id: uuid.UUID

@@ -11,11 +11,13 @@ Definitions, per microphone and bucket:
 
 *   ``recorded_s`` — seconds covered by recordings, whether or not retention
     has deleted their audio since: what was recorded.
-*   ``expected_s`` — seconds the microphone should have recorded.  The
-    station keeps no history of switching a microphone off or enrolling it,
-    so this assumes its *current* state held since it was first seen: an
-    enrolled and enabled microphone is expected from ``first_seen_at`` on
-    (connected or not), any other one never.
+*   ``expected_s`` — seconds the microphone was enrolled and switched on,
+    connected or not and the station running or not: a station that was off
+    is a gap.  It begins no earlier than enrollment and ends at unenrollment
+    or switch-off, as far as the database records them.  The station keeps no
+    history of either, so this assumes the *current* state held since the
+    microphone was first seen: an enrolled and enabled microphone is expected
+    from ``first_seen_at`` on, any other one never.
 *   ``gap_count`` — stretches of the expected time without recordings
     longer than :data:`GAP_TOLERANCE`, counted in every bucket they touch.
 

@@ -988,7 +988,25 @@ paths:
       tags: [Statistics]
       operationId: getRecordingCoverage
       summary: How much of each period was actually recorded
-      description: Shows gaps in the record, per microphone. A dataset is only as good as its coverage.
+      description: |-
+        Shows gaps in the record, per microphone. A dataset is only as good as its coverage.
+
+        Per microphone and bucket, `expected_s` is the time the microphone was enrolled
+        and switched on for recording, whether or not it was connected and whether or not
+        the station was running: a station that was off is a gap, and shows as one.
+        `recorded_s` is the time covered by recordings, including those whose audio
+        retention has deleted since. Per-hour analyses (detections per recording hour)
+        rest on `recorded_s` alone.
+
+        Expected time begins no earlier than the microphone's enrollment and ends when it
+        is unenrolled or switched off, as far as the station database records these. Today
+        it records neither moment, only the microphone's current state and when it was
+        first seen; so an enrolled, switched-on microphone is expected from `first_seen_at`
+        (or its first recording, if earlier) on, and any other microphone in no bucket. With
+        auto-enrollment, first sighting and enrollment coincide; a microphone enrolled by
+        hand is expected from its first sighting. A gap is a pause in the expected time
+        longer than 2 s; the newest 2 minutes are not judged. A bucket in which a
+        microphone was neither expected nor recorded is left out.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -2185,9 +2203,9 @@ components:
             properties:
               start: {$ref: '#/components/schemas/Timestamp'}
               microphone_id: {$ref: '#/components/schemas/Uuid'}
-              recorded_s: {type: number}
-              expected_s: {type: number, description: Seconds the microphone was enabled and enrolled in the bucket}
-              gap_count: {type: integer}
+              recorded_s: {type: number, description: Seconds of the bucket covered by recordings, deleted audio included}
+              expected_s: {type: number, description: 'Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`)'}
+              gap_count: {type: integer, description: Pauses longer than 2 s in the expected time; a pause spanning buckets counts in each}
 
     # ───── storage ─────
     Storage:
