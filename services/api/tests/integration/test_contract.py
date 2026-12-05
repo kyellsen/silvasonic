@@ -9,6 +9,7 @@ Formats are checked too: ``date-time`` must be RFC 3339 in UTC (``Z``),
 checked for its declared media type, ``image/*`` included, and its headers.
 """
 
+import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -307,3 +308,35 @@ class TestContract:
             assert_conforms(contract, response)
             statuses.add(response.status_code)
         assert statuses == {200, 404, 422, 503}
+
+    async def test_planned_operations_are_module_unavailable(
+        self, client: httpx.AsyncClient, contract: dict[str, Any]
+    ) -> None:
+        """Every planned operation answers 404 ``module_unavailable``, read from the contract."""
+        planned = [
+            (method.upper(), path)
+            for path, item in contract["paths"].items()
+            for method, operation in item.items()
+            if isinstance(operation, dict) and operation.get("x-maturity") == "planned"
+        ]
+        assert planned
+        for method, template in planned:
+            path = re.sub(r"\{[^}]+\}", UNKNOWN, template)
+            response = await client.request(method, PREFIX + path)
+            assert (response.status_code, response.json()["code"]) == (
+                404,
+                "module_unavailable",
+            ), (method, template)
+            assert_conforms(contract, response)
+
+    async def test_unknown_operations_are_not_found(self, client: httpx.AsyncClient) -> None:
+        """A path the contract does not know, or a core one not built yet, stays ``not_found``."""
+        for method, path in (
+            ("GET", "/station/metrics/extra"),
+            ("GET", "/no-such-thing"),
+            ("POST", "/station/metrics"),
+            ("GET", "/events"),
+        ):
+            response = await client.request(method, PREFIX + path)
+            assert response.status_code in (404, 405), (method, path)
+            assert response.json()["code"] != "module_unavailable", (method, path)

@@ -69,6 +69,7 @@
 | `SILVASONIC_API_ANALYZER_WORKSPACES_PATH`        | Parent of one workspace per analyzer, named after it           | `/data`                        |
 | `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat and for reading everyone's         | `redis://redis:6379/0`         |
 | `SILVASONIC_API_STATUS_TIMEOUT_S`                | Longest a read of the heartbeats may take                      | `1.0`                          |
+| `SILVASONIC_API_CONTRACT_PATH`                   | The Station API contract (`openapi.yaml`); the image sets it   | `/app/docs/api/openapi.yaml`   |
 | `${SILVASONIC_WORKSPACE_PATH}/database`          | Database directory (read-write mount: SQLite keeps its WAL there) | `/data/database`            |
 | `${SILVASONIC_WORKSPACE_PATH}/recorder:ro`       | Recorder workspace, read-only (Consumer Principle)             | `/data/recorder`               |
 | `${SILVASONIC_WORKSPACE_PATH}/birdnet:ro`        | BirdNET workspace, read-only: clips, species pictures          | `/data/birdnet`                |
@@ -98,6 +99,7 @@
 ## 8. Implementation Details (Domain Specific)
 
 *   **Which operations exist** is pinned by `tests/unit/test_contract_coverage.py`: adding or removing one fails that test until its list is updated, so the gap to the contract stays visible.
+*   **Planned operations** (`contract.py`). The API reads the contract at start and answers every `x-maturity: planned` operation `404 module_unavailable`, as the contract prescribes for a feature the station lacks; a path the contract does not know, or a `core` operation not built yet, stays `404 not_found`. The list is derived, never kept by hand; the image carries the contract at `SILVASONIC_API_CONTRACT_PATH`. An unreadable contract is logged and leaves those requests `not_found`.
 *   **Statistics from rollups.** The detection timeline, the heatmap and the summary's detection counts read `detection_rollups` (ADR-0037), which survive detection retention. An hourly counter cannot answer a `min_confidence` filter, a `from`/`to` inside an hour, or a time zone whose offset is not whole hours; those requests are refused with `422` (`not_supported`, `not_on_hour`) instead of approximated. The rollups count detections later rejected in review.
 *   **Species statistics from detections.** They need exact times, confidence and the review, so they come from `detections` and cover only the detections retention has kept.
 *   **Recording state** (`activity.py`). The database says what is wanted: a microphone switched off, not enrolled or disconnected is `stopped`, whatever a heartbeat that has not expired yet says. For every other one the Recorder's heartbeat (instance id = `hardware_id`) says what happens: `recording`, `starting`, or `failed` with a `failure_reason` — the watchdog's last failure, the first unhealthy component, `no_heartbeat`, or `no_profile` (the Controller starts no Recorder without one). While the heartbeats cannot be read it is `unknown`, never a guess.
