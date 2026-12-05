@@ -30,6 +30,12 @@ A file that was released is never edited; a change is a new file with the
 next number.  The files are SQL only, and only statements that define or
 change the schema and its rows (``check_statement``): a ``COMMIT`` or a
 ``PRAGMA`` in a file would end the one transaction of a run.
+
+**Another database** (the fleet server's) uses the same runner with files of
+its own: :func:`load_migrations` reads any directory, and :func:`migrate`
+takes the files and the words of its refusal.  Only :func:`migrations`,
+``SCHEMA_VERSION``, :func:`check_version`, :func:`ensure_schema` and the
+default refusal mean the station database.
 """
 
 from __future__ import annotations
@@ -39,7 +45,7 @@ import hashlib
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
 from importlib.resources import files
@@ -75,11 +81,11 @@ class SchemaVersionError(RuntimeError):
         expected: The newest version this code ships.
     """
 
-    def __init__(self, found: int, expected: int) -> None:
-        """Describe the difference and what resolves it."""
+    def __init__(self, found: int, expected: int, message: str | None = None) -> None:
+        """Describe the difference and what resolves it, for the station by default."""
         self.found = found
         self.expected = expected
-        super().__init__(refusal_message(found, expected))
+        super().__init__(refusal_message(found, expected) if message is None else message)
 
 
 class MigrationError(RuntimeError):
@@ -311,6 +317,7 @@ def migrate(
     *,
     only_new: bool = False,
     before_apply: Any = None,
+    refusal: Callable[[int, int], str] = refusal_message,
 ) -> tuple[int, int]:
     """Bring the database to the newest version, in one transaction.
 
@@ -327,6 +334,9 @@ def migrate(
             before the first statement, when there is something to apply to
             a database that holds a schema.  The migration step takes its
             backup there.  An exception it raises ends the run unchanged.
+        refusal: Says, from the version found and the newest file, why a
+            database newer than the files is refused and what resolves it.
+            The station's words by default; another database brings its own.
 
     Returns:
         The version before and the version after.
@@ -345,7 +355,7 @@ def migrate(
         try:
             before = user_version(cursor)
             if before > head:
-                raise SchemaVersionError(before, head)
+                raise SchemaVersionError(before, head, refusal(before, head))
             pending = steps[before:]
             if only_new and before != 0:
                 pending = ()

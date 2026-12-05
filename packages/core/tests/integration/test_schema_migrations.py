@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,9 @@ from silvasonic.core.database.schema import (
     Migration,
     MigrationError,
     SchemaVersionError,
+    load_migrations,
     migrate,
+    refusal_message,
 )
 from silvasonic.core.database.session import SCHEMA_HEALTH_COMPONENT, create_station_engine
 from silvasonic.core.database.snapshot import SNAPSHOT_PATH, WRITE_COMMAND, render_snapshot
@@ -738,6 +740,96 @@ class TestMigrationStep:
 async def _begin_and_insert(engine: Any, module: str) -> None:
     async with engine.begin() as conn:
         await conn.exec_driver_sql("INSERT INTO modules (id, updated_at) VALUES (?, 1)", (module,))
+
+
+FLEET_FILES = {
+    "0001_stations.sql": "CREATE TABLE stations (id TEXT PRIMARY KEY, token TEXT NOT NULL) STRICT;",
+    "0002_station_names.sql": "ALTER TABLE stations ADD COLUMN name TEXT;\n",
+}
+
+
+def _fleet_files(directory: Path) -> tuple[Migration, ...]:
+    """The files of a database that is not the station's, read from a directory."""
+    directory.mkdir()
+    for name, sql in FLEET_FILES.items():
+        (directory / name).write_text(sql, encoding="utf-8")
+    return load_migrations(directory)
+
+
+def _fleet_refusal(found: int, expected: int) -> str:
+    return f"fleet database {found} is newer than this server's {expected}"
+
+
+@pytest.mark.integration
+class TestAnotherDatabase:
+    """The fleet server's database: other files, no station tables, its own words."""
+
+    def test_files_of_another_directory_build_and_migrate_its_database(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Nothing of the station's schema arrives, and the run writes no line of the step."""
+        files = _fleet_files(tmp_path / "migrations")
+        path = tmp_path / "fleet.db"
+
+        created = step.run(path, lock_timeout_s=5, available=files[:1])
+        connection = connect(path)
+        try:
+            connection.execute("INSERT INTO stations (id, token) VALUES ('s1', 't')")
+        finally:
+            connection.close()
+        migrated = step.run(path, lock_timeout_s=5, available=files)
+
+        assert (created.before, created.after, created.backup) == (0, 1, None)
+        assert (migrated.before, migrated.after) == (1, 2)
+        assert migrated.backup == step.backup_path(path)
+        connection = connect(path)
+        try:
+            assert table_names(connection) == ["stations"]
+            assert _columns(connection, "stations") == ["id", "token", "name"]
+            rows = connection.execute("SELECT id, token, name FROM stations").fetchall()
+        finally:
+            connection.close()
+        assert rows == [("s1", "t", None)]
+        assert capsys.readouterr().out == ""
+
+    def test_backup_is_handed_to_the_caller_before_the_commit(self, tmp_path: Path) -> None:
+        """The owner of the database logs it in its own words, while nothing is changed yet."""
+        files = _fleet_files(tmp_path / "migrations")
+        path = tmp_path / "fleet.db"
+        step.run(path, lock_timeout_s=5, available=files[:1])
+        seen: list[tuple[Path, int, int, int, list[str]]] = []
+
+        def on_backup(backup: Path, version: int, pending: Sequence[Migration]) -> None:
+            names = [migration.filename for migration in pending]
+            seen.append((backup, schema_version(backup), schema_version(path), version, names))
+
+        result = step.run(path, lock_timeout_s=5, available=files, on_backup=on_backup)
+
+        assert seen == [(step.backup_path(path), 1, 1, 1, ["0002_station_names.sql"])]
+        assert result.after == 2
+
+    def test_newer_database_is_refused_in_the_words_of_its_owner(self, tmp_path: Path) -> None:
+        """A fleet server's operator is not sent to the station's README."""
+        files = _fleet_files(tmp_path / "migrations")
+        path = tmp_path / "fleet.db"
+        step.run(path, lock_timeout_s=5, available=files)
+
+        with pytest.raises(SchemaVersionError) as by_run:
+            step.run(path, lock_timeout_s=5, available=files[:1], refusal=_fleet_refusal)
+        connection = connect(path)
+        try:
+            with pytest.raises(SchemaVersionError) as by_migrate:
+                migrate(connection, files[:1], refusal=_fleet_refusal)
+            with pytest.raises(SchemaVersionError) as by_default:
+                migrate(connection, files[:1])
+        finally:
+            connection.close()
+
+        for raised in (by_run, by_migrate):
+            assert str(raised.value) == "fleet database 2 is newer than this server's 1"
+            assert (raised.value.found, raised.value.expected) == (2, 1)
+        assert str(by_default.value) == refusal_message(2, 1)
+        assert schema_version(path) == 2
 
 
 @pytest.mark.integration
