@@ -46,6 +46,19 @@ The second listener asks nobody for a password. It listens on loopback behind th
 | A watcher outside the machine | A server that is down raises no alarm | Home Assistant on `brain`, or any monitor, requests `GET /api/v1/health` every few minutes | A monitor outside the house; Home Assistant on the same machine sees `messages_undelivered`, not a dead machine |
 | Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most | No proxy |
 
+### Before the server goes to a public address
+
+**TO-BE.** The review of 2026-12-05 found six faults that matter once anyone on the internet reaches the public listener. In the LAN or the tailnet they wait; on a public address the server does not run until each is fixed and tested:
+
+| Fault | What it allows | The fix |
+| --- | --- | --- |
+| `started_at` and the rate limit go by the wall clock | A clock that jumps forward after boot (a Raspberry Pi without a real-time clock) raises a `station.silent` for every station at once; one that jumps back refuses every report with `429` for as long as the jump | A monotonic clock for "has listened one period", and a rate limit that ignores a negative age |
+| A token not yet bound binds to whatever station id its first report names | A token that leaks before it is used overwrites another station's report and keeps it from ever falling silent | A token is bound to its station when it is created, or rebinding is allowed only as an explicit rotation |
+| `NaN`, `Infinity` and integers past 64 bits pass validation | One station's report answers `500` every minute, and the station shows as silent | Refuse non-finite numbers in the JSON parser and bound the integers |
+| Uvicorn trusts `X-Forwarded-For` from everyone | Any client writes the address it likes into the access log | Trust forwarded headers from the proxy's address only, on the public listener |
+| The template's healthcheck asks `127.0.0.1` | A public listener bound to one address shows the container as unhealthy for good | Ask the address the listener binds to |
+| Messages leave one after the other, each channel allowed 30 seconds | A hanging channel beside a working one stalls the watch: 15 waiting alerts keep it from judging for about seven minutes | Send on a time budget per pass, or each channel in its own task, so judging never waits on a message |
+
 ## 3. What each station needs
 
 *   Outbound HTTPS to the server's name; for a server in the house's LAN, HTTP to its address with `SILVASONIC_FLEET_ALLOW_HTTP=true`. No port forwarding and no VPN.
