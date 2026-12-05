@@ -152,14 +152,15 @@ Marking the recordings of other sample rates and counting the backlog both read 
 
 | Case | Entry | Then |
 | --- | --- | --- |
-| The recording's file is not where its row says | `failed`, `file_missing` | Final: never claimed again |
+| The recording's file is not where its row says, or is deleted while it is read | `failed`, `file_missing` | Final: never claimed again |
 | The analysis raises | `failed`, `error` | Final |
 | The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
 | The model cannot be opened (file missing, another SHA-256) | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |
 | The database cannot be reached | None | The loop retries; health state `database_unavailable` |
+| The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names |
 
-A recording whose audio the Janitor has deleted is never claimed, so a deletion does not produce `failed` entries. The last two cases, and a worker dying on one recording until its third takeover, write neither `failed` nor `done` meanwhile: a check that counts `failed` entries does not see them. The station's alarm on an analyzer that writes no end state for 30 minutes while recordings wait does.
+A recording whose audio the Janitor has deleted is never claimed, so a deletion does not produce `failed` entries. The last three cases, and a worker dying on one recording until its third takeover, write neither `failed` nor `done` meanwhile: a check that counts `failed` entries does not see them. The station's alarm on an analyzer that writes no end state for 30 minutes while recordings wait does.
 
 ### Activity trigger
 

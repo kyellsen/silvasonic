@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import soundfile as sf
+from silvasonic.bats import service as service_module
+from silvasonic.bats.pull import claim_attempt, claim_next
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
 from silvasonic.core.database.analysis_models import model_row
@@ -25,9 +29,10 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
-from silvasonic.core.schemas.analysis import AnalysisState
+from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import OperationalError
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 NOCTULE = "Nyctalus noctula"
@@ -80,6 +85,18 @@ async def _pending() -> int:
 
 async def _all_handled() -> bool:
     return await _pending() == 0
+
+
+async def _expire_claim(recording_id: uuid.UUID) -> None:
+    """Age the recording's ``bats`` claim past the lease."""
+    async with get_session() as session:
+        row = await session.get(Recording, recording_id)
+        assert row is not None
+        entry = dict(row.analysis_state["bats"])
+        stale = datetime.now(UTC) - CLAIM_LEASE - timedelta(minutes=1)
+        entry["claimed_at"] = AnalysisClaim.timestamp(stale)
+        row.analysis_state = {**row.analysis_state, "bats": entry}
+        await session.commit()
 
 
 async def _detections() -> list[Detection]:
@@ -316,6 +333,48 @@ class TestWorker:
         # Every reader of the general entry still reads it (the Station API does)
         general = AnalysisState.model_validate(states["rejected"])
         assert (general.state, general.detection_count) == ("done", 0)
+
+    async def test_a_database_error_on_the_result_leaves_the_claim(
+        self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
+    ) -> None:
+        """A locked database: no ``failed``; the claim runs out and the next attempt counts."""
+        ultra = await station.microphone("ultra")
+        calls = await station.recording(ultra, raw_path="ultra/data/raw/calls.wav")
+        synth.write_wav(
+            tmp_path / "recorder/ultra/data/raw/calls.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        refused: list[object] = []
+        real_finish = service_module.finish
+
+        async def locked(analyzer: str, recording_id: Any, state: Any, *rest: Any) -> None:
+            """The result's transaction is refused; a short write would still pass."""
+            if state.state != "done":
+                return await real_finish(analyzer, recording_id, state, *rest)
+            refused.append(recording_id)
+            raise OperationalError("INSERT INTO detections", {}, Exception("database is locked"))
+
+        async def was_refused() -> bool:
+            return bool(refused)
+
+        service = _service(tmp_path, model)
+        with patch.object(service_module, "finish", new=locked):
+            await _run_until([service], was_refused)
+
+        entry = (await station.state(calls))["bats"]
+        assert (entry["state"], entry["attempt"]) == ("running", 1)
+        assert await _detections() == []
+
+        # Its lease runs out; the next attempt analyses it again and counts as one
+        await _expire_claim(calls)
+        claimed = await claim_next("bats")
+        assert claimed is not None and claimed.id == calls
+        assert claim_attempt(claimed.analysis_state, "bats") == 2
+        await service._handle(claimed, model)
+
+        entry = (await station.state(calls))["bats"]
+        assert (entry["state"], entry["detection_count"]) == ("done", 1)
+        assert len(await _detections()) == 1
 
     async def test_other_analyzers_entries_are_kept(
         self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any

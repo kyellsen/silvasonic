@@ -19,6 +19,7 @@ from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsSer
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.schemas.bats import BatsSettings
+from sqlalchemy.exc import OperationalError
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 
@@ -582,6 +583,62 @@ class TestHandle:
         assert (state.state, state.reason) == ("failed", "error")
         assert service.stats.total_errors == 1
 
+    async def test_file_deleted_while_it_is_read_is_missing(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """The Janitor's Panic level deleted it: ``file_missing``, not an analysis error."""
+        model = fake_classifier()
+        service = _service(tmp_path, model=model)
+        audio = synth.write_wav(tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.noise(1.0))
+
+        def deleted_while_read(*_: Any) -> Any:
+            audio.unlink()
+            raise RuntimeError("Error opening 'seg.wav': System error.")
+
+        with patch.object(service, "_analyse", side_effect=deleted_while_read):
+            await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert (state.state, state.reason) == ("failed", "file_missing")
+
+    async def test_a_database_error_on_the_result_is_no_failed_analysis(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A locked database: no ``failed`` is written, the error reaches the loop."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        pull.finish.side_effect = OperationalError(
+            "INSERT INTO detections", {}, Exception("database is locked")
+        )
+
+        with pytest.raises(OperationalError):
+            await service._handle(_recording(), model)
+
+        (stored,) = pull.finish.await_args_list
+        assert stored.args[2].state == "done"
+        assert service.stats.total_errors == 0
+
+    async def test_a_database_error_on_the_species_stores_nothing(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        pull.species.side_effect = OperationalError(
+            "INSERT INTO detections", {}, Exception("database is locked")
+        )
+
+        with pytest.raises(OperationalError):
+            await service._handle(_recording(), model)
+
+        pull.finish.assert_not_called()
+        assert service.stats.total_errors == 0
+
     async def test_settings_are_applied(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
     ) -> None:
@@ -619,3 +676,30 @@ class TestRunHandlesRecordings:
 
         assert pull.finish.await_count == 1
         assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_a_database_error_on_the_result_is_retried_soft(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """The loop degrades health and goes on (ADR-0030); nothing is marked failed."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        pull.finish.side_effect = OperationalError(
+            "INSERT INTO detections", {}, Exception("database is locked")
+        )
+        unhealthy: list[bool] = []
+
+        def claim(attempt: int) -> Any:
+            if attempt == 1:
+                return _recording()
+            unhealthy.append(service.health.get_status()["components"]["bats"]["healthy"] is False)
+            return None
+
+        _stop_after(service, pull.claim, 2, result=claim)
+        await service.run()
+
+        assert pull.finish.await_count == 1
+        assert unhealthy == [False], "health recovers before the next claim"
+        assert service.stats.total_errors == 0
