@@ -69,6 +69,7 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 | `SILVASONIC_FLEET_SERVER_PORT`            | Port of the public listener                                                 | `8000`                      |
 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`      | Address of the listener for reading and administration. Loopback unless set; a private address such as the tailnet's at most, never a public one | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_ADMIN_PORT`      | Port of the listener for reading and administration                         | `8001`                      |
+| `SILVASONIC_FLEET_SERVER_FORWARDED_ALLOW_IPS` | The proxy whose `X-Forwarded-For` names the client in the access log; anyone else's is ignored | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
 | `SILVASONIC_FLEET_SERVER_SILENT_AFTER_S`  | Seconds without a report until a station is silent                          | `900`                       |
 | `SILVASONIC_FLEET_SERVER_STALLED_AFTER_S` | Seconds without a segment, by the station's clock, until a microphone is stalled | `900`                  |
