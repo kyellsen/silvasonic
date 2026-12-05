@@ -505,7 +505,7 @@ async def _complete(
     cleared, so a row settled with its raw file alone goes back to the
     Upload Worker, which sends only the stream not yet uploaded (ADR-0040).
     """
-    values: dict[str, object] = {"uploaded_at": None}
+    values: dict[str, object] = {}
     raw = meta.get(RAW)
     processed = meta.get(PROCESSED)
     if raw is not None and row.raw_size_bytes == 0:
@@ -519,6 +519,9 @@ async def _complete(
             processed_path=segment.processed_path,
             processed_size_bytes=processed.size_bytes,
         )
+    if not values:  # pragma: no cover - the caller passes only lacking files
+        return
+    values["uploaded_at"] = None
     await session.execute(
         update(Recording).where(Recording.raw_path == segment.raw_path).values(**values)
     )

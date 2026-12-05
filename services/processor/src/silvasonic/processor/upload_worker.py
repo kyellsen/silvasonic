@@ -370,7 +370,10 @@ class UploadWorker:
 
                 if settled:
                     done = await settle_recording(
-                        session, item.recording_id, had_processed=item.processed_path is not None
+                        session,
+                        item.recording_id,
+                        had_raw=item.raw_indexed,
+                        had_processed=item.processed_path is not None,
                     )
                     if done and not choices:
                         self.stats.released_count += 1
