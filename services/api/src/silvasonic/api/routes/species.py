@@ -56,7 +56,7 @@ SpeciesSort = Literal["-detection_count", "-last_detected_at", "-first_detected_
 #: ``Slug`` in the contract.
 SLUG_PATTERN = r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
 
-_STARTED_US = type_coerce(Detection.started_at, Integer)
+_STARTED_US = type_coerce(Detection.started_at, Integer())
 
 
 def _counted(min_confidence: float | None) -> list[ColumnElement[bool]]:
@@ -109,10 +109,10 @@ def first_ever(min_confidence: float | None) -> Subquery:
 def name_expression(languages: Sequence[str]) -> ColumnElement[str]:
     """The common name in the first of ``languages`` that has one, else the scientific name."""
     names = [
-        func.json_extract(Species.common_names, f'$."{tag}"', type_=String)
+        func.json_extract(Species.common_names, f'$."{tag}"', type_=String())
         for tag in language_candidates(languages)
     ]
-    return func.coalesce(*names, Species.scientific_name, type_=String)
+    return func.coalesce(*names, Species.scientific_name, type_=String())
 
 
 def sort_order(sort: str, stats: Subquery, languages: Sequence[str]) -> SortOrder:
@@ -154,7 +154,7 @@ def sort_key(sort: str, row: Any, languages: Sequence[str]) -> tuple[int | str, 
     return (int(value), species.id)
 
 
-def statement(stats: Subquery, ever: Subquery) -> Select[Any]:
+def statement(stats: Subquery, ever: Subquery) -> Select[*tuple[Any, ...]]:
     """Every species with its statistics; ``None`` where it was not detected."""
     return (
         select(

@@ -19,7 +19,7 @@ router = APIRouter(tags=["Storage"])
 #: life if it is younger.
 GROWTH_WINDOW = timedelta(days=7)
 
-_STARTED_US = type_coerce(Recording.started_at, Integer)
+_STARTED_US = type_coerce(Recording.started_at, Integer())
 
 
 def retention_level(used_percent: float, thresholds: StorageSettings) -> v1.RetentionLevel:

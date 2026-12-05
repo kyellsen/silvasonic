@@ -64,7 +64,7 @@ def activity_of(microphone: Microphone, last_segment_at: datetime | None) -> v1.
     )
 
 
-def _statement() -> Select[Any]:
+def _statement() -> Select[*tuple[Any, ...]]:
     last_segment = (
         select(func.max(Recording.started_at))
         .where(Recording.microphone_id == Microphone.id)
@@ -106,7 +106,9 @@ def _utc(value: Any) -> datetime | None:
     return from_epoch_us(int(value))
 
 
-async def _microphones(session: AsyncSession, statement: Select[Any]) -> list[v1.Microphone]:
+async def _microphones(
+    session: AsyncSession, statement: Select[*tuple[Any, ...]]
+) -> list[v1.Microphone]:
     return [_item(row) for row in (await session.execute(statement)).all()]
 
 

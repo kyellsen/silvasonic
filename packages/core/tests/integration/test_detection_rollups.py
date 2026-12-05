@@ -292,7 +292,11 @@ class TestDetectionRollupsTable:
         """Same columns, same key order, STRICT and without a rowid."""
         async with session_factory() as session:
             connection = await session.connection()
-            info = (await connection.exec_driver_sql("PRAGMA table_info(detection_rollups)")).all()
+            info = (
+                (await connection.exec_driver_sql("PRAGMA table_info(detection_rollups)"))
+                .mappings()
+                .all()
+            )
             ddl = (
                 await connection.exec_driver_sql(
                     "SELECT sql FROM sqlite_master WHERE name = 'detection_rollups'"
@@ -301,11 +305,11 @@ class TestDetectionRollupsTable:
 
         table = DetectionRollup.__table__
         assert isinstance(table, Table)
-        assert [row[1] for row in info] == [column.name for column in table.columns]
+        assert [row["name"] for row in info] == [column.name for column in table.columns]
         # table_info numbers the primary key columns from 1, in key order
-        key = [row[1] for row in sorted((r for r in info if r[5]), key=lambda r: r[5])]
+        key = [row["name"] for row in sorted((r for r in info if r["pk"]), key=lambda r: r["pk"])]
         assert key == [column.name for column in table.primary_key.columns]
-        assert all(row[3] == 1 for row in info), "every column is NOT NULL"
+        assert all(row["notnull"] == 1 for row in info), "every column is NOT NULL"
         assert "STRICT, WITHOUT ROWID" in ddl
 
     @pytest.mark.parametrize(

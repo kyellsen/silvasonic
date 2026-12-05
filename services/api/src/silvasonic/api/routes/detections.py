@@ -34,7 +34,7 @@ DetectionSort = Literal["-started_at", "started_at", "-confidence"]
 
 REVIEW_STATES = ("unreviewed", "confirmed", "rejected")
 
-_STARTED_US = type_coerce(Detection.started_at, Integer)
+_STARTED_US = type_coerce(Detection.started_at, Integer())
 
 SORT_ORDERS: Mapping[str, SortOrder] = {
     "-started_at": SortOrder(
@@ -56,7 +56,7 @@ def sort_key(sort: str, detection: Detection) -> tuple[int | float, uuid.UUID]:
     return (to_epoch_us(detection.started_at), detection.id)
 
 
-def statement() -> Select[Any]:
+def statement() -> Select[*tuple[Any, ...]]:
     """Detections with their recording's microphone and their species.
 
     A detection without ``species_id`` (a label the species table does not

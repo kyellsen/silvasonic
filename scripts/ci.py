@@ -217,7 +217,7 @@ def main() -> None:
     """Run the full CI pipeline with unified summary."""
     ensure_initialized()
 
-    all_stages: list[tuple[str, Callable[[], None | int]]] = [
+    all_stages: list[tuple[str, Callable[[], int | None]]] = [
         ("Lock-File Check", _stage_lock_check),
         ("Dep Audit", _stage_dep_audit),
         ("Containerfile Lint", _stage_containerfile_lint),
