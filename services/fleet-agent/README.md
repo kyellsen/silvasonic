@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Reads the Station API once a minute, wraps what it read into one status report and posts it to a fleet server with the station token ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). Built and tested against the contract; it has not yet run in the stack with a fleet server container.
+**AS-IS:** Reads the Station API once a minute, wraps what it read into one status report and posts it to a fleet server with the station token ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). Built and tested against the contract, and in the system tests with the Station API's image in front of a fleet server container (`tests/system/test_fleet_reporting.py`).
 **Target:** The report carries the station's own alerts (`GET /alerts`) once that route is on `dev`. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 ---
@@ -93,7 +93,6 @@ None. When the Station app can write settings, address and token move into a `fl
 *   **Health stays `ok` while the fleet server is unreachable.** The component `fleet` is not required: the agent is doing what it should, and the station has nothing to repair. Its details say why the last report did not arrive.
 *   **Plain HTTP is refused** unless `ALLOW_HTTP` is set and the host is in the station's own network: the token would cross the internet readable.
 *   **The jitter** of ±10 % keeps a fleet from answering a restart of its server in one wave.
-*   **Before `GET /station/status` is on `dev`** (the Station API's own branch), `status` arrives as `null`, and the server judges the station from the rest.
 
 ## 9. References
 
