@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 import yaml
-from fastapi.routing import APIRoute
 from silvasonic.api.app import create_app
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.core.database.session import create_station_engine
@@ -117,11 +116,14 @@ def _contract_operations(maturity: str | None = None) -> set[Operation]:
 
 def _service_operations(tmp_path: Path) -> set[Operation]:
     app = create_app(engine=create_station_engine(tmp_path / "unused.db", read_only=True))
+    # The generated schema lists every served operation; app.routes holds an
+    # included router as one entry since FastAPI stopped flattening them.
     return {
-        (method, route.path.removeprefix(API_PREFIX))
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith(API_PREFIX + "/")
-        for method in route.methods - {"HEAD"}
+        (method.upper(), path.removeprefix(API_PREFIX))
+        for path, item in app.openapi()["paths"].items()
+        if path.startswith(API_PREFIX + "/")
+        for method in item
+        if method in HTTP_METHODS
     }
 
 

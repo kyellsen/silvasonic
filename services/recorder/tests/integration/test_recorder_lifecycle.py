@@ -21,7 +21,7 @@ from typing import Any, cast
 import pytest
 from redis.asyncio import Redis
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 
 @pytest.mark.integration

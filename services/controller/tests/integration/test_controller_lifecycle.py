@@ -25,7 +25,7 @@ from redis.asyncio import Redis
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.test_utils.helpers import build_redis_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 
 @pytest.mark.integration

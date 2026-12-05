@@ -1,4 +1,4 @@
-FROM docker.io/library/python:3.14-slim-bookworm AS base
+FROM docker.io/library/python:3.14-slim-trixie AS base
 
 # Prevent Python from buffering stdout/stderr and writing pyc files
 ENV PYTHONUNBUFFERED=1 \
@@ -14,11 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv (via its official container image - standalone binary)
-COPY --from=ghcr.io/astral-sh/uv:0.10.3 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 # Download BirdNET v2.4 Native Models robustly via the PyPI wheel to avoid GitHub limits
 RUN mkdir -p /app/models \
-    && uv venv /tmp/.venv_dl && uv pip install --python /tmp/.venv_dl birdnetlib \
+    && uv venv /tmp/.venv_dl && uv pip install --no-cache --python /tmp/.venv_dl birdnetlib \
     && cp /tmp/.venv_dl/lib/python*/site-packages/birdnetlib/models/analyzer/*V2.4* /app/models/ \
     && rm -rf /tmp/.venv_dl
 
@@ -28,7 +28,7 @@ COPY packages/ ./packages/
 COPY services/birdnet/ ./services/birdnet/
 
 # Install the application and its dependencies into the system environment
-RUN uv pip install --system -e ./packages/core -e ./services/birdnet
+RUN uv pip install --no-cache --system -e ./packages/core -e ./services/birdnet
 
 # The base SilvaService will automatically read SILVASONIC_PORT if needed,
 # but we explicitly expose 9500 as documented.

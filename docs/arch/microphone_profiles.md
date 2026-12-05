@@ -152,6 +152,7 @@ The `MatchCriteria` model is defined in [`microphones.py`](https://github.com/ky
 ```python
 class MatchCriteria(BaseModel):
     """How to match a USB device to this profile."""
+
     usb_vendor_id: str | None = None
     usb_product_id: str | None = None
     alsa_name_contains: str | None = None

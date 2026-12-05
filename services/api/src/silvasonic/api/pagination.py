@@ -114,7 +114,7 @@ def _typed(value: Any, kind: type) -> KeyValue:
 
 async def fetch_page[T](
     session: AsyncSession,
-    statement: Select[Any],
+    statement: Select[*tuple[Any, ...]],
     order: SortOrder,
     *,
     limit: int,

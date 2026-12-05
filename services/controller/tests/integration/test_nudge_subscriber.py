@@ -18,7 +18,7 @@ import pytest
 from redis.asyncio import Redis
 from silvasonic.controller.nudge_subscriber import NUDGE_CHANNEL, NudgeSubscriber
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 
 @pytest.mark.integration

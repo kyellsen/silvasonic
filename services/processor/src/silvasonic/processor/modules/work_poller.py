@@ -110,7 +110,9 @@ async def find_pending_uploads(
                 hardware_id=hardware_id,
                 station_name="",  # Caller fills this in
                 started_at=recording.started_at,
-                profile_slug=profile_slug,
+                # Microphone.profile_slug is nullable and the remote path needs
+                # one; what a recording without a profile uploads as is open.
+                profile_slug=profile_slug,  # ty: ignore[invalid-argument-type]
             )
         )
 

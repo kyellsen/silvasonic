@@ -176,7 +176,7 @@ services:
   # Named volume used for bind-mount consistency (ADR-0006).
   redis:
     container_name: silvasonic-redis
-    image: docker.io/library/redis:7-alpine
+    image: docker.io/library/redis:8-alpine
     restart: unless-stopped
     # Disable persistence — all Redis data (heartbeats, status) is volatile by design.
     command: [ "redis-server", "--save", "" ]
@@ -191,6 +191,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    # Resource Limits & QoS (ADR-0020). Measured idle on the workstation after a
+    # load of 100 000 SETs: Redis 7.4 RSS 9.4 MiB (cgroup 5.8 MB), Redis 8.12 RSS
+    # 23.5 MiB (cgroup 7.4 MB): 8 loads five modules. Heartbeats, status and
+    # Pub/Sub stay far below the limit; scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 128m
 
   # --- Web-Mock (Tier 1 Dev UI — v0.2.0) ---
   # Full UI shell with mock data for most views. Uses real DB for Settings

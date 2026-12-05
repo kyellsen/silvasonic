@@ -19,7 +19,7 @@ from silvasonic.core.service import SilvaService
 from silvasonic.recorder.ffmpeg_pipeline import FFmpegConfig
 from silvasonic.recorder.settings import RecorderSettings
 from silvasonic.test_utils.helpers import build_redis_url
-from testcontainers.redis import RedisContainer
+from testcontainers.community.redis import RedisContainer
 
 if TYPE_CHECKING:
     from silvasonic.recorder.__main__ import RecorderService

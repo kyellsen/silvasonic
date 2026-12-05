@@ -15,7 +15,7 @@ from minio import Minio
 from silvasonic.core.crypto import encrypt_value, generate_key
 from silvasonic.core.schemas.settings import SyncSettings
 from silvasonic.processor.modules.rclone_client import RcloneClient
-from testcontainers.minio import MinioContainer
+from testcontainers.community.minio import MinioContainer
 
 log = structlog.get_logger()
 
