@@ -8,6 +8,7 @@ description = "Silvasonic fleet server — status reports of stations, overview 
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "apprise>=1.9.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "silvasonic-api",

@@ -1,6 +1,6 @@
 # Fleet Server Deployment
 
-> **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). Nothing described here is built yet.
+> **Status:** TO-BE — the requirements of fleet stage 1 ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md), *Proposed*). **AS-IS:** the server exists as a Python package with the token command of §1 ([`services/fleet`](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md)). The image, `deploy/fleet/`, the Fleet-Agent and the Console are not built, so nothing in §3 and §4 can be run yet.
 
 The [fleet server](../services/fleet.md) runs on a machine with a public address, not on a station. This repository delivers the image and an example of how to run it. The machine, its name and its certificate belong to whoever operates it and are set up from the operator's own infrastructure, which fetches the image and the example from here.
 
@@ -23,8 +23,8 @@ Until CI publishes images (v0.14.0), the image is built on the machine from a ta
 | A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | One credential at the proxy in front of everything except `POST /api/v1/reports`, `GET /api/v1/info` and `GET /api/v1/health`. Stricter: serve everything else in a private network only |
 | A volume and its backup | The database is one SQLite file | A daily copy made with SQLite's backup command, kept off the machine |
 | A synchronised clock | The server's clock dates every contact and measures each station's clock | NTP |
-| A message channel | Alarms have to leave the server | An ntfy topic with its access token, a mailbox for sending, or both, as URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS` |
-| A watcher outside the machine | A server that is down raises no alarm | Anything that requests `GET /api/v1/health` every few minutes and tells when it fails |
+| A message channel | Alarms have to leave the server | An ntfy topic with its access token, a mailbox for sending, or both, as Apprise URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`. Each URL holds a secret and belongs where the machine keeps its secrets |
+| A watcher outside the machine | A server that is down raises no alarm | Anything that requests `GET /api/v1/health` every few minutes and tells when it fails. The answer is `503` too when the server runs and its judgement has stopped |
 | Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most |
 
 ## 3. What each station needs

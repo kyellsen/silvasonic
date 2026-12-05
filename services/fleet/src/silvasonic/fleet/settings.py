@@ -32,8 +32,9 @@ class FleetServerSettings(BaseSettings):
     #: Days the row of numbers of a report is kept.
     HISTORY_DAYS: int = Field(default=90, ge=1)
 
-    #: Channels for messages, one URL each, separated by spaces or commas.
-    #: Empty: a message is written to the log only.
+    #: Channels for messages: one Apprise URL each, separated by spaces or line
+    #: breaks.  Empty: a message is written to the log only.  A URL holds its
+    #: channel's secret and is never logged.
     NOTIFY_URLS: str = ""
 
     #: Address of the Console, for the link in a message.

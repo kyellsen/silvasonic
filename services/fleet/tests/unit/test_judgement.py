@@ -7,9 +7,8 @@ import pytest
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet.judgement import (
     CLOCK_OFFSET_LIMIT_S,
-    is_silent,
+    SilenceRule,
     report_state,
-    silent_cutoff,
     stalled_microphones,
 )
 
@@ -143,33 +142,41 @@ class TestStalledMicrophones:
 
 
 @pytest.mark.unit
-class TestSilence:
+class TestSilenceRule:
     PERIOD = timedelta(minutes=15)
-    STARTED = T0 - timedelta(days=1)
+    LONG_AGO = T0 - timedelta(days=1)
+
+    def _rule(self, now: datetime, started_at: datetime | None = None) -> SilenceRule:
+        return SilenceRule.at(now, started_at=started_at or self.LONG_AGO, silent_after=self.PERIOD)
 
     def test_not_silent_one_second_before_the_period(self) -> None:
-        now = T0 + self.PERIOD - timedelta(seconds=1)
-        assert not is_silent(T0, now=now, started_at=self.STARTED, silent_after=self.PERIOD)
+        rule = self._rule(T0 + self.PERIOD - timedelta(seconds=1))
+        assert rule.judge(T0) is False
 
     def test_silent_at_the_period(self) -> None:
-        now = T0 + self.PERIOD
-        assert is_silent(T0, now=now, started_at=self.STARTED, silent_after=self.PERIOD)
+        rule = self._rule(T0 + self.PERIOD)
+        assert rule.judge(T0) is True
 
     def test_the_servers_own_outage_is_not_a_stations_silence(self) -> None:
-        """After a start the server waits one period before it judges anyone."""
+        """After a start the server cannot tell for one period, then it can."""
         started = T0 + timedelta(hours=3)
-        early = started + self.PERIOD - timedelta(seconds=1)
-        assert not is_silent(T0, now=early, started_at=started, silent_after=self.PERIOD)
-        assert is_silent(
-            T0, now=started + self.PERIOD, started_at=started, silent_after=self.PERIOD
-        )
+        early = self._rule(started + self.PERIOD - timedelta(seconds=1), started)
+        on_time = self._rule(started + self.PERIOD, started)
+        assert (early.listened, early.judge(T0)) == (False, None)
+        assert (on_time.listened, on_time.judge(T0)) == (True, True)
 
-    def test_the_cutoff_is_one_period_before_now(self) -> None:
-        cutoff = silent_cutoff(now=T0, started_at=self.STARTED, silent_after=self.PERIOD)
-        assert cutoff == T0 - self.PERIOD
+    def test_a_report_after_the_start_is_judged_at_once(self) -> None:
+        started = T0 + timedelta(hours=3)
+        rule = self._rule(started + timedelta(minutes=2), started)
+        assert rule.judge(started + timedelta(minutes=1)) is False
 
-    def test_there_is_no_cutoff_until_the_server_ran_for_one_period(self) -> None:
-        started = T0 - self.PERIOD + timedelta(seconds=1)
-        assert silent_cutoff(now=T0, started_at=started, silent_after=self.PERIOD) is None
-        on_time = T0 - self.PERIOD
-        assert silent_cutoff(now=T0, started_at=on_time, silent_after=self.PERIOD) == on_time
+    def test_while_the_server_cannot_tell_the_alert_from_before_the_restart_holds(self) -> None:
+        started = T0 + timedelta(hours=3)
+        rule = self._rule(started + timedelta(minutes=2), started)
+        assert rule.shown(T0, alerted=True) is True
+        assert rule.shown(T0, alerted=False) is False
+
+    def test_once_the_server_can_tell_the_alert_does_not_matter(self) -> None:
+        rule = self._rule(T0 + self.PERIOD)
+        assert rule.shown(T0, alerted=False) is True
+        assert rule.shown(T0 + timedelta(seconds=1), alerted=True) is False

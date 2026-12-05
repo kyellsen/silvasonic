@@ -3,14 +3,14 @@
 A station's state is its last report's until the station falls silent
 (ADR-0047 §2.6).  What the report says is stored when it arrives; silence
 is a matter of the time of reading, so it is decided here, in SQL for the
-filter and with the same cutoff for each answer.
+filter and by the same :class:`~silvasonic.fleet.judgement.SilenceRule` for
+each answer.
 
 The report in an answer is the stored document, as the station sent it:
 a field the Station API gains reaches the Console without a new server.
 """
 
 import uuid
-from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Response
@@ -28,11 +28,24 @@ from silvasonic.api.params import (
 )
 from silvasonic.api.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Now, Session, Settings, StartedAt, WriteSession
-from silvasonic.fleet.judgement import SILENT, STATES, silent_cutoff
-from sqlalchemy import ColumnElement, and_, collate, delete, false, func, not_, or_, select
+from silvasonic.fleet.judgement import SILENT, STATES, SilenceRule
+from silvasonic.fleet.reports import timezone_of
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    collate,
+    delete,
+    exists,
+    func,
+    not_,
+    or_,
+    select,
+    true,
+)
 
 router = APIRouter(tags=["Stations"])
 
@@ -60,20 +73,33 @@ def _active_alerts(severity: str) -> ColumnElement[int]:
     )
 
 
+#: Whether a station's ``station.silent`` alert is active.
+_SILENT_ALERT = exists().where(
+    models.Alert.station_id == models.Station.id,
+    models.Alert.code == AlertCode.STATION_SILENT.value,
+    models.Alert.resolved_at.is_(None),
+)
+
 _STATIONS = select(
     models.Station,
     _active_alerts("critical").label("critical_count"),
     _active_alerts("warning").label("warning_count"),
+    _SILENT_ALERT.label("silent_alert"),
 )
 
 
-def state_condition(states: list[str], cutoff: datetime | None) -> ColumnElement[bool]:
+def silent_condition(rule: SilenceRule) -> ColumnElement[bool]:
+    """:meth:`SilenceRule.shown` in SQL: the stations shown as silent."""
+    judged = true() if rule.listened else _SILENT_ALERT
+    return and_(models.Station.last_report_at <= rule.cutoff, judged)
+
+
+def state_condition(states: list[str], rule: SilenceRule) -> ColumnElement[bool]:
     """The condition for stations whose state is one of ``states``.
 
-    ``cutoff`` is :func:`~silvasonic.fleet.judgement.silent_cutoff`: a station
-    whose last report is that old is ``silent`` whatever the report said.
+    A station shown as silent is ``silent`` whatever its last report said.
     """
-    silent = models.Station.last_report_at <= cutoff if cutoff is not None else false()
+    silent = silent_condition(rule)
     reported = [state for state in states if state != SILENT]
     conditions: list[ColumnElement[bool]] = []
     if SILENT in states:
@@ -83,10 +109,10 @@ def state_condition(states: list[str], cutoff: datetime | None) -> ColumnElement
     return or_(*conditions)
 
 
-def station_document(row: Any, cutoff: datetime | None) -> dict[str, Any]:
+def station_document(row: Any, rule: SilenceRule) -> dict[str, Any]:
     """``FleetStation`` as JSON: the server's own fields and the report as stored."""
     station: models.Station = row.Station
-    silent = cutoff is not None and station.last_report_at <= cutoff
+    silent = rule.shown(station.last_report_at, alerted=bool(row.silent_alert))
     head = FleetStationHead(
         id=station.id,
         name=station.name,
@@ -100,15 +126,6 @@ def station_document(row: Any, cutoff: datetime | None) -> dict[str, Any]:
     return head.model_dump(mode="json") | {"report": station.report}
 
 
-def timezone_of(report: dict[str, Any]) -> str:
-    """The time zone whose days a station counts in, as its last report names it."""
-    for part in ("detection_timeline", "station"):
-        document = report.get(part)
-        if isinstance(document, dict) and isinstance(document.get("timezone"), str):
-            return str(document["timezone"])
-    return "UTC"
-
-
 @router.get("/stations")
 async def list_stations(
     session: Session,
@@ -120,11 +137,11 @@ async def list_stations(
     cursor: Cursor = None,
 ) -> JSONResponse:
     """Every station that has reported, with its last report, ordered by name."""
-    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=settings.silent_after)
+    rule = SilenceRule.at(now, started_at=started_at, silent_after=settings.silent_after)
     statement = _STATIONS
     states = parse_choices("state", state, STATES)
     if states:
-        statement = statement.where(state_condition(states, cutoff))
+        statement = statement.where(state_condition(states, rule))
     items, next_cursor = await fetch_page(
         session,
         statement,
@@ -132,7 +149,7 @@ async def list_stations(
         limit=limit,
         cursor=cursor,
         key_of=lambda row: (row.Station.name, row.Station.id),
-        item_of=lambda row: station_document(row, cutoff),
+        item_of=lambda row: station_document(row, rule),
     )
     return JSONResponse({"items": items, "next_cursor": next_cursor})
 
@@ -149,8 +166,8 @@ async def get_station(
     row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
     if row is None:
         raise not_found("station", station_id)
-    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=settings.silent_after)
-    return JSONResponse(station_document(row, cutoff))
+    rule = SilenceRule.at(now, started_at=started_at, silent_after=settings.silent_after)
+    return JSONResponse(station_document(row, rule))
 
 
 @router.delete("/stations/{station_id}", status_code=204, response_class=Response)

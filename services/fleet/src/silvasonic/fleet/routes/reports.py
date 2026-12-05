@@ -101,4 +101,6 @@ async def submit_report(
     await session.commit()
     if accepted:
         logger.debug("fleet.report_accepted", station_id=report.station.id, report_id=report.id)
+        # The report may end a silence or a stall: judge now, not in half a minute.
+        request.app.state.watch.wake()
     return Response(status_code=204)

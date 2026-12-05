@@ -13,6 +13,7 @@ clock or a database, so every rule can be tested with a set time.
 *   ``ok`` otherwise.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -37,26 +38,45 @@ _NOT_RECORDING = frozenset({"stopped", "failed"})
 _DISK_PRESSURE = frozenset({"critical", "emergency"})
 
 
-def silent_cutoff(
-    *, now: datetime, started_at: datetime, silent_after: timedelta
-) -> datetime | None:
-    """The latest time of a last report that makes its station silent now.
+@dataclass(frozen=True)
+class SilenceRule:
+    """When a station counts as silent, at one moment of the server's clock.
 
     The server cannot have received a report while it was down, so its own
-    outage is not a station's silence: the period counts from the later of
-    the last report and the server's start.  Until the server itself has run
-    for one period nobody is silent, and there is no such time: ``None``.
+    outage is not a station's silence.  Until it has listened for one whole
+    silence period it cannot tell whether a station with an old last report
+    is silent: it then neither raises the alert nor resolves it, and shows
+    the station as it judged it before the restart.
+
+    Attributes:
+        cutoff: A last report at or before this time is too old.
+        listened: Whether the server has listened for a whole period.
     """
-    cutoff = now - silent_after
-    return cutoff if started_at <= cutoff else None
 
+    cutoff: datetime
+    listened: bool
 
-def is_silent(
-    last_report_at: datetime, *, now: datetime, started_at: datetime, silent_after: timedelta
-) -> bool:
-    """Whether a station has been silent for the whole silence period."""
-    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=silent_after)
-    return cutoff is not None and last_report_at <= cutoff
+    @classmethod
+    def at(cls, now: datetime, *, started_at: datetime, silent_after: timedelta) -> SilenceRule:
+        """The rule at ``now`` for a server that started at ``started_at``."""
+        cutoff = now - silent_after
+        return cls(cutoff=cutoff, listened=started_at <= cutoff)
+
+    def judge(self, last_report_at: datetime) -> bool | None:
+        """Whether a station is silent; ``None`` while the server cannot tell."""
+        if last_report_at > self.cutoff:
+            return False
+        return True if self.listened else None
+
+    def shown(self, last_report_at: datetime, *, alerted: bool) -> bool:
+        """Whether a station is shown as silent.
+
+        ``alerted`` says whether its ``station.silent`` alert is active: that
+        is the judgement from before a restart, which holds until the server
+        can judge again or the station reports.
+        """
+        silent = self.judge(last_report_at)
+        return alerted if silent is None else silent
 
 
 def expected_to_record(microphone: v1.Microphone) -> bool:
@@ -81,7 +101,7 @@ def stalled_microphones(report: StationReport, stalled_after: timedelta) -> list
     ]
 
 
-def _dig(document: dict[str, Any] | None, *path: str) -> Any:
+def dig(document: dict[str, Any] | None, *path: str) -> Any:
     """Follow ``path`` into a JSON document; ``None`` where it ends early."""
     node: Any = document
     for key in path:
@@ -93,7 +113,7 @@ def _dig(document: dict[str, Any] | None, *path: str) -> Any:
 
 def status_value(report: StationReport, *path: str) -> Any:
     """A value of the report's ``status`` document, ``None`` if it is not there."""
-    return _dig(report.status, *path)
+    return dig(report.status, *path)
 
 
 def report_state(report: StationReport, *, clock_offset_s: float, stalled_after: timedelta) -> str:

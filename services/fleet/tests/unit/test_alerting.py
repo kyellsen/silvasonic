@@ -1,0 +1,230 @@
+"""What is wrong with a station, from its stored row and a set clock (ADR-0047 §2.6)."""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from silvasonic.core.schemas.alerts import AlertCode
+from silvasonic.fleet import models
+from silvasonic.fleet.alerting import (
+    NOT_EXPECTED,
+    RECORDING,
+    REPORTED,
+    Changes,
+    Verdict,
+    read_report,
+    resolution_of,
+    timestamp,
+    verdict_of,
+)
+from silvasonic.fleet.judgement import SilenceRule
+
+PERIOD = timedelta(minutes=15)
+SILENT = AlertCode.STATION_SILENT.value
+STALLED = AlertCode.RECORDING_STALLED.value
+
+
+def _station(document: dict[str, Any], *, last_report_at: datetime) -> models.Station:
+    return models.Station(
+        id=uuid.UUID(document["station"]["id"]),
+        name=document["station"]["name"],
+        first_report_at=last_report_at,
+        last_report_at=last_report_at,
+        last_sent_at=datetime.fromisoformat(document["sent_at"]),
+        clock_offset_s=0.0,
+        report_state="ok",
+        report=document,
+    )
+
+
+def _stall(microphone: dict[str, Any], sent_at: str, minutes: float) -> str:
+    last = datetime.fromisoformat(sent_at) - timedelta(minutes=minutes)
+    microphone["recording"]["last_segment_at"] = timestamp(last)
+    return timestamp(last)
+
+
+def _verdict(
+    document: dict[str, Any], *, age: timedelta = timedelta(0), listened: bool = True
+) -> Verdict:
+    """The verdict ``age`` after the report arrived."""
+    arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+    station = _station(document, last_report_at=arrived)
+    started_at = arrived - timedelta(days=1) if listened else arrived + age
+    rule = SilenceRule.at(arrived + age, started_at=started_at, silent_after=PERIOD)
+    return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD)
+
+
+@pytest.mark.unit
+class TestVerdict:
+    def test_a_station_that_just_reported_has_nothing_wrong(self, example: dict[str, Any]) -> None:
+        verdict = _verdict(example)
+        assert (verdict.conditions, verdict.unknown) == ([], frozenset())
+
+    def test_not_silent_one_second_before_the_period(self, example: dict[str, Any]) -> None:
+        assert _verdict(example, age=PERIOD - timedelta(seconds=1)).conditions == []
+
+    def test_silent_at_the_period(self, example: dict[str, Any]) -> None:
+        [condition] = _verdict(example, age=PERIOD).conditions
+
+        assert (condition.code, condition.subject_id) == (AlertCode.STATION_SILENT, None)
+        assert condition.params == {"last_report_at": "2027-01-01T06:30:02Z"}
+
+    def test_nothing_is_judged_silent_before_the_server_listened_for_one_period(
+        self, example: dict[str, Any]
+    ) -> None:
+        verdict = _verdict(example, age=timedelta(hours=3), listened=False)
+
+        assert verdict.conditions == []
+        assert verdict.unknown == {SILENT}
+
+    def test_a_stalled_microphone_on_a_reporting_station_is_a_condition(
+        self, example: dict[str, Any]
+    ) -> None:
+        since = _stall(example["microphones"][0], example["sent_at"], minutes=15)
+
+        [condition] = _verdict(example).conditions
+
+        assert condition.code is AlertCode.RECORDING_STALLED
+        assert condition.subject_id == example["microphones"][0]["id"]
+        assert condition.params == {
+            "microphone_name": example["microphones"][0]["name"],
+            "last_segment_at": since,
+        }
+
+    def test_a_microphone_is_not_stalled_one_second_before_the_period(
+        self, example: dict[str, Any]
+    ) -> None:
+        _stall(example["microphones"][0], example["sent_at"], minutes=15 - 1 / 60)
+        assert _verdict(example).conditions == []
+
+    def test_two_microphones_stall_separately(self, example: dict[str, Any]) -> None:
+        for microphone in example["microphones"]:
+            _stall(microphone, example["sent_at"], minutes=20)
+
+        conditions = _verdict(example).conditions
+
+        assert {condition.key for condition in conditions} == {
+            (STALLED, microphone["id"]) for microphone in example["microphones"]
+        }
+
+    @pytest.mark.parametrize(
+        "change",
+        [{"enabled": False}, {"enrollment_state": "pending"}, {"enrollment_state": "ignored"}],
+    )
+    def test_a_disabled_or_unenrolled_microphone_never_stalls(
+        self, example: dict[str, Any], change: dict[str, Any]
+    ) -> None:
+        example["microphones"][0].update(change)
+        _stall(example["microphones"][0], example["sent_at"], minutes=60 * 24)
+
+        assert _verdict(example).conditions == []
+
+    def test_a_stall_stands_while_the_station_is_silent(self, example: dict[str, Any]) -> None:
+        """The report said it; nothing newer says otherwise."""
+        _stall(example["microphones"][0], example["sent_at"], minutes=20)
+
+        conditions = _verdict(example, age=timedelta(hours=2)).conditions
+
+        assert sorted(condition.code.value for condition in conditions) == [STALLED, SILENT]
+
+    def test_without_the_microphones_a_stall_cannot_be_told(self, example: dict[str, Any]) -> None:
+        example["microphones"] = None
+
+        verdict = _verdict(example)
+
+        assert verdict.conditions == []
+        assert verdict.unknown == {STALLED}
+
+    def test_a_report_the_server_can_no_longer_read_is_not_judged_for_stalls(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["microphones"][0].pop("recording")
+
+        verdict = _verdict(example, age=PERIOD)
+
+        assert [condition.code for condition in verdict.conditions] == [AlertCode.STATION_SILENT]
+        assert verdict.unknown == {STALLED}
+
+
+def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> models.Alert:
+    return models.Alert(
+        id=uuid.uuid4(),
+        station_id=uuid.uuid4(),
+        code=code,
+        severity="critical",
+        subject_type="microphone" if subject_id else None,
+        subject_id=subject_id,
+        params=params,
+        raised_at=datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC),
+    )
+
+
+@pytest.mark.unit
+class TestResolution:
+    def test_the_end_of_a_silence_keeps_what_tells_whether_the_station_ran(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["dropped_count"] = 39
+        example["status"]["uptime_s"] = 864000
+        back = datetime(2027, 1, 1, 7, 10, 2, tzinfo=UTC)
+        station = _station(example, last_report_at=back)
+        alert = _alert(SILENT, {"last_report_at": "2027-01-01T06:30:02Z"})
+
+        resolution = resolution_of(alert, station, read_report(station))
+
+        assert resolution == {
+            "resolution": REPORTED,
+            "duration_s": 40 * 60,
+            "uptime_s": 864000,
+            "dropped_count": 39,
+        }
+
+    def test_a_report_without_status_leaves_the_uptime_open(self, example: dict[str, Any]) -> None:
+        example["status"] = None
+        station = _station(example, last_report_at=datetime(2027, 1, 1, 7, 10, 2, tzinfo=UTC))
+        alert = _alert(SILENT, {"last_report_at": "2027-01-01T06:30:02Z"})
+
+        resolution = resolution_of(alert, station, read_report(station))
+
+        assert (resolution["uptime_s"], resolution["duration_s"]) == (None, 2400)
+
+    def test_a_stall_ends_with_a_newer_segment_measured_by_the_stations_clock(
+        self, example: dict[str, Any]
+    ) -> None:
+        microphone = example["microphones"][0]
+        station = _station(example, last_report_at=datetime(2027, 1, 3, tzinfo=UTC))
+        newest = datetime.fromisoformat(microphone["recording"]["last_segment_at"])
+        before = timestamp(newest - timedelta(minutes=50))
+        alert = _alert(STALLED, {"last_segment_at": before}, subject_id=microphone["id"])
+
+        resolution = resolution_of(alert, station, read_report(station))
+
+        assert resolution == {"resolution": RECORDING, "duration_s": 50 * 60}
+
+    @pytest.mark.parametrize("change", [{"enabled": False}, {"enrollment_state": "ignored"}])
+    def test_a_stall_ends_when_the_microphone_shall_no_longer_record(
+        self, example: dict[str, Any], change: dict[str, Any]
+    ) -> None:
+        microphone = example["microphones"][0]
+        microphone.update(change)
+        station = _station(example, last_report_at=datetime(2027, 1, 1, 7, tzinfo=UTC))
+        alert = _alert(STALLED, {}, subject_id=microphone["id"])
+
+        assert resolution_of(alert, station, read_report(station)) == {"resolution": NOT_EXPECTED}
+
+    def test_a_stall_ends_when_the_microphone_is_gone_from_the_report(
+        self, example: dict[str, Any]
+    ) -> None:
+        station = _station(example, last_report_at=datetime(2027, 1, 1, 7, tzinfo=UTC))
+        alert = _alert(STALLED, {}, subject_id=str(uuid.uuid4()))
+
+        assert resolution_of(alert, station, read_report(station)) == {"resolution": NOT_EXPECTED}
+
+
+@pytest.mark.unit
+class TestChanges:
+    def test_a_pass_that_did_nothing_is_falsy(self) -> None:
+        assert not Changes()
+        assert Changes(raised=1)
+        assert Changes(resolved=1)
