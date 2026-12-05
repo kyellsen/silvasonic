@@ -94,8 +94,10 @@ class TestHardwareBirdNETFullPipeline:
         birdnet_cfg = {
             "processing_order": "newest_first",
             "overlap_s": 0.0,
-            # Because it's played out loud into a room, the match score drops
-            "min_confidence": 0.0,
+            # Because it's played out loud into a room, the match score drops.
+            # 0.01 is the lowest value BirdnetSettings accepts; below it the
+            # service rejects its settings and exits.
+            "min_confidence": 0.01,
         }
         cfg_json = json.dumps(birdnet_cfg)
         db_query(
