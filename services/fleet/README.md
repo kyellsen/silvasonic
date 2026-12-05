@@ -54,7 +54,7 @@
 | **Concurrency**  | Event Loop (FastAPI / Uvicorn) with one background task, the watch           |
 | **State**        | Stateful: the database file on a volume                                      |
 | **Privileges**   | Rootless; one volume, no socket, no device                                   |
-| **Resources**    | Low: `256m`, `0.5` CPU in the template, for a machine with other duties. Measured: see below |
+| **Resources**    | Low: `256m`, `0.5` CPU in the template, for a machine with other duties. Measured with two stations: about 81 MB and 0.2 % of one core (below) |
 | **QoS Priority** | n/a on a server: no Recorder runs beside it. ADR-0020 governs stations       |
 
 ## 5. Configuration & Environment
@@ -118,16 +118,22 @@ None. The server has no settings table; everything is in the variables above.
 *   **The words** are in `messages.py`, in English and German, chosen by `LANGUAGE`. Times are in the station's time zone. A returning station is said to have kept running when it has been up for longer than it was silent, and to have restarted otherwise.
 *   **A watch that stopped is told.** `GET /api/v1/health` answers `503` (`watch_stalled`) when no pass has finished for five minutes. Whatever polls the server from outside then learns that nobody is judging silence.
 
+### Measured at rest
+
+On 2026-12-05, the image from `deploy/fleet/` on the x86-64 workstation, two stations (the Fleet-Agent in front of a stand-in Station API) reporting every 60 seconds, no channel, ten minutes after the first reports: **81 MB** of memory, steady; **1.3 s of CPU in 581 s**, 0.23 % of one core, read from the container's own cgroup. The peak, 154 MB, came from two `token create` commands run inside the container. All 22 reports were taken. The arm64 image was built from the same Containerfile under emulation; a Raspberry Pi 5 core is slower than the workstation's, and even several times the share leaves `0.5` CPU and `256m` far from reached. Measure again on `brain` before relying on the numbers there.
+
 ### Moving to another machine
 
 Everything the server keeps is in the directory of [`deploy/fleet/`](../../deploy/fleet/compose.yml): the database with the station tokens in `data/`, the settings in `.env`, and with the proxy the `Caddyfile` and the certificates in `caddy/`. A VM and `brain` run the same template; only `.env` and the profile differ.
 
 1.  Stop the server on the old machine: `podman-compose down`. Stations go on reporting into the void and count what is lost.
-2.  Copy the whole directory while it is stopped, `data/` with any `-wal` file beside the database: `rsync -a <dir>/ <new machine>:<dir>/`.
+2.  Copy the whole directory while it is stopped: `rsync -a <dir>/ <new machine>:<dir>/`. A clean stop leaves `data/fleet.db` alone; a `-wal` file beside it, after a crash, belongs to it and goes along.
 3.  On the new machine, build the image for its architecture from the same tag, adjust `.env` to the place (listener address, profile `proxy` or not) and start it: `podman-compose up -d`.
 4.  The stations' tokens are valid as they are. If the address the stations report to changes, set `SILVASONIC_FLEET_URL` on each station and restart its `fleet-agent`; a name that moves with the server spares this.
 
 The new server waits one silence period after its start before it judges anyone, so the move raises no alarm by itself; the stations' first reports carry the `dropped_count` of the gap.
+
+Tried on 2026-12-05 in a clone, from the x86-64 image to the arm64 image (under emulation, as a VM to `brain` move): the copied directory held `data/fleet.db` alone, the arm64 server answered `/health` after 30 seconds, both stations reported with their old tokens and ids and were taken (`204`), and no alert was raised.
 
 ## 9. References
 
