@@ -32,6 +32,8 @@ To measure another ref, run the playbook again with that ref. Recordings in `~/s
 
 A ref from before ADR-0039 has no migration step; the playbook skips step 2 for it.
 
+If the play fails after it has stopped the old stack, the station records nothing until the play has run again: fix the cause and run the same command. What can fail without the stack is checked before the stop (images present, database migrated, commit fetched); `just setup` of the new ref, which needs the network and free space, is not.
+
 ### Start With an Empty Database
 
 A database the new ref cannot migrate, such as one a development version wrote before the schema baseline, makes step 2 fail with exit code 6 (exit code 4 is a database newer than the ref). To start the ref with an empty database instead:
