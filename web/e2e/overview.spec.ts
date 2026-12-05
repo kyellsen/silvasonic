@@ -151,3 +151,13 @@ test("an unreachable station is told, with the page still there", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
 });
+
+test("the page says that it shows time in the device's zone, not the station's", async ({
+  page,
+}) => {
+  await playBack(page);
+  await page.goto("/");
+  // The recorded station reports the placeholder zone; the browser is in Berlin.
+  await expect(page.getByTestId("zone-note")).toContainText("Europe/Berlin");
+  await expect(page.getByTestId("zone-note")).toContainText(recorded.station.timezone);
+});

@@ -146,3 +146,17 @@ test("a page that is not built yet says so", async ({ page }) => {
   await page.goto("/discover");
   await expect(page.getByTestId("coming-page")).toBeVisible();
 });
+
+test("there is no bell while the station reports no alerts, and one once it does", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Notifications/ })).toHaveCount(0);
+
+  await page.unrouteAll();
+  await playBack(page, { "/alerts": { items: [], next_cursor: null } });
+  await page.reload();
+  await page.getByRole("button", { name: "Notifications" }).click();
+  await expect(page.getByText("No open alerts.")).toBeVisible();
+});

@@ -7,6 +7,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { presetLongLabel } from "#lib/range/label.ts";
 import { range } from "#lib/range/range.svelte.ts";
 import { PRESETS } from "#lib/range/range.ts";
+import ZoneNote from "#lib/range/ZoneNote.svelte";
 import { formatWall, parseWall, wallTime } from "#lib/range/zone.ts";
 
 let { ondone }: { ondone: () => void } = $props();
@@ -69,6 +70,7 @@ function apply(event: SubmitEvent): void {
     </label>
     {#if invalid}<p class="text-sm text-danger-text" role="alert">{m.range_invalid()}</p>{/if}
     <p class="text-xs text-muted-foreground">{m.range_hours_note()}</p>
+    <ZoneNote />
     <Button type="submit" class="w-full">{m.range_apply()}</Button>
   </form>
 </div>

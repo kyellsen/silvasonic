@@ -26,17 +26,17 @@
 
 The app asks for these operations of the [contract](../docs/api/openapi.yaml) once; while they answer `404` or `501`, their cards show an empty state that names what is missing, and fill in without a change to the app once they answer.
 
-| Operation | Shown as empty state in |
+| Operation | Where it is missing |
 | --- | --- |
 | `GET /station/status` | *Recording* tile, station dot in the header, *System* and *Services* under Station → Diagnostics |
 | `GET /sync` | *Upload* tile, *Upload* under Station → Storage and Sync |
 | `GET /stats/recordings/coverage` | *Recording coverage* under the timeline |
-| `GET /alerts` | Notifications in the header |
+| `GET /alerts` | The bell in the header, which is not shown until the operation answers |
 | Media (`clip_url` of a detection) | *Play clip* in the details of a detection |
 
 A microphone's recording state is `unknown` from the API until the station reports live state; the card says so and does not guess.
 
-Times are shown and bucketed in the browser's time zone: the station's own zone is a placeholder (`UTC`) until it becomes a setting (`src/lib/range/range.svelte.ts`, `displayZone`).
+Times are shown and bucketed in the browser's time zone: the station's own zone is a placeholder (`UTC`) until it becomes a setting (`src/lib/range/range.svelte.ts`, `displayZone`). A note under the heat map and in the range panel says so while the two zones differ.
 
 ## 2. Working on it
 
