@@ -17,6 +17,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { analyzerLabel, reviewLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { detectionCaption } from "#lib/shell/held.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 
@@ -29,12 +30,7 @@ let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
 
 function play(): void {
   if (!detection.clip_url) return;
-  player.play({
-    title: detection.common_name,
-    subtitle: [when, microphone].filter(Boolean).join(" · "),
-    src: detection.clip_url,
-    detection,
-  });
+  player.play({ ...detectionCaption(detection), src: detection.clip_url, detection });
 }
 </script>
 

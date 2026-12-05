@@ -15,6 +15,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import CommandPalette from "#lib/shell/CommandPalette.svelte";
 import Header from "#lib/shell/Header.svelte";
+import { rereadHeld } from "#lib/shell/held.ts";
 import Menu from "#lib/shell/Menu.svelte";
 import { entryOf } from "#lib/shell/nav.ts";
 import { overlays } from "#lib/shell/overlays.svelte.ts";
@@ -56,6 +57,15 @@ afterNavigate(({ from, to }) => {
     selection.clear();
     panels.closeDrawer();
   }
+});
+
+// A new language renders the shell and the page anew (the key below), and
+// with them their requests; what stays across it is read again in it.
+let shown = i18n.locale;
+$effect(() => {
+  if (i18n.locale === shown) return;
+  shown = i18n.locale;
+  void rereadHeld();
 });
 
 function onkeydown(event: KeyboardEvent): void {
