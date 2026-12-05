@@ -16,6 +16,7 @@ import httpx
 import pytest
 from silvasonic.fleet import models
 from silvasonic.fleet import watch as watch_module
+from silvasonic.fleet.messages import Message
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from sqlalchemy import func, select
@@ -726,7 +727,7 @@ class TestTheTask:
             if passes == ["failed"]:
                 raise RuntimeError("the database went away")
 
-        monkeypatch.setattr(watch, "run_once", flaky)
+        monkeypatch.setattr(watch, "judge_once", flaky)
         monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
         watch.start()
         try:
@@ -735,6 +736,44 @@ class TestTheTask:
             await watch.stop()
 
         assert passes[:3] == ["failed", "passed", "passed"]
+
+    async def test_a_message_that_hangs_keeps_no_station_from_being_judged(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The passes go on while a round of messages waits (review finding 4)."""
+        never = asyncio.Event()
+        asked: list[str] = []
+
+        class Hanging:
+            async def send(self, message: Message) -> None:
+                asked.append(message.title)
+                await never.wait()
+
+        monkeypatch.setattr(watch, "_notifier", Hanging())
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        watch.start()
+        try:
+            await _until(lambda: asked == ["Garten Nord is silent"])
+            await fleet.add("Garten Süd")
+            clock.advance(minutes=15)
+
+            deadline = time.monotonic() + 5
+            while await _count(sessions, models.Alert) < 2:
+                assert time.monotonic() < deadline, "the second silence was not judged"
+                await asyncio.sleep(0.01)
+            stalled = watch.stalled()
+        finally:
+            await watch.stop()
+
+        assert not stalled
+        assert asked == ["Garten Nord is silent"], "a round was started while one still ran"
 
     async def test_health_says_when_nobody_judges_any_more(
         self,
