@@ -14,6 +14,7 @@ import { formatDay, formatWindow } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import ZoneNote from "#lib/range/ZoneNote.svelte";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import { type HeatGrid, heatGrid } from "./buckets.ts";
@@ -114,6 +115,7 @@ function height(of: HeatGrid): number {
           }}
         />
         <p class="mt-2 text-xs text-muted-foreground">{m.overview_heatmap_note()}</p>
+        <ZoneNote />
       {/if}
     {/snippet}
   </QueryView>

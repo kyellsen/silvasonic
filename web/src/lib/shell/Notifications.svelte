@@ -2,6 +2,8 @@
 // Active alerts in the header (web_interface_shell.md §2), with a count. An
 // alert carries a code and parameters; the wording is the client's and comes
 // with the alert codes once the station reports alerts (`GET /alerts`).
+// While the station does not offer the operation there is no bell: a bell
+// that can never ring would promise a warning that cannot come.
 import Bell from "@lucide/svelte/icons/bell";
 import { Popover } from "bits-ui";
 import { api, call, type Schemas } from "#lib/api/client.ts";
@@ -32,8 +34,17 @@ $effect(() => {
 });
 
 let count = $derived(alerts.data?.items.length ?? 0);
+
+// Shown from the first answer on, and kept while a later read is under way.
+let shown = $state(false);
+$effect(() => {
+  const kind = alerts.state.kind;
+  if (kind === "unavailable") shown = false;
+  else if (kind !== "loading") shown = true;
+});
 </script>
 
+{#if shown}
 <Popover.Root
   bind:open
   onOpenChange={(now) => {
@@ -62,13 +73,7 @@ let count = $derived(alerts.data?.items.length ?? 0);
       class="z-50 w-80 max-w-[calc(100vw-2rem)] rounded-lg bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10"
     >
       <h2 class="mb-2 text-base font-semibold">{m.notifications_title()}</h2>
-      <QueryView
-        state={alerts.state}
-        unavailable={{
-          title: m.notifications_unavailable_title(),
-          text: m.notifications_unavailable_text(),
-        }}
-      >
+      <QueryView state={alerts.state}>
         {#snippet children(page)}
           {#if page.items.length === 0}
             <p class="text-sm text-muted-foreground">{m.notifications_none()}</p>
@@ -89,3 +94,4 @@ let count = $derived(alerts.data?.items.length ?? 0);
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>
+{/if}
