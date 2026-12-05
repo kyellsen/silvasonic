@@ -42,6 +42,7 @@ ComponentState = Literal["running", "idle", "starting", "stopped", "failed", "un
 SyncState = Literal[
     "disabled", "unconfigured", "idle", "uploading", "waiting_for_window", "failing"
 ]
+SyncTargetState = Literal["off", "no_target", "set"]
 AlertState = Literal["active", "acknowledged", "resolved"]
 
 
@@ -188,7 +189,8 @@ class SyncSummary(BaseModel):
     """The upload in brief (``StationStatus.sync``)."""
 
     state: SyncState
-    pending_count: int
+    #: ``None`` unless an archive target is set (``SyncStatus.target_state``).
+    pending_count: int | None
 
 
 class AlertCounts(BaseModel):
@@ -503,10 +505,13 @@ class SyncStatus(BaseModel):
 
     enabled: bool
     configured: bool
+    target_state: SyncTargetState
     state: SyncState
-    pending_count: int
+    #: ``None`` unless ``target_state`` is ``set``: without an archive nothing waits.
+    pending_count: int | None
     pending_bytes: int | None
     last_success_at: AwareDatetime | None
+    last_connection_error_at: AwareDatetime | None
     last_error: SyncError | None
     target: SyncTarget | None
 

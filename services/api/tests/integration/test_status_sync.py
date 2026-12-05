@@ -86,7 +86,7 @@ class TestStationStatus:
             "last_segment_at": "2026-11-09T06:00:20Z",
         }
         assert body["analysis"] == {"pending_count": 2}
-        assert body["sync"] == {"state": "disabled", "pending_count": 3}
+        assert body["sync"] == {"state": "disabled", "pending_count": None}  # no archive
         assert body["alerts"] == {"critical_count": 0, "warning_count": 0}
         assert body["storage"]["retention_level"] == "normal"
         assert body["resources"]["cpu_count"] >= 1
@@ -207,7 +207,7 @@ class TestSync:
     """Upload state, queue, target and the attempts."""
 
     async def test_disabled_by_default(self, client: httpx.AsyncClient, station: Station) -> None:
-        """Without a cloud_sync module the upload is off; the queue is still counted."""
+        """Without a cloud_sync module there is no archive, so nothing waits."""
         mic = microphone()
         await station.add(mic)
         await station.add(recording(mic, T0), recording(mic, T0 + timedelta(seconds=10)))
@@ -216,13 +216,46 @@ class TestSync:
         assert response.json() == {
             "enabled": False,
             "configured": False,
+            "target_state": "off",
             "state": "disabled",
-            "pending_count": 2,
-            "pending_bytes": 2 * 7_680_044,
+            "pending_count": None,
+            "pending_bytes": None,
             "last_success_at": None,
+            "last_connection_error_at": None,
             "last_error": None,
             "target": None,
         }
+
+    async def test_target_state_and_unreachable_target(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Off, no target, set; only with a target the queue counts; connection errors show."""
+        mic = microphone()
+        first, second = recording(mic, T0), recording(mic, T0 + timedelta(seconds=10))
+        await station.add(mic)
+        await station.add(first, second)
+        await station.modules(cloud_sync=True)
+        body = (await client.get("/api/v1/sync")).json()
+        assert (body["target_state"], body["pending_count"]) == ("no_target", None)
+        status = (await client.get("/api/v1/station/status")).json()
+        assert status["sync"]["pending_count"] is None
+
+        await _sync_settings(station, remote_type="sftp", remote_config={"host": "nas"})
+        unreachable = '{"duration_s": 30.0, "error": "dial tcp: i/o timeout", "kind": "connection"}'
+        refused = '{"duration_s": 0.4, "error": "permission denied"}'
+        await station.add(
+            upload(first, T0 + timedelta(minutes=1)),
+            upload(second, T0 + timedelta(minutes=2), success=False, error_message=refused),
+            upload(second, T0 + timedelta(minutes=3), success=False, error_message=unreachable),
+            upload(second, T0 + timedelta(minutes=4), success=False, error_message="plain text"),
+        )
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["target_state"] == "set"
+        assert (body["pending_count"], body["pending_bytes"]) == (2, 2 * 7_680_044)
+        assert body["last_success_at"] == "2026-11-09T06:01:00Z"
+        assert body["last_connection_error_at"] == "2026-11-09T06:03:00Z"
+        status = (await client.get("/api/v1/station/status")).json()
+        assert status["sync"]["pending_count"] == 2
 
     async def test_target_without_secrets(
         self, client: httpx.AsyncClient, station: Station
