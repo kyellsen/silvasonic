@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -19,6 +21,7 @@ from silvasonic.bats.selftest import SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+from silvasonic.core.schemas.analysis import CLAIM_LEASE
 from silvasonic.core.schemas.bats import BatsSettings
 from sqlalchemy.exc import OperationalError
 
@@ -227,6 +230,33 @@ class TestModelStart:
         assert status["components"]["bats"]["healthy"] is False
         assert "self-test" in status["components"]["bats"]["details"]
         assert service.get_extra_meta()["model"] is None
+
+    async def test_partial_clips_are_removed_before_the_first_claim(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        old = time.time() - 2 * CLAIM_LEASE.total_seconds()
+        part = service.clips_dir / f".{uuid.uuid4()}_0_1024_Nyctalusnoctula.part.wav"
+        orphan = service.clips_dir / f"{uuid.uuid4()}_0_1024_Nyctalusnoctula.wav"
+        for path in (part, orphan):
+            path.write_bytes(b"RIFF")
+            os.utime(path, (old, old))
+        left: list[bool] = []
+        _stop_after(service, pull.claim, 1, result=lambda _: left.append(part.exists()))
+        await service.run()
+        assert left == [False]
+        assert orphan.exists(), "a finished clip is the Janitor's, row or no row"
+
+    async def test_a_failed_cleanup_does_not_stop_the_worker(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        _stop_after(service, pull.claim, 1)
+        with patch.object(
+            service_module, "remove_partial_clips", side_effect=OSError("read-only file system")
+        ):
+            await service.run()
+        pull.claim.assert_awaited()
 
     async def test_a_given_classifier_is_not_self_tested(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
