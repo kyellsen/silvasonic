@@ -131,7 +131,7 @@ class TestDetections:
             id_of("weak"),
             id_of("best"),
         ]
-        assert await ids(analyzer="batdetect") == []
+        assert await ids(analyzer="bats") == []
         assert await ids(**{"from": "2026-11-10T00:00:00Z"}) == [id_of("red"), id_of("rejected")]
 
     async def test_paging_by_confidence(self, client: httpx.AsyncClient, station: Station) -> None:
@@ -235,7 +235,7 @@ class TestSpecies:
         assert await ids(min_confidence=0.8) == ["turdus-merula"]
         assert await ids(**{"to": "2026-11-10T00:00:00Z"}) == ["turdus-merula"]
         assert await ids(sort="-detection_count") == ["turdus-merula", "erithacus-rubecula"]
-        assert await ids(analyzer="batdetect") == []
+        assert await ids(analyzer="bats") == []
         assert await ids(watched="true") == []
 
     async def test_window_keeps_first_ever(

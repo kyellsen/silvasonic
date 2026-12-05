@@ -95,14 +95,14 @@ class TestRecordingQueries:
         finished = "2026-11-10T06:30:00Z"
         stored = {
             "birdnet": {"state": "done", "finished_at": finished, "detection_count": 2},
-            "batdetect": {"state": "running", "claimed_at": finished},
+            "bats": {"state": "running", "claimed_at": finished},
             "old": {"state": "done", "finished_at": finished},
         }
-        result = recordings.analysis_of(stored, {"birdnet", "batdetect", "weather"}, deleted=False)
-        assert set(result) == {"birdnet", "batdetect", "weather"}  # "old" is not enabled
+        result = recordings.analysis_of(stored, {"birdnet", "bats", "weather"}, deleted=False)
+        assert set(result) == {"birdnet", "bats", "weather"}  # "old" is not enabled
         assert result["birdnet"].state == "done"
         assert result["birdnet"].detection_count == 2
-        assert result["batdetect"].state == "pending"
+        assert result["bats"].state == "pending"
         assert result["weather"].state == "pending"
 
     def test_analysis_of_a_deleted_recording_without_entry_is_skipped(self) -> None:

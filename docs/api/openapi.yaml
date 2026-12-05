@@ -1465,10 +1465,10 @@ components:
       enum: [viewer, operator, admin]
       description: '`viewer` reads and listens. `operator` also controls microphones and modules and reviews detections. `admin` also changes settings, users, tokens and the system.'
     Severity: {type: string, enum: [info, warning, critical]}
-    Analyzer: {type: string, enum: [birdnet, batdetect], description: Open enum; the analysis module that produced a result}
-    ModuleId: {type: string, enum: [birdnet, batdetect, weather, cloud_sync, live_audio, remote_access], description: Open enum}
+    Analyzer: {type: string, enum: [birdnet, bats], description: Open enum; the analysis module that produced a result}
+    ModuleId: {type: string, enum: [birdnet, bats, weather, cloud_sync, live_audio, remote_access], description: Open enum}
     StreamKind: {type: string, enum: [processed, raw], default: processed}
-    SettingsSectionName: {type: string, enum: [recording, storage, sync, birdnet, batdetect, weather, notifications], description: Open enum}
+    SettingsSectionName: {type: string, enum: [recording, storage, sync, birdnet, bats, weather, notifications], description: Open enum}
     EnrollmentState: {type: string, enum: [pending, enrolled, ignored]}
     ConnectionState: {type: string, enum: [connected, disconnected]}
     ReviewState: {type: string, enum: [unreviewed, confirmed, rejected]}
@@ -2349,12 +2349,16 @@ components:
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
         location_filter: {type: boolean, default: true, description: Report only species plausible at the station's location and season; needs a location}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Analyse only recordings made within this window}
-    BatdetectSettings:
+    BatsSettings:
       type: object
+      description: >-
+        The `bats` section. Mirrors `BatsSettings` in `silvasonic.core.schemas.bats` field for
+        field; that model is the source, and a change there changes this schema.
       properties:
-        min_confidence: {type: number, minimum: 0.01, maximum: 0.99}
-        window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}]}
-      additionalProperties: true
+        min_confidence: {type: number, minimum: 0.01, maximum: 0.99, default: 0.5, description: Probability a species must reach in an analysis window to be reported}
+        clip_padding_s: {type: number, minimum: 0, maximum: 5, default: 0.25, description: Audio kept before and after a detection in its clip}
+        thread_count: {type: integer, minimum: 1, default: 1}
+        processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
     WeatherSettings:
       type: object
       properties:
@@ -2384,7 +2388,7 @@ components:
         storage: {$ref: '#/components/schemas/StorageSettings'}
         sync: {$ref: '#/components/schemas/SyncSettings'}
         birdnet: {$ref: '#/components/schemas/BirdnetSettings'}
-        batdetect: {$ref: '#/components/schemas/BatdetectSettings'}
+        bats: {$ref: '#/components/schemas/BatsSettings'}
         weather: {$ref: '#/components/schemas/WeatherSettings'}
         notifications: {$ref: '#/components/schemas/NotificationSettings'}
     SettingsSectionValue:
@@ -2394,7 +2398,7 @@ components:
         - {$ref: '#/components/schemas/StorageSettings'}
         - {$ref: '#/components/schemas/SyncSettings'}
         - {$ref: '#/components/schemas/BirdnetSettings'}
-        - {$ref: '#/components/schemas/BatdetectSettings'}
+        - {$ref: '#/components/schemas/BatsSettings'}
         - {$ref: '#/components/schemas/WeatherSettings'}
         - {$ref: '#/components/schemas/NotificationSettings'}
 

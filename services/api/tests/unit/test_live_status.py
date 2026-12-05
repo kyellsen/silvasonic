@@ -312,9 +312,9 @@ class TestStationStatus:
         """A switched-off analyzer without a heartbeat is stopped; a switched-on one failed."""
         birdnet = beat("birdnet", components={"birdnet": {"healthy": True, "details": "idle"}})
         parts = station_status.analyzer_components(
-            ("birdnet", "batdetect"), ("birdnet",), beats(birdnet), NOW
+            ("birdnet", "bats"), ("birdnet",), beats(birdnet), NOW
         )
-        assert [(p.id, p.state) for p in parts] == [("batdetect", "stopped"), ("birdnet", "idle")]
+        assert [(p.id, p.state) for p in parts] == [("bats", "stopped"), ("birdnet", "idle")]
         parts = station_status.analyzer_components(("birdnet",), ("birdnet",), beats(), NOW)
         assert parts[0].state == "failed"
 
@@ -338,10 +338,10 @@ class TestStationStatus:
         assert birdnet(("birdnet",), beats(sick))[1] != station_status.NO_LOCATION
         assert birdnet(("birdnet",), beats()) == ("failed", station_status.NO_HEARTBEAT)
         assert birdnet((), beats()) == ("stopped", None)
-        (batdetect,) = station_status.analyzer_components(
-            ("batdetect",), ("batdetect",), beats(), NOW, location_known=False
+        (bats,) = station_status.analyzer_components(
+            ("bats",), ("bats",), beats(), NOW, location_known=False
         )
-        assert batdetect.message == station_status.NO_HEARTBEAT
+        assert bats.message == station_status.NO_HEARTBEAT
 
     def test_capture_of_an_unknown_recorder(self) -> None:
         """A Recorder for a device the database does not know is shown too."""

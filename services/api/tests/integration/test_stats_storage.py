@@ -167,7 +167,7 @@ class TestTimeline:
         assert [item["detection_count"] for item in by_mic["items"]] == [1]
         by_species = await _get(client, TIMELINE, bucket="month", species_id="turdus-merula")
         assert [item["detection_count"] for item in by_species["items"]] == [3]
-        assert (await _get(client, TIMELINE, bucket="day", analyzer="batdetect"))["items"] == []
+        assert (await _get(client, TIMELINE, bucket="day", analyzer="bats"))["items"] == []
         windowed = await _get(client, TIMELINE, bucket="hour", **{"from": "2026-11-09T07:00:00Z"})
         assert [item["start"] for item in windowed["items"]] == [
             "2026-11-09T07:00:00Z",
