@@ -38,7 +38,11 @@ class _EndedLogResponse:
         for line in lines:
             writer.sendall(struct.pack(">BxxxL", 1, len(line)) + line)
         writer.close()
-        self.raw = SimpleNamespace(read=self._read, connection=SimpleNamespace(sock=self._sock))
+        self.raw = SimpleNamespace(
+            read=self._read,
+            shutdown=lambda: self._sock.shutdown(socket.SHUT_RD),
+            connection=SimpleNamespace(sock=self._sock),
+        )
 
     def _read(self, size: int) -> bytes:
         data = b""

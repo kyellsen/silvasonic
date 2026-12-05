@@ -24,12 +24,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.controller.log_forwarder import (
+    _REQUEST_TIMEOUT_S,
     INITIAL_TAIL_LINES,
     REATTACH_MAX_DELAY_S,
     RESUME_GRACE_S,
     LogForwarder,
+    _frame_lines,
     _LogStream,
     _parse_log_line,
+    _ReattachFilter,
     _split_timestamp,
     _StreamEnd,
 )
@@ -204,23 +207,28 @@ class TestLogForwarderSync:
         assert "silvasonic-recorder-ultramic-034f" in forwarder._follow_tasks
 
     async def test_removed_container_cancels_task(self) -> None:
-        """Container disappears → follow task cancelled."""
-        forwarder, _ = _make_forwarder(containers=[])
+        """Container disappears from a non-empty listing → follow task cancelled."""
+        listed = [{"id": "k1", "name": "kept-container", "labels": {}}]
+        forwarder, _ = _make_forwarder(containers=listed)
         mock_redis = AsyncMock()
 
-        # Pre-populate a follow task
+        # Pre-populate follow tasks
         mock_task = MagicMock(spec=asyncio.Task)
         mock_task.done.return_value = False
         forwarder._follow_tasks["old-container"] = mock_task
+        kept_task = MagicMock(spec=asyncio.Task)
+        kept_task.done.return_value = False
+        forwarder._follow_tasks["kept-container"] = kept_task
 
         with patch(
             "silvasonic.controller.log_forwarder.asyncio.to_thread",
             new_callable=AsyncMock,
-            return_value=[],
+            return_value=listed,
         ):
             await forwarder._sync_follow_tasks(mock_redis)
 
         mock_task.cancel.assert_called_once()
+        kept_task.cancel.assert_not_called()
         assert "old-container" not in forwarder._follow_tasks
 
     async def test_finished_tasks_cleaned_up(self) -> None:
@@ -345,7 +353,11 @@ class _SocketResponse:
 
     def __init__(self, *, error: BaseException | None = None) -> None:
         self.sock, self._writer = socket.socketpair()
-        self.raw = SimpleNamespace(read=self._read, connection=SimpleNamespace(sock=self.sock))
+        self.raw = SimpleNamespace(
+            read=self._read,
+            shutdown=lambda: self.sock.shutdown(socket.SHUT_RD),
+            connection=SimpleNamespace(sock=self.sock),
+        )
         self.closed = False
         self._error = error
 
@@ -404,9 +416,12 @@ class _FakeContainer:
         self.client = MagicMock()
         self.client.get.side_effect = self._get
 
-    def _get(self, path: str, *, stream: bool, params: dict[str, Any]) -> _SocketResponse:
+    def _get(
+        self, path: str, *, stream: bool, params: dict[str, Any], timeout: Any
+    ) -> _SocketResponse:
         assert path == f"/containers/{self.id}/logs"
         assert stream is True
+        assert timeout is not None
         response = _SocketResponse(error=self._error)
         self.responses.append(response)
         response.write(*self._lines)
@@ -851,12 +866,12 @@ class TestStartPosition:
         mock_podman.containers.get.return_value = container
         redis, _ = _capturing_redis()
 
-        with patch("silvasonic.controller.log_forwarder.time.time", return_value=1_800_000_000.7):
+        with patch("silvasonic.controller.log_forwarder.time.time", return_value=1_700_000_000.7):
             await _follow(forwarder, redis)
         await _follow(forwarder, redis)
 
         assert container.client.get.call_count == 2
-        assert container.params["since"] == 1_800_000_000
+        assert container.params["since"] == 1_700_000_000
         assert "tail" not in container.params
 
     async def test_recreated_container_starts_with_a_tail(self) -> None:
@@ -910,8 +925,8 @@ class TestTimestamps:
         forwarder, mock_podman = _make_forwarder()
         mock_podman.containers.get.return_value = _container_with_log(
             [
-                _ts_line(1_800_000_000, 1, '{"event": "started", "level": "info"}'),
-                _ts_line(1_800_000_000, 2, "plain text"),
+                _ts_line(1_700_000_000, 1, '{"event": "started", "level": "info"}'),
+                _ts_line(1_700_000_000, 2, "plain text"),
             ]
         )
         redis, published = _capturing_redis()
@@ -930,9 +945,9 @@ class TestTimestamps:
         timestamp, so every line is published exactly once.
         """
         forwarder, mock_podman = _make_forwarder()
-        first = [_ts_line(1_800_000_000, n, f"line {n}") for n in (1, 2, 3)]
+        first = [_ts_line(1_700_000_000, n, f"line {n}") for n in (1, 2, 3)]
         # ``since`` replays the whole second: lines 1-3 again, then line 4
-        second = [*first, _ts_line(1_800_000_001, 0, "line 4")]
+        second = [*first, _ts_line(1_700_000_001, 0, "line 4")]
         container = _FakeContainer(first)
         mock_podman.containers.get.return_value = container
         redis, published = _capturing_redis()
@@ -941,7 +956,7 @@ class TestTimestamps:
         container._lines = second
         await _follow(forwarder, redis)
 
-        assert container.params["since"] == 1_800_000_000
+        assert container.params["since"] == 1_700_000_000
         assert [p["message"] for p in published] == ["line 1", "line 2", "line 3", "line 4"]
 
 
@@ -1014,7 +1029,7 @@ class TestStreamEndReporting:
 
         mock_log.warning.assert_called_once()
         event, kwargs = mock_log.warning.call_args.args[0], mock_log.warning.call_args.kwargs
-        assert event == "log_forwarder.stream_ended"
+        assert event == "log_forwarder.stream_failed"
         assert kwargs["name"] == "birdnet"
         assert "socket gone" in kwargs["error"]
 
@@ -1088,31 +1103,31 @@ class TestResumePointsSurviveAnEmptyListing:
     async def test_empty_listing_keeps_resume_points(self) -> None:
         """Resume points outlive one empty listing."""
         forwarder, _ = _make_forwarder(containers=[])
-        forwarder._resume_at = {"abc123": 1_800_000_000}
-        forwarder._last_line_ns = {"abc123": 1_800_000_000_000_000_000}
+        forwarder._resume_at = {"abc123": 1_700_000_000}
+        forwarder._last_line = {"abc123": (1_700_000_000_000_000_000, 1)}
 
         await forwarder._sync_follow_tasks(AsyncMock())
 
-        assert forwarder._resume_at == {"abc123": 1_800_000_000}
-        assert "abc123" in forwarder._last_line_ns
+        assert forwarder._resume_at == {"abc123": 1_700_000_000}
+        assert "abc123" in forwarder._last_line
 
     async def test_container_back_in_the_listing_resumes_with_since(self) -> None:
         """After an empty listing, the container is followed from its resume point."""
         forwarder, mock_podman = _make_forwarder(containers=[])
-        forwarder._resume_at = {"abc123": 1_800_000_000}
+        forwarder._resume_at = {"abc123": 1_700_000_000}
         await forwarder._sync_follow_tasks(AsyncMock())
 
         mock_podman.list_managed_containers.return_value = [_BIRDNET]
         await forwarder._sync_follow_tasks(AsyncMock())
 
         assert "abc123" not in forwarder._forget_at
-        assert forwarder._stream_params("abc123")["since"] == 1_800_000_000
+        assert forwarder._stream_params("abc123")["since"] == 1_700_000_000
 
     async def test_resume_points_are_forgotten_after_the_grace_period(self) -> None:
         """Containers that stay away lose their resume points eventually."""
         forwarder, _ = _make_forwarder(containers=[_BIRDNET])
         forwarder._resume_at = {"abc123": 1, "gone": 2}
-        forwarder._last_line_ns = {"gone": 2_000_000_000}
+        forwarder._last_line = {"gone": (2_000_000_000, 1)}
         forwarder._forget_at = {"gone": time.monotonic() - 1}
 
         with patch.object(forwarder, "_follow_container", new_callable=AsyncMock):
@@ -1120,7 +1135,7 @@ class TestResumePointsSurviveAnEmptyListing:
             await forwarder._cancel_all_tasks()
 
         assert forwarder._resume_at == {"abc123": 1}
-        assert forwarder._last_line_ns == {}
+        assert forwarder._last_line == {}
 
     def test_grace_period_is_set_on_first_absence(self) -> None:
         """The grace period starts when the container first goes missing."""
@@ -1131,3 +1146,200 @@ class TestResumePointsSurviveAnEmptyListing:
 
         assert forwarder._forget_at == {"gone": 1000.0 + RESUME_GRACE_S}
         assert forwarder._resume_at == {"gone": 2}
+
+
+@pytest.mark.unit
+class TestNothingIsFilteredInARunningStream:
+    """De-duplication applies to the re-attach overlap only.
+
+    Regression (review of the first hardening): every line with the same or
+    an older timestamp than the line before it was dropped, so a traceback
+    flushed in one write kept only its first line, and after the clock
+    stepped back the live log went silent.
+    """
+
+    async def test_burst_with_one_timestamp_is_forwarded_whole(self) -> None:
+        """Several lines with one timestamp all arrive."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _container_with_log(
+            [
+                _ts_line(1_700_000_000, 0, "Traceback (most recent call last):"),
+                _ts_line(1_700_000_000, 0, "  File x, line 1"),
+                _ts_line(1_700_000_000, 0, "ValueError: boom"),
+            ]
+        )
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+
+        assert [p["message"] for p in published] == [
+            "Traceback (most recent call last):",
+            "  File x, line 1",
+            "ValueError: boom",
+        ]
+        assert forwarder._last_line["abc123"] == (1_700_000_000_000_000_000, 3)
+
+    async def test_clock_step_back_in_a_running_stream(self) -> None:
+        """Lines after a backward clock step arrive; the resume point follows them."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _container_with_log(
+            [
+                _ts_line(1_700_000_360, 0, "before step"),
+                _ts_line(1_700_000_000, 0, "clock stepped back 6 min"),
+                _ts_line(1_700_000_001, 0, "still talking"),
+            ]
+        )
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+
+        assert [p["message"] for p in published] == [
+            "before step",
+            "clock stepped back 6 min",
+            "still talking",
+        ]
+        assert forwarder._resume_at["abc123"] == 1_700_000_001
+
+
+@pytest.mark.unit
+class TestReattachOverlap:
+    """What a ``since`` re-attach replays is skipped, and nothing more."""
+
+    async def test_identical_timestamps_across_a_reattach(self) -> None:
+        """At the resume timestamp, exactly the lines forwarded before are skipped."""
+        forwarder, mock_podman = _make_forwarder()
+        first = [_ts_line(1_700_000_000, 5, f"a{n}") for n in (1, 2)]
+        # The replay of that second: an older line, a1, a2, then a3 with the
+        # same timestamp (written after the first stream ended) and b.
+        second = [
+            _ts_line(1_700_000_000, 1, "older"),
+            *first,
+            _ts_line(1_700_000_000, 5, "a3"),
+            _ts_line(1_700_000_000, 9, "b"),
+            _ts_line(1_700_000_000, 2, "older again, after the overlap"),
+        ]
+        container = _FakeContainer(first)
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+        container._lines = second
+        await _follow(forwarder, redis)
+
+        assert container.params["since"] == 1_700_000_000
+        assert [p["message"] for p in published] == [
+            "a1",
+            "a2",
+            "a3",
+            "b",
+            "older again, after the overlap",
+        ]
+
+    async def test_resume_point_in_the_future_is_not_used(self) -> None:
+        """After the clock stepped back, ``since`` is now and nothing is filtered."""
+        forwarder, mock_podman = _make_forwarder()
+        future = int(time.time()) + 3600
+        forwarder._resume_at["abc123"] = future
+        forwarder._last_line["abc123"] = (future * 1_000_000_000, 1)
+        now = int(time.time())
+        container = _container_with_log([_ts_line(now, 0, "live again")])
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        await _follow(forwarder, redis)
+
+        assert container.params["since"] <= int(time.time())
+        assert [p["message"] for p in published] == ["live again"]
+        assert forwarder._resume_at["abc123"] == now
+
+    def test_filter_stops_at_the_first_newer_line(self) -> None:
+        """Once past the overlap, an older timestamp is forwarded."""
+        overlap = _ReattachFilter((100, 2))
+        decisions = [overlap.drop(ns) for ns in (99, 100, 100, 100, 50, None)]
+        assert decisions == [True, True, True, False, False, False]
+        assert _ReattachFilter(None).drop(1) is False
+
+
+@pytest.mark.unit
+class TestFlappingListing:
+    """A failed listing (an empty list) cancels no follow task."""
+
+    async def test_flapping_listing_makes_no_new_requests(self) -> None:
+        """Alternating full and empty listings keep the one follow task."""
+        forwarder, mock_podman = _make_forwarder()
+        starts = 0
+
+        async def follow_forever(**kwargs: Any) -> None:
+            nonlocal starts
+            starts += 1
+            await asyncio.Event().wait()
+
+        with patch.object(forwarder, "_follow_container", side_effect=follow_forever):
+            for listing in ([_BIRDNET], [], [_BIRDNET], [], [_BIRDNET], []):
+                mock_podman.list_managed_containers.return_value = listing
+                await forwarder._sync_follow_tasks(AsyncMock())
+                await asyncio.sleep(0)
+            task = forwarder._follow_tasks["silvasonic-birdnet"]
+            assert not task.done()
+            await forwarder._cancel_all_tasks()
+
+        assert starts == 1
+
+
+@pytest.mark.unit
+class TestFrameLines:
+    r"""Frames are split at ``\n`` only."""
+
+    def test_split_at_newline_only(self) -> None:
+        r"""``\r``, ``\x0b`` and ``\x85`` stay inside the line."""
+        frame = "a\rb\x0bc\x85d\n\ne\r\n".encode()
+        assert _frame_lines(frame) == ["a\rb\x0bc\x85d", "", "e"]
+
+    def test_line_without_final_newline(self) -> None:
+        """A frame without a final newline is one line."""
+        assert _frame_lines(b"partial") == ["partial"]
+
+
+@pytest.mark.unit
+class TestRequestAndWakeUp:
+    """The request is bounded until its headers, and a reader can be woken."""
+
+    async def test_header_timeout_is_set_and_lifted_after_the_headers(self) -> None:
+        """The request carries a timeout; the open stream reads without one."""
+        forwarder, mock_podman = _make_forwarder()
+        container = _FakeContainer([b"one\n"], end=False)
+        mock_podman.containers.get.return_value = container
+        redis, published = _capturing_redis()
+
+        task = asyncio.create_task(_follow(forwarder, redis))
+        await _wait_until(lambda: len(published) == 1)
+        assert container.client.get.call_args.kwargs["timeout"] == _REQUEST_TIMEOUT_S
+        assert container.responses[0].sock.gettimeout() is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def test_plain_end_of_stream_is_info(self) -> None:
+        """A stopped container's stream end is not a warning."""
+        forwarder, mock_podman = _make_forwarder()
+        mock_podman.containers.get.return_value = _container_with_log([b"bye\n"])
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            await _follow(forwarder, AsyncMock())
+
+        mock_log.warning.assert_not_called()
+        assert mock_log.info.call_args.args[0] == "log_forwarder.stream_ended"
+
+    async def test_reader_that_cannot_be_woken_is_reported_once(self) -> None:
+        """Without ``raw.shutdown`` the close warns once instead of staying silent."""
+        loop = asyncio.get_running_loop()
+        stream = _LogStream(_FakeContainer(), {}, name="birdnet", loop=loop)
+        stream._response = SimpleNamespace(raw=SimpleNamespace())
+
+        with patch("silvasonic.controller.log_forwarder.log") as mock_log:
+            stream.close()
+            stream.close()
+
+        mock_log.warning.assert_called_once()
+        assert mock_log.warning.call_args.args[0] == "log_forwarder.reader_not_woken"
+        assert mock_log.warning.call_args.kwargs["name"] == "birdnet"
