@@ -193,3 +193,48 @@ test("diagnostics name the services, and a service opens with what it reports", 
   await expect(shown).toContainText("Analysis");
   await expect(shown).toContainText("birdnet");
 });
+
+test("diagnostics list the active alerts, each leading to its cause", async ({ page }) => {
+  await playBack(page, {
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfa",
+          code: "analysis.stalled",
+          severity: "warning",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z" },
+          raised_at: "2026-12-05T18:20:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/station/diagnostics");
+  const alerts = page.locator("main").getByTestId("alerts");
+  await expect(alerts.getByRole("listitem")).toHaveCount(2);
+  await expect(alerts.getByRole("listitem").first()).toContainText(
+    "An analysis has stopped finishing recordings",
+  );
+  await expect(alerts.getByRole("listitem").first()).toContainText(
+    "BatDetect · oldest waiting since 1 hr. ago",
+  );
+  await alerts.getByRole("link", { name: /Storage is filling up/ }).click();
+  await expect(page).toHaveURL(/\/station\/storage$/);
+});
+
+test("diagnostics say when the station lists no alert", async ({ page }) => {
+  await playBack(page, { "/alerts": { items: [], next_cursor: null } });
+  await page.goto("/station/diagnostics");
+  await expect(page.getByTestId("alerts-none")).toBeVisible();
+});

@@ -17,6 +17,7 @@ import { isLocale } from "#lib/paraglide/runtime.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import AlertsCard from "#lib/station/AlertsCard.svelte";
 import { componentName, componentTone } from "#lib/station/components.ts";
 
 const STATUS_UNAVAILABLE = {
@@ -30,6 +31,7 @@ const STATUS_UNAVAILABLE = {
 </script>
 
 <div class="grid gap-3.5 lg:grid-cols-2">
+  <AlertsCard />
   <Panel title={m.identity_title()} follows="now">
     <QueryView state={station.identity.state} lines={6}>
       {#snippet children(data)}

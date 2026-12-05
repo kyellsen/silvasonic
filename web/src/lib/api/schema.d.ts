@@ -1712,7 +1712,7 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`). Raised by the fleet server: `station.silent`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`). Raised by the fleet server: `station.silent`.
              * @example recording.stalled
              * @example station.silent
              * @example clock.unsynced
@@ -1721,6 +1721,7 @@ export interface components {
              * @example station.location_missing
              * @example sync.failing
              * @example analysis.failing
+             * @example analysis.stalled
              * @example microphone.disconnected
              * @example analysis.backlog
              * @example module.failed
@@ -1739,7 +1740,7 @@ export interface components {
             params: {
                 [key: string]: unknown;
             };
-            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
+            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled` the latest of the analyzer's last finished analysis, its switching on and the station's boot. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
             raised_at: components["schemas"]["Timestamp"];
             acknowledged_at?: components["schemas"]["NullableTimestamp"];
             acknowledged_by?: components["schemas"]["Uuid"] | null;
@@ -1916,6 +1917,8 @@ export interface components {
             reason?: string | null;
             finished_at?: components["schemas"]["NullableTimestamp"];
             detection_count?: number | null;
+            /** @description Whether the analyzer's activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`) */
+            activity?: boolean | null;
         };
         Recording: {
             id: components["schemas"]["Uuid"];
@@ -2552,6 +2555,8 @@ export interface components {
         Timezone: string;
         MinConfidence: number;
         SpeciesFilter: string[];
+        /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+        CategoryFilter: components["schemas"]["SpeciesCategory"][];
         AnalyzerFilter: components["schemas"]["Analyzer"][];
         MicrophoneFilter: components["schemas"]["Uuid"][];
         ReviewStateFilter: components["schemas"]["ReviewState"][];
@@ -3563,6 +3568,8 @@ export interface operations {
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
                 has_detections?: boolean;
+                /** @description Only recordings in which the activity trigger of one of these analyzers fired (`analysis.<analyzer>.activity`), switched on or not; an analyzer without a trigger matches nothing */
+                activity?: components["schemas"]["Analyzer"][];
                 uploaded?: boolean;
                 /** @description `exclude` hides recordings whose audio was deleted, `only` lists just those (the deletion log), `include` shows both */
                 deleted?: "exclude" | "only" | "include";
@@ -3720,6 +3727,8 @@ export interface operations {
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
                 species_id?: components["parameters"]["SpeciesFilter"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
                 recording_id?: components["schemas"]["Uuid"];
@@ -3760,6 +3769,8 @@ export interface operations {
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
                 species_id?: components["parameters"]["SpeciesFilter"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
                 min_confidence?: components["parameters"]["MinConfidence"];
@@ -3871,7 +3882,8 @@ export interface operations {
                 detected?: boolean;
                 /** @description Search in scientific and common names */
                 q?: string;
-                category?: components["schemas"]["SpeciesCategory"][];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 watched?: boolean;
                 /** @description Start of the time range, inclusive */

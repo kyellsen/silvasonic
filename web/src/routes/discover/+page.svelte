@@ -4,10 +4,8 @@
 // confidence, in the chosen order. A row opens in the inspector, with its
 // clip. The filters are in the address (lib/discover/filters.ts).
 //
-// The animal group is a species category. `GET /detections` has no filter
-// for it, so the page reads the species of the group that were detected in
-// the range (the list the species filter offers anyway) and asks for the
-// detections of those.
+// The animal group is a species category (`category` of `GET /detections`).
+// The species filter offers the species of the group detected in the range.
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Listing } from "#lib/api/listing.svelte.ts";
@@ -65,24 +63,20 @@ const SORT_LABELS: Record<Sort, () => string> = {
 
 const species = new Query<Schemas["SpeciesPage"]>();
 const listing = new Listing<Schemas["Detection"]>();
-let runs = 0;
 /** The range and group the species were read for. */
 let speciesFor = "";
 
 let filters = $derived(parseFilters(page.url.searchParams));
 let key = $derived(filtersKey(filters));
 
-async function load(): Promise<void> {
-  const run = ++runs;
-  const chosen = filters;
-  const from = range.window.from.toISOString();
-  const to = range.window.to.toISOString();
-  const category = categoryOf(chosen.group);
-  listing.busy = true;
-
+/** The species of the group detected in the range, for the species filter; read once per range and group. */
+function loadSpecies(from: string, to: string, chosen: Filters): void {
   const wanted = `${from}/${to}/${chosen.group}`;
-  if (wanted !== speciesFor) {
-    await species.load(() =>
+  if (wanted === speciesFor) return;
+  speciesFor = wanted;
+  const category = categoryOf(chosen.group);
+  void species
+    .load(() =>
       call(
         api.GET("/species", {
           params: {
@@ -96,35 +90,28 @@ async function load(): Promise<void> {
           },
         }),
       ),
-    );
-    if (run !== runs) return;
-    speciesFor = species.state.kind === "ok" ? wanted : "";
-  }
+    )
+    .then(() => {
+      // A failed read is asked for again with the next change.
+      if (species.state.kind !== "ok" && speciesFor === wanted) speciesFor = "";
+    });
+}
 
-  let ids: string[] | undefined;
-  if (chosen.species) {
-    ids = [chosen.species];
-  } else if (category) {
-    if (species.state.kind !== "ok") {
-      listing.show(species.state);
-      return;
-    }
-    ids = species.state.data.items.map((item) => item.id);
-    if (ids.length === 0) {
-      // Nothing of the group was detected in the range: there is nothing to ask for.
-      listing.show({ kind: "ok", data: { items: [], next: null } });
-      return;
-    }
-  }
-
-  await listing.load((cursor) =>
+function load(): void {
+  const chosen = filters;
+  const from = range.window.from.toISOString();
+  const to = range.window.to.toISOString();
+  const category = categoryOf(chosen.group);
+  loadSpecies(from, to, chosen);
+  void listing.load((cursor) =>
     call(
       api.GET("/detections", {
         params: {
           query: {
             from,
             to,
-            species_id: ids,
+            category: category ? [category] : undefined,
+            species_id: chosen.species ? [chosen.species] : undefined,
             microphone_id: chosen.microphone ? [chosen.microphone] : undefined,
             min_confidence: chosen.confidence ?? undefined,
             sort: SORT_PARAM[chosen.sort],
@@ -142,7 +129,7 @@ async function load(): Promise<void> {
 $effect(() => {
   void range.key;
   void key;
-  untrack(() => void load());
+  untrack(load);
 });
 
 function hrefOf(change: Partial<Filters>): string {

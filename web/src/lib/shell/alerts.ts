@@ -3,6 +3,7 @@
 // cause are the app's.
 import type { Schemas } from "#lib/api/client.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
+import { formatRelative } from "#lib/format/time.ts";
 import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
@@ -19,6 +20,7 @@ export function alertPath(code: string): string | null {
       return "/station/storage";
     case "clock.unsynced":
     case "analysis.failing":
+    case "analysis.stalled":
       return "/station/diagnostics";
     default:
       return null;
@@ -37,6 +39,7 @@ export function alertDetail(
   alert: Alert,
   microphoneName: (id: string) => string | null,
   locale: string,
+  now: Date = new Date(),
 ): string | null {
   const { params, subject } = alert;
   switch (alert.code) {
@@ -56,6 +59,16 @@ export function alertDetail(
       const text = failed === null ? null : m.alert_detail_failed({ count: failed });
       const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
       return [analyzer, text].filter(Boolean).join(" · ") || null;
+    }
+    case "analysis.stalled": {
+      const since =
+        typeof params.oldest_waiting_at === "string"
+          ? m.alert_detail_waiting_since({
+              time: formatRelative(new Date(params.oldest_waiting_at), now, locale),
+            })
+          : null;
+      const analyzer = subject?.type === "module" ? analyzerLabel(subject.id) : null;
+      return [analyzer, since].filter(Boolean).join(" · ") || null;
     }
     default:
       return null;

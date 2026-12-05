@@ -44,6 +44,17 @@ describe("alertDetail", () => {
     expect(alertDetail(failing, names, "en")).toBe("BirdNET · 24 recordings failed");
   });
 
+  it("names the analyzer that stopped and how long its oldest recording has waited", () => {
+    const stalled = alert({
+      code: "analysis.stalled",
+      subject: { type: "module", id: "bats" },
+      params: { oldest_waiting_at: "2026-12-05T17:00:00Z" },
+    });
+    expect(alertDetail(stalled, names, "en", new Date("2026-12-05T19:00:00Z"))).toBe(
+      "BatDetect · oldest waiting since 2 hr. ago",
+    );
+  });
+
   it("has nothing to add where the alert carries nothing, or is unknown", () => {
     expect(alertDetail(alert({}), names, "en")).toBeNull();
     expect(alertDetail(alert({ code: "storage.critical" }), names, "en")).toBeNull();
@@ -58,6 +69,7 @@ describe("alertPath", () => {
     expect(alertPath("recording.stalled")).toBe("/station");
     expect(alertPath("storage.critical")).toBe("/station/storage");
     expect(alertPath("clock.unsynced")).toBe("/station/diagnostics");
+    expect(alertPath("analysis.stalled")).toBe("/station/diagnostics");
   });
 
   it("leads nowhere for a cause no page shows yet", () => {

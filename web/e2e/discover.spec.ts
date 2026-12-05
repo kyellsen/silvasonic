@@ -2,7 +2,7 @@
 // filters in the address and in the requests, and the next detections on
 // demand; from the recorded answers of a real station.
 import { expect, type Page, test } from "@playwright/test";
-import { asked, onPhone, playBack, recorded, type Schemas } from "./api.ts";
+import { asked, categoryOf, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
 const season = recorded.detections.season.items;
 const FILTERED_NONE = "No detection in this range matches the filters.";
@@ -41,17 +41,14 @@ test("a row opens in the details with its clip", async ({ page }, testInfo) => {
 });
 
 test("an animal group shows the detections of its species", async ({ page }) => {
-  const birds = recorded.species.season.items.filter((item) => item.category === "bird");
-  const ofBirds = season.filter((item) => birds.some((bird) => bird.id === item.species_id));
+  const ofBirds = season.filter((item) => categoryOf(item.species_id) === "bird");
   await playBack(page);
   await page.goto("/discover?range=season");
   await expect(rows(page)).toHaveCount(season.length);
 
   const groups = page.getByTestId("discover-groups");
   const species = asked(page, "/species", { category: "bird", sort: "name" });
-  const detections = asked(page, "/detections", {
-    species_id: birds.map((bird) => bird.id).join(","),
-  });
+  const detections = asked(page, "/detections", { category: "bird" });
   await groups.getByRole("link", { name: "Birds" }).click();
   await expect(page).toHaveURL(/[?&]group=birds\b/);
   // Species names come in the language of the interface, here the tests' English.
@@ -61,14 +58,11 @@ test("an animal group shows the detections of its species", async ({ page }) => 
   await expect(rows(page)).toHaveCount(ofBirds.length);
   await expect(rows(page).first()).toContainText(ofBirds[0]?.common_name ?? "");
 
-  // No bat was detected: the page says so and asks for no detections.
-  let forBats = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/v1/detections") forBats += 1;
-  });
+  // No bat was detected: the page asks for bats and says there are none.
+  const bats = asked(page, "/detections", { category: "bat" });
   await groups.getByRole("link", { name: "Bats" }).click();
+  await bats;
   await expect(page.getByTestId("discover-none")).toHaveText(FILTERED_NONE);
-  expect(forBats).toBe(0);
 
   await page.getByRole("link", { name: "Reset filters" }).click();
   await expect(page).toHaveURL(/\/discover\?range=season$/);
