@@ -20,18 +20,12 @@ HTTP_METHODS = {"get", "put", "post", "delete", "patch"}
 
 type Operation = tuple[str, str]  # (METHOD, path as the contract writes it)
 
-#: The operations the server implements.
+#: The operations the server implements: every ``x-maturity: core`` one.
 IMPLEMENTED: frozenset[Operation] = frozenset(
     {
         ("GET", "/info"),
         ("GET", "/health"),
         ("POST", "/reports"),
-    }
-)
-
-#: ``x-maturity: core`` operations the server does not implement yet.
-CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
-    {
         ("GET", "/stations"),
         ("GET", "/stations/{station_id}"),
         ("DELETE", "/stations/{station_id}"),
@@ -43,7 +37,10 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
     }
 )
 
-#: ``x-maturity: planned`` operations: none is implemented.
+#: ``x-maturity: core`` operations the server does not implement yet.
+CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset()
+
+#: ``x-maturity: planned`` operations: each answers ``404 module_unavailable``.
 PLANNED: frozenset[Operation] = frozenset(
     {
         ("GET", "/stations/{station_id}/reports"),

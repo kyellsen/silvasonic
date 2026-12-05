@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** ⏳ Planned — waits for the decision on ADR-0047
+> **Status:** 🚧 In progress — Phases 2 and 3 are built on the fleet server; ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -51,17 +51,17 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] Scaffold `services/fleet` following the [Service Blueprint](../service_blueprint.md); no Redis, no heartbeat
-- [ ] Database: stations, station tokens, the last report, history rows, counts per day, alerts; first migration (ADR-0039)
-- [ ] Station tokens: create, list and revoke by command line (`python -m silvasonic.fleet token …`); only the hash is stored
-- [ ] `POST /reports`: token check, binding at the first report, repeated `id`, size limit, rate limit
-- [ ] `GET /info`, `GET /health`
+- [x] Scaffold `services/fleet` following the [Service Blueprint](../service_blueprint.md); no Redis, no heartbeat
+- [x] Database: stations, station tokens, the last report, history rows, counts per day, alerts; first migration in the file format of ADR-0039, applied by a loop in the package until `silvasonic.core` ships the migration run
+- [x] Station tokens: create, list and revoke by command line (`python -m silvasonic.fleet token …`); only the hash is stored
+- [x] `POST /reports`: token check, binding at the first report, repeated `id`, size limit, rate limit
+- [x] `GET /info`, `GET /health`
 
 ### Test
 
-- [ ] Unit: token creation and hashing; the binding rule; the state rule of `FleetStationState` for each of its causes
-- [ ] Integration (a real database file): a report is accepted; the same `id` twice leaves one row; a token bound to another station gets `409`; an unknown and a revoked token get the same `401`; too large gets `413`; too fast gets `429`
-- [ ] Contract: every answer validates against `docs/api/fleet-openapi.yaml`, as the `api` service's answers do against its contract
+- [x] Unit: token creation and hashing; the binding rule; the state rule of `FleetStationState` for each of its causes
+- [x] Integration (a real database file): a report is accepted; the same `id` twice leaves one row; a token bound to another station gets `409`; an unknown and a revoked token get the same `401`; too large gets `413`; too fast gets `429`
+- [x] Contract: every answer validates against `docs/api/fleet-openapi.yaml`, as the `api` service's answers do against its contract
 
 ---
 
@@ -71,17 +71,17 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] `GET /stations`, `GET /stations/{station_id}`, `DELETE /stations/{station_id}`
-- [ ] `GET /stations/{station_id}/stats/detections/timeline` from the counts per day
-- [ ] `GET /alerts`
-- [ ] `GET` / `POST /station-tokens`, `DELETE /station-tokens/{token_id}`
-- [ ] The coverage test of the `api` service, for this contract: which operations exist is pinned
+- [x] `GET /stations`, `GET /stations/{station_id}`, `DELETE /stations/{station_id}`
+- [x] `GET /stations/{station_id}/stats/detections/timeline` from the counts per day
+- [x] `GET /alerts`
+- [x] `GET` / `POST /station-tokens`, `DELETE /station-tokens/{token_id}`
+- [x] The coverage test of the `api` service, for this contract: which operations exist is pinned
 
 ### Test
 
-- [ ] Integration and contract for each operation, with no station, one and several
-- [ ] Integration: counts per day reported twice are stored once, and a later report corrects an earlier day
-- [ ] Integration: deleting a station leaves no row of it and revokes its tokens
+- [x] Integration and contract for each operation, with no station, one and several
+- [x] Integration: counts per day reported twice are stored once, and a later report corrects an earlier day
+- [x] Integration: deleting a station leaves no row of it and revokes its tokens
 
 ---
 

@@ -1,0 +1,233 @@
+"""Stations: the list, one station, forgetting one, and its daily detection counts.
+
+A station's state is its last report's until the station falls silent
+(ADR-0047 §2.6).  What the report says is stored when it arrives; silence
+is a matter of the time of reading, so it is decided here, in SQL for the
+filter and with the same cutoff for each answer.
+
+The report in an answer is the stored document, as the station sent it:
+a field the Station API gains reaches the Console without a new server.
+"""
+
+import uuid
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Query, Response
+from fastapi.responses import JSONResponse
+from silvasonic.api.pagination import SortOrder, fetch_page
+from silvasonic.api.params import (
+    DEFAULT_LIMIT,
+    Cursor,
+    From,
+    Limit,
+    ListParam,
+    To,
+    check_range,
+    parse_choices,
+)
+from silvasonic.api.problems import ApiError, invalid_parameter, not_found
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead
+from silvasonic.fleet import models
+from silvasonic.fleet.deps import Now, Session, Settings, StartedAt, WriteSession
+from silvasonic.fleet.judgement import SILENT, STATES, silent_cutoff
+from sqlalchemy import ColumnElement, and_, collate, delete, false, func, not_, or_, select
+
+router = APIRouter(tags=["Stations"])
+
+#: The one bucket of the timeline the server can answer: it keeps daily counts.
+DAY = "day"
+
+_NAME = collate(models.Station.name, "NOCASE")
+
+#: Stations are listed by name, without regard to case; the id breaks a tie.
+ORDER = SortOrder("name", (_NAME, models.Station.id), (False, False), (str, uuid.UUID))
+
+
+def _active_alerts(severity: str) -> ColumnElement[int]:
+    """The number of a station's unresolved alerts of one severity."""
+    return (
+        select(func.count())
+        .select_from(models.Alert)
+        .where(
+            models.Alert.station_id == models.Station.id,
+            models.Alert.resolved_at.is_(None),
+            models.Alert.severity == severity,
+        )
+        .correlate(models.Station)
+        .scalar_subquery()
+    )
+
+
+_STATIONS = select(
+    models.Station,
+    _active_alerts("critical").label("critical_count"),
+    _active_alerts("warning").label("warning_count"),
+)
+
+
+def state_condition(states: list[str], cutoff: datetime | None) -> ColumnElement[bool]:
+    """The condition for stations whose state is one of ``states``.
+
+    ``cutoff`` is :func:`~silvasonic.fleet.judgement.silent_cutoff`: a station
+    whose last report is that old is ``silent`` whatever the report said.
+    """
+    silent = models.Station.last_report_at <= cutoff if cutoff is not None else false()
+    reported = [state for state in states if state != SILENT]
+    conditions: list[ColumnElement[bool]] = []
+    if SILENT in states:
+        conditions.append(silent)
+    if reported:
+        conditions.append(and_(not_(silent), models.Station.report_state.in_(reported)))
+    return or_(*conditions)
+
+
+def station_document(row: Any, cutoff: datetime | None) -> dict[str, Any]:
+    """``FleetStation`` as JSON: the server's own fields and the report as stored."""
+    station: models.Station = row.Station
+    silent = cutoff is not None and station.last_report_at <= cutoff
+    head = FleetStationHead(
+        id=station.id,
+        name=station.name,
+        state=SILENT if silent else station.report_state,
+        first_report_at=station.first_report_at,
+        last_report_at=station.last_report_at,
+        silent_since=station.last_report_at if silent else None,
+        clock_offset_s=station.clock_offset_s,
+        alerts=AlertCounts(critical_count=row.critical_count, warning_count=row.warning_count),
+    )
+    return head.model_dump(mode="json") | {"report": station.report}
+
+
+def timezone_of(report: dict[str, Any]) -> str:
+    """The time zone whose days a station counts in, as its last report names it."""
+    for part in ("detection_timeline", "station"):
+        document = report.get(part)
+        if isinstance(document, dict) and isinstance(document.get("timezone"), str):
+            return str(document["timezone"])
+    return "UTC"
+
+
+@router.get("/stations")
+async def list_stations(
+    session: Session,
+    settings: Settings,
+    now: Now,
+    started_at: StartedAt,
+    state: ListParam = None,
+    limit: Limit = DEFAULT_LIMIT,
+    cursor: Cursor = None,
+) -> JSONResponse:
+    """Every station that has reported, with its last report, ordered by name."""
+    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=settings.silent_after)
+    statement = _STATIONS
+    states = parse_choices("state", state, STATES)
+    if states:
+        statement = statement.where(state_condition(states, cutoff))
+    items, next_cursor = await fetch_page(
+        session,
+        statement,
+        ORDER,
+        limit=limit,
+        cursor=cursor,
+        key_of=lambda row: (row.Station.name, row.Station.id),
+        item_of=lambda row: station_document(row, cutoff),
+    )
+    return JSONResponse({"items": items, "next_cursor": next_cursor})
+
+
+@router.get("/stations/{station_id}")
+async def get_station(
+    session: Session,
+    settings: Settings,
+    now: Now,
+    started_at: StartedAt,
+    station_id: uuid.UUID,
+) -> JSONResponse:
+    """One station with its last report."""
+    row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
+    if row is None:
+        raise not_found("station", station_id)
+    cutoff = silent_cutoff(now=now, started_at=started_at, silent_after=settings.silent_after)
+    return JSONResponse(station_document(row, cutoff))
+
+
+@router.delete("/stations/{station_id}", status_code=204, response_class=Response)
+async def delete_station(session: WriteSession, station_id: uuid.UUID) -> Response:
+    """Forget a station: its reports, daily counts, alerts and tokens go with it.
+
+    The tokens are deleted with the station, so its next report is refused
+    and it needs a new token to appear again.
+    """
+    deleted = await session.execute(
+        delete(models.Station).where(models.Station.id == station_id).returning(models.Station.id)
+    )
+    if deleted.first() is None:
+        raise not_found("station", station_id)
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.get("/stations/{station_id}/stats/detections/timeline", response_model=v1.DetectionTimeline)
+async def get_detection_timeline(
+    session: Session,
+    station_id: uuid.UUID,
+    bucket: Annotated[str, Query()],
+    from_: From = None,
+    to: To = None,
+) -> v1.DetectionTimeline:
+    """Detections and species per day, as the station counted them.
+
+    The station's ``GET /stats/detections/timeline``, answered from the days
+    it reported.  A day it never reported is left out.
+    """
+    if bucket != DAY:
+        raise invalid_parameter(
+            "bucket", "not_supported", "The fleet server keeps daily counts: bucket must be 'day'."
+        )
+    check_range(from_, to)
+    station = await session.get(models.Station, station_id)
+    if station is None:
+        raise not_found("station", station_id)
+    statement = (
+        select(models.DailyCount)
+        .where(models.DailyCount.station_id == station_id)
+        .order_by(models.DailyCount.day_start)
+    )
+    if from_ is not None:
+        statement = statement.where(models.DailyCount.day_start >= from_)
+    if to is not None:
+        statement = statement.where(models.DailyCount.day_start < to)
+    days = (await session.execute(statement)).scalars()
+    return v1.DetectionTimeline(
+        bucket=DAY,
+        timezone=timezone_of(station.report),
+        items=[
+            v1.TimelineBucket(
+                start=day.day_start,
+                detection_count=day.detection_count,
+                species_count=day.species_count,
+            )
+            for day in days
+        ],
+    )
+
+
+@router.api_route(
+    "/stations/{station_id}/{resource:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    include_in_schema=False,
+)
+async def station_resource_unavailable(station_id: uuid.UUID, resource: str) -> Response:
+    """Any other station path: the fleet server holds no such resource.
+
+    A station resource keeps its path under ``/stations/{station_id}/`` when
+    the fleet server serves it.  Stage 1 serves the daily timeline alone;
+    the history of reports (``/reports``) is reserved.
+    """
+    raise ApiError(
+        404,
+        "module_unavailable",
+        f"The fleet server holds no '{resource}' of a station.",
+    )

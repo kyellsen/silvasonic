@@ -9,6 +9,7 @@ from silvasonic.fleet.judgement import (
     CLOCK_OFFSET_LIMIT_S,
     is_silent,
     report_state,
+    silent_cutoff,
     stalled_microphones,
 )
 
@@ -162,3 +163,13 @@ class TestSilence:
         assert is_silent(
             T0, now=started + self.PERIOD, started_at=started, silent_after=self.PERIOD
         )
+
+    def test_the_cutoff_is_one_period_before_now(self) -> None:
+        cutoff = silent_cutoff(now=T0, started_at=self.STARTED, silent_after=self.PERIOD)
+        assert cutoff == T0 - self.PERIOD
+
+    def test_there_is_no_cutoff_until_the_server_ran_for_one_period(self) -> None:
+        started = T0 - self.PERIOD + timedelta(seconds=1)
+        assert silent_cutoff(now=T0, started_at=started, silent_after=self.PERIOD) is None
+        on_time = T0 - self.PERIOD
+        assert silent_cutoff(now=T0, started_at=on_time, silent_after=self.PERIOD) == on_time

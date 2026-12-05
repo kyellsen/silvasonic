@@ -4,8 +4,9 @@ info:
   version: 1.0.0-draft.1
   summary: What a fleet server accepts from its stations and shows to its Console.
   description: |
-    **Status: TO-BE — design draft of stage 1.** No service implements this
-    contract yet (ADR-0047, Proposed).
+    **Status: partial — design draft of stage 1** (ADR-0047, Proposed). The
+    fleet server (`services/fleet`) implements every `core` operation. No
+    station reports yet, and the Console does not exist.
 
     Stage 1 is overview and alarm: a station reports its status, the fleet
     server keeps it and tells when a station falls silent or a microphone

@@ -35,7 +35,8 @@ CREATE TABLE stations (
     report TEXT NOT NULL CONSTRAINT stations_report_json CHECK (json_valid(report))
 ) STRICT;
 
-CREATE INDEX stations_name ON stations (name, id);
+-- The list of stations is ordered by name, without regard to case.
+CREATE INDEX stations_name ON stations (name COLLATE NOCASE, id);
 
 -- A credential one station reports with. A revoked token is deleted.
 CREATE TABLE station_tokens (

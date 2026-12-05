@@ -66,5 +66,7 @@ async def find_token(session: AsyncSession, secret: str) -> models.Token | None:
 
 async def revoke_token(session: AsyncSession, token_id: uuid.UUID) -> bool:
     """Delete a token; ``False`` if there is none with this id."""
-    result = await session.execute(delete(models.Token).where(models.Token.id == token_id))
-    return bool(getattr(result, "rowcount", 0))
+    result = await session.execute(
+        delete(models.Token).where(models.Token.id == token_id).returning(models.Token.id)
+    )
+    return result.first() is not None

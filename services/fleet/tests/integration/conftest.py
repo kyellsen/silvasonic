@@ -18,7 +18,7 @@ from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from ._support import Contract, FakeClock
+from ._support import Contract, FakeClock, Fleet
 
 
 @pytest.fixture
@@ -75,6 +75,17 @@ async def secret(sessions: async_sessionmaker[AsyncSession], clock: FakeClock) -
         _, secret = await create_token(session, "Garten Nord", now=clock())
         await session.commit()
     return secret
+
+
+@pytest.fixture
+def fleet(
+    client: httpx.AsyncClient,
+    sessions: async_sessionmaker[AsyncSession],
+    clock: FakeClock,
+    example: dict[str, Any],
+) -> Fleet:
+    """Stations to add and to let report, for the tests that read."""
+    return Fleet(client, sessions, clock, example)
 
 
 @pytest.fixture(scope="session")
