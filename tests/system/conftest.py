@@ -64,7 +64,9 @@ def _is_podman_reachable() -> bool:
 
 
 SOCKET_AVAILABLE = _is_podman_reachable()
-RECORDER_IMAGE = "localhost/silvasonic_recorder:latest"
+# SILVASONIC_RECORDER_IMAGE points the tests at another build of the Recorder,
+# such as one on a new base image, without replacing the shared ``latest``.
+RECORDER_IMAGE = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
 
 
 # Unique per pytest-session — appended to container names and labels so that

@@ -336,7 +336,7 @@ def _preflight_hw() -> None:
     print(f"  {icon}  Podman socket ...... {socket_detail}")
 
     # 3. Recorder image
-    image = "localhost/silvasonic_recorder:latest"
+    image = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
     image_ok = (
         subprocess.run(
             ["podman", "image", "exists", image],
