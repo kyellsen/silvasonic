@@ -83,6 +83,7 @@ class Station:
         started_at: datetime,
         *,
         bats: dict[str, Any] | None = None,
+        analysis: dict[str, Any] | None = None,
     ) -> uuid.UUID:
         """A recording of ``mic`` with its files on disk; returns its id."""
         name = f"{started_at:%Y-%m-%dT%H-%M-%SZ}_10s_x_00000000.wav"
@@ -92,7 +93,7 @@ class Station:
         _wav(self.root / raw, 384_000 if ultrasonic else 48_000, 1 if ultrasonic else 2)
         if processed:
             _wav(self.root / processed, 48_000)
-        state = json.dumps({"bats": bats} if bats else {})
+        state = json.dumps(analysis if analysis is not None else {"bats": bats} if bats else {})
         rec_id = uuid.uuid4()
         async with self.factory() as session:
             await session.execute(
@@ -118,10 +119,17 @@ class Station:
 
     async def bats_module(self, enabled: bool) -> None:
         """Switch the bat module."""
+        await self.module("bats", enabled)
+
+    async def module(self, module_id: str, enabled: bool) -> None:
+        """Switch a module on or off, whether its row exists or not."""
         async with self.factory() as session:
             await session.execute(
-                text("INSERT INTO modules (id, enabled) VALUES ('bats', :on)"),
-                {"on": enabled},
+                text(
+                    "INSERT INTO modules (id, enabled) VALUES (:id, :on) "
+                    "ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled"
+                ),
+                {"id": module_id, "on": enabled},
             )
             await session.commit()
 
@@ -539,3 +547,118 @@ async def test_janitor_deletes_a_settled_recording_and_keeps_a_waiting_one(
         )
     assert [uuid.UUID(d.id) for d in deletable] == [settled]
     assert not await station.settled(waiting)
+
+
+def _bats_done(*, windows_active: int, detection_count: int) -> dict[str, Any]:
+    """A ``done`` entry as the bat worker writes it (``BatsAnalysisState.analysed``)."""
+    from silvasonic.core.schemas.bats import BatsAnalysisState
+
+    return BatsAnalysisState.analysed(
+        detection_count=detection_count,
+        activity_db=21.4 if windows_active else 6.3,
+        windows=10,
+        windows_active=windows_active,
+        trigger_min_frequency_hz=9000.0,
+    ).to_json()
+
+
+def _plain(state: str) -> dict[str, Any]:
+    """A skipped or failed entry: a plain ``AnalysisState``, without the trigger's fields."""
+    from silvasonic.core.schemas.analysis import REASON_SAMPLE_RATE_UNSUPPORTED, AnalysisState
+
+    entry = (
+        AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
+        if state == "skipped"
+        else AnalysisState.failed()
+    )
+    return entry.to_json()
+
+
+def _birdnet_done() -> dict[str, Any]:
+    from silvasonic.core.schemas.analysis import AnalysisState
+
+    return AnalysisState.done(0).to_json()
+
+
+class TestWithTheBatWorker:
+    """The archive and the Janitor against the entries the bat worker really writes."""
+
+    async def test_release_silent_reads_the_workers_entries(
+        self, station: Station, remote: Any
+    ) -> None:
+        """Silent (no trigger, 0 detections) stays out; activity, detection, failure go up."""
+        await station.bats_module(True)
+        recs = {
+            name: await station.recording("ultra", NIGHT + timedelta(seconds=10 * n), bats=entry)
+            for n, (name, entry) in enumerate(
+                {
+                    "silent": _bats_done(windows_active=0, detection_count=0),
+                    "active": _bats_done(windows_active=2, detection_count=0),
+                    "detected": _bats_done(windows_active=1, detection_count=1),
+                    "failed": _plain("failed"),
+                }.items()
+            )
+        }
+        unanalysed = await station.recording("ultra", NIGHT + timedelta(seconds=50))
+
+        await _run(station, _settings(release_silent=["ultra"]))
+
+        assert _streams(await station.uploads(recs["silent"])) == ["processed"]
+        for name in ("active", "detected", "failed"):
+            assert _streams(await station.uploads(recs[name])) == ["processed", "raw"], name
+        # No entry long past the wait: the worker is behind or down, unknown goes up
+        assert _streams(await station.uploads(unanalysed)) == ["processed", "raw"]
+
+    async def test_with_the_module_off_nothing_waits(self, station: Station, remote: Any) -> None:
+        """The module ships switched off: an opted-in microphone's files go up at once."""
+        await station.bats_module(False)
+        rec = await station.recording("ultra", datetime.now(UTC) - timedelta(minutes=5))
+
+        await _run(station, _settings(release_silent=["ultra"]))
+
+        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+
+    async def _housekeeping(self, station: Station) -> set[uuid.UUID]:
+        """What Housekeeping may delete with no archive set up (only the analysis rule)."""
+        from silvasonic.processor.janitor import enabled_analyzers
+
+        async with station.factory() as session:
+            analyzers = await enabled_analyzers(session)
+            rows = await find_deletable(session, RetentionMode.HOUSEKEEPING, 50, False, analyzers)
+        return {uuid.UUID(r.id) for r in rows}
+
+    async def test_janitor_ignores_bats_while_the_module_is_off(self, station: Station) -> None:
+        await station.module("birdnet", True)
+        await station.bats_module(False)
+        ultra = await station.recording("ultra", NIGHT, analysis={"birdnet": _birdnet_done()})
+
+        assert await self._housekeeping(station) == {ultra}
+
+    async def test_janitor_waits_for_bats_while_the_module_is_on(self, station: Station) -> None:
+        """Every switched-on analyzer must be done or skipped; a backlog and a failure wait."""
+        from silvasonic.core.schemas.analysis import AnalysisClaim
+
+        await station.module("birdnet", True)
+        await station.bats_module(True)
+        birdnet = _birdnet_done()
+        t = iter(range(100))
+
+        async def rec(mic: str, bats: dict[str, Any] | None) -> uuid.UUID:
+            analysis = {"birdnet": birdnet} | ({"bats": bats} if bats is not None else {})
+            return await station.recording(
+                mic, NIGHT + timedelta(seconds=10 * next(t)), analysis=analysis
+            )
+
+        done = await rec("ultra", _bats_done(windows_active=0, detection_count=0))
+        rode_skipped = await rec("rode", _plain("skipped"))
+        backlog = await rec("ultra", None)
+        running = await rec("ultra", AnalysisClaim.at(datetime.now(UTC)).to_json())
+        failed = await rec("ultra", _plain("failed"))
+
+        assert await self._housekeeping(station) == {done, rode_skipped}
+
+        async with station.factory() as session:
+            rows = await find_deletable(
+                session, RetentionMode.DEFENSIVE, 50, False, ["birdnet", "bats"]
+            )
+        assert {backlog, running, failed} <= {uuid.UUID(r.id) for r in rows}
