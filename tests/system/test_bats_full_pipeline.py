@@ -35,8 +35,8 @@ from ._system_helpers import (
     wait_until,
 )
 
-FIXTURES = Path(__file__).resolve().parents[2] / "services" / "bats" / "tests" / "fixtures"
-PIPISTRELLE = FIXTURES / "pipistrellus_pipistrellus_xc1195920_1100ms.flac"
+GOLDEN_DIR = Path(__file__).resolve().parents[2] / "services/bats/src/silvasonic/bats/golden"
+PIPISTRELLE = GOLDEN_DIR / "pipistrellus_pipistrellus_xc1195920_1100ms.flac"
 
 #: Names as the Recorder writes them (ADR-0011); the Indexer parses them.
 BAT_NAME = "2026-12-05T21-00-00Z_1s_1a2b3c4d_00000000.wav"

@@ -19,8 +19,8 @@ import pytest
 
 from ._system_helpers import BATS_IMAGE, require_bats_image
 
-FIXTURES = Path(__file__).resolve().parents[2] / "services" / "bats" / "tests" / "fixtures"
-GOLDEN: dict[str, Any] = json.loads((FIXTURES / "golden_bsgbat_r1.json").read_text())
+GOLDEN_DIR = Path(__file__).resolve().parents[2] / "services/bats/src/silvasonic/bats/golden"
+GOLDEN: dict[str, Any] = json.loads((GOLDEN_DIR / "golden_bsgbat_r1.json").read_text())
 
 #: Runs inside the image: the logits of the golden segment and the analysis.
 _IN_IMAGE = """
@@ -57,7 +57,7 @@ def in_image() -> dict[str, Any]:
             "--network",
             "none",
             "-v",
-            f"{FIXTURES}:/fixtures:ro,z",
+            f"{GOLDEN_DIR}:/fixtures:ro,z",
             BATS_IMAGE,
             "python",
             "-c",

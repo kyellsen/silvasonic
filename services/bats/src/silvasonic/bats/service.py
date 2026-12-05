@@ -20,6 +20,7 @@ from silvasonic.bats.pull import (
     finish,
     mark_skipped,
 )
+from silvasonic.bats.selftest import self_test
 from silvasonic.bats.settings import BatsEnvSettings
 from silvasonic.bats.species import ANALYZER, label_species_id, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
@@ -174,12 +175,29 @@ class BatsService(SilvaService):
         self.bats_config = config
 
     async def _open_model(self) -> Classifier:
-        """Return the classifier; opening the session verifies the weights."""
+        """Return the classifier.
+
+        Opening the session verifies the weights; the self-test then checks
+        that this machine computes the golden values with them. A classifier
+        given to the constructor (tests) is used as it is.
+
+        Raises:
+            ModelFileError: If the weights are not the file the worker was built for.
+            SelfTestError: If spectrogram or model miss the golden values.
+        """
         if self._model is None:
             loop = asyncio.get_running_loop()
-            self._model = await loop.run_in_executor(
+            model = await loop.run_in_executor(
                 None, BsgBatModel, self.model_dir, self.bats_config.thread_count
             )
+            result = await loop.run_in_executor(None, self_test, model)
+            log.info(
+                "bats.self_test_passed",
+                segment_deviation=result.segment_deviation,
+                logit_deviation=result.logit_deviation,
+                blas_core=result.blas_core,
+            )
+            self._model = model
         return self._model
 
     async def _housekeeping(self) -> None:

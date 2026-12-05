@@ -7,7 +7,6 @@ catalogue entry ``HUGGINGFACE/BSGBAT_ONNX``) and are skipped otherwise.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -16,12 +15,12 @@ import numpy as np
 import pytest
 from silvasonic.bats.analysis import analyse_file, read_mono
 from silvasonic.bats.model import LABELS, BsgBatModel
+from silvasonic.bats.selftest import GOLDEN_DIR, load_golden, self_test
 from silvasonic.bats.spectrogram import mel_power, segment
 from silvasonic.core.schemas.bats import BatsSettings
 
-FIXTURES = Path(__file__).parent.parent / "fixtures"
-GOLDEN: dict[str, Any] = json.loads((FIXTURES / "golden_bsgbat_r1.json").read_text())
-AUDIO = FIXTURES / GOLDEN["audio"]["file"]
+GOLDEN: dict[str, Any] = load_golden()
+AUDIO = GOLDEN_DIR / GOLDEN["audio"]["file"]
 MODEL_DIR = os.environ.get("SILVASONIC_BATS_TEST_MODEL_DIR")
 
 pytestmark = pytest.mark.skipif(
@@ -44,6 +43,11 @@ class TestGoldenModel:
         probabilities = model.probabilities(segment(mel, GOLDEN["segment_start_frame"])[None])[0]
         logits = np.log(probabilities / (1.0 - probabilities))
         np.testing.assert_allclose(logits, GOLDEN["logits_r1_pytorch"], atol=1e-3)
+
+    def test_self_test_passes_with_the_real_weights(self, model: BsgBatModel) -> None:
+        result = self_test(model)
+        assert result.logit_deviation < 1e-4
+        assert result.segment_deviation < 1e-5
 
     def test_provenance_is_the_checked_file(self, model: BsgBatModel) -> None:
         assert model.provenance.weights_sha256 == GOLDEN["original"]["onnx_sha256"]
