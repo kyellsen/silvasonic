@@ -1,0 +1,200 @@
+# silvasonic-bats
+
+> **Status:** Partial (since v0.15.0) · **Tier:** 2 (Application, Managed by Controller) · **Instances:** Single · **Port:** 9500
+>
+> 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)
+
+**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and the model's provenance. Unit and integration tests cover it; it is not yet in the Controller's worker registry, so no station starts it ([What is missing](#what-is-missing)).
+**Target:** Started by the Controller like BirdNET, measured on the reference station, with the model provenance in columns of `detections` (v0.9.0 schema).
+
+---
+
+## 1. The Problem / The Gap
+
+*   **Ultrasonic recordings are mostly empty.** A station with an ultrasonic microphone writes 7.7 MB every ten seconds, through the night and the day; a bat is in a small part of it. Nobody listens to that.
+*   **BirdNET cannot hear bats.** It analyses the 48 kHz Processed stream; bat calls lie between 9 and 150 kHz.
+*   **A result must say where it comes from.** Bat models differ in species coverage and licence. A detection without model, version and weights cannot be compared with one from another station or another year ([ADR-0046](../../docs/adr/0046-permissive-analysis-models.md)).
+
+## 2. User Benefit
+
+*   **Bat activity per species, hour and microphone**, in the same tables and statistics as the birds.
+*   **Evidence for every detection:** a clip cut from the raw recording without resampling, to check the call on its spectrogram.
+*   **No setting needed to start:** the defaults are the model's own.
+
+---
+
+## 3. Core Responsibilities
+
+### Inputs
+
+*   **Audio files:** Raw recordings at 384 kHz from the Recorder workspace, mounted **read-only** (Consumer Principle, ADR-0009). The worker never reads the 48 kHz Processed stream and never resamples.
+*   **Database queue:** Recordings without a `bats` entry in `analysis_state`, by Worker Pull (ADR-0018).
+*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`. A station without that section runs on the defaults.
+
+### Processing
+
+*   **Sample rate first.** The model's spectrogram is defined for 384 kHz. A recording whose microphone records at another rate is not analysed: it gets the state `skipped` with the reason `sample_rate_unsupported`, in batches, without opening the file. Should a file be at another rate than its database row says, it is skipped the same way when it is read.
+*   **Spectrogram.** A log-mel spectrogram, 9–150 kHz in 128 mel bins, one frame every 2 ms, computed with NumPy alone to the numbers of the model's own `data384.py` ([`spectrogram.py`](src/silvasonic/bats/spectrogram.py)).
+*   **Activity trigger.** The first stage, in the worker and never in the Recorder. A window reaches the model only if at least two of its frames hold at least two mel bins that exceed their bin's noise floor by 16 dB; the noise floor of a bin is the lower quartile of its power over the recording. A recording without such a window is `done` with no detection and no inference ([`trigger.py`](src/silvasonic/bats/trigger.py)).
+*   **Model.** Windows of 1.024 s that advance by 0.5 s, plus one aligned to the recording's end so that every frame is analysed. The model answers each window with a probability per species; a species is reported in a window from `min_confidence` on.
+*   **Passes.** Windows of one species that overlap or touch are merged into one detection, a *pass*: from the first window's start to the last window's end, with the highest probability among them. A bat that calls for three seconds is one detection, not six. A pass never crosses a recording.
+*   **Clips.** Each pass is cut out of the raw recording with `clip_padding_s` before and after it: same sample rate, same sample format, no sample changed.
+
+### Outputs
+
+*   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry.
+*   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
+*   **Redis heartbeats:** With the backlog, the counters of the analysis and the model's provenance in the metadata (ADR-0019).
+
+---
+
+## 4. Operational Constraints & Rules
+
+| Aspect           | Value / Rule                                                                                  |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at restart  |
+| **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` + its own `analysis_state` entry |
+| **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`) |
+| **State**        | Stateless (clips are output artifacts, not internal state)                                    |
+| **Privileges**   | Rootless                                                                                      |
+| **Resources**    | High — one inference thread; limits come from the measurement on the reference station        |
+| **QoS Priority** | `oom_score_adj=+500` — **Expendable**. OOM Killer targets this before Recorder.               |
+
+> [!IMPORTANT]
+> The worker is **expendable** (ADR-0020). It reads recordings the Recorder has finished, holds no database transaction while the model runs, uses one inference thread that does not spin while idle, and is the first to go under memory pressure. Limits and `oom_score_adj` are set by the Controller's worker registry, where the worker has no entry yet.
+
+---
+
+## 5. Configuration & Environment
+
+### Infrastructure (.env / Container Variables)
+
+| Variable / Mount                | Description                                   | Default / Example  |
+| ------------------------------- | --------------------------------------------- | ------------------ |
+| `SILVASONIC_INSTANCE_ID`        | Service instance identifier                   | `bats`             |
+| `SILVASONIC_WORKSPACE_DIR`      | The worker's workspace (clips, read-write)    | `/data/bats`       |
+| `SILVASONIC_RECORDINGS_DIR`     | Recorder workspaces (read-only mount)         | `/data/recorder`   |
+| `SILVASONIC_REDIS_URL`          | Redis connection string                       | `redis://…:6379/0` |
+| `SILVASONIC_BATS_MODEL_DIR`     | Directory with the model's weights            | `/app/models`      |
+| `SILVASONIC_POLLING_INTERVAL_S` | Pause when no recording is waiting            | `2.0`              |
+| `SILVASONIC_DB_RETRY_INTERVAL_S`| Pause after a database error                  | `5.0`              |
+| `${WORKSPACE}/recorder:ro,z`    | All recorder workspaces (read-only)           | —                  |
+| `${WORKSPACE}/bats:z`           | The worker's workspace (clips, read-write)    | —                  |
+
+### Application Settings (Dynamic)
+
+> [!NOTE]
+> Managed centrally via DB / Pydantic. See [Configuration Architecture](../../docs/adr/0023-configuration-management.md) for factory defaults and developer overrides.
+
+| Setting            | Default        | Meaning                                                              |
+| ------------------ | -------------- | -------------------------------------------------------------------- |
+| `min_confidence`   | `0.5`          | Probability a species must reach in a window; 0.5 is the model's own threshold |
+| `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
+| `thread_count`     | `1`            | Inference threads; read when the model is opened                     |
+| `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
+
+---
+
+## 6. Technology Stack
+
+*   **ML runtime:** `onnxruntime` (CPU), one session, no spinning between runs.
+*   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045).
+*   **Audio I/O:** `soundfile` (read recordings, cut clips).
+*   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database).
+*   **Model:** BSG-BAT v0.21, checkpoint `r1`, in the ONNX conversion [`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT) — see [Model](#model).
+*   **Base image:** `python:3.14-slim-trixie` (Containerfile).
+
+---
+
+## 7. Out of Scope
+
+*   **Does NOT** record audio or touch the Recorder (Recorder's job); the activity trigger runs here, after the recording is finished.
+*   **Does NOT** classify birds (BirdNET's job).
+*   **Does NOT** resample: a microphone below 384 kHz is not analysed.
+*   **Does NOT** run models under a non-commercial licence (BatDetect2 is opt-in and not built, ADR-0046).
+*   **Does NOT** delete recordings or clips (Janitor's job).
+*   **Does NOT** manage its own container lifecycle (Controller's job).
+*   **Does NOT** provide a UI (Station API and Station app).
+
+---
+
+## 8. Implementation Details (Domain Specific)
+
+### Model
+
+| | |
+| --- | --- |
+| **Model** | BSG-BAT v0.21 (bsg-bat team, University of Helsinki), [doi:10.5281/zenodo.15495676](https://doi.org/10.5281/zenodo.15495676) |
+| **Licence** | CC BY 4.0 — stored with every detection as `CC-BY-4.0` |
+| **File** | `bsgbat_v0.21_r1.onnx`, 83 MB, SHA-256 `42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6` |
+| **Input** | Log-mel spectrogram, 512 frames × 128 mel bins (1.024 s at 384 kHz) |
+| **Output** | 21 European bat species and `Background`, each with its own probability |
+
+The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). The provenance stored with a detection is therefore the hash of the file that produced it. How the ONNX file compares with the authors' PyTorch checkpoint, and why the worker runs one of the six checkpoints, is in the [model check](../../docs/development/research/bsg_bat_check_2026_12.md).
+
+**Species the model knows:** *Barbastella barbastellus*, *Eptesicus nilssonii*, *E. serotinus*, *Hypsugo savii*, *Miniopterus schreibersii*, *Myotis alcathoe*, *M. crypticus*, *M. daubentonii*, *Nyctalus leisleri*, *N. noctula*, *Pipistrellus kuhlii*, *P. nathusii*, *P. pipistrellus*, *P. pygmaeus*, *Plecotus auritus*, *P. austriacus*, *Rhinolophus euryale*, *R. ferrumequinum*, *R. hipposideros*, *Tadarida teniotis*, *Vespertilio murinus*.
+
+**Species it does not know** are never reported, whatever flies past: among those that occur in Germany *Myotis myotis*, *M. nattereri*, *M. mystacinus*, *M. brandtii*, *M. bechsteinii*, *M. emarginatus* and *M. dasycneme*. Such a bat is either missed or reported as a species the model does know. No detection of a species is therefore no finding of its absence, and an interface that shows bat results has to say so.
+
+### Worker Pull
+
+The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any analyzer key:
+
+1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over.
+2. **Analyse:** no transaction is open while spectrogram, trigger and model run.
+3. **Finish:** the detections, their hourly counts and the recording's state are written in one transaction (`store_detections`): `done` with the number of detections, `failed` with `file_missing` or `error`, or `skipped` with `sample_rate_unsupported`.
+
+Marking the recordings of other sample rates and counting the backlog both read every recording without a `bats` entry, so they run every 30 s, not in every poll.
+
+### Detections & Provenance
+
+A detection stores `analyzer = "bats"`, the label as the model reports it (the scientific name), `species_id` (its slug, ADR-0033), `confidence` (the highest window probability of the pass) and `details` under the contract `silvasonic.core.schemas.bats.BatsDetectionDetails`:
+
+```json
+{"model_name": "BSG-BAT", "model_version": "0.21",
+ "model_sha256": "42f209d0…", "model_licence": "CC-BY-4.0",
+ "min_confidence": 0.5, "window_count": 6, "mean_confidence": 0.83}
+```
+
+The four `model_*` keys are what ADR-0046 asks for. They are written in one place ([`detections.py`](src/silvasonic/bats/detections.py)); when `detections` gets columns for them, only that function changes.
+
+### Workspace & Path Structure
+
+```
+/data/bats/                          # own workspace, read-write
+└── clips/
+    └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+
+/data/recorder/                      # read-only mount
+└── {workspace_dir}/data/raw/*.wav   # input: 384 kHz
+```
+
+A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB for a pass of one window with the default padding, at most the size of the recording.
+
+### Two-Phase Logging & Soft-Fail
+
+Verbose per recording during the startup phase, then periodic summaries with delta counters (analysed, silent, skipped, detections, errors) (ADR-0030). A database error does not end the worker: it is logged, the health state becomes `database_unavailable`, and the loop retries after `SILVASONIC_DB_RETRY_INTERVAL_S`.
+
+### What is missing
+
+Outside this service, each in another one's hands:
+
+*   **Controller:** an entry in `worker_registry.py` (image `localhost/silvasonic_bats:latest`, limits, `oom_score_adj=500`, Recorder read access, own workspace), the `bats` row in `modules`, the `bats` section in the seeder and `config/defaults.yml`; a block in `compose.yml`.
+*   **Schema (v0.9.0):** columns for the model provenance instead of `details`.
+*   **Janitor:** it treats a recording as fully analysed when every entry in `analysis_state` is `done`. A `skipped` entry therefore keeps a recording out of Housekeeping deletion, and a recording BirdNET has finished may be deleted before this worker has seen it.
+*   **Station API:** a read-only mount of the worker's workspace to serve its clips.
+*   **Measurement:** real-time factor, peak memory and CPU beside the running Recorder on the reference station; system tests with the built image.
+
+---
+
+## 9. References
+
+- [ADR-0046: Permissive Analysis Models](../../docs/adr/0046-permissive-analysis-models.md) — freely licensed default, provenance with every detection
+- [ADR-0045: Rust Signal Kernels](../../docs/adr/0045-rust-signal-kernels.md) — why the spectrogram is NumPy
+- [ADR-0018: Worker Pull Orchestration](../../docs/adr/0018-worker-pull-orchestration.md) — DB-based work claiming
+- [ADR-0020: Resource Limits & QoS](../../docs/adr/0020-resource-limits-qos.md) — `oom_score_adj=+500` (expendable)
+- [ADR-0030: Database Runtime Resilience](../../docs/adr/0030-database-resilience.md) — Soft-Fail Loops
+- [ADR-0031: Runtime Tuning via DB Snapshot Refresh](../../docs/adr/0031-runtime-tuning-snapshot-refresh.md) — Snapshot Refresh
+- [ADR-0037: SQLite as the Station Database](../../docs/adr/0037-sqlite-station-database.md) — short transactions, rollups in the detection's transaction
+- [Model check, December 2026](../../docs/development/research/bsg_bat_check_2026_12.md) — ONNX against PyTorch, NumPy against librosa, one checkpoint or six
+- [Milestone v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)

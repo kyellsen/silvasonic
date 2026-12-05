@@ -1,0 +1,508 @@
+"""Unit tests for the bat worker's loop; database and model are faked."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from silvasonic.bats import service as service_module
+from silvasonic.bats.model import ModelFileError
+from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
+from silvasonic.bats.spectrogram import SAMPLE_RATE
+from silvasonic.core.schemas.bats import BatsSettings
+
+PIPISTRELLE = "Pipistrellus pipistrellus"
+
+
+def _service(tmp_path: Path, model: Any = None) -> BatsService:
+    with patch.dict(
+        "os.environ",
+        {
+            "SILVASONIC_INSTANCE_ID": "test-bats",
+            "SILVASONIC_WORKSPACE_DIR": str(tmp_path / "bats"),
+            "SILVASONIC_RECORDINGS_DIR": str(tmp_path / "recorder"),
+            "SILVASONIC_BATS_MODEL_DIR": str(tmp_path / "models"),
+            "SILVASONIC_POLLING_INTERVAL_S": "0",
+            "SILVASONIC_DB_RETRY_INTERVAL_S": "0",
+        },
+    ):
+        service = BatsService(model=model)
+    # The config refresh opens a real session; a unit test touches no database
+    service._refresh_config = AsyncMock()
+    return service
+
+
+def _recording(raw_path: str = "mic/data/raw/seg.wav") -> Any:
+    return SimpleNamespace(
+        id=uuid.UUID(int=42),
+        raw_path=raw_path,
+        started_at=datetime(2027, 4, 12, 20, 30, 0, tzinfo=UTC),
+        sample_rate_hz=SAMPLE_RATE,
+    )
+
+
+@pytest.fixture
+def pull() -> Iterator[SimpleNamespace]:
+    """The four database statements of the worker, faked."""
+    with (
+        patch.object(service_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
+        patch.object(service_module, "finish", new=AsyncMock()) as finish,
+        patch.object(service_module, "mark_skipped", new=AsyncMock(return_value=0)) as skip,
+        patch.object(service_module, "count_pending", new=AsyncMock(return_value=0)) as count,
+        patch.object(service_module, "register_species", new=AsyncMock()) as species,
+    ):
+        yield SimpleNamespace(claim=claim, finish=finish, skip=skip, count=count, species=species)
+
+
+def _stop_after(service: BatsService, mock: AsyncMock, calls: int, result: Any = None) -> None:
+    """Let ``mock`` answer ``calls`` times, then request shutdown."""
+    seen = 0
+
+    async def side_effect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        seen += 1
+        if seen >= calls:
+            service._shutdown_event.set()
+        return result(seen) if callable(result) else result
+
+    mock.side_effect = side_effect
+
+
+@pytest.mark.unit
+class TestIdentity:
+    """Names the rest of the system relies on (ADR-0010)."""
+
+    def test_names(self, tmp_path: Path) -> None:
+        service = _service(tmp_path)
+        assert service.service_name == "bats"
+        assert service.service_port == 9500
+        assert service._config_sections == ["bats"]
+
+    def test_paths(self, tmp_path: Path) -> None:
+        service = _service(tmp_path)
+        assert service.recordings_dir == tmp_path / "recorder"
+        assert service.model_dir == tmp_path / "models"
+        assert service.clips_dir == tmp_path / "bats" / "clips"
+        assert service.clips_dir.is_dir()
+
+    def test_defaults_before_the_database_answers(self, tmp_path: Path) -> None:
+        """A station without a ``bats`` settings section runs on the defaults."""
+        assert _service(tmp_path).bats_config == BatsSettings()
+
+
+@pytest.mark.unit
+class TestHeartbeat:
+    """What the worker adds to its heartbeat."""
+
+    def test_analysis_counters(self, tmp_path: Path) -> None:
+        service = _service(tmp_path)
+        service._backlog_pending = 42
+        service.stats.total_analyzed = 10
+        service.stats.total_hits = 15
+        service.stats.total_errors = 2
+        service.stats.total_duration_s = 5.0
+        service.stats.total_silent = 6
+        service.stats.total_skipped = 300
+        service.stats.total_windows = 190
+        service.stats.total_windows_analysed = 31
+
+        analysis = service.get_extra_meta()["analysis"]
+        assert analysis == {
+            "backlog_pending": 42,
+            "total_analyzed": 10,
+            "total_detections": 15,
+            "total_errors": 2,
+            "avg_inference_ms": 500.0,
+            "total_silent": 6,
+            "total_skipped": 300,
+            "windows_total": 190,
+            "windows_analysed": 31,
+        }
+
+    def test_no_division_by_zero(self, tmp_path: Path) -> None:
+        assert _service(tmp_path).get_extra_meta()["analysis"]["avg_inference_ms"] == 0.0
+
+    def test_model_provenance_once_the_model_is_open(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        assert service.get_extra_meta()["model"] is None
+
+        service._shutdown_event.set()
+        asyncio.run(service.run())
+
+        assert service.get_extra_meta()["model"] == {
+            "name": "FAKE-BAT",
+            "version": "0.0",
+            "sha256": "ab" * 32,
+            "licence": "CC0-1.0",
+        }
+
+
+@pytest.mark.unit
+class TestModelStart:
+    """Opening the model."""
+
+    async def test_missing_weights_end_the_worker(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """No model, nothing to do: report unhealthy and return."""
+        service = _service(tmp_path)
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await service.run()
+
+        pull.claim.assert_not_called()
+        status = service.health.get_status()
+        assert status["components"]["bats"]["healthy"] is False
+        assert "not found" in status["components"]["bats"]["details"]
+
+    async def test_model_is_opened_with_the_configured_threads(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path)
+        service.bats_config = BatsSettings(thread_count=3)
+        service._shutdown_event.set()
+        with patch.object(
+            service_module, "BsgBatModel", return_value=fake_classifier()
+        ) as open_model:
+            await service.run()
+        open_model.assert_called_once_with(tmp_path / "models", 3)
+
+    async def test_wrong_weights_end_the_worker(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path)
+        with (
+            patch.object(service_module, "BsgBatModel", side_effect=ModelFileError("wrong hash")),
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            await service.run()
+        pull.claim.assert_not_called()
+
+
+@pytest.mark.unit
+class TestLoop:
+    """The worker's loop."""
+
+    async def test_graceful_shutdown(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        service._shutdown_event.set()
+        await service.run()
+        pull.claim.assert_not_called()
+
+    async def test_idle_poll_claims_384_khz_recordings_only(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        _stop_after(service, pull.claim, 2)
+        await service.run()
+
+        assert pull.claim.await_count == 2
+        call = pull.claim.await_args
+        assert call.args == ("bats",)
+        assert call.kwargs["newest_first"] is False
+        (condition,) = call.kwargs["where"]
+        assert str(condition.compile(compile_kwargs={"literal_binds": True})) == (
+            "recordings.sample_rate_hz = 384000"
+        )
+
+    async def test_processing_order(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        service.bats_config = BatsSettings(processing_order="newest_first")
+        _stop_after(service, pull.claim, 1)
+        await service.run()
+        assert pull.claim.await_args.kwargs["newest_first"] is True
+
+    async def test_loop_survives_a_database_error(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """Soft-fail (ADR-0030): degrade health, retry, recover."""
+        service = _service(tmp_path, model=fake_classifier())
+        seen_unhealthy: list[bool] = []
+
+        def claim(attempt: int) -> None:
+            if attempt == 1:
+                raise RuntimeError("database is locked")
+            seen_unhealthy.append(
+                service.health.get_status()["components"]["bats"]["healthy"] is False
+            )
+
+        _stop_after(service, pull.claim, 2, result=claim)
+        await service.run()
+
+        assert pull.claim.await_count == 2
+        assert seen_unhealthy == [False], "health recovers before the next claim"
+
+    async def test_health_is_degraded_after_a_database_error(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+
+        async def claim(*args: Any, **kwargs: Any) -> None:
+            service._shutdown_event.set()
+            raise RuntimeError("database is locked")
+
+        pull.claim.side_effect = claim
+        await service.run()
+
+        component = service.health.get_status()["components"]["bats"]
+        assert component["healthy"] is False
+        assert component["details"] == "database_unavailable"
+
+
+@pytest.mark.unit
+class TestHousekeeping:
+    """Skipping what cannot be analysed, counting what waits."""
+
+    async def test_other_sample_rates_are_marked_skipped(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        pull.skip.return_value = 7
+        pull.count.return_value = 12
+        await service._housekeeping()
+
+        call = pull.skip.await_args
+        assert call.args == ("bats", "sample_rate_unsupported")
+        assert call.kwargs["limit"] == SKIP_BATCH
+        (condition,) = call.kwargs["where"]
+        assert str(condition.compile(compile_kwargs={"literal_binds": True})) == (
+            "recordings.sample_rate_hz != 384000"
+        )
+        assert service.stats.total_skipped == 7
+        assert service._backlog_pending == 12
+
+    async def test_backlog_counts_384_khz_recordings_only(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path)
+        await service._housekeeping()
+        (condition,) = pull.count.await_args.kwargs["where"]
+        assert "= 384000" in str(condition.compile(compile_kwargs={"literal_binds": True}))
+
+    async def test_runs_on_a_timer_not_in_every_poll(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Both statements read every recording without an entry."""
+        service = _service(tmp_path)
+        with patch.object(service_module.time, "monotonic", return_value=1000.0):
+            await service._housekeeping()
+            await service._housekeeping()
+        assert pull.skip.await_count == 1
+
+        with patch.object(
+            service_module.time, "monotonic", return_value=1000.0 + HOUSEKEEPING_INTERVAL_S
+        ):
+            await service._housekeeping()
+        assert pull.skip.await_count == 2
+
+    async def test_full_batch_continues_in_the_next_loop(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """A backlog of other recordings is worked off without waiting."""
+        service = _service(tmp_path)
+        pull.skip.return_value = SKIP_BATCH
+        with patch.object(service_module.time, "monotonic", return_value=1000.0):
+            await service._housekeeping()
+            await service._housekeeping()
+        assert pull.skip.await_count == 2
+        assert service.stats.total_skipped == 2 * SKIP_BATCH
+
+    async def test_failure_is_retried(self, tmp_path: Path, pull: SimpleNamespace) -> None:
+        service = _service(tmp_path)
+        pull.skip.side_effect = RuntimeError("database is locked")
+        with pytest.raises(RuntimeError):
+            await service._housekeeping()
+        pull.skip.side_effect = None
+        await service._housekeeping()
+        assert pull.skip.await_count == 2
+
+
+@pytest.mark.unit
+class TestHandle:
+    """One claimed recording."""
+
+    async def test_missing_file(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        await service._handle(_recording(), model)
+
+        analyzer, recording_id, state = pull.finish.await_args.args
+        assert (analyzer, recording_id) == ("bats", uuid.UUID(int=42))
+        assert (state.state, state.reason) == ("failed", "file_missing")
+        assert model.windows == 0
+
+    async def test_path_is_relative_to_the_recorder_workspace(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier()
+        service = _service(tmp_path, model=model)
+        synth.write_wav(tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav", synth.noise(1))
+        await service._handle(_recording("mic/data/raw/seg.wav"), model)
+        assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_recording_without_activity_is_done_without_a_detection(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.99})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.noise(10.0))
+        await service._handle(_recording(), model)
+
+        _, _, state, detections = pull.finish.await_args.args
+        assert (state.state, state.detection_count) == ("done", 0)
+        assert detections == []
+        assert model.windows == 0, "the model must not run on a silent recording"
+        pull.species.assert_not_called()
+        assert service.stats.total_analyzed == 1
+        assert service.stats.total_silent == 1
+        assert list(service.clips_dir.iterdir()) == []
+
+    async def test_pass_becomes_a_detection_with_clip_and_provenance(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav",
+            synth.with_calls(10.0, [3.0, 3.1, 3.2, 3.3, 3.4]),
+        )
+        recording = _recording()
+        await service._handle(recording, model)
+
+        _, _, state, detections = pull.finish.await_args.args
+        assert (state.state, state.detection_count) == ("done", 1)
+        (detection,) = detections
+        assert detection.recording_id == recording.id
+        assert detection.analyzer == "bats"
+        assert detection.label == PIPISTRELLE
+        assert detection.species_id == "pipistrellus-pipistrellus"
+        assert detection.confidence == pytest.approx(0.9)
+        assert detection.details["model_name"] == "FAKE-BAT"
+        assert detection.details["model_sha256"] == "ab" * 32
+        assert detection.details["model_licence"] == "CC0-1.0"
+
+        # The clip lies in the workspace, under the path the detection names
+        assert detection.clip_path.startswith("clips/")
+        clip = tmp_path / "bats" / detection.clip_path
+        assert clip.is_file()
+        pull.species.assert_awaited_once_with({PIPISTRELLE})
+        assert service.stats.total_hits == 1
+
+    async def test_clip_has_the_padding_of_the_settings(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        import soundfile as sf
+
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        service.bats_config = BatsSettings(clip_padding_s=0.5)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, [5.0, 5.1])
+        )
+        recording = _recording()
+        await service._handle(recording, model)
+
+        (detection,) = pull.finish.await_args.args[3]
+        span_s = (detection.ended_at - detection.started_at).total_seconds()
+        info = sf.info(str(tmp_path / "bats" / detection.clip_path))
+        assert info.samplerate == SAMPLE_RATE
+        assert info.frames / SAMPLE_RATE == pytest.approx(span_s + 1.0, abs=0.001)
+
+    async def test_failed_clip_keeps_the_detection(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A full disk loses the clip, not the detection."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        with patch.object(service_module, "write_clip", return_value=False):
+            await service._handle(_recording(), model)
+
+        (detection,) = pull.finish.await_args.args[3]
+        assert detection.clip_path is None
+
+    async def test_file_at_another_rate_is_skipped_with_a_reason(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """The file decides, not the database row that claims 384 kHz."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.noise(1.0), sample_rate=192_000
+        )
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert (state.state, state.reason) == ("skipped", "sample_rate_unsupported")
+        assert model.windows == 0
+        assert service.stats.total_skipped == 1
+        assert service.stats.total_errors == 0
+
+    async def test_analysis_error_is_stored_as_failed(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """A broken file fails this recording, not the worker."""
+        model = fake_classifier()
+        service = _service(tmp_path, model=model)
+        broken = tmp_path / "recorder" / "mic/data/raw/seg.wav"
+        broken.parent.mkdir(parents=True)
+        broken.write_bytes(b"this is no audio file")
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert (state.state, state.reason) == ("failed", "error")
+        assert service.stats.total_errors == 1
+
+    async def test_settings_are_applied(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """``min_confidence`` decides and is stored with the detection."""
+        model = fake_classifier({PIPISTRELLE: 0.6})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+
+        service.bats_config = BatsSettings(min_confidence=0.7)
+        await service._handle(_recording(), model)
+        assert pull.finish.await_args.args[3] == []
+
+        service.bats_config = BatsSettings(min_confidence=0.55)
+        await service._handle(_recording(), model)
+        (detection,) = pull.finish.await_args.args[3]
+        assert detection.details["min_confidence"] == 0.55
+
+
+@pytest.mark.unit
+class TestRunHandlesRecordings:
+    """The loop from claim to result."""
+
+    async def test_claimed_recording_is_analysed_and_finished(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        _stop_after(service, pull.claim, 2, result=lambda n: _recording() if n == 1 else None)
+        await service.run()
+
+        assert pull.finish.await_count == 1
+        assert pull.finish.await_args.args[2].state == "done"

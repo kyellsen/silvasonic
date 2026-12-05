@@ -1,0 +1,154 @@
+"""Unit tests for the analysis of one recording."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from silvasonic.bats.analysis import (
+    CHUNK_WINDOWS,
+    UnsupportedSampleRateError,
+    analyse_file,
+    analyse_samples,
+    read_mono,
+)
+from silvasonic.bats.model import LABELS
+from silvasonic.bats.spectrogram import FRAME_S, SAMPLE_RATE, WINDOW_FRAMES
+
+PIPISTRELLE = "Pipistrellus pipistrellus"
+
+
+@pytest.mark.unit
+class TestActivityTriggerComesFirst:
+    """The model sees only windows with ultrasonic activity."""
+
+    def test_recording_without_activity_never_reaches_the_model(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.99})
+        result = analyse_samples(synth.noise(10.0), model, 0.5)
+
+        assert model.windows == 0
+        assert result.passes == []
+        assert result.windows == 19
+        assert result.windows_analysed == 0
+
+    def test_digital_silence(self, fake_classifier: Any) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.99})
+        result = analyse_samples(np.zeros(2 * SAMPLE_RATE, dtype=np.float32), model, 0.5)
+        assert model.windows == 0
+        assert result.passes == []
+
+    def test_only_active_windows_are_analysed(self, synth: Any, fake_classifier: Any) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        samples = synth.with_calls(10.0, [3.0, 3.1, 3.2, 3.3, 3.4])
+        result = analyse_samples(samples, model, 0.5)
+
+        assert 0 < result.windows_analysed < result.windows
+        assert model.windows == result.windows_analysed
+
+    def test_trigger_is_no_classifier(self, synth: Any, fake_classifier: Any) -> None:
+        """Activity the model calls background yields no detection."""
+        model = fake_classifier({"Background": 0.99})
+        result = analyse_samples(synth.with_calls(4.0, [1.0, 1.1]), model, 0.5)
+        assert result.windows_analysed > 0
+        assert result.passes == []
+
+
+@pytest.mark.unit
+class TestPasses:
+    """What the analysis reports."""
+
+    def test_one_pass_for_one_call_sequence(self, synth: Any, fake_classifier: Any) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        samples = synth.with_calls(10.0, [3.0, 3.1, 3.2, 3.3, 3.4])
+        result = analyse_samples(samples, model, 0.5)
+
+        assert len(result.passes) == 1
+        bat_pass = result.passes[0]
+        assert LABELS[bat_pass.label_index] == PIPISTRELLE
+        assert bat_pass.window_count == result.windows_analysed
+        # The pass encloses the calls, which lie between 3.0 and 3.4 s
+        assert bat_pass.start_frame * FRAME_S <= 3.0
+        assert bat_pass.end_frame * FRAME_S >= 3.4
+        assert bat_pass.confidence == pytest.approx(0.9)
+
+    def test_two_call_sequences_are_two_passes(self, synth: Any, fake_classifier: Any) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        samples = synth.with_calls(10.0, [1.0, 1.1, 7.0, 7.1])
+        result = analyse_samples(samples, model, 0.5)
+        assert len(result.passes) == 2
+        assert result.passes[0].end_frame < result.passes[1].start_frame
+
+    def test_threshold_is_applied(self, synth: Any, fake_classifier: Any) -> None:
+        model = fake_classifier({PIPISTRELLE: 0.6})
+        samples = synth.with_calls(4.0, [1.0, 1.1])
+        assert analyse_samples(samples, model, 0.5).passes
+        assert not analyse_samples(samples, model, 0.7).passes
+
+    def test_duration_and_frames(self, synth: Any, fake_classifier: Any) -> None:
+        result = analyse_samples(synth.noise(10.0), fake_classifier(), 0.5)
+        assert result.duration_s == pytest.approx(10.0)
+        assert result.n_frames == 5001
+
+    def test_short_recording(self, synth: Any, fake_classifier: Any) -> None:
+        """Shorter than one window: one zero-padded window, a pass that ends with it."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        result = analyse_samples(synth.with_calls(0.5, [0.2, 0.3]), model, 0.5)
+        assert result.windows == 1
+        assert len(result.passes) == 1
+        assert result.passes[0].end_frame == result.n_frames < WINDOW_FRAMES
+
+    def test_many_windows_are_sent_in_chunks(self, synth: Any) -> None:
+        """A long active recording reaches the model in bounded pieces."""
+        sizes: list[int] = []
+
+        class Recorder:
+            provenance = None
+
+            def probabilities(self, segments: np.ndarray) -> np.ndarray:
+                sizes.append(len(segments))
+                return np.zeros((len(segments), len(LABELS)), dtype=np.float32)
+
+        seconds = 24.0
+        calls = [0.2 + 0.1 * i for i in range(int((seconds - 0.4) / 0.1))]
+        result = analyse_samples(synth.with_calls(seconds, calls), Recorder(), 0.5)  # ty: ignore[invalid-argument-type]
+        assert result.windows_analysed > CHUNK_WINDOWS
+        assert max(sizes) <= CHUNK_WINDOWS
+        assert sum(sizes) == result.windows_analysed
+
+
+@pytest.mark.unit
+class TestReadMono:
+    """Reading a recording for the model."""
+
+    def test_reads_a_recorder_segment(self, synth: Any, tmp_path: Path) -> None:
+        samples = synth.noise(0.5)
+        path = synth.write_wav(tmp_path / "seg.wav", samples)
+        read = read_mono(path)
+        assert read.dtype == np.float32
+        assert read.shape == samples.shape
+        # 16-bit quantisation
+        assert read == pytest.approx(samples, abs=1 / 32768)
+
+    def test_stereo_is_averaged(self, synth: Any, tmp_path: Path) -> None:
+        left = synth.noise(0.2, seed=1)
+        right = synth.noise(0.2, seed=2)
+        path = synth.write_wav(tmp_path / "stereo.wav", np.stack([left, right], axis=1))
+        read = read_mono(path)
+        assert read.shape == left.shape
+        assert read == pytest.approx((left + right) / 2, abs=1 / 32768)
+
+    @pytest.mark.parametrize("rate", [48_000, 192_000, 250_000, 256_000, 500_000])
+    def test_other_sample_rates_are_refused(self, synth: Any, tmp_path: Path, rate: int) -> None:
+        """Not resampled, not analysed: the spectrogram is defined for 384 kHz."""
+        path = synth.write_wav(tmp_path / "other.wav", synth.noise(0.1), sample_rate=rate)
+        with pytest.raises(UnsupportedSampleRateError, match=str(rate)):
+            read_mono(path)
+
+    def test_analyse_file(self, synth: Any, fake_classifier: Any, tmp_path: Path) -> None:
+        path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
+        result = analyse_file(path, fake_classifier({PIPISTRELLE: 0.9}), 0.5)
+        assert len(result.passes) == 1

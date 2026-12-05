@@ -1,0 +1,274 @@
+"""Bat analysis worker (ADR-0046, milestone v0.15.0)."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import structlog
+from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
+from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
+from silvasonic.bats.detections import build_detection, pass_bounds_s
+from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelProvenance
+from silvasonic.bats.pull import claim_next, count_pending, finish, mark_skipped
+from silvasonic.bats.settings import BatsEnvSettings
+from silvasonic.bats.species import ANALYZER, register_species
+from silvasonic.bats.spectrogram import SAMPLE_RATE
+from silvasonic.bats.stats import BatsStats
+from silvasonic.core.database.models.detections import Detection
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.models.system import SettingsSection
+from silvasonic.core.database.session import get_session
+from silvasonic.core.schemas.analysis import (
+    REASON_FILE_MISSING,
+    REASON_SAMPLE_RATE_UNSUPPORTED,
+    AnalysisState,
+)
+from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.service import SilvaService
+from sqlalchemy import select
+
+log = structlog.get_logger()
+
+#: Section of the ``settings`` table the worker reads.
+SETTINGS_SECTION = "bats"
+#: Recordings of other sample rates marked as skipped by one statement.
+SKIP_BATCH = 500
+#: Seconds between two rounds of marking skipped recordings and counting the
+#: backlog. Both read every recording that has no entry of this analyzer yet.
+HOUSEKEEPING_INTERVAL_S = 30.0
+
+#: The model's spectrogram is defined for 384 kHz only (see ``spectrogram``).
+_ANALYSABLE = Recording.sample_rate_hz == SAMPLE_RATE
+_NOT_ANALYSABLE = Recording.sample_rate_hz != SAMPLE_RATE
+
+
+class BatsService(SilvaService):
+    """Bat analysis worker: pulls ultrasonic recordings and stores bat passes.
+
+    Reads the Raw stream of microphones that record at 384 kHz, looks for
+    ultrasonic activity first and runs the model only where there is some.
+
+    Args:
+        model: The classifier to use instead of the one in the image; for tests.
+    """
+
+    service_name = "bats"
+    service_port = 9500
+
+    def __init__(self, model: Classifier | None = None) -> None:
+        """Initialize the worker; the model is opened in :meth:`run`."""
+        env_settings = BatsEnvSettings()
+
+        super().__init__(
+            instance_id=env_settings.INSTANCE_ID,
+            workspace_path=env_settings.WORKSPACE_DIR,
+            redis_url=env_settings.REDIS_URL,
+            heartbeat_interval=env_settings.HEARTBEAT_INTERVAL_S,
+        )
+        self.env_settings = env_settings
+        #: Defaults until ``load_config`` has read the section from the database.
+        self.bats_config = BatsSettings()
+        self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
+        self.model_dir = Path(env_settings.BATS_MODEL_DIR)
+
+        self.clips_dir = Path(env_settings.WORKSPACE_DIR) / CLIPS_DIR
+        self.clips_dir.mkdir(parents=True, exist_ok=True)
+
+        self.stats = BatsStats()
+
+        # Snapshot Refresh: monitor the worker's tuning (ADR-0031)
+        self._config_sections = [SETTINGS_SECTION]
+        self._model = model
+        self._provenance: ModelProvenance | None = None
+        self._backlog_pending = 0
+        self._housekeeping_due = 0.0
+
+    def get_extra_meta(self) -> dict[str, Any]:
+        """Add backlog, counters and the model's provenance to the heartbeat."""
+        analyzed = max(1, self.stats.total_analyzed)
+        return {
+            "analysis": {
+                "backlog_pending": self._backlog_pending,
+                "total_analyzed": self.stats.total_analyzed,
+                "total_detections": self.stats.total_hits,
+                "total_errors": self.stats.total_errors,
+                "avg_inference_ms": round(self.stats.total_duration_s / analyzed * 1000, 1),
+                "total_silent": self.stats.total_silent,
+                "total_skipped": self.stats.total_skipped,
+                "windows_total": self.stats.total_windows,
+                "windows_analysed": self.stats.total_windows_analysed,
+            },
+            "model": asdict(self._provenance) if self._provenance else None,
+        }
+
+    async def load_config(self) -> None:
+        """Load the worker's settings from the database.
+
+        A station whose ``settings`` table has no ``bats`` section yet runs
+        on the defaults of ``BatsSettings``.
+        """
+        async with get_session() as session:
+            value = (
+                await session.execute(
+                    select(SettingsSection.value).where(SettingsSection.section == SETTINGS_SECTION)
+                )
+            ).scalar_one_or_none()
+        self.bats_config = BatsSettings(**(value or {}))
+
+    async def _open_model(self) -> Classifier:
+        """Return the classifier; opening the session verifies the weights."""
+        if self._model is None:
+            loop = asyncio.get_running_loop()
+            self._model = await loop.run_in_executor(
+                None, BsgBatModel, self.model_dir, self.bats_config.thread_count
+            )
+        return self._model
+
+    async def _housekeeping(self) -> None:
+        """Skip what the model cannot analyse and count what is waiting.
+
+        Recordings of another sample rate get their state in batches, with
+        the reason, so the interface does not show them as pending for ever.
+        A full batch means more are waiting: the next loop continues at once.
+        """
+        now = time.monotonic()
+        if now < self._housekeeping_due:
+            return
+        skipped = await mark_skipped(
+            ANALYZER,
+            REASON_SAMPLE_RATE_UNSUPPORTED,
+            where=[_NOT_ANALYSABLE],
+            limit=SKIP_BATCH,
+        )
+        if skipped:
+            self.stats.record_skipped(skipped, REASON_SAMPLE_RATE_UNSUPPORTED)
+        self._backlog_pending = await count_pending(ANALYZER, where=[_ANALYSABLE])
+        if skipped < SKIP_BATCH:
+            self._housekeeping_due = now + HOUSEKEEPING_INTERVAL_S
+
+    async def _analyse(
+        self, recording: Recording, audio_path: Path, model: Classifier
+    ) -> tuple[RecordingAnalysis, list[Detection]]:
+        """Analyse one recording and write the clips of its passes.
+
+        No database transaction is open here. Spectrogram, trigger and model
+        run in a thread, so the heartbeat keeps beating.
+        """
+        config = self.bats_config
+        loop = asyncio.get_running_loop()
+        analysis = await loop.run_in_executor(
+            None, analyse_file, audio_path, model, config.min_confidence
+        )
+
+        detections: list[Detection] = []
+        for bat_pass in analysis.passes:
+            start_s, end_s = pass_bounds_s(bat_pass, analysis.duration_s)
+            name = clip_filename(recording.id, start_s, end_s, LABELS[bat_pass.label_index])
+            written = await loop.run_in_executor(
+                None,
+                write_clip,
+                audio_path,
+                self.clips_dir / name,
+                start_s - config.clip_padding_s,
+                end_s + config.clip_padding_s,
+            )
+            detections.append(
+                build_detection(
+                    recording_id=recording.id,
+                    recording_started_at=recording.started_at,
+                    duration_s=analysis.duration_s,
+                    bat_pass=bat_pass,
+                    provenance=model.provenance,
+                    min_confidence=config.min_confidence,
+                    clip_path=f"{CLIPS_DIR}/{name}" if written else None,
+                )
+            )
+        return analysis, detections
+
+    async def _handle(self, recording: Recording, model: Classifier) -> None:
+        """Analyse a claimed recording and store its result."""
+        # The database stores paths relative to the Recorder workspace
+        audio_path = self.recordings_dir / recording.raw_path
+        if not audio_path.exists():
+            log.error("bats.file_missing", path=str(audio_path))
+            await finish(ANALYZER, recording.id, AnalysisState.failed(REASON_FILE_MISSING))
+            return
+
+        self.health.update_status("bats", True, f"analyzing {recording.id}")
+        started = time.perf_counter()
+        try:
+            analysis, detections = await self._analyse(recording, audio_path, model)
+            if detections:
+                await register_species({detection.label for detection in detections})
+            await finish(ANALYZER, recording.id, AnalysisState.done(len(detections)), detections)
+            self.stats.record_analyzed(
+                recording.id,
+                time.perf_counter() - started,
+                len(detections),
+                analysis.windows,
+                analysis.windows_analysed,
+            )
+
+        except UnsupportedSampleRateError as e:
+            # The file is not at the rate its database row names
+            log.warning("bats.unsupported_sample_rate", recording_id=recording.id, error=str(e))
+            await finish(
+                ANALYZER, recording.id, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
+            )
+            self.stats.record_skipped(1, REASON_SAMPLE_RATE_UNSUPPORTED)
+
+        except Exception as e:
+            self.stats.record_error(recording.id, e)
+            # Store the failure in state; the error text is in the log
+            await finish(ANALYZER, recording.id, AnalysisState.failed())
+
+    async def run(self) -> None:
+        """Open the model, then analyse recordings until shutdown."""
+        self.health.update_status("bats", True, "loading model")
+        try:
+            model = await self._open_model()
+        except Exception as e:
+            log.error("bats.init_failed", error=str(e))
+            self.health.update_status("bats", False, str(e))
+            await asyncio.sleep(5)
+            # Crash fast: without the model there is nothing to do
+            return
+
+        self._provenance = model.provenance
+        log.info("bats.model_ready", **asdict(model.provenance))
+        self.health.update_status("bats", True, "idle")
+
+        while not self._shutdown_event.is_set():
+            self.health.touch()
+            self.stats.maybe_emit_summary()
+
+            # Snapshot Refresh: reload tuning parameters (ADR-0031)
+            await self._refresh_config()
+
+            try:
+                self.health.update_status("bats", True, "polling")
+                await self._housekeeping()
+
+                recording = await claim_next(
+                    ANALYZER,
+                    newest_first=self.bats_config.processing_order == "newest_first",
+                    where=[_ANALYSABLE],
+                )
+                if recording is None:
+                    await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
+                    continue
+
+                await self._handle(recording, model)
+
+            except Exception as exc:
+                # Soft-fail transient database errors (ADR-0030)
+                log.warning("bats.db_cycle_failed", error=str(exc))
+                self.health.update_status("bats", False, "database_unavailable")
+                await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+                continue
+
+        self.stats.emit_final_summary()
