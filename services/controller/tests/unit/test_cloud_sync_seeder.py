@@ -205,9 +205,63 @@ class TestCloudSyncSeeder:
         assert added.value["remote_config"]["vendor"] == "nextcloud"
         assert _added(add, Module)[0].enabled is True
 
-    @pytest.mark.parametrize("remote_type", ["s3", "SFTP", "drive", "dropbox"])
+    async def test_sftp_seeds_host_port_and_no_shell(self) -> None:
+        """sftp://host:port → host and port split out, shell_type none, module on (ADR-0040)."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(
+            remote_type="sftp", remote_url="sftp://192.168.188.123:2222", encryption_key=key
+        )
+        session, add = _session_with()
+
+        with patch.dict("os.environ", env, clear=True):
+            await CloudSyncSeeder().seed(session)
+
+        config = _added(add, SettingsSection)[0].value["remote_config"]
+        assert config["host"] == "192.168.188.123"
+        assert config["port"] == "2222"
+        assert config["shell_type"] == "none"
+        assert "url" not in config
+        assert config["user"].startswith("enc:")
+        assert config["pass"].startswith("enc:")
+        assert _added(add, Module)[0].enabled is True
+
+    async def test_sftp_without_port_keeps_the_default(self) -> None:
+        """sftp://host → no port key, rclone uses 22."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(remote_type="SFTP", remote_url="sftp://nas.local", encryption_key=key)
+        session, add = _session_with()
+
+        with patch.dict("os.environ", env, clear=True):
+            await CloudSyncSeeder().seed(session)
+
+        config = _added(add, SettingsSection)[0].value["remote_config"]
+        assert config["host"] == "nas.local"
+        assert "port" not in config
+
+    @pytest.mark.parametrize(
+        "remote_url", ["https://nas.local/", "sftp://", "192.168.188.123", "sftp://nas:99999"]
+    )
+    async def test_sftp_url_without_host_is_rejected(self, remote_url: str) -> None:
+        """An SFTP URL that names no host (or a bad port) → error, nothing stored, no secret."""
+        key = Fernet.generate_key().decode()
+        env = _make_env(remote_type="sftp", remote_url=remote_url, encryption_key=key)
+        module = Module(id="cloud_sync", enabled=False)
+        session, add = _session_with(module=module)
+
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("silvasonic.controller.seeder.log") as log,
+        ):
+            await CloudSyncSeeder().seed(session)
+
+        add.assert_not_called()
+        assert module.enabled is False
+        assert log.error.call_args.args[0] == "seeder.cloud_sync.invalid_sftp_url"
+        assert "secret123" not in repr(log.mock_calls)
+
+    @pytest.mark.parametrize("remote_type", ["s3", "drive", "dropbox"])
     async def test_non_webdav_type_is_rejected(self, remote_type: str) -> None:
-        """Any type but webdav → error log, sync and module left untouched."""
+        """Any type but webdav and sftp → error log, sync and module left untouched."""
         key = Fernet.generate_key().decode()
         env = _make_env(remote_type=remote_type, encryption_key=key)
 

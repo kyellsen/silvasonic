@@ -305,3 +305,45 @@ async def test_percent_in_a_value_is_written_as_it_is(
         config_path.unlink()
 
     assert f"url = {url}" in text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stderr", "full", "connection"),
+    [
+        ("Failed to copy: sftp: write: no space left on device", True, False),
+        ("Failed to copy: QuotaExceeded: Disk quota exceeded", True, False),
+        ("Failed to copy: 507 Insufficient Storage", True, False),
+        ("Failed to copy: XMinioStorageFull: Storage backend has reached its minimum", True, False),
+        ("Failed to copy: sftp: Failure", False, False),
+        ("Failed to copy: dial tcp 10.0.0.2:22: connect: connection refused", False, True),
+    ],
+    ids=["enospc", "quota", "webdav-507", "minio", "sftp-failure", "connection"],
+)
+async def test_full_target_is_told_from_other_failures(
+    settings: SyncSettings,
+    encryption_key: bytes,
+    dummy_flac: Path,
+    stderr: str,
+    full: bool,
+    connection: bool,
+) -> None:
+    """ADR-0040 §2.4.1: a target without room is ``is_target_full``, never a connection error."""
+
+    async def mock_exec(*args: Any, **kwargs: Any) -> AsyncMock:
+        proc = AsyncMock()
+        proc.returncode = 1
+        proc.communicate.return_value = (b"", stderr.encode())
+        return proc
+
+    client = RcloneClient(settings, encryption_key)
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=mock_exec),
+        patch.object(
+            client, "_generate_rclone_conf", new_callable=AsyncMock, return_value=dummy_flac
+        ),
+    ):
+        result = await client.upload_file(dummy_flac, "bucket/path/file.flac")
+
+    assert result.is_target_full is full
+    assert result.is_connection_error is connection

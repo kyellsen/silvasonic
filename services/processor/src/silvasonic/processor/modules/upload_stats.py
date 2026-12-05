@@ -38,6 +38,9 @@ class UploadStats:
         self.total_pending = 0
         self.uploaded_count = 0
         self.failed_count = 0
+        #: Recordings settled without an upload: the archive wanted none of
+        #: their files (ADR-0040).
+        self.released_count = 0
         self.bytes_transferred = 0
         self.last_upload_at: float | None = None
 

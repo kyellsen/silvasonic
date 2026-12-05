@@ -114,7 +114,7 @@ The Controller reads both tables and decides which Recorders to start.
 
 > **Status:** ✅ Implemented · **User Stories:** [US-C06](../../docs/user_stories/controller.md#us-c06-mikrofon-profile-verwalten-), [US-C08](../../docs/user_stories/controller.md#us-c08-funktioniert-sofort-nach-installation-)
 
-On every startup, the Controller runs idempotent seeders in sequence (Config → Profiles → Modules → Cloud Sync → Auth):
+On every startup, the Controller runs idempotent seeders in sequence (Config → Profiles → Modules → Cloud Sync → Archive Budget → Auth):
 
 ### 1. Config Seeder
 
@@ -134,7 +134,11 @@ All profiles (seed and user-created) are validated against the [`MicrophoneProfi
 
 Inserts one row per optional feature into the `modules` table: each Tier 2 singleton worker of `SYSTEM_WORKERS` (switched on) and `cloud_sync` (switched off until a remote target is configured). Existing rows are never overwritten. The Cloud Sync Seeder switches `cloud_sync` on when all `SILVASONIC_CLOUD_REMOTE_*` variables are set and writes the target into the `sync` section.
 
-### 4. Auth Seeder
+### 4. Archive Budget Seeder
+
+Writes the archive budget of [ADR-0040 §2.4](../../docs/adr/0040-storage-classes.md) when all three `SILVASONIC_ARCHIVE_BUDGET_*` variables are set: `_BYTES` (an integer), `_START` and `_END` (dates, both inclusive). They replace `budget_bytes`, `budget_start` and `budget_end` in the `archive` object of the `sync` section and leave every other setting alone. Like the cloud target, the variables win at every start while they are present; absent, the seeder does nothing. Partial or invalid values are logged and change nothing.
+
+### 5. Auth Seeder
 
 Creates a default admin user on first startup ([ADR-0023 §2.4](../../docs/adr/0023-configuration-management.md)):
 

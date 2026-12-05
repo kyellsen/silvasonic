@@ -35,7 +35,7 @@ INSERT INTO settings (section, value, revision, updated_at) VALUES
      '{"warning_percent": 60.0, "critical_percent": 75.0, "emergency_percent": 85.0, "cleanup_interval_s": 120, "cleanup_batch_files": 25, "index_interval_s": 5.0, "detection_max_age_days": 365, "detection_cleanup_batch_rows": 250, "wal_checkpoint_interval_s": 600}',
      4, 1764547200000003),
     ('sync',
-     '{"poll_interval_s": 45, "bandwidth_limit_bytes_per_s": 524288, "window": {"start": "22:00", "end": "06:00"}, "remote_type": "webdav", "remote_name": "fixture-remote", "remote_config": {"url": "https://example.invalid/dav", "user": "enc:fixture-user", "pass": "enc:fixture-pass"}}',
+     '{"poll_interval_s": 45, "bandwidth_limit_bytes_per_s": 524288, "window": {"start": "22:00", "end": "06:00"}, "remote_type": "webdav", "remote_name": "fixture-remote", "remote_config": {"url": "https://example.invalid/dav", "user": "enc:fixture-user", "pass": "enc:fixture-pass"}, "archive": {"release_silent": ["fixture-hw-1"], "analysis_wait_h": 12.0, "budget_bytes": 1000000000000, "budget_start": "2027-01-01", "budget_end": "2027-03-31"}}',
      5, 1764547200000004),
     ('birdnet',
      '{"min_confidence": 0.5, "clip_padding_s": 1.5, "overlap_s": 1.0, "sensitivity": 1.25, "thread_count": 2, "processing_order": "newest_first"}',
@@ -131,14 +131,15 @@ INSERT INTO detection_rollups (
 );
 
 INSERT INTO uploads (
-    id, recording_id, attempted_at, filename, remote_path, size_bytes, success, error_message
+    id, recording_id, attempted_at, filename, remote_path, size_bytes, success, error_message,
+    stream
 ) VALUES (
     '019ad5c0000070008000000000000006', '019ad5c0000070008000000000000003', 1764593000000000,
-    '2025-12-01T12-00-00Z_10s.flac', NULL, 512000, 0, 'connection refused'
+    '2025-12-01T12-00-00Z_10s.flac', NULL, 512000, 0, 'connection refused', 'raw'
 ), (
     '019ad5c0000070008000000000000007', '019ad5c0000070008000000000000003', 1764594000000000,
     '2025-12-01T12-00-00Z_10s.flac', 'silvasonic/fixture/2025-12-01T12-00-00Z_10s.flac', 512000,
-    1, NULL
+    1, NULL, 'processed'
 );
 
 -- The triggers on microphones and modules wrote a switch for each row above.
