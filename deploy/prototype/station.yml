@@ -368,6 +368,25 @@
         path: "{{ silvasonic_dir }}/.venv"
       register: silvasonic_installed
 
+    # Everything below the stop that can fail without the stack is done here
+    # instead, while the station still records: the commit is fetched into
+    # the checkout's object store and must resolve there. The working tree
+    # itself changes only after the stop, because the old ref's own scripts
+    # stop what they started.
+    - name: Fetch the commit into the station's checkout before anything stops
+      ansible.builtin.command:
+        argv: [git, fetch, origin, deploy]
+        chdir: "{{ silvasonic_dir }}"
+      when: silvasonic_installed.stat.exists
+      changed_when: false
+
+    - name: Refuse to stop the stack for a commit the checkout cannot resolve
+      ansible.builtin.command:
+        argv: [git, cat-file, -e, "{{ silvasonic_commit }}^{commit}"]
+        chdir: "{{ silvasonic_dir }}"
+      when: silvasonic_installed.stat.exists
+      changed_when: false
+
     # The old ref's own scripts know how to stop what they started.
     - name: Stop the running stack before the code under it changes
       ansible.builtin.command:
@@ -401,11 +420,15 @@
         - silvasonic_database_file.stat.exists
       changed_when: true
 
+    # force: the station's checkout only ever mirrors what was pushed. The ref
+    # installed before need not be an ancestor of the new one, and without
+    # force the module refuses to leave it, after the stack has been stopped.
     - name: Check out the pushed ref
       ansible.builtin.git:
         repo: "{{ silvasonic_bare }}"
         dest: "{{ silvasonic_dir }}"
         version: deploy
+        force: true
       register: silvasonic_checkout
 
     # --- Configuration ------------------------------------------------------
