@@ -201,5 +201,4 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 *   `docs/glossary.md`: Fleet server, Console, fleet-agent, station report, station token.
 *   ADR-0034 (the sentence deferring a station's identity, and the token for the station's own services) and ADR-0038 (its first open point).
 *   `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` (the `fleet` profile and its variables).
-*   `AGENTS.md` §5: `apprise` as the library for outgoing messages.
 *   `ROADMAP.md`: the version this stage gets; the plan is [Milestone: Fleet Stage 1](../development/milestones/milestone_fleet_stage_1.md).
