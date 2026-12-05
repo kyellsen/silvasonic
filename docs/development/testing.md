@@ -231,6 +231,7 @@ The `just ci` command runs these stages in order:
 | Ruff Lint          | Yes      | Linting + formatting                              |
 | Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
 | ty                 | Yes      | Static type checking (`[tool.ty]`)                |
+| Web Gate           | Yes      | `pnpm run gate` in `web/` (Station app)           |
 | Unit Tests         | Yes      | `@pytest.mark.unit` (parallel, coverage)          |
 | Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
 | Clear              | Always   | Clean workspace                                   |
@@ -238,6 +239,13 @@ The `just ci` command runs these stages in order:
 | System Tests       | Yes      | `@pytest.mark.system` (real Podman, needs images) |
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
+
+A stage whose tool is missing on this machine shows **WARN** with the
+tool's name, counted as a non-critical warning, never PASS: hadolint or
+`podman-compose` for Containerfile Lint, `pnpm` or `node` for the Web Gate.
+A Web Gate that cannot install or fails is a failure. On GitHub the job
+`ci` sets `SILVASONIC_WEB_GATE=skip`, since the job `web` runs the same gate;
+`just c` and `just v` have no Web Gate.
 
 ---
 
