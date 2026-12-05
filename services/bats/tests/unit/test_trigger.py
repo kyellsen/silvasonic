@@ -117,6 +117,17 @@ class TestFrameLevels:
         levels = frame_levels(np.zeros((50, N_MELS), dtype=np.float32), F_MIN)
         assert np.all(levels == LEVEL_FLOOR_DB)
 
+    def test_lowest_level_does_not_depend_on_the_log_kernel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The AVX-512 ``log10`` of numpy returns the floor one float32 step too low."""
+        log10 = np.log10
+        monkeypatch.setattr(
+            np, "log10", lambda values: np.nextafter(log10(values), np.float32(-np.inf))
+        )
+        levels = frame_levels(np.zeros((50, N_MELS), dtype=np.float32), F_MIN)
+        assert np.all(levels == LEVEL_FLOOR_DB)
+
     def test_no_frames(self) -> None:
         assert frame_levels(np.zeros((0, N_MELS), dtype=np.float32), F_MIN).shape == (0,)
 

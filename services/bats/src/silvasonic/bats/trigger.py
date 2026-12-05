@@ -99,7 +99,11 @@ def frame_levels(mel: FloatArray, min_frequency_hz: float) -> FloatArray:
     ratio = band / np.maximum(noise_floor(band), LOG_FLOOR)
     k = ratio.shape[1] - MIN_BINS
     reached = np.partition(ratio, k, axis=1)[:, k]
-    levels = 10.0 * np.log10(np.maximum(reached, 10.0 ** (LEVEL_FLOOR_DB / 10.0)))
+    floor = np.float32(10.0 ** (LEVEL_FLOOR_DB / 10.0))
+    levels = 10.0 * np.log10(np.maximum(reached, floor))
+    # The floor is set, not computed: log10 is not correctly rounded in every
+    # SIMD kernel, and numpy's AVX-512 one returns -120.00001 for it.
+    levels[reached <= floor] = LEVEL_FLOOR_DB
     return levels.astype(np.float32, copy=False)
 
 
