@@ -1029,7 +1029,8 @@ export interface paths {
         head?: never;
         /**
          * Switch a module on or off
-         * @description Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.
+         * @description Writes the desired state; `state` follows. A module the station cannot run (`available: false`, or not listed) answers `409 module_unavailable`;
+         *     switching `cloud_sync` on while no upload target is set answers `409 conflict`.
          *     `updated_at` moves only when `enabled` changes. While the station accepts no changes
          *     (`Info.writes_enabled: false`) this answers `403 writes_disabled`; a database that stays
          *     locked answers `503 database_busy` with `Retry-After`.
@@ -1414,6 +1415,8 @@ export interface components {
              * @example rate_limited
              * @example writes_disabled
              * @example database_busy
+             * @example database_unavailable
+             * @example database_schema_mismatch
              * @example internal_error
              */
             code: string;
@@ -2089,6 +2092,7 @@ export interface components {
             recording_count: number;
             recorded_duration_s: number;
             detection_count: number;
+            /** @description Species (`record_type: species`); sound classes count as detections only */
             species_count: number;
             /** @description Species detected for the first time ever within the window */
             new_species_count: number;
@@ -2608,11 +2612,14 @@ export interface components {
         To: string;
         /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
         Timezone: string;
+        /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
         MinConfidence: number;
         SpeciesFilter: string[];
         /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
         CategoryFilter: components["schemas"]["SpeciesCategory"][];
         AnalyzerFilter: components["schemas"]["Analyzer"][];
+        /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+        ModelFilter: string[];
         MicrophoneFilter: components["schemas"]["Uuid"][];
         ReviewStateFilter: components["schemas"]["ReviewState"][];
         /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
@@ -3787,6 +3794,7 @@ export interface operations {
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
                 recording_id?: components["schemas"]["Uuid"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 review_state?: components["parameters"]["ReviewStateFilter"];
                 sort?: "-started_at" | "started_at" | "-confidence";
@@ -3828,6 +3836,7 @@ export interface operations {
                 category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 review_state?: components["parameters"]["ReviewStateFilter"];
             };
@@ -3945,6 +3954,7 @@ export interface operations {
                 from?: components["parameters"]["From"];
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 sort?: "-detection_count" | "-last_detected_at" | "-first_detected_at" | "name";
                 limit?: components["parameters"]["Limit"];
@@ -4058,9 +4068,12 @@ export interface operations {
                 from?: components["parameters"]["From"];
                 /** @description End of the time range, exclusive */
                 to?: components["parameters"]["To"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
                 category?: components["parameters"]["CategoryFilter"];
+                /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+                model_id?: components["parameters"]["ModelFilter"];
             };
             header?: never;
             path?: never;
@@ -4093,7 +4106,10 @@ export interface operations {
                 species_id?: components["parameters"]["SpeciesFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
+                /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+                model_id?: components["parameters"]["ModelFilter"];
             };
             header?: never;
             path?: never;
@@ -4125,7 +4141,10 @@ export interface operations {
                 species_id?: components["parameters"]["SpeciesFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
+                /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+                model_id?: components["parameters"]["ModelFilter"];
             };
             header?: never;
             path?: never;
