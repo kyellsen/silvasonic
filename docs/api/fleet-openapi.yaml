@@ -116,6 +116,9 @@ paths:
           `station_mismatch`.
         - An unknown and a revoked token are answered alike, `401`.
         - A body above 256 KB is refused with `413` (`payload_too_large`).
+        - A number that is not finite (`NaN`, `Infinity`, a decimal beyond
+          the range of a double) or an integer beyond 64 bits, anywhere in
+          the body, is refused with `422` (`validation_failed`).
         - More than one report in ten seconds from one token is refused with
           `429`.
 
