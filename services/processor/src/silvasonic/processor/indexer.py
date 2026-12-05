@@ -54,6 +54,7 @@ import soundfile as sf
 import structlog
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.processor.modules.indexer_stats import IndexerStats
 from sqlalchemy import bindparam, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -671,10 +672,12 @@ async def index_recordings(
                 )
             state.mark_known(segment)
 
-        except SQLAlchemyError as exc:
-            # "database is locked", "database or disk is full": the files are
-            # fine.  They stay pending and are tried again next cycle (P-05);
-            # the rest of this cycle would meet the same error.
+        except (SQLAlchemyError, SchemaVersionError) as exc:
+            # "database is locked", "database or disk is full", or the session
+            # refusing a database that was migrated meanwhile (ADR-0039, a
+            # RuntimeError SQLAlchemy does not wrap): the files are fine.  They
+            # stay pending and are tried again next cycle (P-05); the rest of
+            # this cycle would meet the same error.
             await _rollback_quietly(session)
             result.errors += 1
             result.database_error = type(exc).__name__
