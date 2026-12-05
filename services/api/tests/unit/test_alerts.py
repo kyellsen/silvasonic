@@ -272,6 +272,29 @@ class TestOutcomeCache:
         assert len(reads) == 1
         assert first is second is third
 
+    async def test_waiters_share_a_failure(self) -> None:
+        """A reading that fails fails its waiters too; the next request reads anew."""
+        reads: list[None] = []
+        release = asyncio.Event()
+
+        async def failing() -> alerts.AnalysisReading:
+            reads.append(None)
+            await release.wait()
+            raise TimeoutError("database is locked")
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        waiting = [asyncio.create_task(cache.get({"birdnet"}, NOW, failing)) for _ in range(3)]
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(*waiting, return_exceptions=True)
+        assert len(reads) == 1
+        assert all(isinstance(result, TimeoutError) for result in results)
+
+        async def working() -> alerts.AnalysisReading:
+            return alerts.AnalysisReading([], pending_count=0)
+
+        assert (await cache.get({"birdnet"}, NOW, working)).pending_count == 0
+
     async def test_zero_never_reuses(self) -> None:
         """``refresh_s=0`` reads on every request."""
         reads: list[None] = []

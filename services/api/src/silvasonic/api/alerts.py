@@ -304,7 +304,10 @@ class OutcomeCache:
     every few seconds, while the alerts' windows are half an hour and a day.
     One reading at a time: requests that find the reading stale together
     (status, alerts and modules polled in the same second) wait for the
-    first one's instead of each scanning the recordings.
+    first one's instead of each scanning the recordings.  If that reading
+    fails, the requests that waited for it fail with it rather than each
+    trying again in turn: on a database that stays locked, that would be a
+    chain of timeouts.  The next request after them reads anew.
     """
 
     def __init__(self, refresh_s: float) -> None:
@@ -312,6 +315,9 @@ class OutcomeCache:
         self._refresh = timedelta(seconds=refresh_s)
         self._read: tuple[datetime, frozenset[str], AnalysisReading] | None = None
         self._lock = asyncio.Lock()
+        #: Readings finished so far, and how the last one of ``key`` failed.
+        self._finished = 0
+        self._failure: tuple[frozenset[str], Exception] | None = None
 
     async def get(
         self,
@@ -323,11 +329,24 @@ class OutcomeCache:
         key = frozenset(enabled)
         if (reading := self._fresh(key, now)) is not None:
             return reading
+        finished = self._finished
         async with self._lock:
             # Another request may have read while this one waited.
             if (reading := self._fresh(key, now)) is not None:
                 return reading
-            reading = await read()
+            if self._finished != finished and self._failure is not None:
+                # The reading this request waited for failed.
+                failed_key, error = self._failure
+                if failed_key == key:
+                    raise error
+            try:
+                reading = await read()
+            except Exception as error:
+                self._failure = (key, error)
+                raise
+            finally:
+                self._finished += 1
+            self._failure = None
             self._read = (now, key, reading)
             return reading
 
