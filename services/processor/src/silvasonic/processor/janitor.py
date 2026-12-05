@@ -6,12 +6,14 @@ service authorized to delete files from the Recorder workspace (ADR-0009).
 
 Three escalating modes:
 
-- **Housekeeping** (>70%): Delete uploaded + fully analyzed recordings.
+- **Housekeeping** (>70%): Delete settled recordings that every enabled analyzer
+  is finished with (``done`` or ``skipped``; ``failed`` and a missing entry wait).
 - **Defensive** (>80%): Delete uploaded recordings (analysis state ignored).
 - **Panic** (>90%): Delete oldest files regardless of any status.
 
 **Cloud-Sync-Fallback:** When the ``cloud_sync`` module is switched off
-(``modules`` row disabled or absent), the ``uploaded_at IS NOT NULL`` condition is
+(``modules`` row disabled or absent) or no target is set (``sync.remote_type``
+empty), the ``uploaded_at IS NOT NULL`` condition is
 skipped in Housekeeping and Defensive modes.  This prevents the Janitor from
 remaining idle until Panic threshold is reached when the Cloud Sync feature is
 disabled.
@@ -39,6 +41,7 @@ import os
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -70,14 +73,12 @@ CYCLE_TIME_BUDGET_S = 30.0
 #: a gap the Janitor could take it again before a waiting writer notices.
 BATCH_PAUSE_S = 0.05
 
-# A recording is fully analysed when every analyzer entry in
-# ``analysis_state`` has the state ``done`` (silvasonic.core.schemas.analysis).
-_FULLY_ANALYSED = """
-                  EXISTS (SELECT 1 FROM json_each(analysis_state))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM json_each(analysis_state) AS kv
-                      WHERE json_extract(kv.value, '$.state') IS NOT 'done'
-                  )"""
+#: Analyzer states with which an analyzer is finished with a recording
+#: (silvasonic.core.schemas.analysis).  ``running`` (a claim) and a missing
+#: key are not.  Nor is ``failed``: a failure is a fault someone fixes, and the
+#: recording should still be there to be analysed again; from Defensive on,
+#: space comes first.
+FINAL_ANALYSIS_STATES: tuple[str, ...] = ("done", "skipped")
 
 #: The Analysis-Fallback state last logged, so it is logged once per change.
 _logged_fallback: dict[str, bool] = {}
@@ -153,30 +154,60 @@ def evaluate_mode(disk_pct: float, settings: StorageSettings) -> RetentionMode:
     return RetentionMode.IDLE
 
 
-async def is_cloud_sync_enabled(session: AsyncSession) -> bool:
-    """Check whether the ``cloud_sync`` module is switched on.
+#: The archive can take files: its module is on and a target is set.
+_CLOUD_SYNC_ACTIVE_SQL = text("""
+    SELECT coalesce((SELECT enabled FROM modules WHERE id = 'cloud_sync'), 0)
+       AND coalesce(
+           (SELECT json_extract(value, '$.remote_type') FROM settings WHERE section = 'sync'),
+           ''
+       ) <> ''
+""")
 
-    Returns ``False`` when its ``modules`` row is disabled or absent,
-    which triggers the Cloud-Sync-Fallback in Housekeeping and Defensive modes.
+
+async def is_cloud_sync_enabled(session: AsyncSession) -> bool:
+    """Check whether the archive can take files.
+
+    ``True`` only when the ``cloud_sync`` module is switched on **and** the
+    ``sync`` section names a target (``remote_type``).  Without a target the
+    Upload Worker settles nothing, so waiting for ``uploaded_at`` would hold
+    every recording until Panic.  ``False`` triggers the Cloud-Sync-Fallback
+    in Housekeeping and Defensive modes.
     """
-    result = await session.execute(text("SELECT enabled FROM modules WHERE id = 'cloud_sync'"))
+    result = await session.execute(_CLOUD_SYNC_ACTIVE_SQL)
     row = result.fetchone()
     return bool(row is not None and row[0])
 
 
-async def is_analysis_enabled(session: AsyncSession) -> bool:
-    """Check whether any analyzer module (``ANALYZER_MODULES``) is switched on.
+async def enabled_analyzers(session: AsyncSession) -> list[str]:
+    """The analyzer modules (``ANALYZER_MODULES``) switched on, sorted by id.
 
-    Returns ``False`` when every analyzer's ``modules`` row is disabled or
-    absent, which triggers the Analysis-Fallback in Housekeeping mode.
+    Empty when every analyzer's ``modules`` row is disabled or absent, which
+    triggers the Analysis-Fallback in Housekeeping mode.
     """
     result = await session.execute(
-        text("SELECT 1 FROM modules WHERE enabled AND id IN :ids LIMIT 1").bindparams(
+        text("SELECT id FROM modules WHERE enabled AND id IN :ids ORDER BY id").bindparams(
             bindparam("ids", expanding=True)
         ),
         {"ids": list(ANALYZER_MODULES)},
     )
-    return result.fetchone() is not None
+    return [str(row[0]) for row in result.fetchall()]
+
+
+def _fully_analysed(analyzers: Sequence[str]) -> tuple[str, dict[str, object]]:
+    """The condition that every analyzer in ``analyzers`` is finished with a recording.
+
+    Finished means its entry in ``analysis_state`` has a state of
+    ``FINAL_ANALYSIS_STATES``.  Entries of analyzers that are switched off do
+    not count, and an analyzer without an entry has not seen the recording yet.
+    """
+    final = ", ".join(f"'{state}'" for state in FINAL_ANALYSIS_STATES)
+    conditions = []
+    params: dict[str, object] = {}
+    for index, analyzer in enumerate(analyzers):
+        name = f"analyzer_state_{index}"
+        params[name] = f'$."{analyzer}".state'
+        conditions.append(f"json_extract(analysis_state, :{name}) IN ({final})")
+    return " AND ".join(conditions), params
 
 
 def _log_analysis_fallback(active: bool) -> None:
@@ -209,21 +240,23 @@ class DeletableRecording(NamedTuple):
 
 
 def _deletable_query(
-    mode: RetentionMode, cloud_sync_active: bool, analysis_active: bool, *, after: bool
-) -> TextClause:
-    """Build the query for the recordings ``mode`` may delete, oldest first."""
+    mode: RetentionMode, cloud_sync_active: bool, analyzers: Sequence[str], *, after: bool
+) -> tuple[TextClause, dict[str, object]]:
+    """Build the query for the recordings ``mode`` may delete, oldest first, and its parameters."""
     conditions = ["deleted_at IS NULL"]
+    params: dict[str, object] = {}
     # Cloud-Sync-Fallback: without the module the uploaded condition is skipped
     if mode in (RetentionMode.HOUSEKEEPING, RetentionMode.DEFENSIVE) and cloud_sync_active:
         conditions.append("uploaded_at IS NOT NULL")
     # Analysis-Fallback: no analyzer enabled, skip the analysed condition
-    if mode == RetentionMode.HOUSEKEEPING and analysis_active:
-        conditions.append(_FULLY_ANALYSED.strip())
+    if mode == RetentionMode.HOUSEKEEPING and analyzers:
+        analysed, params = _fully_analysed(analyzers)
+        conditions.append(analysed)
     if after:
         # Continue behind the last row of the previous batch
         conditions.append("(started_at, id) > (:after_started_at, :after_id)")
     where = "\n                  AND ".join(conditions)
-    return text(f"""
+    query = text(f"""
                 SELECT id, raw_path, processed_path,
                        raw_size_bytes + processed_size_bytes, started_at
                 FROM recordings
@@ -231,6 +264,7 @@ def _deletable_query(
                 ORDER BY started_at ASC, id ASC
                 LIMIT :batch
             """)
+    return query, params
 
 
 async def find_deletable(
@@ -238,7 +272,7 @@ async def find_deletable(
     mode: RetentionMode,
     batch_size: int,
     cloud_sync_active: bool,
-    analysis_active: bool = True,
+    analyzers: Sequence[str] = (),
     after: tuple[int, str] | None = None,
 ) -> list[DeletableRecording]:
     """Query recordings eligible for deletion in the given mode.
@@ -248,7 +282,8 @@ async def find_deletable(
         mode: Current retention mode.
         batch_size: Maximum rows to return.
         cloud_sync_active: Whether Cloud Sync is enabled.
-        analysis_active: Whether any analyzer is enabled (Housekeeping only).
+        analyzers: The analyzers switched on; Housekeeping deletes only
+            recordings all of them are finished with.  Empty: no condition.
         after: ``(started_at, id)`` of the last row of the previous batch;
             the batch continues behind it.
 
@@ -257,8 +292,8 @@ async def find_deletable(
     """
     if mode == RetentionMode.IDLE:
         return []
-    query = _deletable_query(mode, cloud_sync_active, analysis_active, after=after is not None)
-    params: dict[str, object] = {"batch": batch_size}
+    query, params = _deletable_query(mode, cloud_sync_active, analyzers, after=after is not None)
+    params["batch"] = batch_size
     if after is not None:
         params["after_started_at"], params["after_id"] = after
     result = await session.execute(query, params)
@@ -580,7 +615,7 @@ async def _delete_in_batches(
     stats: JanitorStats | None,
     *,
     cloud_sync_active: bool,
-    analysis_active: bool,
+    analyzers: Sequence[str],
     time_budget_s: float,
 ) -> None:
     """Delete batches of ``cleanup_batch_files`` recordings, oldest first.
@@ -608,9 +643,7 @@ async def _delete_in_batches(
         limit = batch_size
         if result.mode == RetentionMode.HOUSEKEEPING:
             limit = batch_size - result.recordings_deleted
-        rows = await find_deletable(
-            session, mode, limit, cloud_sync_active, analysis_active, after=after
-        )
+        rows = await find_deletable(session, mode, limit, cloud_sync_active, analyzers, after=after)
         # Release the read transaction before touching files (ADR-0037).
         # Nothing was written.
         await session.rollback()
@@ -727,17 +760,17 @@ async def run_cleanup(
                 mode=mode.value,
                 reason="upload_disabled",
                 detail=(
-                    "Cloud sync not enabled — skipping 'uploaded_at' condition. "
+                    "Cloud sync off or without a target — skipping 'uploaded_at' condition. "
                     "Files will be deleted based on analysis state only "
                     "(Housekeeping) or age only (Defensive)."
                 ),
             )
 
         # Check analyzer availability (for the Housekeeping Analysis-Fallback)
-        analysis_active = True
+        analyzers: list[str] = []
         if mode == RetentionMode.HOUSEKEEPING:
-            analysis_active = await is_analysis_enabled(session)
-            result.analysis_fallback = not analysis_active
+            analyzers = await enabled_analyzers(session)
+            result.analysis_fallback = not analyzers
             _log_analysis_fallback(result.analysis_fallback)
 
         await _delete_in_batches(
@@ -747,7 +780,7 @@ async def run_cleanup(
             result,
             stats,
             cloud_sync_active=cloud_sync_active,
-            analysis_active=analysis_active,
+            analyzers=analyzers,
             time_budget_s=time_budget_s,
         )
     except SQLAlchemyError as exc:

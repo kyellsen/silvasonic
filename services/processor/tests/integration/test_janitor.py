@@ -28,6 +28,8 @@ from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.janitor import (
     RetentionMode,
+    enabled_analyzers,
+    find_deletable,
     run_cleanup,
 )
 from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model
@@ -175,14 +177,25 @@ async def _seed_detection(
         await session.commit()
 
 
-async def _enable_upload_config(factory: async_sessionmaker[Any]) -> None:
-    """Simulate the cloud_sync module switched on."""
+async def _enable_upload_config(
+    factory: async_sessionmaker[Any], *, remote_type: str | None = "sftp"
+) -> None:
+    """Simulate the cloud_sync module switched on, with a target unless ``remote_type`` is None."""
     async with factory() as session:
         await session.execute(
             text("""
                 INSERT INTO modules (id, enabled) VALUES ('cloud_sync', true)
                 ON CONFLICT (id) DO UPDATE SET enabled = true
             """)
+        )
+        await session.execute(
+            text("""
+                INSERT INTO settings (section, value)
+                VALUES ('sync', json_object('remote_type', :remote_type))
+                ON CONFLICT (section)
+                DO UPDATE SET value = json_set(value, '$.remote_type', :remote_type)
+            """),
+            {"remote_type": remote_type},
         )
         await session.commit()
 
@@ -326,6 +339,38 @@ class TestJanitorIntegration:
             analysis_state_sql=(
                 """'{"birdnet": {"state": "failed", "reason": "error", """
                 """"finished_at": "2026-01-01T00:00:00Z", "detection_count": null}}'"""
+            ),
+            started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=75.0):
+            async with factory() as session:
+                result = await run_cleanup(session, tmp_path, StorageSettings())
+
+        assert result.recordings_deleted == 0
+        assert proc.exists()
+        assert await _deletion(factory, rec_id) is None
+
+        await engine.dispose()
+
+    async def test_housekeeping_keeps_recording_under_analysis(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """A recording an enabled analyzer is still working on is not finished."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "hkf-mic")
+        await _disable_upload_config(factory)
+
+        proc = tmp_path / "hkf-mic" / "data" / "processed" / "running.wav"
+        _create_wav(proc)
+        rec_id = await _seed_recording(
+            factory,
+            hardware_id="hkf-mic",
+            raw_path="hkf-mic/data/raw/running.wav",
+            processed_path="hkf-mic/data/processed/running.wav",
+            analysis_state_sql=(
+                """'{"birdnet": {"state": "running", "claimed_at": "2026-01-01T00:00:00Z"}}'"""
             ),
             started_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
@@ -577,6 +622,39 @@ class TestJanitorIntegration:
 
         await engine.dispose()
 
+    async def test_defensive_fallback_when_module_on_without_target(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Module on, no ``remote_type``: nothing will ever settle, so nothing waits for it."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        await _enable_upload_config(factory, remote_type=None)
+        await _seed_microphone(factory, "nt-mic")
+
+        proc = tmp_path / "nt-mic" / "data" / "processed" / "no_target.wav"
+        raw = tmp_path / "nt-mic" / "data" / "raw" / "no_target.wav"
+        _create_wav(proc)
+        _create_wav(raw)
+        await _seed_recording(
+            factory,
+            hardware_id="nt-mic",
+            raw_path="nt-mic/data/raw/no_target.wav",
+            processed_path="nt-mic/data/processed/no_target.wav",
+            started_at=datetime(2026, 3, 1, tzinfo=UTC),
+        )
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=85.0):
+            async with factory() as session:
+                result = await run_cleanup(session, tmp_path, StorageSettings())
+
+        assert result.mode == RetentionMode.DEFENSIVE
+        assert result.cloud_sync_fallback is True
+        assert result.recordings_deleted == 1
+        assert not proc.exists()
+
+        await engine.dispose()
+
     async def test_panic_deletes_oldest(self, station_db: Path, tmp_path: Path) -> None:
         """95% disk → oldest file deleted first, newer file preserved (batch_size=1)."""
         engine = create_station_engine(station_db)
@@ -814,6 +892,103 @@ class TestJanitorIntegration:
             assert bool(row_rec.scalar()) is True
 
         await engine.dispose()
+
+
+def _state_sql(**states: str) -> str:
+    """An ``analysis_state`` SQL literal with one entry per analyzer, e.g. ``birdnet="done"``."""
+    entries = ", ".join(
+        f'"{analyzer}": {{"state": "{state}", "finished_at": "2026-01-01T00:00:00Z"}}'
+        for analyzer, state in states.items()
+    )
+    return f"'{{{entries}}}'"
+
+
+class TestFullyAnalysed:
+    """Housekeeping deletes a recording once every enabled analyzer is finished with it."""
+
+    @pytest.fixture(autouse=True)
+    def _two_analyzers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Two analyzers, as a station with BirdNET and the bat worker has."""
+        monkeypatch.setattr("silvasonic.processor.janitor.ANALYZER_MODULES", ("bats", "birdnet"))
+
+    async def _housekeeping_deletable(
+        self, station_db: Path, *, bats: bool, states: dict[str, str]
+    ) -> list[str]:
+        """Seed one recording per ``name: analysis_state SQL`` and return the deletable names."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            await session.execute(
+                text("""
+                    INSERT INTO modules (id, enabled) VALUES ('bats', :on)
+                    ON CONFLICT (id) DO UPDATE SET enabled = :on
+                """),
+                {"on": bats},
+            )
+            await session.commit()
+        await _seed_microphone(factory, "fa-mic")
+        for day, (name, state_sql) in enumerate(states.items(), start=1):
+            await _seed_recording(
+                factory,
+                hardware_id="fa-mic",
+                raw_path=f"fa-mic/data/raw/{name}.wav",
+                processed_path=f"fa-mic/data/processed/{name}.wav",
+                analysis_state_sql=state_sql,
+                started_at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+        async with factory() as session:
+            analyzers = await enabled_analyzers(session)
+            rows = await find_deletable(
+                session,
+                RetentionMode.HOUSEKEEPING,
+                50,
+                cloud_sync_active=False,
+                analyzers=analyzers,
+            )
+        await engine.dispose()
+        return sorted(Path(row.raw_path).stem for row in rows)
+
+    async def test_skipped_is_final_failed_waits(self, station_db: Path) -> None:
+        """A skipped 48 kHz recording is finished; a failed analysis waits for Defensive."""
+        deletable = await self._housekeeping_deletable(
+            station_db,
+            bats=True,
+            states={
+                "skipped": _state_sql(birdnet="done", bats="skipped"),
+                "failed": _state_sql(birdnet="failed", bats="done"),
+                "running": _state_sql(birdnet="done", bats="running"),
+            },
+        )
+
+        assert deletable == ["skipped"]
+
+    async def test_enabled_analyzer_without_entry_waits(self, station_db: Path) -> None:
+        """BirdNET done is not enough while the bat worker has not seen the recording."""
+        deletable = await self._housekeeping_deletable(
+            station_db,
+            bats=True,
+            states={
+                "birdnet_only": _state_sql(birdnet="done"),
+                "nothing_yet": "'{}'",
+                "both": _state_sql(birdnet="done", bats="done"),
+            },
+        )
+
+        assert deletable == ["both"]
+
+    async def test_switched_off_analyzer_does_not_count(self, station_db: Path) -> None:
+        """With the bat worker off, BirdNET alone decides; a stale bats claim is ignored."""
+        deletable = await self._housekeeping_deletable(
+            station_db,
+            bats=False,
+            states={
+                "birdnet_only": _state_sql(birdnet="done"),
+                "stale_bats_claim": _state_sql(birdnet="skipped", bats="running"),
+                "birdnet_running": _state_sql(birdnet="running"),
+            },
+        )
+
+        assert deletable == ["birdnet_only", "stale_bats_claim"]
 
 
 class TestJanitorBookkeeping:
