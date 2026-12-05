@@ -91,6 +91,7 @@ silvasonic/
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
 ├── services/            # Container service definitions & Containerfiles
+│   ├── api/             # Station API (/api/v1, read-only slice)
 │   ├── database/        # Station database docs (SQLite file, no container)
 │   ├── controller/      # Hardware/Container manager
 │   ├── gateway/         # Caddy reverse proxy, HTTPS termination & routing
@@ -115,6 +116,7 @@ silvasonic/
 | **gateway**    | 1    | Caddy reverse proxy — HTTPS termination and internal routing                             | ✅ Running  |
 | **processor**  | 1    | Data ingestion, metadata indexing, and retention management (Janitor)                    | ✅ Running  |
 | **web-mock**   | 1    | Dev UI shell — FastAPI + Jinja2, hardcoded mock data (precursor to Web-Interface) | ✅ Running  |
+| **api**        | 1    | Station API — read-only slice of the `/api/v1` contract (ADR-0032), behind the Gateway's basic auth | 🚧 Partial  |
 | **db-viewer**  | 1    | Dev Data UI — Database inspector, custom SQL execution & analytical data export tool (toggle via `COMPOSE_PROFILES=db-viewer`) | ✅ Running  |
 | **recorder**   | 2    | Audio Capture — FFmpeg engine, dual-stream WAV output (ADR-0024)                          | ✅ Running  |
 

@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** ⏳ Planned (contract drafted)
+> **Status:** 🚧 In progress — contract drafted; the `api` service serves a read-only slice of it (Phase 2)
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -40,10 +40,10 @@ The API is also the new reader of service status and logs. Before it is built on
 
 ### Tasks
 
-- [ ] Scaffold the service following the [Service Blueprint](../service_blueprint.md)
-- [ ] The OpenAPI document is the source of truth; contract tests check the service against it
-- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md)
-- [ ] Gateway routes `/api/` to the service
+- [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md)
+- [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(contract tests exist for the implemented slice; the document is not yet generated from the service)*
+- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(15 read-only operations so far; `services/api/tests/unit/test_contract_coverage.py` lists the rest)*
+- [x] Gateway routes `/api/` to the service
 
 ---
 
