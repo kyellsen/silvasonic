@@ -15,12 +15,13 @@ export type Dot = "ok" | "degraded" | "error" | "unknown";
 /**
  * The dot for a live status: green while every expected microphone records
  * and the clock is synchronised, amber when a microphone does not record or
- * the clock is not synchronised, red when no microphone records.
+ * the clock is not synchronised, red when no microphone records. A station
+ * that expects no microphone records nothing either: red, never green.
  */
 export function dotOf(status: Schemas["StationStatus"] | null): Dot {
   if (!status) return "unknown";
   const { recording_count, expected_count } = status.recording;
-  if (expected_count > 0 && recording_count === 0) return "error";
+  if (recording_count === 0) return "error";
   if (recording_count < expected_count || status.clock.synced === false) return "degraded";
   return "ok";
 }

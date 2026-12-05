@@ -43,7 +43,11 @@ let version = $derived(station.info.data?.software_version ?? null);
               : 'min-h-14 flex-col items-center justify-center gap-1 px-1 text-[0.6875rem]'}"
           >
             <entry.icon class="size-5 shrink-0" aria-hidden="true" />
-            <span class={open ? "" : "max-w-full truncate"}>{entry.label()}</span>
+            <!-- A long label, such as German "Einstellungen", breaks at a syllable
+                 in the rail rather than losing its end (html lang follows the locale). -->
+            <span class={open ? "" : "max-w-full text-center leading-tight hyphens-auto"}
+              >{entry.label()}</span
+            >
           </a>
         </li>
       {/each}

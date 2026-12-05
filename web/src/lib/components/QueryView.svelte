@@ -3,8 +3,10 @@
 // the data through the `children` snippet, and a state a person can read for
 // everything else. `unavailable` names what the station does not report yet.
 import CloudOff from "@lucide/svelte/icons/cloud-off";
+import Hourglass from "@lucide/svelte/icons/hourglass";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import type { Snippet } from "svelte";
+import { isTransient } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -43,6 +45,13 @@ let {
   <div class="flex items-start gap-3 text-sm" role="alert">
     <CloudOff class="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden="true" />
     <p>{m.state_unreachable()}</p>
+  </div>
+{:else if isTransient(query.problem)}
+  <!-- Busy for a moment, not broken: no alert and no danger colour; the read
+       asks again by itself (Query). -->
+  <div class="flex items-start gap-3 text-sm" role="status" data-testid="query-busy">
+    <Hourglass class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    <p>{m.state_busy()}</p>
   </div>
 {:else}
   <div class="flex items-start gap-3 text-sm" role="alert">

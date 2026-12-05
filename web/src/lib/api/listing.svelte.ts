@@ -2,7 +2,7 @@
 // read (query.svelte.ts), and the next ones added on demand. The contract
 // pages every list the same way (`{items, next_cursor}`, `cursor`).
 import type { ApiResult } from "./client.ts";
-import { type QueryState, toQueryState } from "./query.svelte.ts";
+import { busyRetry, type QueryState, toQueryState } from "./query.svelte.ts";
 
 /** Asks for a page: the first without a cursor, a later one with the cursor before it. */
 export type Ask<T> = (
@@ -23,13 +23,28 @@ export class Listing<T> {
   #run = 0;
   #ask: Ask<T> | null = null;
 
-  /** Reads the list anew; only the answer of the latest read is kept. */
+  /**
+   * Reads the list anew; only the answer of the latest read is kept. A busy
+   * station keeps the rows on screen, and the read asks again by itself.
+   */
   async load(ask: Ask<T>): Promise<void> {
     const run = ++this.#run;
     this.busy = true;
     this.adding = "idle";
-    const state = toQueryState(await ask());
+    await this.#read(ask, run, 0);
+  }
+
+  async #read(ask: Ask<T>, run: number, attempt: number): Promise<void> {
+    const result = await ask();
     if (run !== this.#run) return;
+    const wait = busyRetry(result, attempt);
+    if (wait !== null) {
+      setTimeout(() => {
+        if (run === this.#run) void this.#read(ask, run, attempt + 1);
+      }, wait * 1000);
+      if (this.state.kind === "ok") return;
+    }
+    const state = toQueryState(result);
     this.busy = false;
     this.#ask = ask;
     this.state =

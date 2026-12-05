@@ -2,7 +2,7 @@
 // does not offer the operation, a problem, or no answer. A card renders one
 // of these five and nothing else, so a missing endpoint is a state a person
 // can read, never a blank.
-import { type ApiResult, isUnavailable } from "./client.ts";
+import { type ApiResult, isTransient, isUnavailable, retryAfter } from "./client.ts";
 import type { Problem } from "./problem.ts";
 
 export type QueryState<T> =
@@ -11,6 +11,9 @@ export type QueryState<T> =
   | { kind: "unavailable" }
   | { kind: "problem"; problem: Problem }
   | { kind: "unreachable" };
+
+/** How often a read asks again while the station says it is busy for a moment. */
+export const BUSY_RETRIES = 5;
 
 /** Sorts a call's result into the state a card shows. */
 export function toQueryState<T>(result: ApiResult<T>): QueryState<T> {
@@ -21,8 +24,20 @@ export function toQueryState<T>(result: ApiResult<T>): QueryState<T> {
 }
 
 /**
+ * The seconds to wait before asking again when an answer says the station is
+ * busy for a moment (`database_busy`, `not_ready` ...), or null for any other
+ * answer and once the retries are spent.
+ */
+export function busyRetry(result: ApiResult<unknown>, attempt: number): number | null {
+  if (result.kind !== "problem" || !isTransient(result.problem)) return null;
+  return attempt < BUSY_RETRIES ? retryAfter(result.response) : null;
+}
+
+/**
  * A read that can run again. While a later run is under way the last answer
- * stays on screen; only the answer of the latest run is kept.
+ * stays on screen; only the answer of the latest run is kept. A busy station
+ * keeps the last good answer too, and the read asks again by itself after
+ * the wait the station names.
  */
 export class Query<T> {
   state = $state<QueryState<T>>({ kind: "loading" });
@@ -36,7 +51,19 @@ export class Query<T> {
   async load(request: () => Promise<ApiResult<T>>): Promise<void> {
     const run = ++this.#run;
     if (this.state.kind !== "ok") this.state = { kind: "loading" };
+    await this.#ask(request, run, 0);
+  }
+
+  async #ask(request: () => Promise<ApiResult<T>>, run: number, attempt: number): Promise<void> {
     const result = await request();
-    if (run === this.#run) this.state = toQueryState(result);
+    if (run !== this.#run) return;
+    const wait = busyRetry(result, attempt);
+    if (wait !== null) {
+      setTimeout(() => {
+        if (run === this.#run) void this.#ask(request, run, attempt + 1);
+      }, wait * 1000);
+      if (this.state.kind === "ok") return;
+    }
+    this.state = toQueryState(result);
   }
 }
