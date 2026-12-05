@@ -51,6 +51,7 @@ class TestStationStatus:
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:
         """A recording microphone and reporting services make the station ``ok``."""
+        await station.identity(latitude=53.55, longitude=9.99)
         await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
         await station.modules(birdnet=True, cloud_sync=False)
         await station.add(profile())
@@ -103,6 +104,32 @@ class TestStationStatus:
         }
         capture = next(item for item in body["components"] if item["kind"] == "capture")
         assert capture["microphone_id"] == str(mic.id)
+
+    @pytest.mark.parametrize("location", [{}, {"latitude": 53.55}])
+    async def test_birdnet_without_location(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        location: dict[str, float],
+    ) -> None:
+        """BirdNET switched on without a full location says ``no_location``; still ``ok``."""
+        await station.identity(**({"latitude": None, "longitude": None} | location))
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=True, cloud_sync=False)
+        await station.add(profile())
+        mic = microphone(profile_slug="ultramic_384_evo")
+        await station.add(mic)
+        status.beats += [
+            recorder_heartbeat(mic),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "housekeeping")),
+            heartbeat("birdnet", components={"birdnet": {"healthy": True, "details": "polling"}}),
+            heartbeat("controller"),
+        ]
+
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "ok"
+        assert _components(body)["birdnet"] == ("idle", "no_location")
 
     async def test_expected_microphone_without_recorder_is_an_error(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus

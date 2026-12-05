@@ -1703,7 +1703,15 @@ components:
         id: {type: string, description: 'Stable name, e.g. `capture:<microphone_id>`, `indexing`, `retention`, `sync`, `birdnet`. New ones may appear.'}
         kind: {type: string, enum: [capture, indexing, retention, sync, analysis, orchestration, database, api, weather, live_audio], description: Open enum}
         state: {type: string, enum: [running, idle, starting, stopped, failed, unknown]}
-        message: {type: [string, 'null']}
+        message:
+          type: [string, 'null']
+          description: >-
+            A stable code where the station has one, otherwise the component's own health
+            detail; the client owns the wording. `no_heartbeat`: the component is expected but
+            sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station
+            has no latitude or longitude, so BirdNET considers every species it knows instead of
+            those of the place and season; `state` and the overall state are unchanged. New
+            codes may appear.
         microphone_id: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         updated_at: {$ref: '#/components/schemas/Timestamp'}
     StationStatus:
