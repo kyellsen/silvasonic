@@ -82,6 +82,10 @@ class BatsStats:
         if self.is_startup_phase:
             log.info("bats.skipped", recordings=recordings, reason=reason)
 
+    def record_gave_up(self) -> None:
+        """Count a recording given up on after workers died on it repeatedly."""
+        self.total_errors += 1
+
     def record_error(self, recording_id: uuid.UUID, exc: Exception) -> None:
         """Record a failed analysis."""
         self.total_errors += 1
