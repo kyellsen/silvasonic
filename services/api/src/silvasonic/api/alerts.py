@@ -339,6 +339,9 @@ class OutcomeCache:
                 failed_key, error = self._failure
                 if failed_key == key:
                     raise error
+            # A new reading: an earlier failure is no longer what waiters get,
+            # also if this one is cancelled rather than failing.
+            self._failure = None
             try:
                 reading = await read()
             except Exception as error:
@@ -346,7 +349,6 @@ class OutcomeCache:
                 raise
             finally:
                 self._finished += 1
-            self._failure = None
             self._read = (now, key, reading)
             return reading
 
