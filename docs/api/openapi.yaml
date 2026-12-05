@@ -41,9 +41,12 @@ info:
     - **Lists** return `{items, next_cursor}`. Pass `next_cursor` back as
       `cursor`; `null` means the end. `limit` defaults to 50, maximum 500.
     - **Localisation:** `Accept-Language` selects `common_name` and
-      `description`; the full dictionaries are in `common_names` and
-      `descriptions`. Alerts and events carry a `code` plus `params`; the
-      client owns the wording.
+      `description`, always by the same chain: the requested languages, best
+      first; then English; then the scientific name (for a description,
+      `null`). A species carries the full dictionaries in `common_names` and
+      `descriptions`; a detection carries only the chosen name. Responses
+      chosen this way carry `Vary: Accept-Language`. Alerts and events carry
+      a `code` plus `params`; the client owns the wording.
     - **Enums are open:** a client must tolerate unknown enum values and
       unknown fields. Adding either is not a breaking change.
     - **Writes** to `/station` and `/settings/*` require `If-Match` with the
@@ -1394,7 +1397,7 @@ components:
     AnalyzerFilter: {name: analyzer, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}, style: form, explode: false}
     MicrophoneFilter: {name: microphone_id, in: query, schema: {type: array, items: {$ref: '#/components/schemas/Uuid'}}, style: form, explode: false}
     ReviewStateFilter: {name: review_state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/ReviewState'}}, style: form, explode: false}
-    AcceptLanguage: {name: Accept-Language, in: header, description: Language for `common_name` and `description`; the station's when absent, schema: {type: string, examples: [de]}}
+    AcceptLanguage: {name: Accept-Language, in: header, description: 'Language for `common_name` and `description`; then English, then the scientific name (see Localisation)', schema: {type: string, examples: [de]}}
     IfMatch: {name: If-Match, in: header, required: true, description: The `ETag` of the version this change is based on, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, description: A client-chosen key; a repeated request with the same key has no second effect, schema: {type: string, maxLength: 128}}
     SessionId: {name: session_id, in: path, required: true, schema: {$ref: '#/components/schemas/Uuid'}}

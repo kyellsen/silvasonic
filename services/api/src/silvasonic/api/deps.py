@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Request, Response
 from silvasonic.api.alerts import FirstSeen
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
@@ -55,6 +55,14 @@ def get_renderer(request: Request) -> SpectrogramRenderer:
     renderer: SpectrogramRenderer = request.app.state.renderer
     return renderer
 
+
+def vary_on_language(response: Response) -> None:
+    """Mark a response whose content depends on ``Accept-Language``."""
+    response.headers.add_vary_header("Accept-Language")
+
+
+#: Route dependency of every operation that chooses names by language.
+VARY_ON_LANGUAGE = Depends(vary_on_language)
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 Settings = Annotated[ApiSettings, Depends(get_settings)]

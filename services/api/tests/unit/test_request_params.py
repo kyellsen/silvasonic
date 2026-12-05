@@ -123,7 +123,7 @@ class TestLocalization:
         names = {"en": "Blackbird", "de": "Amsel", "fr": "Merle noir"}
         assert pick(names, ["de"]) == ("de", "Amsel")
         assert pick(names, ["es"]) == ("en", "Blackbird")
-        assert pick({"fr": "Merle noir", "da": "Solsort"}, ["es"]) == ("da", "Solsort")
+        assert pick({"fr": "Merle noir", "da": "Solsort"}, ["es"]) is None  # no English
         assert pick({"DE": "Amsel"}, ["de"]) == ("DE", "Amsel")
         assert pick({"de": "", "en": 3}, ["de"]) is None
         assert pick({}, ["de"]) is None
