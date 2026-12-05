@@ -4,7 +4,7 @@
 >
 > **Specification:** [Web Interface](../docs/services/web_interface.md) · [Shell and Interaction Model](../docs/arch/web_interface_shell.md) · [ADR-0036](../docs/adr/0036-svelte-spa-frontend.md)
 
-**AS-IS:** The shell and two views with data from the Station API: *Overview* (summary, latest detections, most heard species, timeline and heat map from the rollups) and *Station* (identity, microphones, storage with its forecast). The app reads the station only through `/api/v1`; it writes nothing yet.
+**AS-IS:** The shell and three views with data from the Station API: *Overview* (summary, latest detections, most heard species, timeline and heat map from the rollups), *Discover* (the detections of the range as a list with filters) and *Station* (identity, microphones, storage with its forecast). The app reads the station only through `/api/v1`; it writes nothing yet.
 **Target:** Every page of the specification, sign-in against the API (ADR-0034), live state and media. Milestone: [v0.11.0](../docs/development/milestones/milestone_0_11_0.md).
 
 ---
@@ -18,7 +18,8 @@
 | Languages | English and German (Paraglide, `messages/`); species names come from the API in the language of `Accept-Language` |
 | Theme | Light and dark follow the device; the toggle overrides it |
 | Overview, Station | Real data, see above |
-| Discover, Timeline, Live, Environment | A page that says it is not built yet |
+| Discover | The detections of the range, 50 at a time, with the group switch (All · Birds · Bats) and filters for species, microphone, least confidence and order; all of them in the address (`?group=birds&species=…&microphone=…&confidence=0.7&sort=oldest`). A row opens in the inspector with its clip. Not built: review by keyboard (waits for the API's writes), the Statistics, Dawn chorus and Migration tabs, the species page |
+| Timeline, Live, Environment | A page that says it is not built yet |
 | Settings | Language and theme of this browser; station settings wait for the API's writes |
 | Sign-in | None of its own: the Gateway's basic auth, until ADR-0034 is decided |
 
@@ -33,6 +34,8 @@ The app asks for these operations of the [contract](../docs/api/openapi.yaml) on
 | `GET /stats/recordings/coverage` | *Recording coverage* under the timeline |
 | `GET /alerts` | The bell in the header, which is not shown until the operation answers |
 | Media (`clip_url` of a detection) | *Play clip* in the details of a detection |
+
+An animal group is a species category (`bird`, `bat`). `GET /detections` has no filter for it, so Discover reads the species of the group that were detected in the range (`GET /species?category=…`, at most 500) and asks for the detections of those species.
 
 A microphone's recording state is `unknown` from the API until the station reports live state; the card says so and does not guess.
 
