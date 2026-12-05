@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from silvasonic.bats.analysis import (
     analyse_file,
     analyse_samples,
     read_mono,
+    read_spectrogram,
 )
 from silvasonic.bats.model import LABELS
 from silvasonic.bats.passes import merge_windows
@@ -249,6 +251,48 @@ class TestNonFiniteValues:
         path = synth.write_wav(tmp_path / "float.wav", samples, subtype="FLOAT")
         with pytest.raises(NonFiniteValuesError):
             analyse_file(path, fake_classifier(), DEFAULTS)
+
+
+@pytest.mark.unit
+class TestReadSpectrogram:
+    """A recording is read block by block, never whole."""
+
+    @pytest.mark.parametrize("seconds", [0.3, 2.5])
+    def test_same_spectrogram_as_the_whole_file(
+        self, synth: Any, tmp_path: Path, seconds: float
+    ) -> None:
+        path = synth.write_wav(tmp_path / "seg.wav", synth.with_calls(seconds, [0.1]))
+        spectrogram = read_spectrogram(path)
+        np.testing.assert_array_equal(spectrogram.mel, mel_power(read_mono(path)))
+        assert spectrogram.n_samples == round(seconds * SAMPLE_RATE)
+        assert spectrogram.samples_finite
+
+    def test_stereo_is_averaged_block_by_block(self, synth: Any, tmp_path: Path) -> None:
+        left, right = synth.noise(1.5, seed=1), synth.noise(1.5, seed=2)
+        path = synth.write_wav(tmp_path / "stereo.wav", np.stack([left, right], axis=1))
+        np.testing.assert_array_equal(read_spectrogram(path).mel, mel_power(read_mono(path)))
+
+    def test_other_sample_rates_are_refused(self, synth: Any, tmp_path: Path) -> None:
+        path = synth.write_wav(tmp_path / "bird.wav", synth.noise(0.1), sample_rate=48_000)
+        with pytest.raises(UnsupportedSampleRateError, match="48000"):
+            read_spectrogram(path)
+
+    def test_memory_does_not_hold_the_samples(self, synth: Any, tmp_path: Path) -> None:
+        """60 s at 384 kHz: 92 MB as float32, about 15 MB as spectrogram.
+
+        Reading the whole file and padding it took 210 MB at its peak.
+        """
+        seconds = 60
+        path = synth.write_wav(tmp_path / "long.wav", synth.noise(seconds))
+        tracemalloc.start()
+        try:
+            spectrogram = read_spectrogram(path)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        float32_size = seconds * SAMPLE_RATE * 4
+        assert spectrogram.n_samples == seconds * SAMPLE_RATE
+        assert peak < float32_size / 2
 
 
 @pytest.mark.unit
