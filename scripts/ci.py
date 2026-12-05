@@ -30,6 +30,7 @@ from pathlib import Path
 
 from check import check_type_ignores
 from common import Colors, ensure_initialized
+from memory_cap import run_capped
 from test import cmd_e2e, cmd_integration, cmd_smoke, cmd_system, cmd_unit
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -62,7 +63,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
         xml_path.unlink()
 
     cmd = [*cmd_func(), f"--junitxml={xml_path}"]
-    result = subprocess.run(cmd, cwd=PROJECT_ROOT)
+    result = run_capped(cmd, stage=label, cwd=PROJECT_ROOT)
 
     if result.returncode not in (0, 5):
         sys.exit(result.returncode)
@@ -202,7 +203,7 @@ def _stage_e2e_tests() -> None:
     Gracefully handles the case where no E2E tests exist yet
     (pytest exit code 5 = no tests collected).
     """
-    result = subprocess.run(cmd_e2e(), cwd=PROJECT_ROOT)
+    result = run_capped(cmd_e2e(), stage="E2E Tests", cwd=PROJECT_ROOT)
     if result.returncode == _PYTEST_NO_TESTS_COLLECTED:
         print("  ⚠️  No E2E tests collected — skipping (expected until v0.9.0).")
         return

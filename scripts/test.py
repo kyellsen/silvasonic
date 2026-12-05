@@ -28,6 +28,7 @@ from common import (
     print_header,
     print_success,
 )
+from memory_cap import run_capped
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -44,7 +45,7 @@ SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
 def _pytest(marker: str, cmd: list[str]) -> int:
     """Run pytest with the given command and return the exit code."""
     print_header(f"Running tests: {marker}")
-    result = subprocess.run(cmd, cwd=PROJECT_ROOT)
+    result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
         print_success(f"{marker} tests passed.")
     else:
