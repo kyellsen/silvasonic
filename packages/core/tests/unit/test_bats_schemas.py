@@ -167,6 +167,27 @@ class TestBatsAnalysisState:
 
 
 @pytest.mark.unit
+class TestDoneEntryFields:
+    """A reader takes a missing field for unknown, never for silent."""
+
+    def test_a_silent_recording_names_both(self) -> None:
+        entry = _analysed(detection_count=0, windows_active=0).to_json()
+        assert entry["ultrasonic_activity"] is False
+        assert entry["detection_count"] == 0
+
+    @pytest.mark.parametrize("field", ["ultrasonic_activity", "detection_count"])
+    def test_an_entry_without_one_is_refused(self, field: str) -> None:
+        entry = _analysed().to_json()
+        del entry[field]
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate(entry)
+
+    def test_detection_count_is_never_negative(self) -> None:
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate({**_analysed().to_json(), "detection_count": -1})
+
+
+@pytest.mark.unit
 class TestBatsDetectionDetails:
     """What a bat pass was found with; ``detections.model_id`` names the model (ADR-0046)."""
 

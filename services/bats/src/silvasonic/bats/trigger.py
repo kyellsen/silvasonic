@@ -9,15 +9,18 @@ Two things rest on it:
 
 - **What the model sees.** Only active windows reach the model; a recording
   without one is done without a single inference.
-- **What a station keeps.** Whether the trigger fired is recorded with every
-  recording, apart from what the model found in it (ADR-0040): a recording
-  with ultrasonic activity is kept, so that a later model can analyse what
-  today's misses.
+- **What a station archives.** Whether the trigger fired is recorded with
+  every recording, apart from what the model found in it. It is the input
+  of the storage rule ``sync.archive.release_silent`` (ADR-0040, with the
+  storage work): a microphone that opts in leaves out of the archive the Raw
+  files that both the trigger and the model found silent. A file with
+  ultrasonic activity goes up, so that a later model can analyse what
+  today's misses. The Janitor does not read it.
 
 It is never a classifier. Whatever passes it and is no bat (a bush-cricket,
 rain, a switching power supply) is the model's to reject as ``Background``;
-what it drops is never seen by the model and not kept, so it errs towards
-letting through.
+what it drops is never seen by the model and, where a microphone releases
+silent files, not archived, so it errs towards letting through.
 
 The threshold is a comparison at the very end. The level itself does not
 depend on it, so the level stored with a recording tells what any other

@@ -184,7 +184,7 @@ A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic
 
 | Key | Meaning |
 | --- | --- |
-| `ultrasonic_activity` | The trigger fired on at least one window. The storage rule keeps such a recording (ADR-0040, proposed), whether or not the model names a species in it: a later model can then analyse what today's misses |
+| `ultrasonic_activity` | The trigger fired on at least one window. With `detection_count` the input of the storage rule `sync.archive.release_silent` (ADR-0040, with the storage work): a microphone that opts in leaves out of the archive the Raw files that both the trigger and the model found silent, and archives a file with activity whether or not the model names a species in it, so that a later model can analyse what today's misses. The Janitor does not read it. Every `done` entry carries it and `detection_count`, 0 included |
 | `activity_db` | Level of the recording's strongest window: the highest threshold at which the trigger would still have fired. It does not depend on the threshold in force |
 | `windows`, `windows_active` | Analysis windows of the recording, and how many of them were active |
 | `trigger_min_frequency_hz` | The band edge in force when the recording was analysed. `activity_db` is a level in that band |

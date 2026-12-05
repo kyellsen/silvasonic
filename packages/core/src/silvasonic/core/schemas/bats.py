@@ -8,9 +8,9 @@ writes.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from silvasonic.core.schemas.analysis import AnalysisState
 
 
@@ -41,12 +41,16 @@ class BatsAnalysisState(AnalysisState):
     """The ``bats`` entry of ``recordings.analysis_state`` for an analysed recording.
 
     Beside what every analyzer records, it keeps what the activity trigger
-    found, apart from what the model made of it. The storage rule reads
-    ``ultrasonic_activity`` (ADR-0040): a recording with ultrasonic activity
-    is kept whether or not today's model names a species in it.
+    found, apart from what the model made of it. ``ultrasonic_activity`` and
+    ``detection_count`` are the input of the storage rule
+    ``sync.archive.release_silent`` (ADR-0040, with the storage work): a
+    microphone that opts in leaves out of the archive the Raw files that
+    both the trigger and the model found silent. The Janitor does not read
+    them.
 
-    Only a ``done`` entry carries these fields. A recording the worker
-    skipped or failed on has a plain ``AnalysisState``.
+    Every ``done`` entry carries both, ``detection_count`` 0 included: a
+    reader takes a missing field for unknown, never for silent. A recording
+    the worker skipped or failed on has a plain ``AnalysisState``.
     """
 
     #: The activity trigger fired on at least one window.
@@ -65,6 +69,14 @@ class BatsAnalysisState(AnalysisState):
     #: is a level in that band, so levels compare only between recordings
     #: with the same edge.
     trigger_min_frequency_hz: float = Field(..., gt=0.0)
+
+    @model_validator(mode="after")
+    def _counts_its_detections(self) -> Self:
+        """``detection_count`` is required here, unlike in a plain entry."""
+        if self.detection_count is None or self.detection_count < 0:
+            msg = "a bats entry names its detection_count, 0 or more"
+            raise ValueError(msg)
+        return self
 
     @classmethod
     def analysed(
