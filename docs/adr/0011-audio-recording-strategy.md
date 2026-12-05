@@ -91,6 +91,8 @@ Deletions are limited to `cleanup_batch_files` (default: **50**) files per clean
 When upload is not enabled (the `cloud_sync` row of the `modules` table is switched off or missing), the `uploaded_at` condition in Housekeeping and Defensive modes is skipped. This prevents the Janitor from remaining idle until the Panic threshold is reached. The fallback is logged at `WARNING` level with the key `janitor.cloud_sync_fallback_active`.
 If upload *is* enabled, the `uploaded_at` condition is strictly interpreted as meaning the file has been successfully uploaded to the configured remote target.
 
+*Amended 2026-12-05 ([ADR-0040](0040-storage-classes.md)):* `uploaded_at` means **settled**: the archive owes nothing more for the recording, because every file the archive wanted is uploaded or it wanted none. A file the archive does not want is released to the Janitor as if it were uploaded. The fallback also applies when the `cloud_sync` module is on but no target (`sync.remote_type`) is set.
+
 The exact implementation details, thresholds, and deletion rules are maintained authoritatively in the **[Processor Service Documentation](../services/processor.md)**.
 
 ## 7. Implementation: FFmpeg Audio Engine (v0.4.0)
