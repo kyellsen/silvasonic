@@ -9,10 +9,6 @@ so the station shapes come from :mod:`silvasonic.core.schemas.api` and are
 not defined a second time.  The ``fleet-agent`` on the station builds a
 :class:`StationReport`; the fleet server (``services/fleet``) validates one
 and answers with the remaining models.
-
-``StationReport.status`` is the contract's ``StationStatus``.  Its model is
-not in ``silvasonic.core.schemas.api`` on this branch yet (it arrives with
-``GET /station/status``); until then the document is carried as it was read.
 """
 
 from __future__ import annotations
@@ -54,8 +50,7 @@ class StationReport(BaseModel):
     id: uuid.UUID = Field(description="UUIDv7 chosen by the station; makes delivery idempotent")
     sent_at: AwareDatetime
     station: v1.Station
-    #: The contract's ``StationStatus``, as ``GET /station/status`` served it.
-    status: dict[str, Any] | None
+    status: v1.StationStatus | None
     microphones: list[v1.Microphone] | None
     storage: v1.Storage | None
     detection_timeline: v1.DetectionTimeline | None

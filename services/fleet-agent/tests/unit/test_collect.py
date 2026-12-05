@@ -52,6 +52,17 @@ class TestParts:
 
         assert parts is not None and parts["storage"] is None
 
+    async def test_a_status_without_the_contracts_shape_is_null(
+        self, station_api: StationApi
+    ) -> None:
+        """``status`` is checked against ``StationStatus`` like every other part."""
+        del station_api.documents["status"]["clock"]
+
+        parts = await _collect(station_api)
+
+        assert parts is not None and parts["status"] is None
+        assert parts["storage"] is not None
+
     async def test_unknown_fields_pass_as_the_api_served_them(
         self, station_api: StationApi
     ) -> None:

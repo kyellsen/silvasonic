@@ -12,7 +12,7 @@ from typing import Any
 from silvasonic.api.problems import ApiError
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
-from silvasonic.fleet.judgement import report_state, status_value
+from silvasonic.fleet.judgement import report_state
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,18 +22,6 @@ MAX_REPORT_BYTES = 256 * 1024
 
 #: Shortest time between two reports of one token.
 MIN_REPORT_INTERVAL = timedelta(seconds=10)
-
-
-def _as_int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _as_str(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _as_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
 
 
 def timezone_of(document: dict[str, Any]) -> str:
@@ -49,7 +37,7 @@ def sample_of(
     report: StationReport, *, received_at: datetime, state: str, clock_offset_s: float
 ) -> models.Sample:
     """The row of numbers the server keeps of ``report``."""
-    storage = report.storage
+    storage, status = report.storage, report.status
     return models.Sample(
         station_id=report.station.id,
         id=report.id,
@@ -58,14 +46,14 @@ def sample_of(
         state=state,
         clock_offset_s=clock_offset_s,
         dropped_count=report.dropped_count,
-        recording_count=_as_int(status_value(report, "recording", "recording_count")),
-        expected_count=_as_int(status_value(report, "recording", "expected_count")),
-        clock_synced=_as_bool(status_value(report, "clock", "synced")),
-        uptime_s=_as_int(status_value(report, "uptime_s")),
+        recording_count=status.recording.recording_count if status is not None else None,
+        expected_count=status.recording.expected_count if status is not None else None,
+        clock_synced=status.clock.synced if status is not None else None,
+        uptime_s=status.uptime_s if status is not None else None,
         used_percent=storage.used_percent if storage is not None else None,
         days_until_cleanup=storage.days_until_cleanup if storage is not None else None,
-        upload_state=_as_str(status_value(report, "sync", "state")),
-        upload_pending_count=_as_int(status_value(report, "sync", "pending_count")),
+        upload_state=status.sync.state if status is not None else None,
+        upload_pending_count=status.sync.pending_count if status is not None else None,
         software_version=report.station.software.version,
     )
 
