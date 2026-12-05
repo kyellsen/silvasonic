@@ -329,6 +329,7 @@ class TestDatabaseIntegrity:
         assert fk_violations == [], f"foreign_key_check: {fk_violations}"
 
         problems: list[str] = []
+        unread: list[str] = []
         for name, container in (
             ("controller", controller_container),
             ("processor", processor_container),
@@ -337,11 +338,17 @@ class TestDatabaseIntegrity:
             logs = (stdout or b"").decode(errors="replace") + (stderr or b"").decode(
                 errors="replace"
             )
+            if not logs.strip():
+                unread.append(name)
             problems += [
                 f"{name}: {line.strip()}"
                 for line in logs.splitlines()
                 if any(marker in line for marker in _DB_ERROR_MARKERS)
             ]
+        # Both services log at start-up. Empty logs mean they could not be read
+        # (journald drops them when rate-limited), and the scan below would pass
+        # without having looked at a line.
+        assert not unread, f"no log lines read from: {', '.join(unread)}"
         assert not problems, "database errors in service logs:\n" + "\n".join(
             dict.fromkeys(problems)
         )

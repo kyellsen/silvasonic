@@ -25,6 +25,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # argument; ``podman-compose`` applies its run arguments to ``create`` too.
 TIER1_OOM_SCORE_ADJ = 300
 
+# Development Mode's hot-reloading mounts, layered over compose.yml.
+OVERRIDE_FILE = "compose.override.yml"
+
 
 def fleet_agent_runs() -> bool:
     """Whether this station reports to a fleet server (ADR-0047).
@@ -61,12 +64,19 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     dev_mode = (env_dev_mode or env_file_dev_mode or "").lower() == "true"
 
     compose_files = ["-f", "compose.yml"]
-    if dev_mode:
+    # compose.override.yml is per checkout and git-ignored: a fresh clone or
+    # worktree has none, and naming a missing file makes podman-compose fail.
+    if dev_mode and (PROJECT_ROOT / OVERRIDE_FILE).is_file():
         print(
             "\033[93m⚠️  Development Mode Enabled: "
-            "Hot-reloading active (compose.override.yml loaded).\033[0m"
+            f"Hot-reloading active ({OVERRIDE_FILE} loaded).\033[0m"
         )
-        compose_files.extend(["-f", "compose.override.yml"])
+        compose_files.extend(["-f", OVERRIDE_FILE])
+    elif dev_mode:
+        print(
+            "\033[93m⚠️  Development Mode Enabled, but this checkout has no "
+            f"{OVERRIDE_FILE}: running compose.yml alone, without hot-reloading.\033[0m"
+        )
 
     # Determine DB-Viewer enabled status
     env_db_viewer = os.environ.get("SILVASONIC_DB_VIEWER_RUN")
