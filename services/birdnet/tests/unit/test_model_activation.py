@@ -529,3 +529,70 @@ class TestNonFiniteScores:
         process.assert_awaited_once()
         finish.assert_not_awaited()
         assert service.stats.total_errors == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestLockedDatabaseAtRegistration:
+    """A database that cannot take the model's row is waited out; the model is not failed."""
+
+    async def test_at_the_start_the_model_waits_for_the_database(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """No fallback, no hold: the same model is registered once the database answers."""
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        model_registration.side_effect = [RuntimeError("database is locked"), None]
+
+        sleep = loop_sleep(service)
+        await service.run()
+
+        assert model_runtime.load_engine.call_count == 1
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+        assert service.failed_model is None
+        assert [c.args[0] for c in model_registration.await_args_list] == [
+            BIRDNET_PLUS_V3_0_10K_BNL,
+            BIRDNET_PLUS_V3_0_10K_BNL,
+        ]
+        assert sleep.await_args_list[0].args[0] == service.env_settings.DB_RETRY_INTERVAL_S
+
+    async def test_a_switch_is_not_failed_by_a_locked_database(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """The new model is registered after the wait and runs; nothing is marked failed."""
+        old, new = MagicMock(name="v24"), MagicMock(name="bnl")
+        model_runtime.load_engine.side_effect = [old, new]
+        model_registration.side_effect = [None, RuntimeError("database is locked"), None]
+
+        # The second recording's claim ends the loop; the wait must not
+        sleep = loop_sleep(service, shutdown_after=2)
+        process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
+
+        assert [c.args[2] for c in process.call_args_list] == [old, new]
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+        assert service.failed_model is None
+        sleep.assert_awaited_once_with(service.env_settings.DB_RETRY_INTERVAL_S)
+
+    async def test_a_conflicting_row_is_still_final(
+        self,
+        service: BirdNETService,
+        model_registration: AsyncMock,
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        """A row that describes the model differently is not retried: the worker holds."""
+        from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+
+        model_registration.side_effect = AnalysisModelConflictError("different license")
+        stop_soon(service)
+
+        await service.run()
+
+        model_registration.assert_awaited_once()
+        assert service.health.get_status()["components"]["birdnet"]["healthy"] is False

@@ -29,7 +29,10 @@ from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.labels import LabelTable, read_label_table
 from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
-from silvasonic.core.database.analysis_models import register_analysis_model
+from silvasonic.core.database.analysis_models import (
+    AnalysisModelConflictError,
+    register_analysis_model,
+)
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.pull import (
@@ -583,7 +586,7 @@ class BirdNETService(SilvaService):
             return load_engine(model, MODEL_DIR, threads), table
 
         engine, table = await asyncio.get_running_loop().run_in_executor(None, _load)
-        await register_models(model)
+        await self._register_models(model)
         self.model = model
         self.model_id = model.acoustic.id
         self.geo_model_id = model.geo.id
@@ -591,6 +594,30 @@ class BirdNETService(SilvaService):
         self.range_model = None  # loaded with the first species mask
         log.info("birdnet.model_loaded", model=key, classes=len(table.labels))
         return engine, table.names
+
+    async def _register_models(self, model: BirdnetModel) -> None:
+        """Register the model's rows, waiting out a database that is not available.
+
+        A row that describes the model differently is final: the model must
+        not run (``AnalysisModelConflictError`` is raised).  Any other error
+        is the database's, locked or unavailable, and says nothing about the
+        model: it neither fails the model nor makes the worker fall back.  The
+        worker reports ``database_unavailable`` and tries again after
+        ``DB_RETRY_INTERVAL_S`` (ADR-0030), until it is stopped.
+        """
+        while True:
+            try:
+                await register_models(model)
+                return
+            except AnalysisModelConflictError:
+                raise
+            except Exception as exc:
+                if self._shutdown_event.is_set():
+                    raise
+                log.warning("birdnet.model_registration_retry", model=model.key, error=str(exc))
+                self.health.update_status("birdnet", False, "database_unavailable")
+            self.health.touch()
+            await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
 
     async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
         """Load ``key``; V2.4 when it cannot be loaded, so the analysis never stands.
