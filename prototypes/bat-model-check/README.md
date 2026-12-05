@@ -33,7 +33,7 @@ one belongs in the other. `original.py` loads the authors' `data384.py` and
 uv sync
 uv run python check_frontend.py --original-code <dir> --out results/frontend.json <wav>...
 uv run python check_onnx.py --original-code <dir> --pt-dir <dir> --onnx-dir <dir> --out results/onnx.json <wav>...
-uv run python evaluate.py --onnx-dir <dir> --refs refs.json --refs-dir <dir> --out results/evaluation.json
+uv run python evaluate.py --onnx-dir <dir> --refs refs.json --refs-dir <dir> --out /var/tmp/silvasonic-bat-model-check/evaluation.json --summary results/evaluation_summary.json
 uv run python measure.py --onnx-dir <dir> --out results/measure.json
 uv run --project ../.. python check_examples.py <zenodo dir> <onnx dir> results/examples.json
 uv run python make_golden.py --original-code <dir> --pt-dir <dir> --onnx-dir <dir> --recording <XC1195920.wav> --out ../../services/bats/tests/fixtures
@@ -44,4 +44,6 @@ The inputs are catalogue entries of `~/code/infra/datasets`: `ZENODO/BSGBAT`
 workspace), `HUGGINGFACE/BSGBAT_ONNX` (the ONNX files) and the reference
 recordings `XENOCANTO/BAT_REFERENCES` and `INATURALIST/BAT_REFERENCES`.
 `refs.json` names the recordings relative to `~/datasets`, so `--refs-dir ~/datasets`.
-`results/` holds the run of 2026-12-05 on the workstation.
+`results/` holds the run of 2026-12-05 on the workstation. Of the evaluation
+it holds the totals only (`evaluation_summary.json`); the values of each
+recording are not kept in the repository, their table is in the report.

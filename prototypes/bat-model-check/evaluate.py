@@ -2,7 +2,9 @@
 
 Usage::
 
-    uv run python evaluate.py --onnx-dir DIR --refs refs.json --refs-dir DIR --out results/evaluation.json
+    uv run python evaluate.py --onnx-dir DIR --refs refs.json --refs-dir DIR \
+        --out /var/tmp/silvasonic-bat-model-check/evaluation.json \
+        --summary results/evaluation_summary.json
 
 ``refs.json`` lists the recordings: ``{"file": ..., "species": ...}`` with the
 scientific name, or ``null`` for a recording without bats. A species the model
@@ -19,6 +21,10 @@ level (decibels above the recording's noise floor); the report holds the
 level of each recording's strongest window and of its weakest window with a
 species, and counts for a row of thresholds and band edges how many windows
 would trigger and how many windows with a species would be dropped.
+
+``--out`` gets the whole report, with every recording's values; it stays
+outside the repository. ``--summary`` gets the report without them: the
+totals of the trigger and of each checkpoint.
 """
 
 from __future__ import annotations
@@ -78,6 +84,7 @@ def main() -> None:
     parser.add_argument("--refs", type=Path, required=True)
     parser.add_argument("--refs-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--summary", type=Path)
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
 
@@ -207,6 +214,10 @@ def main() -> None:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
+    if args.summary:
+        totals = {key: value for key, value in report.items() if key != "recordings"}
+        args.summary.parent.mkdir(parents=True, exist_ok=True)
+        args.summary.write_text(json.dumps(totals, indent=2) + "\n")
 
 
 if __name__ == "__main__":
