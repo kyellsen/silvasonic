@@ -1157,7 +1157,8 @@ paths:
       operationId: updateModule
       summary: Switch a module on or off
       description: |-
-        Writes the desired state; `state` follows. A module the station cannot run (`available: false`) answers `409`.
+        Writes the desired state; `state` follows. A module the station cannot run (`available: false`, or not listed) answers `409 module_unavailable`;
+        switching `cloud_sync` on while no upload target is set answers `409 conflict`.
         `updated_at` moves only when `enabled` changes. While the station accepts no changes
         (`Info.writes_enabled: false`) this answers `403 writes_disabled`; a database that stays
         locked answers `503 database_busy` with `Retry-After`.

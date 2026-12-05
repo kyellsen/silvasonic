@@ -13,7 +13,7 @@ import yaml
 from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database import session as database_session
-from silvasonic.core.database.models import Module
+from silvasonic.core.database.models import Module, SettingsSection
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy import select
 
@@ -129,7 +129,7 @@ class TestUpdateModule:
     @pytest.mark.parametrize(
         ("module_id", "body", "expected", "code"),
         [
-            ("weather", {"enabled": True}, 404, "not_found"),
+            ("weather", {"enabled": True}, 409, "module_unavailable"),
             ("future_thing", {"enabled": True}, 404, "not_found"),
             ("birdnet", {"enabled": "yes please"}, 422, "validation_failed"),
             ("birdnet", {"enabled": True, "name": "x"}, 422, "validation_failed"),
@@ -151,6 +151,32 @@ class TestUpdateModule:
         response = await _patch(writable, module_id, body)
         assert response.status_code == expected, response.text
         assert response.json()["code"] == code
+
+    async def test_upload_needs_a_target(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Without a target the upload stays off (409); off is always allowed."""
+        await station.modules(cloud_sync=False)
+        response = await _patch(writable, "cloud_sync", {"enabled": True})
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "conflict"
+        assert (await _stored(station, "cloud_sync"))[0] is False
+
+        target = {"remote_type": "webdav", "remote_config": {"url": "https://example.invalid"}}
+        await station.add(SettingsSection(section="sync", value=target))
+        response = await _patch(writable, "cloud_sync", {"enabled": True})
+        assert response.status_code == 200, response.text
+        assert (await _stored(station, "cloud_sync"))[0] is True
+
+    async def test_upload_off_without_a_target(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """An upload already on without a target can be switched off, and stays on when asked."""
+        await station.modules(cloud_sync=True)
+        assert (await _patch(writable, "cloud_sync", {"enabled": True})).status_code == 200
+        response = await _patch(writable, "cloud_sync", {"enabled": False})
+        assert response.status_code == 200, response.text
+        assert (await _stored(station, "cloud_sync"))[0] is False
 
     async def test_locked_database(
         self,
