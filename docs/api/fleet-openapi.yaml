@@ -103,13 +103,16 @@ paths:
       operationId: submitReport
       summary: A station reports its status
       description: |
-        The first report a token delivers binds the token to the report's
-        `station.id` and creates the station. Later reports replace the
-        station's last report.
+        A token created without a station binds to the `station.id` of the
+        first report it delivers and creates the station; it may only bring
+        a station the server does not know yet. A token created for a
+        station is bound from the start. Later reports replace the station's
+        last report.
 
         - A report whose `id` was already accepted is answered `204` again
           and changes nothing.
-        - A token bound to another station is refused with `409` and code
+        - A token bound to another station, and an unbound token naming a
+          station the server knows, are refused with `409` and code
           `station_mismatch`.
         - An unknown and a revoked token are answered alike, `401`.
         - A body above 256 KB is refused with `413` (`payload_too_large`).
@@ -265,12 +268,13 @@ paths:
       tags: [Station Tokens]
       operationId: createStationToken
       summary: Create a token for one station
-      description: The secret is in this response and nowhere else. The token belongs to no station until its first report.
+      description: The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start, which is how a station gets a second token before the first is revoked.
       x-maturity: core
       x-required-role: admin
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreate'}}}}
       responses:
         '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreated'}}}}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
   /station-tokens/{token_id}:
@@ -293,7 +297,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: opaque
-      description: 'A station token, sent as `Authorization: Bearer sft_…`. Created with `POST /station-tokens`, bound to one station by its first report, good for `POST /reports` and nothing else.'
+      description: 'A station token, sent as `Authorization: Bearer sft_…`. Created with `POST /station-tokens`, bound to one station when it is created or by its first report, good for `POST /reports` and nothing else.'
     sessionCookie: {$ref: 'openapi.yaml#/components/securitySchemes/sessionCookie'}
     bearerToken: {$ref: 'openapi.yaml#/components/securitySchemes/bearerToken'}
 
@@ -438,7 +442,7 @@ components:
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid'}
         name: {type: string, description: Chosen by the operator; the station it is meant for, examples: [Garten Nord]}
         token_prefix: {type: string, description: 'First characters of the secret, to recognise it', examples: [sft_9c1e]}
-        station_id: {anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}], description: The station whose first report bound the token; `null` until then}
+        station_id: {anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}], description: The station the token is bound to, when it was created or by its first report; `null` until then}
         created_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp'}
         last_used_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp'}
     StationTokenCreate:
@@ -446,6 +450,9 @@ components:
       required: [name]
       properties:
         name: {type: string, minLength: 1, maxLength: 100}
+        station_id:
+          anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}]
+          description: A station the server knows, to bind the token to at once; `404` if there is none
     StationTokenCreated:
       allOf:
         - {$ref: '#/components/schemas/StationToken'}

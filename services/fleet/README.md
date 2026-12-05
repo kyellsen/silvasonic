@@ -34,7 +34,7 @@
 
 ### Processing
 
-*   Checks the token, binds it to the station of its first report, refuses a body over 256 KiB or a second report within ten seconds, and accepts a repeated report once.
+*   Checks the token, binds an unbound one to the station of its first report if the server does not know that station yet (a token for a known station is created with its id), refuses a body over 256 KiB or a second report within ten seconds, and accepts a repeated report once.
 *   Replaces the station's last report, appends one row of numbers to the history and updates the counts per day.
 *   Judges every station every 30 seconds and at once when a report arrives: silent, a microphone stalled, or neither. It raises and resolves alerts and sends one message for each change.
 *   Once a day it deletes the history rows older than the configured history.

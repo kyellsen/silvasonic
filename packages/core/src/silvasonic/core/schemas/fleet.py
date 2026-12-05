@@ -164,9 +164,15 @@ class StationToken(BaseModel):
 
 
 class StationTokenCreate(BaseModel):
-    """Request for a new station token (``StationTokenCreate``)."""
+    """Request for a new station token (``StationTokenCreate``).
+
+    Without ``station_id`` the token may only bring a station the server has
+    not seen; with it, the token is bound to that known station at once (a
+    rotation: a new token for a station, the old one revoked afterwards).
+    """
 
     name: str = Field(min_length=1, max_length=100)
+    station_id: uuid.UUID | None = None
 
 
 class StationTokenCreated(StationToken):

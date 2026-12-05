@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -335,6 +336,35 @@ class TestRefusingReports:
         contract.assert_conforms(response)
         assert await _count(sessions, models.Station) == 1
 
+    async def test_an_unbound_token_cannot_take_over_a_known_station(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """A token that leaked before its use must not report as another station."""
+        await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
+        async with sessions() as session:
+            _, leaked = await create_token(session, "not yet used", now=clock())
+            await session.commit()
+        clock.advance(seconds=60)
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(leaked)
+        )
+
+        assert response.status_code == 409
+        assert response.json()["code"] == "station_mismatch"
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Sample) == 1
+        async with sessions() as session:
+            unbound = await session.execute(
+                select(models.Token).where(models.Token.station_id.is_(None))
+            )
+            assert len(unbound.all()) == 1
+
     async def test_a_second_token_can_take_over_a_station(
         self,
         client: httpx.AsyncClient,
@@ -343,10 +373,15 @@ class TestRefusingReports:
         secret: str,
         example: dict[str, Any],
     ) -> None:
-        """Rotation: issue a second token for the station, then revoke the first."""
+        """Rotation: create a second token for the station's id, then revoke the first."""
         await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
         async with sessions() as session:
-            _, second = await create_token(session, "Garten Nord, new", now=clock())
+            _, second = await create_token(
+                session,
+                "Garten Nord, new",
+                now=clock(),
+                station_id=uuid.UUID(example["station"]["id"]),
+            )
             await session.commit()
         clock.advance(seconds=60)
         response = await client.post(
