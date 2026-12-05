@@ -12,6 +12,7 @@ import structlog
 from fastapi import APIRouter, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
+    ANALYSIS_STALL,
     ANALYSIS_WINDOW,
     AnalyzerOutcomes,
     OutcomeCache,
@@ -22,6 +23,7 @@ from silvasonic.api.alerts import (
 )
 from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.host import HostProbe
 from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.recordings import enabled_analyzers
@@ -166,11 +168,74 @@ def _waiting_for(analyzer: str) -> ColumnElement[bool]:
 #: reads it at most once a minute.
 ANALYSIS_LOOKBACK = timedelta(hours=24)
 
+#: The states an analyzer ends a recording with.
+FINAL_STATES = ("done", "skipped", "failed")
+
+#: ``julianday`` of the Unix epoch.
+_UNIX_EPOCH_JD = 2440587.5
+
+
+def _from_julianday(value: float) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=value - _UNIX_EPOCH_JD)
+
+
+async def stall_facts(
+    session: AsyncSession, analyzer: str, now: datetime
+) -> tuple[datetime | None, datetime | None]:
+    """The oldest recording waiting for ``analyzer`` past ``ANALYSIS_STALL``, and its last finish.
+
+    Waiting recordings are looked for among those made in
+    ``ANALYSIS_LOOKBACK``: while the Recorder runs, a dead worker leaves
+    some there; a Recorder that stopped longer ago is ``recording.stalled``.
+    A working worker finishes recordings where it pulls them: the oldest
+    waiting one (``oldest_first``) or the newest (``newest_first``).  So the
+    newest ``finished_at`` is on the recording just before the oldest
+    waiting one — however old a backlog it drains — or on one after it.
+    Nothing else is read when no recording waits.  A day of five
+    microphones costs about 20 ms on the workstation.
+    """
+    oldest = (
+        await session.execute(
+            select(_STARTED_US)
+            .where(
+                Recording.deleted_at.is_(None),
+                _waiting_for(analyzer),
+                to_epoch_us(now - ANALYSIS_LOOKBACK) < _STARTED_US,
+                to_epoch_us(now - ANALYSIS_STALL) >= _STARTED_US,
+            )
+            .order_by(_STARTED_US)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if oldest is None:
+        return None, None
+    state = func.json_extract(Recording.analysis_state, f"$.{analyzer}.state", type_=String)
+    finished = func.julianday(
+        func.json_extract(Recording.analysis_state, f"$.{analyzer}.finished_at", type_=String)
+    )
+    final = state.in_(FINAL_STATES)
+    before = (
+        await session.execute(
+            select(finished)
+            .where(final, oldest > _STARTED_US)
+            .order_by(_STARTED_US.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    after = (
+        await session.execute(select(func.max(finished)).where(final, oldest <= _STARTED_US))
+    ).scalar_one()
+    last = max((value for value in (before, after) if value is not None), default=None)
+    return (
+        from_epoch_us(int(oldest)),
+        _from_julianday(float(last)) if last is not None else None,
+    )
+
 
 async def analysis_outcomes(
     session: AsyncSession, enabled: set[str], now: datetime
 ) -> list[AnalyzerOutcomes]:
-    """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``."""
+    """How each switched-on analyzer's analyses ended in ``ANALYSIS_WINDOW``, and what waits."""
     since = (now - ANALYSIS_WINDOW).astimezone(UTC).isoformat()
     made_after = to_epoch_us(now - ANALYSIS_LOOKBACK)
     outcomes: list[AnalyzerOutcomes] = []
@@ -194,6 +259,8 @@ async def analysis_outcomes(
             else:
                 failed.append((datetime.fromisoformat(row_finished), row_reason))
         failed.sort(key=lambda item: item[0])
+        oldest_waiting, last_finished = await stall_facts(session, analyzer, now)
+        module = await session.get(Module, analyzer)
         outcomes.append(
             AnalyzerOutcomes(
                 analyzer=analyzer,
@@ -201,6 +268,9 @@ async def analysis_outcomes(
                 done_count=done_count,
                 first_failed_at=failed[0][0] if failed else None,
                 last_reason=failed[-1][1] if failed else None,
+                oldest_waiting_at=oldest_waiting,
+                last_finished_at=last_finished,
+                enabled_at=module.updated_at if module is not None else None,
             )
         )
     return outcomes
@@ -248,7 +318,11 @@ class StationReading:
 
 
 async def read_station(
-    session: AsyncSession, settings: ApiSettings, heartbeats: Heartbeats, cache: OutcomeCache
+    session: AsyncSession,
+    settings: ApiSettings,
+    heartbeats: Heartbeats,
+    cache: OutcomeCache,
+    host: HostProbe,
 ) -> StationReading:
     """Read microphones, storage, upload state, analyzers and the station's settings."""
     now = datetime.now(UTC)
@@ -277,6 +351,8 @@ async def read_station(
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
         analysis=await cache.get(enabled, now, lambda: analysis_outcomes(session, enabled, now)),
+        booted_at=now - timedelta(seconds=uptime) if (uptime := host.uptime_s()) else None,
+        read_at=now,
     )
     return StationReading(station=station, enabled=enabled, facts=facts)
 
@@ -292,7 +368,7 @@ async def get_station_status(
 ) -> v1.StationStatus:
     """Is everything running: recording, analysis, upload, storage and the computer."""
     now = datetime.now(UTC)
-    reading = await read_station(session, settings, heartbeats, outcomes)
+    reading = await read_station(session, settings, heartbeats, outcomes, host)
     facts, enabled, station = reading.facts, reading.enabled, reading.station
     storage, rows, sync, synced = facts.storage, facts.rows, facts.sync, facts.clock_synced
 
