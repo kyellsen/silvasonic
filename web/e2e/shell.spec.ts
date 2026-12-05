@@ -103,15 +103,19 @@ test("the language menu relabels the shell and asks the API in that language", a
   test.skip(onPhone(testInfo.project.name), "on the phone the language is set under Settings");
   await page.goto("/");
   await page.getByRole("button", { name: "Language: English" }).click();
-  const asked = page.waitForRequest(
-    (request) =>
-      request.url().includes("/api/v1/species") &&
-      (request.headers()["accept-language"] ?? "").startsWith("de"),
+  // The browser of the tests asks for English; the header follows the app's
+  // language, and every list with species names is read again in it.
+  const asked = ["/api/v1/species", "/api/v1/detections"].map((path) =>
+    page.waitForRequest(
+      (request) =>
+        new URL(request.url()).pathname === path &&
+        (request.headers()["accept-language"] ?? "").startsWith("de"),
+    ),
   );
   await page.getByRole("menuitemradio", { name: "Deutsch" }).click();
   await expect(page.getByTestId("menu").getByRole("link", { name: "Überblick" })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("lang", "de");
-  await asked;
+  await Promise.all(asked);
 });
 
 test("the phone sets language and theme under Settings", async ({ page }, testInfo) => {

@@ -24,9 +24,12 @@ export const CSRF_HEADER = "X-Silvasonic-Csrf";
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /**
- * Sets the headers every request carries: `Accept-Language` with the active
- * locale, so species names arrive in it (AGENTS.md §2), and the CSRF header
- * on every method but GET, HEAD and OPTIONS.
+ * Sets the headers every request carries: `Accept-Language` with the language
+ * of the interface, so species names arrive in it (AGENTS.md §2), and the
+ * CSRF header on every method but GET, HEAD and OPTIONS. The language is the
+ * one the app shows (`getLocale` reads `i18n.locale`), which a pick in the
+ * language menu sets; without the header the browser would send its own list
+ * of languages.
  */
 export const shellMiddleware: Middleware = {
   onRequest({ request }) {

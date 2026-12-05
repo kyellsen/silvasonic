@@ -118,6 +118,35 @@ test("a clip that the API does not serve yet is named as missing", async ({ page
   await expect(shown.locator('[data-state="unavailable"]')).toBeVisible();
 });
 
+test("a new language renames the open detection and the clip in the bar", async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    onPhone(testInfo.project.name),
+    "on the phone the language is set on another page, and leaving a page closes the details",
+  );
+  const first = recorded.detections.season.items[0];
+  if (!first) throw new Error("the recording holds no detection");
+  const german = "Name auf Deutsch";
+  await playBack(page);
+  // The station once it has German names: this detection, asked for in German.
+  await page.route(`**/api/v1/detections/${first.id}`, async (route) => {
+    const language = route.request().headers()["accept-language"] ?? "";
+    const common_name = language.startsWith("de") ? german : first.common_name;
+    await route.fulfill({ json: { ...first, common_name } });
+  });
+  await page.goto("/?range=season");
+  await page.getByTestId("latest-detections").getByRole("button").first().click();
+  const shown = page.getByTestId("inspector").getByTestId("detection-details");
+  await shown.getByRole("button", { name: "Play clip" }).click();
+  const bar = page.getByTestId("player-bar");
+  await expect(bar).toContainText(first.common_name);
+  await page.getByRole("button", { name: "Language: English" }).click();
+  await page.getByRole("menuitemradio", { name: "Deutsch" }).click();
+  await expect(shown).toContainText(german);
+  await expect(bar).toContainText(german);
+});
+
 test("a bar of the timeline is reached by key and becomes the range", async ({
   page,
 }, testInfo) => {
