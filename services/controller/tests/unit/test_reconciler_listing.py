@@ -136,3 +136,40 @@ class TestFailedListing:
         ):
             await loop._reconcile_once()
         podman.create_and_start.assert_not_called()
+
+    async def test_a_listing_that_keeps_failing_logs_at_powers_of_two(self) -> None:
+        """Ten failures in a row log four times; the working listing once; then from 1."""
+        podman = MagicMock()
+        podman.is_connected = True
+        down = PodmanUnavailableError("not connected")
+        podman.list_containers_or_raise.side_effect = [down] * 10 + [[], down, down]
+        mgr = ContainerManager(podman)
+        loop = _loop(mgr)
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        with _no_database(), patch.object(mgr, "start"), capture_logs() as logs:
+            for _ in range(10):
+                await loop._run_cycle_once()
+            failed_cycles = loop._failed_cycles
+            for _ in range(3):
+                await loop._run_cycle_once()
+
+        events = [
+            (e["event"], e["failures"])
+            for e in logs
+            if e["event"] in ("reconciler.listing_failed", "reconciler.listing_recovered")
+        ]
+        assert events == [
+            ("reconciler.listing_failed", 1),
+            ("reconciler.listing_failed", 2),
+            ("reconciler.listing_failed", 4),
+            ("reconciler.listing_failed", 8),
+            ("reconciler.listing_recovered", 10),
+            ("reconciler.listing_failed", 1),
+            ("reconciler.listing_failed", 2),
+        ]
+        assert failed_cycles == 10, "every failed cycle still counts for the health"
+        # Below UNHEALTHY_AFTER_FAILED_CYCLES again: the component as before
+        component = health.get_status()["components"]["reconciler"]
+        assert (component["healthy"], component["details"]) == (True, "running")
