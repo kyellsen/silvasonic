@@ -30,6 +30,9 @@ _BASE_ENV = {
     "SILVASONIC_REDIS_URL": "redis://test:6379/0",
 }
 _HARDWARE_ID = "0869-0389-00000000034F"
+# ``config_hash`` of a spec with one required mount, as dev computed it
+# before ``MountSpec.optional`` (0365318a).
+PRE_FLAG_HASH = "2f621b73f449"
 
 
 def _microphone() -> MagicMock:
@@ -139,8 +142,54 @@ class TestSpecsCarryTheRuntimeDirectory:
         assert "SILVASONIC_RUNTIME_PATH" not in spec.environment
         assert all(not m.target.startswith("/run/silvasonic") for m in spec.mounts)
 
-    def test_optional_flag_is_not_in_the_hash(self) -> None:
-        """The flag was added after containers carrying the hash were running."""
+    @pytest.mark.parametrize("build", ["recorder", "worker"])
+    def test_runtime_host_path_is_not_in_the_hash(
+        self, build: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fallback runtime directory, or the return from one, recreates nothing.
+
+        ``scripts/compose.py`` may choose another runtime directory on any
+        start; a running container keeps its old mount and at most loses
+        its status file's visibility, never its recording.
+        """
+        for key, value in _BASE_ENV.items():
+            monkeypatch.setenv(key, value)
+        hashes = set()
+        for host, local in (
+            ("/run/user/1000/silvasonic", "/run/silvasonic"),
+            ("/tmp/silvasonic-runtime-1000", "/mnt/elsewhere"),
+            ("/srv/checkout/.tmp/runtime", "/run/silvasonic"),
+        ):
+            monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", host)
+            monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", local)
+            spec = (
+                build_recorder_spec(_microphone(), _profile())
+                if build == "recorder"
+                else build_worker_spec(_worker())
+            )
+            assert any(m.optional for m in spec.mounts)
+            hashes.add(spec.config_hash)
+        assert len(hashes) == 1
+
+    def test_a_required_mount_hashes_as_before_the_flag(self) -> None:
+        """The flag was added after containers carrying the hash were running.
+
+        The literal is this spec's hash before ``MountSpec.optional`` existed:
+        a container started then is not recreated by the upgrade.
+        """
+        base: dict[str, Any] = {
+            "image": "img",
+            "name": "n",
+            "network": "net",
+            "memory_limit": "1m",
+            "cpu_limit": 1.0,
+            "oom_score_adj": 0,
+        }
+        plain = Tier2ServiceSpec(**base, mounts=[MountSpec(source="/a", target="/b")])
+        assert plain.config_hash == PRE_FLAG_HASH
+
+    def test_optional_mount_counts_by_its_target(self) -> None:
+        """An optional mount counts by where it appears in the container, not its source."""
         base: dict[str, Any] = {
             "image": "img",
             "name": "n",
@@ -153,7 +202,10 @@ class TestSpecsCarryTheRuntimeDirectory:
         flagged = Tier2ServiceSpec(
             **base, mounts=[MountSpec(source="/a", target="/b", optional=True)]
         )
-        assert plain.config_hash == flagged.config_hash
+        moved = Tier2ServiceSpec(
+            **base, mounts=[MountSpec(source="/a", target="/elsewhere", optional=True)]
+        )
+        assert plain.config_hash != flagged.config_hash != moved.config_hash
 
 
 def _manager() -> tuple[ContainerManager, MagicMock]:
