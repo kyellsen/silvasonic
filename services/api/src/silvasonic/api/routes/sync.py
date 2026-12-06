@@ -136,6 +136,23 @@ def _plain(value: object) -> str | None:
     return None
 
 
+def without_userinfo(address: str) -> str:
+    """``address`` with the user information of its authority masked: ``scheme://***@host``.
+
+    A target URL may carry its user and password (``https://user:pass@host``);
+    ``host`` may carry a user (``user@nas``).  Only what follows the last ``@``
+    of the authority is shown, as the log lines mask it.
+    """
+    scheme, separator, rest = address.partition("://")
+    if not separator:
+        scheme, rest = "", address
+    ends = [index for index in (rest.find(mark) for mark in "/?#") if index >= 0]
+    at = rest.rfind("@", 0, min(ends, default=len(rest)))
+    if at < 0:
+        return address
+    return f"{scheme}{separator}***@{rest[at + 1 :]}"
+
+
 def error_text(stored: str | None) -> str | None:
     """The error of an attempt as text.
 
@@ -161,6 +178,8 @@ def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
         return None
     config: Mapping[str, Any] = settings.remote_config
     url = next((text for key in URL_KEYS if (text := _plain(config.get(key)))), None)
+    if url is not None:
+        url = without_userinfo(url)
     options = {key: text for key in OPTION_KEYS if (text := _plain(config.get(key)))}
     return v1.SyncTarget(
         type=settings.remote_type,
@@ -322,10 +341,11 @@ async def last_failure_kind(session: AsyncSession) -> str | None:
 
 async def sync_failing_reason(session: AsyncSession, heartbeats: Heartbeats) -> str:
     """Why the upload fails, for ``sync.failing`` (see :func:`failing_reason`)."""
-    problem = worker_problem(heartbeats)
-    if problem is None and (await sync_section(session))[1]:
-        # The worker has not said so yet; the section speaks for itself.
+    if (await sync_section(session))[1]:
+        # The section speaks for itself: before the worker says so, and over
+        # an older word of its still in the heartbeat.
         return CONFIG_INVALID_REASON
+    problem = worker_problem(heartbeats)
     return failing_reason(problem, None if problem else await last_failure_kind(session))
 
 
