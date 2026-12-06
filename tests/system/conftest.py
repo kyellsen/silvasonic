@@ -15,7 +15,7 @@ import os
 import subprocess
 import time
 import uuid
-from collections.abc import Generator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -26,9 +26,11 @@ import yaml
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
+from silvasonic.core.database.models.system import Module
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
 from silvasonic.test_utils.built_images import check_built_images, require_image
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S
@@ -432,6 +434,35 @@ def session_factory(
     """
     engine = create_station_engine(station_db)
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+
+@pytest.fixture()
+async def module_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[Callable[[str], Awaitable[None]]]:
+    """Let a test add the enabled ``modules`` rows it owns; delete them afterwards.
+
+    ``station_db`` is one file per pytest process, so every test an xdist
+    worker runs shares it, and a row one test leaves behind is the next one's
+    starting state.  A row that already exists is that leak: it fails here
+    with its name, before the test relies on a state it did not make.
+    """
+    owned: list[str] = []
+
+    async def add(module_id: str) -> None:
+        async with session_factory() as session:
+            assert await session.get(Module, module_id) is None, (
+                f"modules row {module_id!r} was left by an earlier test in this process"
+            )
+            session.add(Module(id=module_id, enabled=True))
+            await session.commit()
+        owned.append(module_id)
+
+    yield add
+    if owned:
+        async with session_factory() as session:
+            await session.execute(delete(Module).where(Module.id.in_(owned)))
+            await session.commit()
 
 
 # ---------------------------------------------------------------------------
