@@ -3,8 +3,9 @@
 import csv
 import io
 import json
+import sqlite3
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,7 +20,14 @@ from silvasonic.api.export import (
 )
 from silvasonic.api.pagination import SortOrder
 from silvasonic.api.problems import ApiError
-from silvasonic.api.routes.detections import DetectionFilters, detection_filters, statement
+from silvasonic.api.routes.detections import (
+    SORT_ORDERS,
+    DetectionFilters,
+    detection_filters,
+    statement,
+    under_fence,
+)
+from silvasonic.core.database.schema import migrate
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import Integer, column
 from sqlalchemy.dialects import sqlite
@@ -30,6 +38,28 @@ T0 = datetime(2026, 11, 9, 6, tzinfo=UTC)
 def _sql(statement: Any) -> str:
     compiled = statement.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True})
     return " ".join(str(compiled).split())
+
+
+@pytest.fixture
+def schema() -> Iterator[sqlite3.Connection]:
+    """The station schema in memory, empty and without statistics, as on a new station."""
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    migrate(connection)
+    yield connection
+    connection.close()
+
+
+def _plan(schema: sqlite3.Connection, filters: DetectionFilters, *, in_time_order: bool) -> str:
+    """SQLite's plan for one export chunk under ``filters``, one step per line."""
+    order = SORT_ORDERS["started_at"]
+    chunk = (
+        filters.apply(statement(), in_time_order=in_time_order)
+        .where(under_fence(10))
+        .order_by(*order.order_by())
+        .limit(1000)
+    )
+    steps = schema.execute("EXPLAIN QUERY PLAN " + _sql(chunk)).fetchall()
+    return "\n".join(step[3] for step in steps)
 
 
 def _detection(**values: Any) -> v1.Detection:
@@ -197,24 +227,31 @@ class TestExportQuery:
         assert _sql(ascending.from_key((5, "a"))) == "t >= 5"
         assert _sql(descending.from_key((5, "a"))) == "t <= 5"
 
-    def test_time_order_marks_indexed_filters_likely(self) -> None:
-        """In time order the indexed filters are ``likely()``; a recording keeps its index."""
-        filters = DetectionFilters(
-            species=["turdus-merula"],
-            categories=["bird"],
-            analyzers=["birdnet"],
-            microphones=[uuid.UUID(int=3)],
-            recording_id=uuid.UUID(int=2),
-            min_confidence=0.5,
-            reviews=["confirmed"],
-        )
-        plain = _sql(filters.apply(statement()))
-        ordered = _sql(filters.apply(statement(), in_time_order=True))
-        assert "likely" not in plain
-        assert ordered.count("likely(") == 4
-        assert "likely(detections.recording_id" not in ordered
-        assert "detections.recording_id = " in ordered
-        assert "likely(detections.confidence" not in ordered
+    @pytest.mark.parametrize(
+        ("filters", "own_index"),
+        [
+            (DetectionFilters(species=["turdus-merula"]), "ix_detections_species_id"),
+            (DetectionFilters(analyzers=["birdnet"]), "ix_detections_analyzer"),
+            (DetectionFilters(microphones=[uuid.UUID(int=3)]), "ix_recordings_microphone_id"),
+        ],
+        ids=["species", "analyzer", "microphone"],
+    )
+    def test_time_order_walks_the_time_index(
+        self, schema: sqlite3.Connection, filters: DetectionFilters, own_index: str
+    ) -> None:
+        """A chunk in time order walks ``started_at``; otherwise the filter's own index serves."""
+        planned = _plan(schema, filters, in_time_order=False)
+        ordered = _plan(schema, filters, in_time_order=True)
+        assert own_index in planned
+        assert "USE TEMP B-TREE FOR ORDER BY" in planned
+        assert "ix_detections_started_at" in ordered
+        assert own_index not in ordered
+        assert "USE TEMP B-TREE FOR ORDER BY" not in ordered
+
+    def test_a_recording_keeps_its_index(self, schema: sqlite3.Connection) -> None:
+        """A recording's detections are few: its index serves in time order too."""
+        filters = DetectionFilters(recording_id=uuid.UUID(int=2), species=["turdus-merula"])
+        assert "ix_detections_recording_id" in _plan(schema, filters, in_time_order=True)
 
     def test_filters_are_read_as_the_list_reads_them(self) -> None:
         """Lists split on commas; the range, microphone ids and review states are checked."""

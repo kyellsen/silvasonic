@@ -19,7 +19,13 @@ from silvasonic.api.deps import (
     Settings,
     detection_clip_url,
 )
-from silvasonic.api.export import CHUNK_ROWS, FORMATS, ExportFormat, encode_chunks
+from silvasonic.api.export import (
+    CHUNK_ROWS,
+    FORMATS,
+    TIME_ORDER_MIN_ROWS,
+    ExportFormat,
+    encode_chunks,
+)
 from silvasonic.api.localization import parse_accept_language, pick
 from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
 from silvasonic.api.pagination import SortOrder, count_up_to, fetch_chunks, fetch_page
@@ -136,8 +142,10 @@ class DetectionFilters:
                 of them and sorts them, for every chunk again.  ``likely()``
                 tells it such a filter keeps most rows, so it walks
                 ``ix_detections_started_at`` in order and stops after one
-                chunk.  A recording's detections are few: its filter keeps
-                its own index.
+                chunk.  Only for many matches: for a few, the filter's own
+                index is the faster way, and walking time order through a
+                long range to find them the slower.  A recording's
+                detections are few: its filter keeps its own index.
         """
 
         def term(condition: ColumnElement[bool]) -> ColumnElement[bool]:
@@ -280,6 +288,11 @@ async def export_detections(
     was deleted meanwhile.  Should more rows than the limit turn up after
     all, the transfer is aborted (:class:`TooManyRowsError`), never cut short.
 
+    **The plan.**  The count also picks how the chunks are read: from
+    ``TIME_ORDER_MIN_ROWS`` matches on in time order through
+    ``ix_detections_started_at`` (:meth:`DetectionFilters.apply`), below
+    that as the planner chooses, through a filter's own index if it has one.
+
     Raises:
         ApiError: 422 ``export_too_large`` when more detections match than
             the station exports in one file.
@@ -297,9 +310,10 @@ async def export_detections(
         )
     languages = parse_accept_language(accept_language)
     file_format = FORMATS[format_]
+    in_time_order = matches >= TIME_ORDER_MIN_ROWS
     chunks = fetch_chunks(
         request.app.state.sessions,
-        filters.apply(statement(), in_time_order=True).where(under_fence(fence)),
+        filters.apply(statement(), in_time_order=in_time_order).where(under_fence(fence)),
         SORT_ORDERS["started_at"],
         chunk=CHUNK_ROWS,
         limit=limit,

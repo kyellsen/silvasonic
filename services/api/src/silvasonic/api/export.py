@@ -43,6 +43,13 @@ logger = structlog.get_logger()
 #: Detections read per chunk, in one short read transaction.
 CHUNK_ROWS = 1000
 
+#: From this many matches on, the chunks walk the time index (``in_time_order``).
+#: Below it a filter's own index is as fast or faster: a chunk re-reads and
+#: sorts every match still to come, which costs little for few matches.  On
+#: 5 M detections over a year the two ways break even at about 15 000
+#: matches of one species; a shorter range moves that point lower.
+TIME_ORDER_MIN_ROWS = 10 * CHUNK_ROWS
+
 ExportFormat = Literal["csv", "ndjson"]
 
 #: The CSV columns, in order: the ``Detection`` fields a table can hold.
