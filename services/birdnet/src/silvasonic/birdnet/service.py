@@ -6,7 +6,6 @@ import gc
 import os
 import re
 import time
-import uuid
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,8 +32,10 @@ from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.pull import (
     MAX_ATTEMPTS,
+    ClaimLostError,
     claim_attempt,
     claim_next,
+    claim_stamp,
     count_pending,
     finish,
     release,
@@ -557,16 +558,27 @@ class BirdNETService(SilvaService):
 
     async def _finish_recording(
         self,
-        recording_id: uuid.UUID,
+        recording: Recording,
         state: AnalysisState,
         detections: list[Detection] | None = None,
     ) -> None:
         """Store the detections and the result of one recording, in one transaction.
 
         The detections are counted in the hourly rollups in that transaction
-        too (ADR-0037).  Only this analyzer's entry in ``analysis_state`` changes.
+        too (ADR-0037).  Only this analyzer's entry in ``analysis_state`` changes,
+        and only while the worker still holds its claim on the recording.
+
+        Raises:
+            ClaimLostError: If another worker took the claim over meanwhile;
+                nothing is stored then.
         """
-        await finish(ANALYZER_KEY, recording_id, state, detections or ())
+        await finish(
+            ANALYZER_KEY,
+            recording.id,
+            state,
+            detections or (),
+            claimed_at=claim_stamp(recording.analysis_state, ANALYZER_KEY),
+        )
 
     async def _give_up_if_exhausted(self, recording: Recording) -> bool:
         """Store ``attempts_exhausted`` for a claim past ``MAX_ATTEMPTS``.
@@ -582,7 +594,7 @@ class BirdNETService(SilvaService):
         if attempt > MAX_ATTEMPTS:
             log.error("birdnet.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
             await self._finish_recording(
-                recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED, model=self.model.key)
+                recording, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED, model=self.model.key)
             )
             self.stats.record_gave_up()
             return True
@@ -612,17 +624,21 @@ class BirdNETService(SilvaService):
         if released:
             log.info("birdnet.exhausted_released", model=self.model.key, recordings=released)
 
-    async def _release_claim(self, recording_id: uuid.UUID) -> None:
+    async def _release_claim(self, recording: Recording) -> None:
         """Give the claim back, uncounted the first time (``pull.release``).
 
         Shielded, so that the stop that cancelled the analysis does not
         cancel this short transaction too.  When it fails, the claim stays,
-        runs out and counts as an attempt.
+        runs out and counts as an attempt.  A claim another worker holds by
+        now stays as it is.
         """
+        claimed_at = claim_stamp(recording.analysis_state, ANALYZER_KEY)
         try:
-            await asyncio.shield(release(ANALYZER_KEY, recording_id))
+            await asyncio.shield(release(ANALYZER_KEY, recording.id, claimed_at=claimed_at))
+        except ClaimLostError:
+            log.warning("birdnet.claim_lost", recording_id=recording.id, when="release")
         except Exception as exc:
-            log.warning("birdnet.claim_release_failed", recording_id=recording_id, error=str(exc))
+            log.warning("birdnet.claim_release_failed", recording_id=recording.id, error=str(exc))
 
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
         """Describe detected labels as classes of the model's label set."""
@@ -871,7 +887,7 @@ class BirdNETService(SilvaService):
                     log.error("birdnet.file_missing", path=str(audio_path))
                     # Mark as failed in DB to prevent infinite loop
                     await self._finish_recording(
-                        recording.id, AnalysisState.failed(REASON_FILE_MISSING)
+                        recording, AnalysisState.failed(REASON_FILE_MISSING)
                     )
                     continue
 
@@ -904,7 +920,7 @@ class BirdNETService(SilvaService):
                             self.model.acoustic.label_set,
                         )
                     await self._finish_recording(
-                        recording.id, AnalysisState.done(len(detections)), detections
+                        recording, AnalysisState.done(len(detections)), detections
                     )
                     elapsed = time.perf_counter() - start_time
                     self.stats.record_analyzed(recording.id, elapsed, len(detections))
@@ -915,7 +931,11 @@ class BirdNETService(SilvaService):
                     # An orderly stop (SIGTERM cancels run()): the claim goes
                     # back uncounted.  A hard kill leaves it to run out and
                     # count, which gives up a recording workers die on.
-                    await self._release_claim(recording.id)
+                    await self._release_claim(recording)
+                    raise
+
+                except ClaimLostError:
+                    # Not an analysis error: the loop below logs it
                     raise
 
                 except NonFiniteScoresError as e:
@@ -931,13 +951,19 @@ class BirdNETService(SilvaService):
                         error=str(e),
                     )
                     await self._finish_recording(
-                        recording.id, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
+                        recording, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
                     )
 
                 except Exception as e:
                     self.stats.record_error(recording.id, e)
                     # Store the failure in state; the error text is in the log
-                    await self._finish_recording(recording.id, AnalysisState.failed())
+                    await self._finish_recording(recording, AnalysisState.failed())
+
+            except ClaimLostError as exc:
+                # Taken over after the lease ran out: the other worker's
+                # result stands, this one is dropped (its clips stay, they
+                # may be the files the other worker's rows name)
+                log.warning("birdnet.claim_lost", recording_id=exc.recording_id)
 
             except Exception as exc:
                 # Soft-fail transient DB errors or post-rollback persistence failures (ADR-0030)

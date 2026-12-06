@@ -17,6 +17,7 @@ from silvasonic.core.database.pull import (
     MAX_ATTEMPTS,
     claim_attempt,
     claim_next,
+    claim_stamp,
     count_pending,
     finish,
     mark_skipped,
@@ -278,7 +279,13 @@ class TestFinish:
             _detection(recording_id, claimed.started_at + timedelta(seconds=1)),
             _detection(recording_id, claimed.started_at + timedelta(seconds=6)),
         ]
-        await finish(ANALYZER, recording_id, AnalysisState.done(2), detections)
+        await finish(
+            ANALYZER,
+            recording_id,
+            AnalysisState.done(2),
+            detections,
+            claimed_at=claim_stamp(claimed.analysis_state, ANALYZER),
+        )
 
         state = await station.state(recording_id)
         assert state[ANALYZER]["state"] == "done"
@@ -297,8 +304,14 @@ class TestFinish:
     async def test_done_without_detections(self, station: Any) -> None:
         mic = await station.microphone("ultra")
         recording_id = await station.recording(mic)
-        await claim_next(ANALYZER)
-        await finish(ANALYZER, recording_id, AnalysisState.done(0))
+        claimed = await claim_next(ANALYZER)
+        assert claimed is not None
+        await finish(
+            ANALYZER,
+            recording_id,
+            AnalysisState.done(0),
+            claimed_at=claim_stamp(claimed.analysis_state, ANALYZER),
+        )
 
         entry = (await station.state(recording_id))[ANALYZER]
         assert (entry["state"], entry["detection_count"]) == ("done", 0)
@@ -318,7 +331,13 @@ class TestFinish:
         # No species row for this label: the foreign key refuses the detection
         bad = _detection(recording_id, claimed.started_at, label="Myotis myotis")
         with pytest.raises(IntegrityError):
-            await finish(ANALYZER, recording_id, AnalysisState.done(2), [good, bad])
+            await finish(
+                ANALYZER,
+                recording_id,
+                AnalysisState.done(2),
+                [good, bad],
+                claimed_at=claim_stamp(claimed.analysis_state, ANALYZER),
+            )
 
         assert (await station.state(recording_id))[ANALYZER]["state"] == "running"
         assert await _count(Detection) == 0
@@ -328,8 +347,21 @@ class TestFinish:
         mic = await station.microphone("ultra")
         failed = await station.recording(mic)
         skipped = await station.recording(mic)
-        await finish(ANALYZER, failed, AnalysisState.failed("file_missing"))
-        await finish(ANALYZER, skipped, AnalysisState.skipped("sample_rate_unsupported"))
+        first, second = await claim_next(ANALYZER), await claim_next(ANALYZER)
+        assert first is not None and first.id == failed
+        assert second is not None and second.id == skipped
+        await finish(
+            ANALYZER,
+            failed,
+            AnalysisState.failed("file_missing"),
+            claimed_at=claim_stamp(first.analysis_state, ANALYZER),
+        )
+        await finish(
+            ANALYZER,
+            skipped,
+            AnalysisState.skipped("sample_rate_unsupported"),
+            claimed_at=claim_stamp(second.analysis_state, ANALYZER),
+        )
 
         entry = (await station.state(failed))[ANALYZER]
         assert (entry["state"], entry["reason"]) == ("failed", "file_missing")

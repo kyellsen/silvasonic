@@ -4,7 +4,8 @@ The statements every analysis worker runs, written for any analyzer key and
 any extra condition on the recording. Every transaction is short, and none
 is open while a model runs. A function that looks before it writes reads in
 a snapshot without the write lock first, then writes in a transaction of its
-own, by id and under the condition it found the rows by.
+own, by id and under the condition it found the rows by. A result or a
+release is written only under the caller's own claim (:func:`claim_stamp`).
 """
 
 from __future__ import annotations
@@ -35,6 +36,21 @@ type Condition = ColumnElement[bool]
 #: after the third takeover writes ``failed`` with ``REASON_ATTEMPTS_EXHAUSTED``
 #: (``silvasonic.core.schemas.analysis``) instead of analysing.
 MAX_ATTEMPTS = 3
+
+
+class ClaimLostError(Exception):
+    """The caller's claim on a recording is no longer the one stored.
+
+    Another worker took it over after ``CLAIM_LEASE``, stored a result, or
+    gave it back. Nothing was written: the caller keeps its result to
+    itself and moves on.
+    """
+
+    def __init__(self, analyzer: str, recording_id: uuid.UUID) -> None:
+        """Name the analyzer and the recording whose claim was lost."""
+        super().__init__(f"{analyzer} no longer holds its claim on recording {recording_id}")
+        self.analyzer = analyzer
+        self.recording_id = recording_id
 
 
 def _entry(analyzer: str) -> Any:
@@ -77,6 +93,24 @@ def _set_claim(analyzer: str, document: str) -> Any:
         f"$.{analyzer}.attempt",
         previous + 1,
     )
+
+
+def _holds(analyzer: str, claimed_at: str) -> Condition:
+    """The analyzer's entry is still the claim stamped *claimed_at*."""
+    return and_(
+        _field(analyzer, "state") == "running", _field(analyzer, "claimed_at") == claimed_at
+    )
+
+
+def claim_stamp(analysis_state: dict[str, Any], analyzer: str) -> str:
+    """Return the ``claimed_at`` of the analyzer's claim, as stored.
+
+    :func:`claim_next` returns the recording as its claim left it; this
+    stamp tells the claim apart from any later one on the same recording,
+    and :func:`finish` and :func:`release` write only while it is the one
+    stored.
+    """
+    return str(analysis_state[analyzer]["claimed_at"])
 
 
 def claim_attempt(analysis_state: dict[str, Any], analyzer: str) -> int:
@@ -151,7 +185,7 @@ async def claim_next(
             return recording
 
 
-async def release(analyzer: str, recording_id: uuid.UUID) -> None:
+async def release(analyzer: str, recording_id: uuid.UUID, *, claimed_at: str) -> None:
     """Give the analyzer's claim on a recording back, uncounted the first time.
 
     For an orderly stop in the middle of an analysis (a deploy, a
@@ -163,14 +197,18 @@ async def release(analyzer: str, recording_id: uuid.UUID) -> None:
     every stop of the stuck worker and never given up: the Controller
     replaces a worker whose watchdog lapsed, with ``SIGTERM``. A worker
     killed hard cannot call this at all; its claim runs out and counts.
-    Only a claim (``running``) changes; a result stored meanwhile stays,
-    and with it goes the mark.
+    Only the caller's own claim changes (``claimed_at``, see
+    :func:`claim_stamp`): a claim taken over meanwhile, or a result stored,
+    stays, and with a result goes the mark.
+
+    Raises:
+        ClaimLostError: If the stored entry is no longer the caller's claim.
     """
     expired = AnalysisClaim.timestamp(datetime(1970, 1, 1, tzinfo=UTC))
     attempt = func.coalesce(_field(analyzer, "attempt"), 1)
     statement = (
         update(Recording)
-        .where(Recording.id == recording_id, _field(analyzer, "state") == "running")
+        .where(Recording.id == recording_id, _holds(analyzer, claimed_at))
         .values(
             analysis_state=func.json_set(
                 Recording.analysis_state,
@@ -182,11 +220,14 @@ async def release(analyzer: str, recording_id: uuid.UUID) -> None:
                 func.json("true"),
             )
         )
+        .returning(Recording.id)
         .execution_options(synchronize_session=False)
     )
     async with get_session() as session:
-        await session.execute(statement)
+        released = (await session.execute(statement)).scalar_one_or_none()
         await session.commit()
+    if released is None:
+        raise ClaimLostError(analyzer, recording_id)
 
 
 #: Recordings one step of :func:`release_exhausted` walks.  At most this many
@@ -288,21 +329,39 @@ async def finish(
     recording_id: uuid.UUID,
     state: AnalysisState,
     detections: Sequence[Detection] = (),
+    *,
+    claimed_at: str,
 ) -> None:
     """Store the result of one recording and its detections, in one transaction.
 
     The detections are counted in the hourly rollups in that transaction too
     (ADR-0037). Only the analyzer's own entry in ``analysis_state`` changes.
+
+    The result is stored only while the caller still holds its claim
+    (``claimed_at``, see :func:`claim_stamp`): the entry is written first,
+    under that condition, and the detections only when it matched. After a
+    takeover a second worker could otherwise store the recording again,
+    with its detections and rollup counts twice.
+
+    Raises:
+        ClaimLostError: If the stored entry is no longer the caller's claim;
+            nothing is written then.
     """
     async with get_session() as session:
+        stored = (
+            await session.execute(
+                update(Recording)
+                .where(Recording.id == recording_id, _holds(analyzer, claimed_at))
+                .values(analysis_state=_set_entry(analyzer, json.dumps(state.to_json())))
+                .returning(Recording.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).scalar_one_or_none()
+        if stored is None:
+            await session.rollback()
+            raise ClaimLostError(analyzer, recording_id)
         if detections:
             await store_detections(session, detections)
-        await session.execute(
-            update(Recording)
-            .where(Recording.id == recording_id)
-            .values(analysis_state=_set_entry(analyzer, json.dumps(state.to_json())))
-            .execution_options(synchronize_session=False)
-        )
         await session.commit()
 
 

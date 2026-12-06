@@ -64,8 +64,8 @@ async def _run_once(
         order.append("enrich")
         add_all.enriched = labels
 
-    async def finish(recording_id: Any, state: Any, detections: Any = None) -> None:
-        assert recording_id == recording.id
+    async def finish(finished: Any, state: Any, detections: Any = None) -> None:
+        assert finished is recording
         if detections:
             add_all(detections)
         recording.analysis_state = {**recording.analysis_state, "birdnet": state.to_json()}
