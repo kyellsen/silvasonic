@@ -131,6 +131,7 @@ class ContainerManager:
                 labels.get("io.silvasonic.config_hash") == spec.config_hash
             )
             young = age_s is not None and 0 <= age_s < IN_PROGRESS_S
+            refused = False
             # A start in flight from this process waits like any start in
             # progress; an old one whose start timed out before is replaced
             # below instead of being sent the same start again.
@@ -140,8 +141,15 @@ class ContainerManager:
                 and not self._podman.is_starting(spec.name)
                 and (spec.name not in self._timed_out_starts or young)
             ):
-                return self._start_created(spec, age_s)
-            if status in _IN_PROGRESS_STATES and young and age_s is not None:
+                info, deferred = self._start_created(spec, age_s)
+                if info is not None or deferred:
+                    return info, deferred
+                refused = True
+                # Refused (a mount source gone with the tmpfs after a reboot,
+                # say): sending the same start again would fail every cycle.
+                # Replaced below, and the fresh create may go without the
+                # optional mount.
+            if status in _IN_PROGRESS_STATES and young and age_s is not None and not refused:
                 log.info(
                     "container_manager.start.in_progress",
                     name=spec.name,
@@ -211,13 +219,24 @@ class ContainerManager:
     def _start_created(
         self, spec: Tier2ServiceSpec, age_s: float | None
     ) -> tuple[dict[str, object] | None, bool]:
-        """Send the start a container left in ``created`` never got."""
+        """Send the start a container left in ``created`` never got.
+
+        Its mount directories are made first, as for a fresh start: a tmpfs
+        is empty after a reboot.  One whose optional mount cannot be made is
+        not started (the caller replaces it, without the mount).
+
+        Returns:
+            As :meth:`_start`; ``(None, False)`` for a start that was refused
+            and may be replaced.
+        """
         log.info(
             "container_manager.start.starting_created",
             name=spec.name,
             age_s=None if age_s is None else round(age_s, 1),
         )
         try:
+            if self._ensure_mount_dirs(spec) is not spec:
+                return None, False
             container = self._podman.start_existing(spec.name)
         except Exception as e:
             timed_out = is_timeout(e)

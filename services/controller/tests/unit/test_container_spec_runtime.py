@@ -174,6 +174,7 @@ def _spec_with(mounts: list[MountSpec]) -> Tier2ServiceSpec:
         image="localhost/silvasonic_recorder:latest",
         name="silvasonic-recorder-x",
         network="silvasonic-net",
+        environment={"SILVASONIC_RUNTIME_PATH": "/run/silvasonic"},
         memory_limit="512m",
         cpu_limit=1.0,
         oom_score_adj=-999,
@@ -299,6 +300,8 @@ class TestRefusedStartIsRetriedWithoutTheRuntimeMount:
         assert set(second.kwargs["volumes"]) == {str(tmp_path / "ws")}
         labels = second.kwargs["labels"]
         assert labels[RUNTIME_MOUNT_LABEL] == "absent"
+        assert "SILVASONIC_RUNTIME_PATH" in first.kwargs["environment"]
+        assert "SILVASONIC_RUNTIME_PATH" not in second.kwargs["environment"]
         assert labels["io.silvasonic.config_hash"] == spec.labels["io.silvasonic.config_hash"]
         assert RUNTIME_MOUNT_LABEL not in spec.labels  # the desired spec is untouched
 
@@ -339,3 +342,81 @@ class TestRefusedStartIsRetriedWithoutTheRuntimeMount:
         client.create_and_start.side_effect = APIError("image not known")
         assert mgr.start(_runtime_spec(tmp_path)) is None
         assert client.create_and_start.call_count == 2
+
+
+def _configured(spec: Tier2ServiceSpec) -> MagicMock:
+    """A container a reboot left ``configured``: created, never started, current hash."""
+    container = MagicMock()
+    container.id = "old"
+    container.name = spec.name
+    container.labels = dict(spec.labels)
+    container.attrs = {"State": {"Status": "configured"}}
+    return container
+
+
+def _manager_with(existing: MagicMock) -> tuple[ContainerManager, MagicMock]:
+    mgr, client = _manager()
+    client.containers.get.side_effect = None
+    client.containers.get.return_value = existing
+    client.is_starting.return_value = False
+    return mgr, client
+
+
+@pytest.mark.unit
+class TestLeftBehindAfterAReboot:
+    """M2: a container never started, whose runtime subdirectory went with the tmpfs."""
+
+    def test_its_subdirectory_is_made_before_the_start(self, tmp_path: Path) -> None:
+        """The tmpfs is empty after a reboot: the start finds its directory again."""
+        spec = _runtime_spec(tmp_path)
+        mgr, client = _manager_with(_configured(spec))
+        with patch.object(mgr, "stop_and_remove") as stop:
+            assert mgr.start(spec) is not None
+        assert (tmp_path / "rt" / "mic").is_dir()
+        client.start_existing.assert_called_once_with(spec.name)
+        stop.assert_not_called()
+
+    def test_without_its_runtime_directory_it_is_created_afresh_without_the_mount(
+        self, tmp_path: Path
+    ) -> None:
+        """The runtime directory itself is gone: replaced by a container without the mount."""
+        spec = _spec_with(
+            [
+                MountSpec(source=str(tmp_path / "ws"), target="/app/workspace"),
+                MountSpec(
+                    source="/host/rt/mic",
+                    target="/run/silvasonic/mic",
+                    controller_source=str(tmp_path / "gone" / "mic"),
+                    optional=True,
+                ),
+            ]
+        )
+        mgr, client = _manager_with(_configured(spec))
+        with patch.object(mgr, "stop_and_remove") as stop:
+            assert mgr.start(spec) is not None
+        client.start_existing.assert_not_called()
+        stop.assert_called_once_with(spec.name)
+        kwargs = client.create_and_start.call_args.kwargs
+        assert set(kwargs["volumes"]) == {str(tmp_path / "ws")}
+        assert kwargs["labels"][RUNTIME_MOUNT_LABEL] == "absent"
+        assert "SILVASONIC_RUNTIME_PATH" not in kwargs["environment"]
+
+    def test_a_refused_start_replaces_it_instead_of_repeating(self, tmp_path: Path) -> None:
+        """Podman refuses the old container's mount: not the same start every cycle."""
+        spec = _runtime_spec(tmp_path)
+        mgr, client = _manager_with(_configured(spec))
+        client.start_existing.side_effect = APIError("statfs /host/rt/mic: no such file")
+        with patch.object(mgr, "stop_and_remove") as stop:
+            assert mgr.start(spec) is not None
+        stop.assert_called_once_with(spec.name)
+        client.create_and_start.assert_called_once()
+
+    def test_a_timed_out_start_is_still_waited_for(self, tmp_path: Path) -> None:
+        """Podman may still be starting it: not replaced in this cycle."""
+        spec = _runtime_spec(tmp_path)
+        mgr, client = _manager_with(_configured(spec))
+        client.start_existing.side_effect = TimeoutError("read timed out")
+        with patch.object(mgr, "stop_and_remove") as stop:
+            assert mgr.start(spec) is None
+        stop.assert_not_called()
+        client.create_and_start.assert_not_called()
