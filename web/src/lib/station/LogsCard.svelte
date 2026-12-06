@@ -3,6 +3,8 @@
 // written (`GET /logs`, then `GET /logs/stream`), filtered by service and
 // lowest level. The lines are text, never markup. The panel follows only
 // while its tab is visible: a hidden tab or a page left closes the stream.
+// Rows are keyed by the id of their line, so a new line appends a row and
+// the oldest drops one; nothing else on the list is drawn again.
 import { onMount } from "svelte";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -21,14 +23,16 @@ import { range } from "#lib/range/range.svelte.ts";
 const SERVICES = ["recorder", "birdnet", "bats"];
 const LEVELS: LogLevel[] = ["debug", "info", "warning", "error", "critical"];
 
+/** Pixels from the end of the list within which it counts as followed to the end. */
+const NEAR_END_PX = 24;
+
 const logs = new LiveLogs();
 let service = $state("");
 let level = $state("");
 let list = $state<HTMLElement>();
-
-function serviceOf(componentId: string): string {
-  return componentId.split(":", 1)[0] ?? componentId;
-}
+// Whether the list was at its end when last scrolled: only then do new lines
+// scroll it. Reading further up stays where it is; Pause freezes the list.
+let atEnd = true;
 
 function serviceLabel(id: string): string {
   return id === "recorder" ? componentKindLabel("capture") : analyzerLabel(id);
@@ -45,9 +49,9 @@ const LEVEL_WORDS: Record<LogLevel, () => string> = {
 const LEVEL_CLASS: Record<LogLevel, string> = {
   debug: "text-muted-foreground",
   info: "text-muted-foreground",
-  warning: "text-warning",
-  error: "text-destructive",
-  critical: "text-destructive font-semibold",
+  warning: "text-warning-text",
+  error: "text-danger-text",
+  critical: "text-danger-text font-semibold",
 };
 
 function isLevel(value: string): value is LogLevel {
@@ -56,9 +60,10 @@ function isLevel(value: string): value is LogLevel {
 
 // A service the station logs that the app does not list yet is offered too.
 let serviceOptions = $derived(
-  [...new Set([...SERVICES, ...logs.lines.map((line) => serviceOf(line.component_id))])].map(
-    (id) => ({ value: id, label: serviceLabel(id) }),
-  ),
+  [...new Set([...SERVICES, ...logs.services])].map((id) => ({
+    value: id,
+    label: serviceLabel(id),
+  })),
 );
 let levelOptions = $derived(LEVELS.map((value) => ({ value, label: LEVEL_WORDS[value]() })));
 
@@ -70,8 +75,14 @@ function query(): LogQuery {
 }
 
 function follow(): void {
+  // A station that does not serve its logs is not asked again on every return to the tab.
+  if (logs.state.kind === "unavailable") return;
   if (document.visibilityState === "visible") logs.start(query());
   else logs.stop();
+}
+
+function scrolled(): void {
+  if (list) atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END_PX;
 }
 
 function choose(update: () => void): void {
@@ -97,10 +108,10 @@ let status = $derived.by((): { tone: Tone; text: string } => {
   }
 });
 
-// While following, the newest line stays in view.
+// While following at the end of the list, the newest line stays in view.
 $effect(() => {
   void logs.lines;
-  if (list && !logs.paused) list.scrollTop = list.scrollHeight;
+  if (list && atEnd && !logs.paused) list.scrollTop = list.scrollHeight;
 });
 
 onMount(() => {
@@ -119,7 +130,6 @@ onMount(() => {
       <Button
         variant="outline"
         size="sm"
-        aria-pressed={logs.paused}
         onclick={() => (logs.paused ? logs.resume() : logs.pause())}
         data-testid="logs-pause"
       >
@@ -148,34 +158,38 @@ onMount(() => {
         testid="logs-level"
       />
     </div>
-    <p class="mt-3 flex items-center gap-2 text-sm" role="status" data-testid="logs-status">
-      <StateDot tone={status.tone} />
-      <span>{status.text}</span>
+    <div class="mt-3 flex flex-wrap items-center gap-2 text-sm">
+      <p class="flex items-center gap-2" role="status" data-testid="logs-status">
+        <StateDot tone={status.tone} />
+        <span>{status.text}</span>
+      </p>
+      <!-- Outside the live region: a count that grows with every chunk is not announced. -->
       {#if logs.paused && logs.missed > 0}
-        <span class="num text-muted-foreground">
+        <p class="num text-muted-foreground" data-testid="logs-missed">
           · {m.logs_missed({ count: formatNumber(logs.missed, i18n.locale) })}
-        </span>
+        </p>
       {/if}
-    </p>
+    </div>
     {#if logs.lines.length === 0}
       <p class="mt-3 text-sm text-muted-foreground" data-testid="logs-empty">{m.logs_empty()}</p>
     {:else}
       <ol
         bind:this={list}
+        onscroll={scrolled}
         class="mt-3 max-h-96 overflow-y-auto rounded-md border bg-muted/40 p-2 font-mono text-xs"
         aria-label={m.logs_lines()}
         data-testid="logs-lines"
       >
-        {#each logs.lines as line, index (index)}
+        {#each logs.lines as entry (entry.id)}
           <li class="grid grid-cols-[auto_auto_auto_1fr] gap-x-2 py-0.5">
-            <time class="num text-muted-foreground" datetime={line.time}>
-              {formatTimeExact(new Date(line.time), i18n.locale, range.zone)}
+            <time class="num text-muted-foreground" datetime={entry.line.time}>
+              {formatTimeExact(new Date(entry.line.time), i18n.locale, range.zone)}
             </time>
-            <span class={LEVEL_CLASS[line.level]}>{LEVEL_WORDS[line.level]()}</span>
-            <span class="text-muted-foreground" title={line.component_id}>
-              {serviceLabel(serviceOf(line.component_id))}
+            <span class={LEVEL_CLASS[entry.line.level]}>{LEVEL_WORDS[entry.line.level]()}</span>
+            <span class="text-muted-foreground" title={entry.line.component_id}>
+              {serviceLabel(entry.service)}
             </span>
-            <span class="min-w-0 break-words whitespace-pre-wrap">{line.message}</span>
+            <span class="min-w-0 break-words whitespace-pre-wrap">{entry.line.message}</span>
           </li>
         {/each}
       </ol>
