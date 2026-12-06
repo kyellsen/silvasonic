@@ -752,34 +752,70 @@ class TestWhatOneTokenMaySend:
     async def test_a_body_nested_too_deeply_is_refused_not_a_500(
         self, client: httpx.AsyncClient, secret: str
     ) -> None:
+        """On a large stack the parser took this; GitHub's runner did (2026-12-06)."""
         response = await _post_raw(client, secret, "[" * 100_000 + "]" * 100_000)
 
         assert response.status_code == 422
-        assert response.json()["detail"] == "The body is nested too deeply."
+        assert response.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
 
+    @pytest.mark.parametrize("field", ["hardware", "notes"], ids=["known", "unknown"])
     @pytest.mark.parametrize(("levels", "status"), [(60, 204), (61, 422), (1000, 422)])
     async def test_a_report_is_nested_64_levels_at_most(
         self,
         client: httpx.AsyncClient,
+        sessions: Sessions,
         clock: FakeClock,
         secret: str,
         example: dict[str, Any],
         levels: int,
         status: int,
+        field: str,
     ) -> None:
-        """Parser and validation take far deeper documents; SQLite stops at 1000 levels."""
+        """SQLite stops at 1000 levels; a field the models drop is kept all the same."""
         report = build_report(example, clock())
         nested: dict[str, Any] = {}
         for _ in range(levels):
             nested = {"n": nested}
-        # The report, its list of microphones, the microphone, ``hardware``: four levels.
-        report["microphones"][0]["hardware"] = nested
+        # The report, its list of microphones, the microphone, the field: four levels.
+        report["microphones"][0][field] = nested
 
         response = await client.post(REPORTS, json=report, headers=bearer(secret))
 
         assert response.status_code == status, response.text
         if status == 422:
-            assert response.json()["detail"] == "A report may be nested 64 levels deep at most."
+            assert response.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
+            assert await _count(sessions, models.Station) == 0
+
+    async def test_brackets_inside_strings_are_no_nesting(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        """Only structure counts: a name may hold brackets, quotes and backslashes."""
+        name = "[" * 100 + '"' + "{" * 100 + "\\" + "[" * 100
+        report = build_report(example, clock(), name=name)
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+
+    async def test_a_body_nested_too_deeply_never_reaches_the_parser(
+        self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refusal does not depend on where the parser's stack ends."""
+        parsed: list[bytes] = []
+        real = reports_route.load_json
+
+        def load_json(body: bytes) -> Any:
+            parsed.append(body)
+            return real(body)
+
+        monkeypatch.setattr(reports_route, "load_json", load_json)
+
+        deep = await _post_raw(client, secret, '{"a": ' + "[" * 65 + "]" * 65 + "}")
+        shallow = await _post_raw(client, secret, '{"a": ' + "[" * 63 + "]" * 63 + "}")
+
+        assert deep.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
+        assert shallow.json()["detail"] == "The report is invalid."
+        assert len(parsed) == 1, "only the shallow body was parsed"
 
     async def test_a_report_with_more_microphones_than_are_judged_is_taken(
         self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
