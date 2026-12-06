@@ -697,15 +697,15 @@ async def test_file_vanishing_before_encoding_skips_only_that_file(
     ("value", "reasons"),
     [
         (
-            {"remote_type": "sftp", "remote_config": "host=nas pass=geheim-123"},
+            {"remote_type": "sftp", "remote_config": "host=nas pass=secret-123"},
             "remote_config: Input should be a valid dictionary",
         ),
         (
-            {"poll_interval_s": "geheim-123", "remote_type": "sftp"},
+            {"poll_interval_s": "secret-123", "remote_type": "sftp"},
             "poll_interval_s: Input should be a valid integer, "
             "unable to parse string as an integer",
         ),
-        (["geheim-123"], "TypeError"),
+        (["secret-123"], "TypeError"),
     ],
 )
 async def test_invalid_sync_settings_are_logged_without_their_values(
@@ -723,7 +723,7 @@ async def test_invalid_sync_settings_are_logged_without_their_values(
     assert settings is None
     [entry] = [entry for entry in logs if entry["event"] == "upload_worker.config_invalid"]
     assert entry["reasons"] == reasons
-    assert "geheim" not in repr(logs)
+    assert "secret-123" not in repr(logs)
 
 
 @pytest.mark.unit
