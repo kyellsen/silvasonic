@@ -78,7 +78,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 ### Tasks
 
 - [x] Migration runner integrated per ADR-0039: numbered SQL files, one transaction per run, a one-shot step before the database clients (`database-migrate` in `compose.yml`), a backup with `VACUUM INTO` first
-- [x] Baseline migration equals the v0.9.0 schema, with named `CHECK` constraints; `schema.sql` becomes a snapshot generated from the migrations. Until the tag the baseline still changes: a schema change of this milestone edits `0001_baseline.sql`, its pinned checksum and the fixture `v0001.sql`, and regenerates `schema.sql`
+- [x] Baseline migration with named `CHECK` constraints; `schema.sql` becomes a snapshot generated from the migrations. The baseline is frozen since `0002` (2026-12-06, ADR-0039 §2): a schema change of this milestone is a new migration file with its pinned checksum, its fixture `v<NNNN>.sql` and a regenerated `schema.sql`
 - [x] A test that upgrades a database at the baseline to the current head: the frozen fixture of every released version, compared row by row
 - [x] What a service does with a database version it refuses (ADR-0039 §5, question 4): it stays alive and reports the health component `database_schema`. Built that way; Kyell has not confirmed it
 - [ ] Run the system tier on images built from this state: `tests/system/test_database_migration_image.py` (the migration files, the fixtures and a table rebuild on the SQLite of the image) and a start of the stack through the one-shot step. Written, not run
@@ -122,7 +122,7 @@ A station on v0.8.1 recreates its database once when it updates to v0.9.0. The r
 - [ ] `just ci` passes, including smoke and system tests
 - [ ] Repeat the v0.8.1 measurement on the same hardware with the same script: SQLite against PostgreSQL, RAM per container, fsync load on the SD card
 - [ ] Release Checklist (Feature Release)
-- [ ] Station: recreate the database once (last time), rebuild images
+- [ ] Station: rebuild images; the database is migrated, not recreated (ADR-0039 §2, amended 2026-12-06)
 
 ---
 
