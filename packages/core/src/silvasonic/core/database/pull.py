@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,7 +17,12 @@ from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import get_session
-from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
+from silvasonic.core.schemas.analysis import (
+    CLAIM_LEASE,
+    REASON_ATTEMPTS_EXHAUSTED,
+    AnalysisClaim,
+    AnalysisState,
+)
 from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 
 type Condition = ColumnElement[bool]
@@ -165,6 +170,85 @@ async def release(analyzer: str, recording_id: uuid.UUID) -> None:
     async with get_session() as session:
         await session.execute(statement)
         await session.commit()
+
+
+#: Recordings one step of :func:`release_exhausted` walks, in one transaction.
+RELEASE_CHUNK_ROWS = 5000
+
+
+async def release_exhausted(
+    analyzer: str,
+    model: str,
+    *,
+    legacy_model: str,
+    chunk_rows: int = RELEASE_CHUNK_ROWS,
+    each_chunk: Callable[[], None] | None = None,
+) -> int:
+    """Let another model try the recordings the analyzer gave up with an earlier one.
+
+    Removes the analyzer's own ``failed`` entries with
+    ``REASON_ATTEMPTS_EXHAUSTED`` whose ``model`` is not *model*, so that
+    those recordings wait for analysis again and *model* gets
+    ``MAX_ATTEMPTS`` of its own. Entries given up by *model* itself stay:
+    a restart without a change of model releases nothing. An entry from
+    before the model was recorded counts as given up by *legacy_model*.
+    No other analyzer's entry and no other reason is touched.
+
+    The recordings on disk are walked in ``started_at`` order through the
+    index ``ix_recordings_analysis_pending``, ``chunk_rows`` per step, each
+    step one short transaction: a large table is never updated in one.
+
+    Args:
+        analyzer: Key of the analyzer in ``analysis_state``.
+        model: The model the analyzer runs now.
+        legacy_model: The model an entry without ``model`` was given up by.
+        chunk_rows: Recordings walked per transaction.
+        each_chunk: Called after each step, to touch a watchdog for example.
+
+    Returns:
+        How many recordings were released.
+    """
+    given_up_by_another = and_(
+        _field(analyzer, "state") == "failed",
+        _field(analyzer, "reason") == REASON_ATTEMPTS_EXHAUSTED,
+        func.coalesce(_field(analyzer, "model"), legacy_model) != model,
+    )
+    released = 0
+    after: datetime | None = None
+    while True:
+        on_disk: list[Condition] = [Recording.deleted_at.is_(None)]
+        if after is not None:
+            on_disk.append(Recording.started_at > after)
+        async with get_session() as session:
+            # The last started_at of this step, read from the index alone
+            boundary = (
+                await session.execute(
+                    select(Recording.started_at)
+                    .where(*on_disk)
+                    .order_by(Recording.started_at)
+                    .limit(1)
+                    .offset(chunk_rows - 1)
+                )
+            ).scalar_one_or_none()
+            step = on_disk if boundary is None else [*on_disk, Recording.started_at <= boundary]
+            result = await session.execute(
+                update(Recording)
+                .where(*step, given_up_by_another)
+                .values(analysis_state=func.json_remove(Recording.analysis_state, f"$.{analyzer}"))
+                .returning(Recording.id)
+                .execution_options(synchronize_session=False)
+            )
+            released += len(result.all())
+            await session.commit()
+        if each_chunk is not None:
+            each_chunk()
+        if boundary is None:
+            return released
+        if not isinstance(boundary, datetime) or (after is not None and boundary <= after):
+            # Each step ends later than the one before; anything else would
+            # walk the same step for ever
+            raise RuntimeError(f"release_exhausted made no progress past {after!r}")
+        after = boundary
 
 
 async def finish(
