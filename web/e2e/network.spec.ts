@@ -22,6 +22,15 @@ const SHED: Schemas["KnownWifiNetwork"] = {
   active: false,
 };
 
+const LINK: Schemas["WifiLink"] = {
+  network_id: HOME.id,
+  ssid: HOME.ssid,
+  connected_at: "2026-12-05T08:01:00Z",
+  signal_percent: 64,
+  band: "5ghz",
+  link_rate_bits_per_s: 144_400_000,
+};
+
 const STATUS: Schemas["NetworkStatus"] = {
   uplink: {
     type: "ethernet",
@@ -33,14 +42,7 @@ const STATUS: Schemas["NetworkStatus"] = {
     enabled: true,
     country: "DE",
     access_point_open: false,
-    link: {
-      network_id: HOME.id,
-      ssid: HOME.ssid,
-      connected_at: "2026-12-05T08:01:00Z",
-      signal_percent: 64,
-      band: "5ghz",
-      link_rate_bits_per_s: 144_400_000,
-    },
+    link: LINK,
   },
   last_trial: null,
 };
@@ -68,6 +70,66 @@ type Answer = { status?: number; json?: unknown } | undefined;
 
 function problem(status: number, code: string): Answer {
   return { status, json: { title: "Refused", status, code } };
+}
+
+/** A refusal of the values that echoes the password in every place a problem may carry text. */
+const ECHOING: Answer = {
+  status: 422,
+  json: {
+    title: "Unprocessable Content",
+    status: 422,
+    code: "validation_failed",
+    detail: `The password ${SECRET} is not a valid passphrase`,
+    errors: [{ pointer: "/password", code: "invalid", input: SECRET }],
+  },
+};
+
+/** The station on Wi-Fi: the network Garden carries the uplink. */
+const ON_WIFI: Schemas["NetworkStatus"] = {
+  ...STATUS,
+  uplink: {
+    type: "wifi",
+    connected_at: "2026-12-05T08:01:00Z",
+    ipv4_address: "192.168.178.41",
+    metered: false,
+  },
+};
+
+/** Records what the page writes to its console and every error it throws. */
+function watch(page: Page): string[] {
+  const logged: string[] = [];
+  page.on("console", (message) => logged.push(message.text()));
+  page.on("pageerror", (error) => logged.push(String(error)));
+  return logged;
+}
+
+/**
+ * Asserts that the password is nowhere the page could keep it: the address,
+ * the document with its attributes, any field's value, the history's state,
+ * the browser's storage, cookies and databases, the console, and the query
+ * or the body of any request but the one that carried it.
+ */
+async function expectNowhere(page: Page, requests: Asked[], logged: string[]): Promise<void> {
+  expect(page.url()).not.toContain(SECRET);
+  const traces = await page.evaluate(async () => ({
+    html: document.documentElement.outerHTML,
+    values: [...document.querySelectorAll("input, textarea, select")].map(
+      (element) => (element as HTMLInputElement).value,
+    ),
+    history: JSON.stringify(history.state ?? null),
+    local: JSON.stringify({ ...localStorage }),
+    session: JSON.stringify({ ...sessionStorage }),
+    cookie: document.cookie,
+    databases: JSON.stringify((await indexedDB.databases?.()) ?? []),
+  }));
+  expect(JSON.stringify(traces)).not.toContain(SECRET);
+  expect(logged.join("\n")).not.toContain(SECRET);
+  for (const request of requests) {
+    expect(request.query).not.toContain(SECRET);
+    if (request.method === "GET" || request.method === "DELETE") {
+      expect(JSON.stringify(request.body)).not.toContain(SECRET);
+    }
+  }
 }
 
 /**
@@ -166,12 +228,13 @@ test("a station without the network helper says the page is not there yet", asyn
 });
 
 test("a password goes into the request's body and nowhere else", async ({ page }) => {
+  const logged = watch(page);
   let refuse = false;
   const requests = await serve(page, {
     handle: (asked) => {
       if (asked.method !== "POST") return undefined;
       return refuse
-        ? problem(422, "validation_failed")
+        ? ECHOING
         : { status: 201, json: { ...SHED, id: "new-1", ssid: "Neighbour", active: false } };
     },
   });
@@ -180,15 +243,20 @@ test("a password goes into the request's body and nowhere else", async ({ page }
   const form = page.getByTestId("network-form");
   // Over plain HTTP the form says what can be read, when it matters and when not.
   await expect(form.getByTestId("network-plain")).toContainText("unencrypted");
-  await form.getByTestId("network-ssid").fill("Neighbour");
+  const name = form.getByTestId("network-ssid");
   const field = form.getByTestId("network-password");
+  // Nothing a browser or a password manager reads as a login of the station.
+  await expect(name).toHaveAttribute("name", "wifi-name");
+  await expect(field).toHaveAttribute("name", "wifi-key");
   await expect(field).toHaveAttribute("autocomplete", "new-password");
+  for (const mark of ["data-1p-ignore", "data-lpignore", "data-bwignore", "data-form-type"]) {
+    await expect(field).toHaveAttribute(mark);
+  }
+  await name.fill("Neighbour");
   await field.fill(SECRET);
-  // Showing it changes the field's type only.
+  // Showing it changes the field's type only, and sending hides it first.
   await form.getByTestId("network-password-toggle").click();
   await expect(field).toHaveAttribute("type", "text");
-  await form.getByTestId("network-password-toggle").click();
-  await expect(field).toHaveAttribute("type", "password");
   await form.getByTestId("network-form-submit").click();
   await expect(form).toHaveCount(0);
   expect(writes(requests)).toEqual([
@@ -200,28 +268,25 @@ test("a password goes into the request's body and nowhere else", async ({ page }
     },
   ]);
 
-  // A refusal says so in words of its own, and the field is empty when the form opens again.
+  // A refusal that echoes the password is told in the app's words, never the station's.
   refuse = true;
   await page.getByTestId("network-add").click();
-  await form.getByTestId("network-ssid").fill("Neighbour");
-  await form.getByTestId("network-password").fill(SECRET);
+  await name.fill("Neighbour");
+  await field.fill(SECRET);
+  await form.getByTestId("network-password-toggle").click();
   await form.getByTestId("network-form-submit").click();
   await expect(form.getByTestId("network-form-error")).toHaveText(
     "The station did not accept the request.",
   );
-  await form.getByRole("button", { name: "Cancel" }).click();
+  await expect(field).toHaveAttribute("type", "password");
+  await expect(field).toHaveValue(SECRET);
+  expect(await form.evaluate((element) => element.textContent)).not.toContain(SECRET);
+  await page.keyboard.press("Escape");
   await expect(form).toHaveCount(0);
   await page.getByTestId("network-add").click();
-  await expect(form.getByTestId("network-password")).toHaveValue("");
+  await expect(field).toHaveValue("");
   await form.getByRole("button", { name: "Cancel" }).click();
-
-  expect(page.url()).not.toContain(SECRET);
-  await expect(page.locator("body")).not.toContainText(SECRET);
-  const stored = await page.evaluate(() =>
-    JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }),
-  );
-  expect(stored).not.toContain(SECRET);
-  for (const request of requests) expect(request.query).not.toContain(SECRET);
+  await expectNowhere(page, requests, logged);
 });
 
 test("adding while a trial runs is a calm notice, and the form stays as typed", async ({
@@ -355,6 +420,7 @@ test("removing a network asks, and its last uplink asks again", async ({ page })
   await expect(confirm).toContainText("Remove Garden?");
   await confirm.getByTestId("confirm-action").click();
   await expect(confirm).toContainText("Garden is the station's only connection");
+  await expect(confirm.getByTestId("confirm-action")).toHaveText("Remove anyway");
   await confirm.getByTestId("confirm-action").click();
   await expect(confirm).toHaveCount(0);
   expect(writes(requests)).toEqual([
@@ -409,34 +475,87 @@ test("the country is proposed from the station's time zone and set only on reque
     .toEqual([{ method: "PATCH", path: "/network/wifi", query: "", body: { country: "DE" } }]);
 });
 
-test("a new password for the network the station is in asks before it switches", async ({
+test("a new password for the network that carries the uplink is a step of its own", async ({
   page,
 }) => {
+  const logged = watch(page);
+  let answer: Answer = ECHOING;
   const requests = await serve(page, {
-    handle: (asked) =>
-      asked.method === "PATCH"
-        ? {
-            status: 202,
-            json: {
-              network_id: "home-2",
-              replaces_network_id: HOME.id,
-              ssid: HOME.ssid,
-              outcome: "running",
-              started_at: "2026-12-05T18:50:00Z",
-              finished_at: null,
-            },
-          }
-        : undefined,
+    handle: (asked) => {
+      if (asked.method === "GET" && asked.path === "/network") return { json: ON_WIFI };
+      return asked.method === "PATCH" ? answer : undefined;
+    },
   });
   await page.goto("/settings/network");
   const garden = page.locator('[data-testid="known-network"][data-ssid="Garden"]');
   await garden.getByTestId("known-change").click();
   const form = page.getByTestId("network-form");
   await expect(form.getByTestId("network-password")).toHaveValue("");
-  await form.getByTestId("network-password").fill(SECRET);
-  await form.getByTestId("network-form-submit").click();
-  await expect(form.getByTestId("network-switch-note")).toContainText("after a short time");
+  const field = form.getByTestId("network-password");
+  await field.fill(SECRET);
+  // A double click on Save, or Enter twice, reaches the note, never the switch.
+  await form.getByTestId("network-form-submit").dblclick();
+  const note = form.getByTestId("network-switch-note");
+  await expect(note).toContainText("after a short time");
+  await note.getByTestId("network-switch-back").click();
+  await field.press("Enter");
+  await field.press("Enter");
+  await expect(note).toContainText("after a short time");
+  await expect(form.getByTestId("network-form-submit")).toHaveCount(0);
+  // The note comes into view, on a phone too, and a click on its button right after it appeared is not taken.
+  await expect(note.getByTestId("network-switch-confirm")).toBeInViewport();
+  const box = await note.getByTestId("network-switch-confirm").boundingBox();
+  if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(note.getByTestId("network-switch-confirm")).toBeEnabled();
   expect(writes(requests)).toEqual([]);
+  // Back leaves it unsent; asked again, the switch goes out once its button takes clicks.
+  await note.getByTestId("network-switch-back").click();
+  await expect(note).toHaveCount(0);
+  await form.getByTestId("network-form-submit").click();
+  await expect(note.getByTestId("network-switch-confirm")).toBeDisabled();
+  await note.getByTestId("network-switch-confirm").click();
+  // The station refused, echoing the key: the form tells the app's words and hides nothing it typed.
+  await expect(form.getByTestId("network-form-error")).toHaveText(
+    "The station did not accept the request.",
+  );
+  expect(await form.evaluate((element) => element.textContent)).not.toContain(SECRET);
+  answer = {
+    status: 202,
+    json: {
+      network_id: "home-2",
+      replaces_network_id: HOME.id,
+      ssid: HOME.ssid,
+      outcome: "running",
+      started_at: "2026-12-05T18:50:00Z",
+      finished_at: null,
+    },
+  };
+  await form.getByTestId("network-form-submit").click();
+  await note.getByTestId("network-switch-confirm").click();
+  await expect(form).toHaveCount(0);
+  const patch = {
+    method: "PATCH",
+    path: "/network/wifi/networks/home-1",
+    query: "",
+    body: { hidden: false, password: SECRET },
+  };
+  expect(writes(requests)).toEqual([patch, patch]);
+  await expectNowhere(page, requests, logged);
+});
+
+test("a new password while a cable carries the uplink is saved without a switch", async ({
+  page,
+}) => {
+  const requests = await serve(page, {
+    handle: (asked) => (asked.method === "PATCH" ? { json: HOME } : undefined),
+  });
+  await page.goto("/settings/network");
+  await page
+    .locator('[data-testid="known-network"][data-ssid="Garden"]')
+    .getByTestId("known-change")
+    .click();
+  const form = page.getByTestId("network-form");
+  await form.getByTestId("network-password").fill(SECRET);
   await form.getByTestId("network-form-submit").click();
   await expect(form).toHaveCount(0);
   expect(writes(requests)).toEqual([
@@ -447,7 +566,41 @@ test("a new password for the network the station is in asks before it switches",
       body: { hidden: false, password: SECRET },
     },
   ]);
-  await expect(page.locator("body")).not.toContainText(SECRET);
+});
+
+test("an open network the station is on is changed without sending a password", async ({
+  page,
+}) => {
+  const cafe = { ...HOME, ssid: "Cafe", has_password: false };
+  const requests = await serve(page, {
+    handle: (asked) => {
+      if (asked.method === "GET" && asked.path === "/network") {
+        return {
+          json: {
+            ...ON_WIFI,
+            wifi: { ...ON_WIFI.wifi, link: { ...LINK, ssid: "Cafe" } },
+          },
+        };
+      }
+      if (asked.method === "GET" && asked.path === "/network/wifi/networks") {
+        return { json: { items: [cafe, SHED], next_cursor: null } };
+      }
+      return asked.method === "PATCH" ? { json: { ...cafe, hidden: true } } : undefined;
+    },
+  });
+  await page.goto("/settings/network");
+  await page
+    .locator('[data-testid="known-network"][data-ssid="Cafe"]')
+    .getByTestId("known-change")
+    .click();
+  const form = page.getByTestId("network-form");
+  await expect(form.getByTestId("network-open")).toBeChecked();
+  await form.getByTestId("network-hidden").check();
+  await form.getByTestId("network-form-submit").click();
+  await expect(form).toHaveCount(0);
+  expect(writes(requests)).toEqual([
+    { method: "PATCH", path: "/network/wifi/networks/home-1", query: "", body: { hidden: true } },
+  ]);
 });
 
 test("a scan runs only on request and offers only networks the station can join", async ({
@@ -465,4 +618,152 @@ test("a scan runs only on request and offers only networks the station can join"
   await expect(visible.nth(2).getByTestId("visible-add")).toHaveCount(0);
   await visible.nth(1).getByTestId("visible-add").click();
   await expect(page.getByTestId("network-ssid")).toHaveValue("Neighbour");
+});
+
+test("a double click on Remove never answers the question of cutting the uplink", async ({
+  page,
+}) => {
+  const requests = await serve(page, {
+    handle: (asked) => (asked.method === "DELETE" ? problem(409, "last_uplink") : undefined),
+  });
+  await page.goto("/settings/network");
+  await page
+    .locator('[data-testid="known-network"][data-ssid="Garden"]')
+    .getByTestId("known-remove")
+    .click();
+  const confirm = page.getByTestId("confirm");
+  await expect(confirm.getByTestId("confirm-action")).toBeEnabled();
+  await confirm.getByTestId("confirm-action").dblclick();
+  await expect(confirm).toContainText("Cut the station off?");
+  // A second click where the button is, as soon as the question of the cut stands, is not taken.
+  const action = confirm.getByTestId("confirm-action");
+  const box = await action.boundingBox();
+  if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(action).toHaveText("Remove anyway");
+  await expect(action).toBeEnabled();
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirm).toHaveCount(0);
+  expect(writes(requests)).toEqual([
+    { method: "DELETE", path: "/network/wifi/networks/home-1", query: "", body: null },
+  ]);
+});
+
+test("a cancelled cut leaves the radio on, and a refused country shows the station's", async ({
+  page,
+}) => {
+  const requests = await serve(page, {
+    handle: (asked) => {
+      if (asked.method !== "PATCH") return undefined;
+      return "enabled" in (asked.body as object)
+        ? problem(409, "last_uplink")
+        : problem(409, "conflict");
+    },
+  });
+  await page.goto("/settings/network");
+  const toggle = page.getByRole("switch", { name: "Wi-Fi radio" });
+  await toggle.click();
+  const confirm = page.getByTestId("confirm");
+  await expect(confirm).toContainText("Cut the station off?");
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "Wi-Fi radio" })).toBeChecked();
+  const country = page.getByTestId("network-country");
+  await country.selectOption("FR");
+  await expect(page.getByTestId("network-radio-notice")).toHaveText(
+    "A trial is already running; its outcome follows shortly.",
+  );
+  await expect(page.getByTestId("network-country")).toHaveValue("DE");
+  expect(writes(requests).map((request) => request.body)).toEqual([
+    { enabled: false },
+    { country: "FR" },
+  ]);
+});
+
+test("moving among equal priorities counts the list anew, and a failed change reads it again", async ({
+  page,
+}) => {
+  const tied = ["Alder", "Birch", "Cedar"].map((ssid, index) => ({
+    ...SHED,
+    id: ssid.toLowerCase(),
+    ssid,
+    hidden: false,
+    priority: 0,
+    active: index === 0,
+  }));
+  const requests = await serve(page, {
+    handle: (asked) => {
+      if (asked.method === "GET" && asked.path === "/network/wifi/networks") {
+        return { json: { items: tied, next_cursor: null } };
+      }
+      if (asked.method !== "PATCH") return undefined;
+      return asked.path.endsWith("/cedar") ? problem(422, "validation_failed") : { json: tied[0] };
+    },
+  });
+  await page.goto("/settings/network");
+  await expect(page.getByTestId("known-network")).toHaveCount(3);
+  const lists = () =>
+    requests.filter((r) => r.method === "GET" && r.path === "/network/wifi/networks").length;
+  const before = lists();
+  await page.getByRole("button", { name: "Move Cedar up" }).click();
+  await expect(page.getByTestId("network-notice")).toHaveText(
+    "The station did not accept the request.",
+  );
+  await expect.poll(lists).toBeGreaterThan(before);
+  // Alder, Cedar, Birch: 2, 1, 0; Birch keeps its 0, Cedar's change is refused.
+  expect(writes(requests)).toEqual([
+    { method: "PATCH", path: "/network/wifi/networks/alder", query: "", body: { priority: 2 } },
+    { method: "PATCH", path: "/network/wifi/networks/cedar", query: "", body: { priority: 1 } },
+  ]);
+});
+
+test("an outcome the app does not know is told in words of its own", async ({ page }) => {
+  await serve(page, {
+    handle: (asked) =>
+      asked.method === "GET" && asked.path === "/network"
+        ? {
+            json: {
+              ...STATUS,
+              last_trial: {
+                network_id: SHED.id,
+                ssid: SHED.ssid,
+                outcome: "aborted",
+                reason: "radio_lost",
+                started_at: "2026-12-05T18:40:00Z",
+                finished_at: "2026-12-05T18:41:00Z",
+              },
+            },
+          }
+        : undefined,
+  });
+  await page.goto("/settings/network");
+  const trial = page.getByTestId("network-trial");
+  await expect(trial).toContainText("Shed: the trial ended at");
+  await expect(trial).toContainText("in a way this app does not know yet");
+  await expect(trial).not.toContainText("aborted");
+});
+
+test("while a trial runs the list waits for its outcome", async ({ page }) => {
+  await serve(page, {
+    handle: (asked) =>
+      asked.method === "GET" && asked.path === "/network"
+        ? {
+            json: {
+              ...STATUS,
+              last_trial: {
+                network_id: SHED.id,
+                ssid: SHED.ssid,
+                outcome: "running",
+                started_at: "2026-12-05T18:49:00Z",
+                finished_at: null,
+              },
+            },
+          }
+        : undefined,
+  });
+  await page.goto("/settings/network");
+  await expect(page.getByTestId("network-trial-wait")).toBeVisible();
+  for (const id of ["known-up", "known-down", "known-change", "known-remove", "known-connect"]) {
+    for (const button of await page.getByTestId(id).all()) await expect(button).toBeDisabled();
+  }
+  await expect(page.getByTestId("network-add")).toBeDisabled();
 });
