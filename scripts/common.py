@@ -51,6 +51,11 @@ def print_error(msg: str) -> None:
     print(f"{Colors.FAIL}❌ {msg}{Colors.ENDC}", file=sys.stderr)
 
 
+def on_ci() -> bool:
+    """Whether this runs on a CI runner, whose log others read: ``CI`` or ``GITHUB_ACTIONS``."""
+    return bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+
+
 def run_command(
     command: list[str],
     cwd: Path | str | None = None,
