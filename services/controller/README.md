@@ -383,10 +383,10 @@ This enables the Web-Interface dashboard to display system-wide resource gauges 
 
 > **Status:** ✅ Implemented · **User Story:** [US-C09](../../docs/user_stories/controller.md#us-c09-dienst-logs-live-im-browser-)
 
-The Controller forwards Tier 2 container logs to the Web-Interface via Redis Pub/Sub ([ADR-0022](../../docs/adr/0022-live-log-streaming.md)):
+The Controller forwards Tier 2 container logs via Redis Pub/Sub ([ADR-0022](../../docs/adr/0022-live-log-streaming.md)); the Station API reads them and serves them to the Station app:
 
 ```
-Service → stdout (structlog JSON) → Controller (podman logs --follow) → PUBLISH silvasonic:logs → Web-Interface (SSE) → Browser
+Service → stdout (structlog) → Controller (podman logs --follow) → PUBLISH silvasonic:logs → Station API (LogHub; GET /logs, GET /logs/stream as SSE) → Station app
 ```
 
 *   The Controller reads stdout of each managed container through **one** long-lived `podman logs --follow --timestamps` request, read by a daemon thread of its own (not asyncio's default executor).
@@ -394,7 +394,8 @@ Service → stdout (structlog JSON) → Controller (podman logs --follow) → PU
 *   A stream that ends is logged at info, one that fails at warning; either is re-attached after a backoff (5 s, doubling up to 60 s). An empty (possibly failed) container listing cancels no stream, and resume points survive a container's absence from the listing for 10 minutes.
 *   Each log line is published as JSON to the `silvasonic:logs` Redis channel; when a follow task falls 1000 lines behind, further lines are dropped.
 *   **Fire-and-forget:** If no subscriber is connected, log messages are simply discarded (no backpressure, no persistence).
-*   The Web-Interface subscribes and delivers logs to the browser via Server-Sent Events (SSE).
+*   The Station API holds one subscription per process, keeps the newest lines in memory and delivers them to the browser via Server-Sent Events (SSE); see the [API README](../api/README.md) §8 *Log lines*.
+*   The Tier 2 containers do not set `SILVASONIC_DEVELOPMENT_MODE`, so they log with structlog's console renderer, not JSON, and every line arrives as `raw`; a JSON line keeps only `event`, `level`, `timestamp`, `logger`, `exc_info` and `stack_info`.
 
 ---
 
