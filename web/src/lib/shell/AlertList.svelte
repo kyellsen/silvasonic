@@ -1,4 +1,4 @@
-<script lang="ts">
+<script lang="ts" generics="A extends Schemas['Alert']">
 // Active alerts as a list, for the bell and for Station › Diagnostics: the
 // app's words for each code (labels.ts, alerts.ts), what it concerns, since
 // when, and a link to the page of its cause where there is one. It reads no
@@ -17,15 +17,18 @@ let {
   now,
   microphoneName,
   href,
+  place,
   onfollow,
 }: {
-  alerts: Schemas["Alert"][];
+  alerts: A[];
   /** The present, against which "since when" is told. */
   now: Date;
   /** A microphone's name for an alert about it, or null while unknown. */
   microphoneName: (id: string) => string | null;
   /** The page of an alert's cause, or null where none shows it. */
-  href?: (alert: Schemas["Alert"]) => string | null;
+  href?: (alert: A) => string | null;
+  /** Where an alert comes from, before its detail: a fleet's station. */
+  place?: (alert: A) => string | null;
   /** Called when a link to a cause is followed, so that a popover can close. */
   onfollow?: () => void;
 } = $props();
@@ -34,7 +37,9 @@ let {
 <ul class="-mx-2 text-sm" data-testid="alerts">
   {#each alerts as alert (alert.id)}
     {@const path = href?.(alert) ?? null}
-    {@const detail = alertDetail(alert, microphoneName, i18n.locale, now)}
+    {@const detail = [place?.(alert), alertDetail(alert, microphoneName, i18n.locale, now)]
+      .filter(Boolean)
+      .join(" · ")}
     {@const remedy = alertRemedy(alert.code)}
     {#snippet body()}
       <StateDot tone={alert.severity === "critical" ? "danger" : "warning"} class="mt-1.5" />

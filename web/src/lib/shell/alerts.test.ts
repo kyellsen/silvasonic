@@ -28,6 +28,26 @@ describe("alertDetail", () => {
     expect(alertDetail(stalled, names, "en")).toBe("UltraMic");
   });
 
+  it("takes a fleet alert's own name of the microphone where the lookup has none", () => {
+    const stalled = alert({
+      code: "recording.stalled",
+      subject: { type: "microphone", id: "8e0f3a4c-0b6e-4c55-9d8e-2f1a3b4c5d6e" },
+      params: { microphone_name: "Garten Süd", last_segment_at: "2026-12-05T17:20:00Z" },
+    });
+    expect(alertDetail(stalled, names, "en")).toBe("Garten Süd");
+  });
+
+  it("says when a silent station last reported", () => {
+    const silent = alert({
+      code: "station.silent",
+      severity: "critical",
+      params: { last_report_at: "2026-12-05T15:32:24Z" },
+    });
+    expect(alertDetail(silent, names, "en", new Date("2026-12-05T17:32:24Z"))).toBe(
+      "last report 2 hr. ago",
+    );
+  });
+
   it("says how full the storage is and how many recordings wait", () => {
     const storage = alert({ code: "storage.warning", params: { used_percent: 82.4 } });
     expect(alertDetail(storage, names, "en")).toBe("82% used");
