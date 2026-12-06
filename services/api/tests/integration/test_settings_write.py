@@ -123,15 +123,15 @@ class Disk:
     """The recordings' filesystem as ``shutil.disk_usage`` reports it; the test sets its use."""
 
     def __init__(self) -> None:
-        """At 50 % of 1000 bytes, root's reserve left out."""
+        """At 50 % of a million bytes, root's reserve left out."""
         self.used_percent: float | None = 50.0
 
     def __call__(self, path: object) -> Usage:
         """Answer as ``shutil.disk_usage``, or fail as a missing mount does."""
         if self.used_percent is None:
             raise FileNotFoundError(path)
-        used = int(self.used_percent * 10)
-        return Usage(1050, used, 1000 - used)
+        used = round(self.used_percent * 10_000)
+        return Usage(1_050_000, used, 1_000_000 - used)
 
 
 @pytest.fixture
@@ -294,6 +294,20 @@ class TestUpdateSection:
         _assert_problem(response, 409, "would_delete_recordings")
         assert _first_error(response) == (f"/{field}", "would_delete_recordings")
         assert await _rows(seeded) == before
+
+    @pytest.mark.parametrize(("used", "status"), [(70.03, 409), (70.01, 200)])
+    async def test_use_is_compared_unrounded(
+        self, writable: httpx.AsyncClient, seeded: Station, disk: Disk, used: float, status: int
+    ) -> None:
+        """The Janitor compares the unrounded use: 70.02 is reached at 70.03, not at 70.01.
+
+        Rounded to 70.0, as the problem shows it, neither would reach it.
+        """
+        disk.used_percent = used
+        response = await _patch(writable, "storage", {"critical_percent": 70.02})
+        assert response.status_code == status, response.text
+        if status == 409:
+            assert "70.0 %" in response.json()["detail"]
 
     async def test_disk_that_cannot_be_measured(
         self, writable: httpx.AsyncClient, seeded: Station, disk: Disk

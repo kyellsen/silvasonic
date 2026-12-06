@@ -353,6 +353,8 @@ class TestWhatWouldBeDeleted:
             ({"warning_percent": 75.0}, 72.0, []),
             ({"warning_percent": 75.0}, 80.0, []),
             ({"emergency_percent": 85.0}, 85.0, ["emergency_percent"]),
+            ({"critical_percent": 70.02}, 70.03, ["critical_percent"]),
+            ({"critical_percent": 70.02}, 70.01, []),
         ],
         ids=[
             "now-reached",
@@ -364,6 +366,8 @@ class TestWhatWouldBeDeleted:
             "raised",
             "raised-while-above",
             "at-threshold",
+            "just-above-unrounded",
+            "just-below-unrounded",
         ],
     )
     def test_lowered_thresholds(

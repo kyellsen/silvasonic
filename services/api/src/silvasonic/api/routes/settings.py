@@ -289,7 +289,7 @@ class Deletion:
         return {
             "code": self.error.code,
             "fields": [entry.pointer for entry in self.error.errors],
-            "used_percent": self.used_percent,
+            "used_percent": None if self.used_percent is None else round(self.used_percent, 1),
         }
 
 
@@ -333,7 +333,8 @@ async def _deletions(
         return deletions
     if lowered := [field for field in _MODES if after[field] < before[field]]:
         try:
-            percent: float | None = round(used_percent(await disk_usage(storage_path)), 1)
+            # Compared unrounded, as the Janitor compares; rounded only where shown.
+            percent: float | None = used_percent(await disk_usage(storage_path))
         except ApiError:
             if not confirm:
                 raise
