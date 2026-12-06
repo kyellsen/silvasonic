@@ -437,6 +437,23 @@ class DetectionHeatmap(BaseModel):
     items: list[HeatmapCell]
 
 
+class ConfidenceBand(BaseModel):
+    """Detections in one tenth of confidence (``DetectionConfidence.items[]``).
+
+    ``confidence_to`` is exclusive, but the last band holds 1.0 as well.
+    """
+
+    confidence_from: float = Field(ge=0, le=1)
+    confidence_to: float = Field(ge=0, le=1)
+    detection_count: int
+
+
+class DetectionConfidence(BaseModel):
+    """Detections per tenth of confidence, the ten bands lowest first (``DetectionConfidence``)."""
+
+    items: list[ConfidenceBand]
+
+
 class CoverageBucket(BaseModel):
     """What one microphone recorded in one bucket (``RecordingCoverage.items[]``).
 

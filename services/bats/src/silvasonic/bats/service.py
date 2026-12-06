@@ -21,7 +21,7 @@ from silvasonic.bats.pull import (
     mark_skipped,
 )
 from silvasonic.bats.settings import BatsEnvSettings
-from silvasonic.bats.species import ANALYZER, register_species
+from silvasonic.bats.species import ANALYZER, label_species_id, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.bats.stats import BatsStats
 from silvasonic.core.database.analysis_models import register_analysis_model
@@ -29,6 +29,7 @@ from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.session import get_session
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_ERROR,
@@ -38,6 +39,7 @@ from silvasonic.core.schemas.analysis import (
 )
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
+from silvasonic.core.schemas.settings import valid_section
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
 
@@ -124,6 +126,12 @@ class BatsService(SilvaService):
         self._backlog_pending = 0
         self._housekeeping_due = 0.0
 
+        # Pictures and descriptions of the bat species: Wikipedia lookups in a
+        # task of their own, never in the analysis loop
+        self.enrichment = EnrichmentTask(
+            Path(env_settings.WORKSPACE_DIR), ANALYZER, label_species_id
+        )
+
     def get_extra_meta(self) -> dict[str, Any]:
         """Add backlog, counters and the model's provenance to the heartbeat."""
         analyzed = max(1, self.stats.total_analyzed)
@@ -146,7 +154,9 @@ class BatsService(SilvaService):
         """Load the worker's settings from the database.
 
         A station whose ``settings`` table has no ``bats`` section yet runs
-        on the defaults of ``BatsSettings``.
+        on the defaults of ``BatsSettings``.  A stored value the model
+        rejects costs only its own field, which keeps its value in use
+        (core's ``valid_section``); the worker logs ``bats.settings_invalid``.
         """
         async with get_session() as session:
             value = (
@@ -154,7 +164,14 @@ class BatsService(SilvaService):
                     select(SettingsSection.value).where(SettingsSection.section == SETTINGS_SECTION)
                 )
             ).scalar_one_or_none()
-        self.bats_config = BatsSettings(**(value or {}))
+        config, rejected = valid_section(BatsSettings, value or {}, self.bats_config)
+        if rejected:
+            log.error(
+                "bats.settings_invalid",
+                errors=[{"field": item.field, "error": item.error} for item in rejected],
+                replaced="section" if any(not item.field for item in rejected) else "fields",
+            )
+        self.bats_config = config
 
     async def _open_model(self) -> Classifier:
         """Return the classifier; opening the session verifies the weights."""
@@ -289,6 +306,15 @@ class BatsService(SilvaService):
             analysis.windows,
             analysis.windows_active,
         )
+        # Handing over returns at once: no I/O, and nothing from the lookup comes back here
+        self.enrichment.enqueue(detection.label for detection in detections)
+
+    async def _teardown(self) -> None:
+        """Stop the enrichment task, then the shared infrastructure."""
+        try:
+            await self.enrichment.stop()
+        finally:
+            await super()._teardown()
 
     async def run(self) -> None:
         """Open the model, then analyse recordings until shutdown."""
@@ -308,6 +334,7 @@ class BatsService(SilvaService):
         log.info("bats.model_ready", **model_meta(model.provenance))
         self.health.update_status("bats", True, "idle")
 
+        self.enrichment.start()
         while not self._shutdown_event.is_set():
             self.health.touch()
             self.stats.maybe_emit_summary()
