@@ -462,6 +462,7 @@ class ReconciliationLoop:
             del self._unhealthy_since[name]
         for name in set(self._heartbeat_seen) - seen:
             del self._heartbeat_seen[name]
+        self._kept_errors &= seen
         return healthy
 
     async def scan_and_sync_devices(self) -> int:
