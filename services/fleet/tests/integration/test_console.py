@@ -13,8 +13,9 @@ from fastapi import FastAPI
 from silvasonic.fleet.app import FleetServer, admin_app, public_app
 from silvasonic.fleet.console import IMMUTABLE, MUTABLE
 from silvasonic.fleet.settings import FleetServerSettings
+from starlette.types import Message, Scope
 
-from ._support import CONSOLE, PREFIX, Outbox
+from ._support import CONSOLE, HOST, PREFIX, Outbox
 
 INDEX = b"<!doctype html><title>Console</title>"
 SCRIPT = b"export const start = 1;"
@@ -37,6 +38,36 @@ def build(tmp_path: Path) -> Path:
 def server(settings: FleetServerSettings, build: Path) -> FleetServer:
     """A server whose settings name the build."""
     return FleetServer(settings.model_copy(update={"CONSOLE_DIR": build}), notifier=Outbox())
+
+
+async def _raw_get(app: FastAPI, path: str) -> tuple[int, dict[str, str]]:
+    """``GET path`` as it arrives, unnormalised: httpx would fold ``//`` and ``..``."""
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", HOST.encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 8001),
+    }
+    await app(scope, receive, send)
+    start = sent[0]
+    headers = {key.decode().lower(): value.decode() for key, value in start["headers"]}
+    return start["status"], headers
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -70,6 +101,16 @@ class TestTheAdminListenerServesTheBuild:
         assert response.content == INDEX
         assert response.headers["content-type"].startswith("text/html")
         assert response.headers["cache-control"] == MUTABLE
+
+    @pytest.mark.parametrize("path", ["/", "/stations", SCRIPT_PATH, "/favicon.svg"])
+    async def test_every_file_forbids_sniffing_and_framing(
+        self, admin: httpx.AsyncClient, path: str
+    ) -> None:
+        """A page of the Console inside a foreign frame would turn a decoy click into its own."""
+        response = await admin.get(path)
+
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
 
     async def test_a_hashed_file_is_kept_for_a_year(self, admin: httpx.AsyncClient) -> None:
         response = await admin.get(SCRIPT_PATH)
@@ -114,6 +155,26 @@ class TestTheApiStaysTheApi:
         assert response.status_code == 404
         assert response.headers["content-type"] == "application/problem+json"
         assert response.json()["code"] == "not_found"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "//api/v1/stations",
+            "//api/v1/nowhere",
+            "/API/v1/stations",
+            "/a/../api/v1/nowhere",
+            "/Healthy/x",
+        ],
+    )
+    async def test_an_api_path_however_written_is_no_page(
+        self, server: FleetServer, path: str
+    ) -> None:
+        """A script that joins its base URL badly gets a 404, not the Console's page."""
+        async with server.running():
+            status, headers = await _raw_get(admin_app(server), path)
+
+        assert status == 404
+        assert headers["content-type"] == "application/problem+json"
 
     async def test_a_wrong_method_on_a_route_stays_405(self, admin: httpx.AsyncClient) -> None:
         """A catch-all mount would take the path before the route's 405."""

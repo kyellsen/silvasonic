@@ -82,7 +82,9 @@ async def setup(tmp_path: Path, station_api: StationApi) -> AsyncIterator[Setup]
         await session.commit()
     switch = Switch(public_app(server))
     admin = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=admin_app(server)), base_url="http://fleet"
+        # A loopback name: the admin listener answers to no other by default.
+        transport=httpx.ASGITransport(app=admin_app(server)),
+        base_url="http://localhost",
     )
     fleet = httpx.AsyncClient(transport=switch, base_url="https://fleet.example.org")
     async with server.running(), station_api.client() as api, fleet, admin:

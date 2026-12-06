@@ -37,6 +37,11 @@ class FleetServerSettings(BaseSettings):
     #: Port of the listener for reading and administration.
     ADMIN_PORT: int = Field(default=8001, ge=0, le=65535)
 
+    #: Host names the admin listener answers to, comma-separated; any other
+    #: ``Host`` is refused (:mod:`silvasonic.fleet.hosts`).  Loopback by
+    #: default; add the proxy's name or the tailnet name people use.
+    ADMIN_HOSTNAMES: str = "localhost,127.0.0.1,[::1]"
+
     #: Addresses of the proxy whose ``X-Forwarded-For`` names the client in
     #: the access log, comma-separated, as Uvicorn takes them (addresses or
     #: networks).  Loopback: Caddy on the same machine, as ``deploy/fleet/``
