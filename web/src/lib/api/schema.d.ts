@@ -673,6 +673,26 @@ export interface paths {
         /**
          * Download detections as a file
          * @description Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+         *     The filters are those of `GET /detections`, so a file holds what that list shows; the order is
+         *     always `started_at`, oldest first.
+         *
+         *     **Limit.** A station exports at most 1 000 000 detections in one file unless it is configured
+         *     otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
+         *     narrow the time range or the filters. Without filters the limit applies to the whole history.
+         *
+         *     **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it.
+         *
+         *     **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
+         *     and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
+         *     `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the requested
+         *     language), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+         *     `review_state`, `corrected_species_id`, `review_note`. Timestamps are RFC 3339 in UTC; an absent
+         *     value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
+         *     `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
+         *     a formula.
+         *
+         *     The file is read in chunks, not as one snapshot: a detection written or deleted while it streams
+         *     may or may not be in it.
          */
         get: operations["exportDetections"];
         put?: never;
@@ -1412,6 +1432,7 @@ export interface components {
              * @example precondition_failed
              * @example precondition_required
              * @example validation_failed
+             * @example export_too_large
              * @example rate_limited
              * @example writes_disabled
              * @example database_busy
@@ -3836,6 +3857,7 @@ export interface operations {
                 category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
+                recording_id?: components["schemas"]["Uuid"];
                 /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 review_state?: components["parameters"]["ReviewStateFilter"];
@@ -3859,6 +3881,15 @@ export interface operations {
                 content: {
                     "text/csv": string;
                     "application/x-ndjson": string;
+                };
+            };
+            /** @description A parameter is invalid (`validation_failed`), or more detections match than the station exports in one file (`export_too_large`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             default: components["responses"]["Problem"];
