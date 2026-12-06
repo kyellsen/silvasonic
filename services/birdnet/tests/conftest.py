@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 from silvasonic.birdnet.labels import LabelTable
-from silvasonic.birdnet.wiki_enricher import WikiEnrichmentResult
+from silvasonic.core.enrichment.wiki_enricher import WikiEnrichmentResult
 
 
 @pytest.fixture(autouse=True)
@@ -24,11 +24,11 @@ def enrichment_io() -> Iterator[SimpleNamespace]:
     """
     with (
         patch(
-            "silvasonic.birdnet.enrichment_task.labels_to_enrich",
+            "silvasonic.core.enrichment.enrichment_task.labels_to_enrich",
             new=AsyncMock(return_value=[]),
         ) as seed,
         patch(
-            "silvasonic.birdnet.enrichment_task.enrich_if_needed",
+            "silvasonic.core.enrichment.enrichment_task.enrich_if_needed",
             new=AsyncMock(return_value=WikiEnrichmentResult(settled=True)),
         ) as lookup,
     ):

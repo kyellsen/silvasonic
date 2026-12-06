@@ -1,9 +1,11 @@
-"""Unit tests for the BirdNET wiki enricher module.
+"""Unit tests for the Wikipedia enricher.
 
 Tests cover:
 - Wikimedia thumbnail URL construction and Commons file names
 - Wikipedia and Commons API response parsing: plain text only
 - What is skipped: no species row, sound classes, recent lookups, complete rows
+- The row is found by the analyzer's species id, the article by the row's
+  scientific name, whatever the label looks like
 - What a lookup stores: plain-text descriptions with source and licence,
   a Commons picture with author and licence — nothing that cannot be attributed
 - No database transaction is open while the network is used (ADR-0037)
@@ -23,10 +25,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from silvasonic.birdnet import wiki_enricher
-from silvasonic.birdnet.wiki_enricher import (
+from silvasonic.core.enrichment import wiki_enricher
+from silvasonic.core.enrichment.wiki_enricher import (
     TEXT_LICENSE,
     ImageAttribution,
+    WikiEnrichmentResult,
     WikiUnreachableError,
     _commons_file_name,
     _make_thumb_url,
@@ -35,7 +38,11 @@ from silvasonic.birdnet.wiki_enricher import (
     fetch_wiki_summary,
     plain_text,
 )
+from silvasonic.core.schemas.species import species_id as slug
 
+#: The lookups here are those of an analyzer whose labels read
+#: ``"<scientific name>_<common name>"``, as BirdNET's do.
+ANALYZER = "birdnet"
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
 COMMONS_IMAGE = "https://upload.wikimedia.org/wikipedia/commons/a/a9/Blackbird.jpg"
 LOCAL_IMAGE = "https://upload.wikimedia.org/wikipedia/en/b/b1/Logo.png"
@@ -108,9 +115,22 @@ def _fake_client(response: MagicMock) -> AsyncMock:
     return client
 
 
+def _species_id_of(label: str) -> str:
+    """The species id of a label ``"<scientific name>_<common name>"``."""
+    return slug(label.split("_")[0])
+
+
+async def _lookup(label: str, workspace: Path, **kwargs: Any) -> WikiEnrichmentResult:
+    """``enrich_if_needed`` for the analyzer above."""
+    return await enrich_if_needed(
+        label, workspace, analyzer=ANALYZER, species_id_of=_species_id_of, **kwargs
+    )
+
+
 def _species_row(
     species_id: str = "turdus-merula",
     *,
+    scientific_name: str = "Turdus merula",
     category: str = "bird",
     descriptions: dict[str, str] | None = None,
     image_path: str | None = None,
@@ -118,6 +138,7 @@ def _species_row(
     """A stand-in for a ``Species`` ORM row."""
     row = MagicMock()
     row.id = species_id
+    row.scientific_name = scientific_name
     row.category = category
     row.descriptions = descriptions if descriptions is not None else {}
     row.description_sources = {}
@@ -140,6 +161,7 @@ class FakeDatabase:
         """Serve ``row`` to every species lookup."""
         self.row = row
         self.open = False
+        self.selects: list[Any] = []
         self.writes: list[Any] = []
 
     @asynccontextmanager
@@ -151,6 +173,7 @@ class FakeDatabase:
 
         async def execute(stmt: Any) -> Any:
             if stmt.is_select:
+                self.selects.append(stmt.compile().params)
                 return lookup
             self.writes.append(stmt.compile().params)
             return MagicMock()
@@ -166,7 +189,7 @@ class FakeDatabase:
 def _fresh_lookup_state() -> Iterator[None]:
     """Each test starts without remembered lookups and without real sleeps."""
     wiki_enricher._next_attempt.clear()
-    with patch("silvasonic.birdnet.wiki_enricher.asyncio.sleep", new=AsyncMock()):
+    with patch("silvasonic.core.enrichment.wiki_enricher.asyncio.sleep", new=AsyncMock()):
         yield
     wiki_enricher._next_attempt.clear()
 
@@ -195,12 +218,16 @@ def _patched(
     return (
         fetch_mock,
         (
-            patch("silvasonic.birdnet.wiki_enricher.get_session", side_effect=db.session),
-            patch("silvasonic.birdnet.wiki_enricher.fetch_wiki_summary", new=fetch_mock),
+            patch("silvasonic.core.enrichment.wiki_enricher.get_session", side_effect=db.session),
+            patch("silvasonic.core.enrichment.wiki_enricher.fetch_wiki_summary", new=fetch_mock),
             patch(
-                "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution", side_effect=commons
+                "silvasonic.core.enrichment.wiki_enricher.fetch_commons_attribution",
+                side_effect=commons,
             ),
-            patch("silvasonic.birdnet.wiki_enricher._download_image", side_effect=fake_download),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher._download_image",
+                side_effect=fake_download,
+            ),
         ),
     )
 
@@ -208,7 +235,7 @@ def _patched(
 async def _run(db: FakeDatabase, tmp_path: Path, label: str = BLACKBIRD, **kwargs: Any) -> Any:
     fetch, patches = _patched(db, **kwargs)
     with patches[0], patches[1], patches[2], patches[3]:
-        result = await enrich_if_needed(label, tmp_path)
+        result = await _lookup(label, tmp_path)
     return result, fetch
 
 
@@ -299,7 +326,9 @@ class TestFetchers:
 
     async def test_summary_is_plain_text(self) -> None:
         client = _fake_client(_fake_response(200, _WIKI_BLACKBIRD_RESPONSE))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             result = await fetch_wiki_summary("Turdus merula", "en")
 
         assert result is not None
@@ -310,7 +339,9 @@ class TestFetchers:
 
     async def test_unknown_species_returns_none(self) -> None:
         client = _fake_client(_fake_response(404))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             assert await fetch_wiki_summary("Nonexistent birdus", "en") is None
 
     async def test_no_connection_is_reported_and_not_retried_here(self) -> None:
@@ -318,7 +349,9 @@ class TestFetchers:
         client = _fake_client(_fake_response(200, _WIKI_BLACKBIRD_RESPONSE))
         client.get = AsyncMock(side_effect=httpx.ConnectError("no route to host"))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError, match="ConnectError"),
         ):
             await fetch_wiki_summary("Turdus merula", "en")
@@ -329,7 +362,9 @@ class TestFetchers:
         client = _fake_client(_fake_response(200, _WIKI_BLACKBIRD_RESPONSE))
         client.get = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError),
         ):
             await fetch_wiki_summary("Turdus merula", "en")
@@ -339,7 +374,9 @@ class TestFetchers:
         """A server error says "not now", not "no article": it must not count as a lookup."""
         client = _fake_client(_fake_response(status_code))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError, match=str(status_code)),
         ):
             await fetch_wiki_summary("Turdus merula", "en")
@@ -349,7 +386,9 @@ class TestFetchers:
     async def test_rate_limit_that_lasts_is_reported_as_unreachable(self) -> None:
         client = _fake_client(_fake_response(429))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError, match="429"),
         ):
             await fetch_wiki_summary("Turdus merula", "en")
@@ -362,7 +401,9 @@ class TestFetchers:
         client.get = AsyncMock(
             side_effect=[_fake_response(429), _fake_response(200, _WIKI_BLACKBIRD_RESPONSE)]
         )
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             result = await fetch_wiki_summary("Turdus merula", "en")
 
         assert result is not None
@@ -372,7 +413,9 @@ class TestFetchers:
     async def test_commons_server_error_is_unreachable(self, status_code: int) -> None:
         client = _fake_client(_fake_response(status_code))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError, match=str(status_code)),
         ):
             await fetch_commons_attribution(COMMONS_IMAGE)
@@ -381,7 +424,9 @@ class TestFetchers:
         client = _fake_client(_fake_response(200, _COMMONS_RESPONSE))
         client.get = AsyncMock(side_effect=httpx.ConnectError("no route to host"))
         with (
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client),
+            patch(
+                "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+            ),
             pytest.raises(WikiUnreachableError, match="ConnectError"),
         ):
             await fetch_commons_attribution(COMMONS_IMAGE)
@@ -389,7 +434,9 @@ class TestFetchers:
     async def test_commons_file_that_is_gone_gives_nothing(self) -> None:
         """A missing file is an answer: no picture, and the lookup counts."""
         client = _fake_client(_fake_response(404))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             assert await fetch_commons_attribution(COMMONS_IMAGE) is None
 
     async def test_commons_author_falls_back_to_credit(self) -> None:
@@ -411,7 +458,9 @@ class TestFetchers:
             }
         }
         client = _fake_client(_fake_response(200, response))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             attribution = await fetch_commons_attribution(COMMONS_IMAGE)
 
         assert attribution == ImageAttribution(
@@ -423,7 +472,9 @@ class TestFetchers:
 
     async def test_commons_attribution_parsed_to_text(self) -> None:
         client = _fake_client(_fake_response(200, _COMMONS_RESPONSE))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             attribution = await fetch_commons_attribution(COMMONS_IMAGE)
 
         assert attribution == ATTRIBUTION
@@ -434,11 +485,13 @@ class TestFetchers:
             "query": {"pages": {"1": {"imageinfo": [{"descriptionurl": "x", "extmetadata": {}}]}}}
         }
         client = _fake_client(_fake_response(200, response))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             assert await fetch_commons_attribution(COMMONS_IMAGE) is None
 
     async def test_local_wikipedia_upload_is_never_asked_about(self) -> None:
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient") as client_cls:
+        with patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient") as client_cls:
             assert await fetch_commons_attribution(LOCAL_IMAGE) is None
         client_cls.assert_not_called()
 
@@ -481,14 +534,18 @@ class TestOnlyWebAddressesAreKept:
     @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
     async def test_file_page_that_is_no_web_address_means_no_picture(self, url: str) -> None:
         client = _fake_client(_fake_response(200, _commons_answer(url, ATTRIBUTION.license_url)))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             assert await fetch_commons_attribution(COMMONS_IMAGE) is None
 
     @pytest.mark.parametrize("url", NOT_A_WEB_ADDRESS)
     async def test_licence_url_that_is_no_web_address_is_left_empty(self, url: str) -> None:
         """Licence name and file page are enough to keep the picture."""
         client = _fake_client(_fake_response(200, _commons_answer(ATTRIBUTION.page_url, url)))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             attribution = await fetch_commons_attribution(COMMONS_IMAGE)
 
         assert attribution == ImageAttribution(
@@ -504,7 +561,9 @@ class TestOnlyWebAddressesAreKept:
             "HTTPS://creativecommons.org/licenses/by-sa/2.5",
         )
         client = _fake_client(_fake_response(200, answer))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             attribution = await fetch_commons_attribution(COMMONS_IMAGE)
 
         assert attribution is not None
@@ -515,7 +574,9 @@ class TestOnlyWebAddressesAreKept:
     async def test_summary_drops_an_article_url_that_is_no_web_address(self, url: str) -> None:
         answer = {**_WIKI_BLACKBIRD_RESPONSE, "content_urls": {"desktop": {"page": url}}}
         client = _fake_client(_fake_response(200, answer))
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", return_value=client):
+        with patch(
+            "silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", return_value=client
+        ):
             result = await fetch_wiki_summary("Turdus merula", "en")
 
         assert result is not None
@@ -575,6 +636,29 @@ class TestEnrichSkipsLookup:
         db = FakeDatabase(_species_row("engine", category="other"))
         _, fetch = await _run(db, tmp_path, "Engine_Engine", summary=_summary)
         fetch.assert_not_awaited()
+
+    async def test_row_by_the_analyzers_species_id_article_by_its_scientific_name(
+        self, tmp_path: Path
+    ) -> None:
+        """A label of another format (a bat model's bare scientific name) finds both."""
+        pipistrelle = "Pipistrellus pipistrellus"
+        db = FakeDatabase(
+            _species_row("pipistrellus-pipistrellus", scientific_name=pipistrelle, category="bat")
+        )
+        fetch, patches = _patched(db, summary=_summary)
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = await enrich_if_needed(
+                pipistrelle, tmp_path, analyzer="bats", species_id_of=slug
+            )
+
+        (select_params,) = db.selects
+        assert sorted(select_params.values()) == ["bats", "pipistrellus-pipistrellus"]
+        assert sorted(call.args for call in fetch.await_args_list) == [
+            (pipistrelle, "de"),
+            (pipistrelle, "en"),
+        ]
+        assert result.image_path == "wiki/img/pipistrellus-pipistrellus.jpg"
+        assert result.settled is True
 
     async def test_failed_lookup_is_not_repeated_at_once(self, tmp_path: Path) -> None:
         db = FakeDatabase(_species_row())
@@ -701,10 +785,10 @@ class TestEnrichStores:
             yield  # pragma: no cover
 
         with (
-            patch("silvasonic.birdnet.wiki_enricher.get_session", side_effect=broken),
+            patch("silvasonic.core.enrichment.wiki_enricher.get_session", side_effect=broken),
             pytest.raises(ConnectionError),
         ):
-            await enrich_if_needed(BLACKBIRD, tmp_path)
+            await _lookup(BLACKBIRD, tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -748,9 +832,9 @@ class TestUnreachable:
             raise WikiUnreachableError("HTTP 503 from Commons")
 
         target = (
-            "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution"
+            "silvasonic.core.enrichment.wiki_enricher.fetch_commons_attribution"
             if failing == "commons"
-            else "silvasonic.birdnet.wiki_enricher._download_image"
+            else "silvasonic.core.enrichment.wiki_enricher._download_image"
         )
         swap = 2 if failing == "commons" else 3
         patches = (*patches[:swap], patch(target, side_effect=unreachable), *patches[swap + 1 :])
@@ -762,7 +846,7 @@ class TestUnreachable:
             patches[3],
             pytest.raises(WikiUnreachableError),
         ):
-            await enrich_if_needed(BLACKBIRD, tmp_path)
+            await _lookup(BLACKBIRD, tmp_path)
 
         (write,) = db.writes
         assert write["descriptions"] == {"en": "Blackbird (en).", "de": "Blackbird (de)."}
@@ -910,7 +994,7 @@ class TestDownload:
 
     @staticmethod
     async def _download(server: FakeImageServer) -> bool:
-        with patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=server):
+        with patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=server):
             return await wiki_enricher._download_image(COMMONS_IMAGE, server.dest)
 
     async def test_picture_is_streamed_aside_and_then_put_in_place(self, tmp_path: Path) -> None:
@@ -1042,18 +1126,18 @@ class TestDownload:
         server = FakeImageServer(dest, [b"\xff\xd8whole-picture"])
 
         with (
-            patch("silvasonic.birdnet.wiki_enricher.get_session", side_effect=db.session),
+            patch("silvasonic.core.enrichment.wiki_enricher.get_session", side_effect=db.session),
             patch(
-                "silvasonic.birdnet.wiki_enricher.fetch_wiki_summary",
+                "silvasonic.core.enrichment.wiki_enricher.fetch_wiki_summary",
                 new=AsyncMock(side_effect=lambda _name, lang: _summary(lang)),
             ),
             patch(
-                "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution",
+                "silvasonic.core.enrichment.wiki_enricher.fetch_commons_attribution",
                 new=AsyncMock(return_value=ATTRIBUTION),
             ),
-            patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=server),
+            patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=server),
         ):
-            result = await enrich_if_needed(BLACKBIRD, tmp_path)
+            result = await _lookup(BLACKBIRD, tmp_path)
 
         assert server.chunks_served == 1  # the leftover did not pass for the picture
         assert result.image_path == "wiki/img/turdus-merula.jpg"
