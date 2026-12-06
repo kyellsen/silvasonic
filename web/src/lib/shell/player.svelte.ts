@@ -50,13 +50,23 @@ class Player {
     return audio;
   }
 
-  /** Starts a clip; the bar appears. */
-  play(track: Track): void {
+  /** Starts a clip, from its beginning or `from` seconds into it; the bar appears. */
+  play(track: Track, from = 0): void {
     const audio = this.#element();
     this.track = track;
     this.failed = false;
     this.progress = 0;
     audio.src = track.src;
+    // A position set before the file is read is lost: it moves there once its length is known.
+    if (from > 0) {
+      audio.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (this.track?.src === track.src) audio.currentTime = from;
+        },
+        { once: true },
+      );
+    }
     // A refused or failed start arrives as the element's `error` event too.
     audio.play().catch(() => {});
   }
