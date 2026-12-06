@@ -66,11 +66,11 @@ None of this phase is built. The contract defines the operations (`/setup`, nine
 
 **Goal:** One failure mode less: no service depends on a broker for its status, and an outage of it cannot evict a Recorder.
 
-Not started. Heartbeats, the log forwarder, the nudge and the API's status and log reads all use Redis today. This phase moves the status in two steps, each reversible on its own (ADR-0041 §5); the logs and the `redis` container stay until v0.13.0.
+Step 1 done: every heartbeat also goes to `<runtime>/<instance_id>/status.json`, and the API reads status from those files; the Controller's watchdog, the log forwarder and the nudge still use Redis. This phase moves the status in two steps, each reversible on its own (ADR-0041 §5); the logs and the `redis` container stay until v0.13.0.
 
 ### Tasks
 
-- [ ] Step 1, writer and readers: the core heartbeat writes a status file per service instance into the runtime directory, with a typed schema in core, beside the Redis key it writes today; it stays the only place services publish status. `compose.yml` and the Controller's container specifications mount the directory; the API reads status from the files. Tests show that a missing, stale or unreadable file stops no Recorder
+- [x] Step 1, writer and readers: the core heartbeat writes a status file per service instance into the runtime directory, with a typed schema in core, beside the Redis key it writes today; it stays the only place services publish status. `compose.yml` and the Controller's container specifications mount the directory; the API reads status from the files. Tests show that a missing, stale or unreadable file stops no Recorder *(`services/controller/tests/unit/test_reconciler_status_files.py`; a runtime mount the Controller cannot make or Podman refuses is left out, so it never keeps a Recorder from starting)*
 - [ ] Step 2, the watchdog: the Controller's watchdog reads the status file with the same grace period and the same monotonic-clock rule as today, and judges nothing in a cycle in which it cannot read the directory; then the Redis status key, the `silvasonic:status` channel and the reconcile nudge are removed, and the reconciler's one-second loop picks up changes
 - [ ] Integration, system and smoke tests move from Redis keys to status files; the health reconciliation test ages the file instead of deleting a key
 
@@ -105,7 +105,7 @@ Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the l
 
 **The rest:**
 
-- Phase 4, the status stage of ADR-0041: Redis is still the status, log and nudge channel.
+- Phase 4, step 2 of the status stage of ADR-0041: the watchdog still reads Redis, which also carries the logs and the nudge.
 - Closed schemas in the response check and the compatibility check against `main` (ADR-0032).
 - The remaining core writes: `PATCH /settings/{section}`, `PATCH /microphones/{id}`, the profile writes, `DELETE /recordings/{id}`, `PATCH /detections/{id}` (review) and `/sync/target` with its test. `GET /events` and its stream.
 - The 21 planned operations.
