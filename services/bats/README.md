@@ -186,14 +186,14 @@ What the floors take as background:
 
 A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
 
-A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic.core.schemas.bats.BatsAnalysisState`, the general entry with five more keys:
+A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic.core.schemas.bats.BatsAnalysisState`, the general entry with six more keys:
 
 ```json
 {"bats": {"state": "done", "reason": null, "finished_at": "2027-05-02T21:14:09Z",
           "detection_count": 0,
           "ultrasonic_activity": true, "activity_db": 27.3,
           "windows": 19, "windows_active": 4,
-          "trigger_min_frequency_hz": 9000.0}}
+          "trigger_min_frequency_hz": 9000.0, "trigger_rule": 2}}
 ```
 
 | Key | Meaning |
@@ -202,8 +202,9 @@ A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic
 | `activity_db` | Level of the recording's strongest window: the highest threshold at which the trigger would still have fired. It does not depend on the threshold in force |
 | `windows`, `windows_active` | Analysis windows of the recording, and how many of them were active |
 | `trigger_min_frequency_hz` | The band edge in force when the recording was analysed. `activity_db` is a level in that band |
+| `trigger_rule` | The rule the trigger computed `activity_db` with (`TRIGGER_RULE` in the schema). 2 is the averaged floor with the sustained excess, since 2026-12-06. An entry without the key is rule 1, the plain floor alone |
 
-The model sees active windows only, so a recording with a detection always has `ultrasonic_activity = true`. A `failed` or `skipped` entry has none of the five keys.
+The model sees active windows only, so a recording with a detection always has `ultrasonic_activity = true`. A `failed` or `skipped` entry has none of the six keys.
 
 **Counting a night.** Recordings keep their row after the audio is deleted, so the trigger rate of every night stays countable, and `activity_db` tells what another threshold would have kept, without the audio:
 
@@ -215,10 +216,11 @@ SELECT date(started_at, '-12 hours') AS night,
        sum(json_extract(analysis_state, '$.bats.windows_active')) AS windows_active
 FROM recordings
 WHERE json_extract(analysis_state, '$.bats.state') = 'done'
+  AND coalesce(json_extract(analysis_state, '$.bats.trigger_rule'), 1) = 2
 GROUP BY night;
 ```
 
-`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels written before the averaged floor (2026-12-06, plain floor alone) are on another scale and compare with none written since.
+`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels of rule 1 (before 2026-12-06, plain floor alone) are on another scale and compare with none of rule 2, so the query keeps one rule.
 
 > [!NOTE]
 > The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-quiet-room-2026-12-06)).

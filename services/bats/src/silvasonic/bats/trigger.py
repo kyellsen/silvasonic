@@ -43,7 +43,9 @@ leaves the plain quartile no gaps, so it sets the plain floor as well: calls
 
 The threshold is a comparison at the very end. The level itself does not
 depend on it, so the level stored with a recording tells what any other
-threshold would have decided.
+threshold would have decided. The entry names the rule the level was
+computed with (``TRIGGER_RULE`` in ``silvasonic.core.schemas.bats``, 2 for
+this one); a change to how the level is computed raises it.
 
 It runs here, in the worker, never in the Recorder (ADR-0046, Data Capture
 Integrity).
