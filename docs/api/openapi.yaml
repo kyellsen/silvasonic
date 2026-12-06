@@ -2198,10 +2198,18 @@ components:
       required: [state]
       properties:
         state: {type: string, enum: [pending, done, failed, skipped]}
-        reason: {type: [string, 'null'], description: 'Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `error`'}
+        reason: {type: [string, 'null'], description: 'Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `attempts_exhausted`, `error`'}
         finished_at: {$ref: '#/components/schemas/NullableTimestamp'}
         detection_count: {type: [integer, 'null']}
         activity: {type: [boolean, 'null'], description: 'Whether the analyzer''s activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`)'}
+        model:
+          type: [string, 'null']
+          examples: [birdnet-2.4]
+          description: >-
+            The model that gave up on the recording, as the analyzer's `model` setting names it;
+            set only on `failed` with reason `attempts_exhausted`, since another model tries the
+            recording again. `null` otherwise, and for an entry recorded before the analyzer
+            named its model
     Recording:
       type: object
       required: [id, microphone_id, started_at, duration_s, clock_synced, sample_rate_hz, raw, analysis, detection_count]

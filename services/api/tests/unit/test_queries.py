@@ -122,6 +122,23 @@ class TestRecordingQueries:
         failed = {"bats": {"state": "failed", "finished_at": finished, "ultrasonic_activity": True}}
         assert recordings.analysis_of(failed, {"bats"}, False)["bats"].activity is None
 
+    def test_model_that_gave_up(self) -> None:
+        """Only an entry given up names its model; an older one without it shows none."""
+        finished = "2026-11-10T06:30:00Z"
+        given_up = {"state": "failed", "reason": "attempts_exhausted", "finished_at": finished}
+        stored = {
+            "birdnet": given_up | {"model": "birdnet-2.4"},
+            "bats": given_up,  # written before the analyzer named its model
+        }
+        result = recordings.analysis_of(stored, {"birdnet", "bats"}, deleted=False)
+        assert (result["birdnet"].model, result["bats"].model) == ("birdnet-2.4", None)
+        error = {"birdnet": given_up | {"reason": "error", "model": "birdnet-2.4"}}
+        assert recordings.analysis_of(error, {"birdnet"}, False)["birdnet"].model is None
+        done = {"state": "done", "finished_at": finished, "model": "birdnet-2.4"}
+        assert (
+            recordings.analysis_of({"birdnet": done}, {"birdnet"}, False)["birdnet"].model is None
+        )
+
     def test_activity_filter_paths(self) -> None:
         """Only analyzers with a trigger become JSON paths; none at all matches nothing."""
         sql = _sql(recordings.activity_found(["bats", "$.x') OR 1=1 --"]))
