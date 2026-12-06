@@ -52,8 +52,36 @@ class _BrokenChannel(_Channel):
         raise OSError("Name or service not known")
 
 
-def _notifier(monkeypatch: pytest.MonkeyPatch, *channels: _Channel) -> AppriseNotifier:
-    notifier = AppriseNotifier([])
+class _AnsweringOnceTheOtherWasAsked(_Channel):
+    """A channel that answers only once another channel has been asked."""
+
+    def __init__(self, other: _Channel) -> None:
+        """Wait for ``other``."""
+        super().__init__(takes=True)
+        self.other = other
+
+    async def async_notify(self, **message: Any) -> bool:
+        self.calls.append(message)
+        while not self.other.calls:
+            await asyncio.sleep(0.001)
+        return True
+
+
+class _Monotonic:
+    """A monotonic clock the test moves."""
+
+    def __init__(self) -> None:
+        """At zero."""
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _notifier(
+    monkeypatch: pytest.MonkeyPatch, *channels: _Channel, monotonic: _Monotonic | None = None
+) -> AppriseNotifier:
+    notifier = AppriseNotifier([], monotonic=monotonic or _Monotonic())
     named = [(f"{position}:test", channel) for position, channel in enumerate(channels, start=1)]
     monkeypatch.setattr(notifier, "_channels", named)
     return notifier
@@ -166,6 +194,54 @@ class TestAppriseNotifier:
 
         assert len(mail.calls) == 1
         assert [(entry["channel"], entry["reason"]) for entry in logs] == [("1:test", "timeout")]
+
+    async def test_the_channels_are_asked_at_the_same_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One after the other, a channel that hangs would hold up the next (review finding 4)."""
+        monkeypatch.setattr(notify_module, "SEND_TIMEOUT_S", 2.0)
+        mail = _Channel(takes=True)
+        push = _AnsweringOnceTheOtherWasAsked(mail)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(_notifier(monkeypatch, push, mail).send(RAISED), 5)
+
+        assert (len(push.calls), len(mail.calls)) == (1, 1)
+        assert logs == []
+
+    async def test_a_channel_that_did_not_answer_rests_and_is_asked_again_later(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A channel that hangs costs its time once, not once per message."""
+        monkeypatch.setattr(notify_module, "SEND_TIMEOUT_S", 0.05)
+        clock = _Monotonic()
+        silent, mail = _SilentChannel(True), _Channel(takes=True)
+        notifier = _notifier(monkeypatch, silent, mail, monotonic=clock)
+
+        await asyncio.wait_for(notifier.send(RAISED), 5)
+        clock.now += notify_module.REST_S - 1
+        with capture_logs() as logs:
+            await asyncio.wait_for(notifier.send(OVER), 5)
+        resting = (len(silent.calls), len(mail.calls), logs)
+        clock.now += 1
+        await asyncio.wait_for(notifier.send(RAISED), 5)
+
+        assert resting == (1, 2, [])
+        assert (len(silent.calls), len(mail.calls)) == (2, 3)
+
+    async def test_when_every_channel_rests_the_message_waits_without_asking(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(notify_module, "SEND_TIMEOUT_S", 0.05)
+        silent = _SilentChannel(True)
+        notifier = _notifier(monkeypatch, silent)
+        with pytest.raises(NotifyError):
+            await asyncio.wait_for(notifier.send(RAISED), 5)
+
+        with pytest.raises(NotifyError, match=r"none of 1 channels took the message \(1 resting\)"):
+            await asyncio.wait_for(notifier.send(RAISED), 0.04)
+
+        assert len(silent.calls) == 1
 
     async def test_a_channel_that_raises_is_a_channel_that_failed(
         self, monkeypatch: pytest.MonkeyPatch

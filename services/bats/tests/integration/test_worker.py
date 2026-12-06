@@ -33,6 +33,7 @@ from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, Analysi
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
+from structlog.testing import CapturingLogger
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 NOCTULE = "Nyctalus noctula"
@@ -129,6 +130,31 @@ class TestSettings:
         assert service.bats_config.min_confidence == 0.8
         assert service.bats_config.processing_order == "newest_first"
         assert service.bats_config.clip_padding_s == BatsSettings().clip_padding_s
+
+    async def test_a_rejected_value_costs_only_its_field(
+        self, tmp_path: Path, fake_classifier: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A value outside its bound keeps the value in use; the others apply."""
+        logged = CapturingLogger()
+        monkeypatch.setattr(service_module, "log", logged)
+        async with get_session() as session:
+            session.add(
+                SettingsSection(section="bats", value={"min_confidence": 0.8, "thread_count": 0})
+            )
+            await session.commit()
+        service = _service(tmp_path, fake_classifier())
+        service.bats_config = BatsSettings(thread_count=2)
+
+        await service.load_config()
+
+        assert service.bats_config == BatsSettings(min_confidence=0.8, thread_count=2)
+        [call] = [call for call in logged.calls if call.args == ("bats.settings_invalid",)]
+        assert call.kwargs == {
+            "errors": [
+                {"field": "thread_count", "error": "Input should be greater than or equal to 1"}
+            ],
+            "replaced": "fields",
+        }
 
     async def test_change_is_picked_up_by_the_snapshot_refresh(
         self, tmp_path: Path, fake_classifier: Any

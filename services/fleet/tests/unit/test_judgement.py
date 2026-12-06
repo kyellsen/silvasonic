@@ -146,8 +146,8 @@ class TestSilenceRule:
     PERIOD = timedelta(minutes=15)
     LONG_AGO = T0 - timedelta(days=1)
 
-    def _rule(self, now: datetime, started_at: datetime | None = None) -> SilenceRule:
-        return SilenceRule.at(now, started_at=started_at or self.LONG_AGO, silent_after=self.PERIOD)
+    def _rule(self, now: datetime, since: datetime | None = None) -> SilenceRule:
+        return SilenceRule.at(now, listening_since=since or self.LONG_AGO, silent_after=self.PERIOD)
 
     def test_not_silent_one_second_before_the_period(self) -> None:
         rule = self._rule(T0 + self.PERIOD - timedelta(seconds=1))

@@ -215,6 +215,9 @@ class SilvasonicPodmanClient:
         if self._client is None:
             return []
         try:
+            # Running containers only (podman-py's default, ``all=False``): an
+            # exited worker is then missing from the list, so ``sync_state``
+            # creates it again instead of adopting it as running.
             containers = self._client.containers.list(filters=filters if filters else None)
             return [container_info(c) for c in containers]
         except Exception as e:

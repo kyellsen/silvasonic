@@ -33,29 +33,62 @@ export function busyRetry(result: ApiResult<unknown>, attempt: number): number |
   return attempt < BUSY_RETRIES ? retryAfter(result.response) : null;
 }
 
+/** A request of a read; it passes `signal` on to `fetch` so the read can be called off. */
+export type Request<T> = (signal: AbortSignal) => Promise<ApiResult<T>>;
+
 /**
  * A read that can run again. While a later run is under way the last answer
  * stays on screen; only the answer of the latest run is kept. A busy station
  * keeps the last good answer too, and the read asks again by itself after
  * the wait the station names.
+ *
+ * `load` is a new read (another window): it calls off the one under way.
+ * `refresh` is the same read again (the clock ticked): it is skipped while
+ * one is under way, so a slow answer never piles up requests on the station.
+ * `abort` calls off the read for good, when its view goes away.
  */
 export class Query<T> {
   state = $state<QueryState<T>>({ kind: "loading" });
   #run = 0;
+  #controller: AbortController | null = null;
 
   /** The data of the last good answer, or null. */
   get data(): T | null {
     return this.state.kind === "ok" ? this.state.data : null;
   }
 
-  async load(request: () => Promise<ApiResult<T>>): Promise<void> {
+  /** Whether a request of this read is on its way. */
+  get pending(): boolean {
+    return this.#controller !== null;
+  }
+
+  async load(request: Request<T>): Promise<void> {
+    this.#controller?.abort();
     const run = ++this.#run;
     if (this.state.kind !== "ok") this.state = { kind: "loading" };
     await this.#ask(request, run, 0);
   }
 
-  async #ask(request: () => Promise<ApiResult<T>>, run: number, attempt: number): Promise<void> {
-    const result = await request();
+  async refresh(request: Request<T>): Promise<void> {
+    if (this.pending) return;
+    await this.load(request);
+  }
+
+  abort(): void {
+    this.#run += 1;
+    this.#controller?.abort();
+    this.#controller = null;
+  }
+
+  async #ask(request: Request<T>, run: number, attempt: number): Promise<void> {
+    const controller = new AbortController();
+    this.#controller = controller;
+    let result: ApiResult<T>;
+    try {
+      result = await request(controller.signal);
+    } finally {
+      if (this.#controller === controller) this.#controller = null;
+    }
     if (run !== this.#run) return;
     const wait = busyRetry(result, attempt);
     if (wait !== null) {

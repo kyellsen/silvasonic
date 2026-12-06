@@ -37,6 +37,13 @@ class FleetServerSettings(BaseSettings):
     #: Port of the listener for reading and administration.
     ADMIN_PORT: int = Field(default=8001, ge=0, le=65535)
 
+    #: Addresses of the proxy whose ``X-Forwarded-For`` names the client in
+    #: the access log, comma-separated, as Uvicorn takes them (addresses or
+    #: networks).  Loopback: Caddy on the same machine, as ``deploy/fleet/``
+    #: runs it.  Anyone else's header is ignored, so a client cannot write
+    #: the address it likes into the log.  ``*`` trusts everyone.
+    FORWARDED_ALLOW_IPS: str = "127.0.0.1"
+
     #: The server's own database file. Its directory must exist.
     DB_PATH: Path = Path("/data/fleet/fleet.db")
 

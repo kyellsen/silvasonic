@@ -285,6 +285,35 @@ class TestSpeciesImage:
         assert response.headers["content-type"] == "image/jpeg"
         assert response.headers["cache-control"] == "private, max-age=86400"
 
+    async def test_bat_picture_from_the_bat_workspace(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """A bat's picture is where the bat worker stores it, with the attribution of a bird's."""
+        picture = workspace / "bats" / "wiki" / "img" / "pipistrellus-pipistrellus.jpg"
+        picture.parent.mkdir(parents=True)
+        picture.write_bytes(b"\xff\xd8\xff\xe0JFIF")
+        await station.add(
+            species(
+                "Pipistrellus pipistrellus",
+                {"en": "Common pipistrelle", "de": "Zwergfledermaus"},
+                analyzer="bats",
+                category="bat",
+                image_path="wiki/img/pipistrellus-pipistrellus.jpg",
+                image_source="https://commons.wikimedia.org/wiki/File:Pipistrelle.jpg",
+                image_author="Mnolf",
+                image_license="CC BY-SA 3.0",
+            )
+        )
+        response = await client.get("/api/v1/species/pipistrellus-pipistrellus/image")
+        assert response.status_code == 200
+        assert response.content == picture.read_bytes()
+
+        portrait = (await client.get("/api/v1/species/pipistrellus-pipistrellus")).json()
+        assert portrait["image_url"] == "/api/v1/species/pipistrellus-pipistrellus/image"
+        assert portrait["image_attribution"] == (
+            "Mnolf, CC BY-SA 3.0, https://commons.wikimedia.org/wiki/File:Pipistrelle.jpg"
+        )
+
     async def test_no_picture(
         self, client: httpx.AsyncClient, station: Station, workspace: Path
     ) -> None:

@@ -1,6 +1,6 @@
 """Wikipedia enrichment of a species row against a real station database.
 
-The first two tests call ``enrich_if_needed`` with its fetchers replaced.  The
+The first three tests call ``enrich_if_needed`` with its fetchers replaced.  The
 others run the background task (``EnrichmentTask``) as BirdNET does, with only
 the HTTP client replaced: what Wikipedia and Commons answer is parsed by the
 real code and ends up in the real ``species`` row.  No test uses the network.
@@ -18,18 +18,19 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from silvasonic.birdnet import wiki_enricher
-from silvasonic.birdnet.enrichment_task import EnrichmentTask
-from silvasonic.birdnet.species import ensure_species, v24_label
-from silvasonic.birdnet.wiki_enricher import (
-    TEXT_LICENSE,
-    ImageAttribution,
-    enrich_if_needed,
-    labels_to_enrich,
-)
+from silvasonic.birdnet.species import ANALYZER, ensure_species, label_species_id, v24_label
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
+from silvasonic.core.enrichment import wiki_enricher
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
+from silvasonic.core.enrichment.wiki_enricher import (
+    TEXT_LICENSE,
+    ImageAttribution,
+    WikiEnrichmentResult,
+    enrich_if_needed,
+    labels_to_enrich,
+)
 from sqlalchemy import update
 
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
@@ -53,6 +54,13 @@ async def _fake_fetch(_name: str, lang: str) -> dict[str, Any]:
     }
 
 
+async def _enrich(label: str, workspace: Path) -> WikiEnrichmentResult:
+    """BirdNET's lookup of one label."""
+    return await enrich_if_needed(
+        label, workspace, analyzer=ANALYZER, species_id_of=label_species_id
+    )
+
+
 async def _fake_download(_url: str, dest: Path) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(b"\xff\xd8fake-jpeg")
@@ -73,16 +81,16 @@ async def test_enrichment_is_stored_and_then_served_from_the_row(
 
     fetch = AsyncMock(side_effect=_fake_fetch)
     with (
-        patch("silvasonic.birdnet.wiki_enricher.fetch_wiki_summary", new=fetch),
+        patch("silvasonic.core.enrichment.wiki_enricher.fetch_wiki_summary", new=fetch),
         patch(
-            "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution",
+            "silvasonic.core.enrichment.wiki_enricher.fetch_commons_attribution",
             new=AsyncMock(return_value=ATTRIBUTION),
         ),
-        patch("silvasonic.birdnet.wiki_enricher._download_image", new=_fake_download),
-        patch("silvasonic.birdnet.wiki_enricher.asyncio.sleep", new=AsyncMock()),
+        patch("silvasonic.core.enrichment.wiki_enricher._download_image", new=_fake_download),
+        patch("silvasonic.core.enrichment.wiki_enricher.asyncio.sleep", new=AsyncMock()),
     ):
-        first = await enrich_if_needed(BLACKBIRD, tmp_path)
-        second = await enrich_if_needed(BLACKBIRD, tmp_path)
+        first = await _enrich(BLACKBIRD, tmp_path)
+        second = await _enrich(BLACKBIRD, tmp_path)
 
     assert fetch.await_count == 2  # EN + DE, once
     assert first.image_path == second.image_path == "wiki/img/turdus-merula.jpg"
@@ -122,17 +130,17 @@ async def test_another_spelling_of_the_species_finds_its_row(
 
     with (
         patch(
-            "silvasonic.birdnet.wiki_enricher.fetch_wiki_summary",
+            "silvasonic.core.enrichment.wiki_enricher.fetch_wiki_summary",
             new=AsyncMock(side_effect=_fake_fetch),
         ),
         patch(
-            "silvasonic.birdnet.wiki_enricher.fetch_commons_attribution",
+            "silvasonic.core.enrichment.wiki_enricher.fetch_commons_attribution",
             new=AsyncMock(return_value=ATTRIBUTION),
         ),
-        patch("silvasonic.birdnet.wiki_enricher._download_image", new=_fake_download),
-        patch("silvasonic.birdnet.wiki_enricher.asyncio.sleep", new=AsyncMock()),
+        patch("silvasonic.core.enrichment.wiki_enricher._download_image", new=_fake_download),
+        patch("silvasonic.core.enrichment.wiki_enricher.asyncio.sleep", new=AsyncMock()),
     ):
-        result = await enrich_if_needed("Turdus merula_Common Blackbird", tmp_path)
+        result = await _enrich("Turdus merula_Common Blackbird", tmp_path)
 
     assert result.settled is True
     async with get_session() as session:
@@ -150,8 +158,8 @@ async def test_label_without_a_species_row_is_left_alone(station_db: Path, tmp_p
     wiki_enricher._next_attempt.clear()
 
     fetch = AsyncMock(side_effect=_fake_fetch)
-    with patch("silvasonic.birdnet.wiki_enricher.fetch_wiki_summary", new=fetch):
-        await enrich_if_needed(BLACKBIRD, tmp_path)
+    with patch("silvasonic.core.enrichment.wiki_enricher.fetch_wiki_summary", new=fetch):
+        await _enrich(BLACKBIRD, tmp_path)
 
     fetch.assert_not_awaited()
     async with get_session() as session:
@@ -250,9 +258,9 @@ class FakeWikimedia:
 def _real_lookup(wikimedia: FakeWikimedia) -> Generator[None]:
     """Give the task its real seed and lookup back (conftest fakes both) on a fake client."""
     with (
-        patch("silvasonic.birdnet.enrichment_task.labels_to_enrich", new=labels_to_enrich),
-        patch("silvasonic.birdnet.enrichment_task.enrich_if_needed", new=enrich_if_needed),
-        patch("silvasonic.birdnet.wiki_enricher.httpx.AsyncClient", new=wikimedia),
+        patch("silvasonic.core.enrichment.enrichment_task.labels_to_enrich", new=labels_to_enrich),
+        patch("silvasonic.core.enrichment.enrichment_task.enrich_if_needed", new=enrich_if_needed),
+        patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=wikimedia),
     ):
         yield
 
@@ -280,7 +288,7 @@ async def test_task_stores_text_and_picture_with_author_and_licence(
     """A species left without description is found at start and filled from the APIs."""
     await _register(BLACKBIRD)
     wikimedia = FakeWikimedia()
-    task = EnrichmentTask(tmp_path)
+    task = EnrichmentTask(tmp_path, ANALYZER, label_species_id)
 
     with _real_lookup(wikimedia):
         task.start()  # nothing is handed over: the seed finds the blackbird
@@ -306,7 +314,7 @@ async def test_task_stores_text_and_picture_with_author_and_licence(
     assert row.image_license == "CC BY-SA 2.5"
     assert row.image_license_url == "https://creativecommons.org/licenses/by-sa/2.5"
     assert (tmp_path / "wiki" / "img" / "turdus-merula.jpg").read_bytes() == b"\xff\xd8fake-jpeg"
-    assert await labels_to_enrich() == []
+    assert await labels_to_enrich(ANALYZER) == []
 
 
 @pytest.mark.integration
@@ -316,7 +324,7 @@ async def test_task_keeps_no_picture_whose_licence_commons_does_not_name(
     """Text is stored; the picture is neither downloaded nor referenced."""
     await _register(BLACKBIRD)
     wikimedia = FakeWikimedia(licensed=False)
-    task = EnrichmentTask(tmp_path)
+    task = EnrichmentTask(tmp_path, ANALYZER, label_species_id)
 
     with _real_lookup(wikimedia):
         task.start()
@@ -339,7 +347,7 @@ async def test_task_keeps_no_picture_whose_licence_commons_does_not_name(
     assert not any("upload.wikimedia.org" in url for url in wikimedia.requests)
     assert not (tmp_path / "wiki").exists()
     # Still open: a later lookup may find a licensed picture
-    assert await labels_to_enrich() == [BLACKBIRD]
+    assert await labels_to_enrich(ANALYZER) == [BLACKBIRD]
 
 
 @pytest.mark.integration
@@ -349,7 +357,7 @@ async def test_offline_station_keeps_the_species_queued_and_the_row_untouched(
     """Without internet the task waits; nothing is written and nothing is lost."""
     await _register(BLACKBIRD)
     wikimedia = FakeWikimedia(online=False)
-    task = EnrichmentTask(tmp_path)
+    task = EnrichmentTask(tmp_path, ANALYZER, label_species_id)
 
     with _real_lookup(wikimedia):
         task.start()
@@ -386,4 +394,4 @@ async def test_seed_lists_species_lacking_description_or_picture(station_db: Pat
         )
         await session.commit()
 
-    assert await labels_to_enrich() == [great_tit, BLACKBIRD]
+    assert await labels_to_enrich(ANALYZER) == [great_tit, BLACKBIRD]
