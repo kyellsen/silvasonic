@@ -32,6 +32,7 @@
     "arbo-design": "link:./vendor/arbo-design",
     "bits-ui": "2.21.0",
     "clsx": "2.1.1",
+    "countries-and-timezones": "3.11.0",
     "echarts": "6.1.0",
     "openapi-fetch": "0.17.0",
     "svelte": "5.57.3",
