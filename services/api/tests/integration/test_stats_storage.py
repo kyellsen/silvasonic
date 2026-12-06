@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._factories import T0, Station, detection, microphone, recording, species
 
+DAY_S = 24 * 3600
+
 TIMELINE = "/api/v1/stats/detections/timeline"
 HEATMAP = "/api/v1/stats/detections/heatmap"
 CONFIDENCE = "/api/v1/stats/detections/confidence"
@@ -490,7 +492,7 @@ class TestStorage:
     async def test_breakdown_and_forecast(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
-        """Only audio still on disk counts; growth averages the recent days."""
+        """Only audio still on disk counts; growth is the last day's rate while recording."""
         await station.add(
             SettingsSection(
                 section="storage",
@@ -498,7 +500,7 @@ class TestStorage:
             )
         )
         mic = microphone()
-        recent = datetime.now(UTC) - timedelta(days=2)
+        recent = datetime.now(UTC) - timedelta(hours=2)
         await station.add(mic)
         await station.add(
             recording(mic, T0, raw_size_bytes=100, processed_size_bytes=10),
@@ -509,11 +511,56 @@ class TestStorage:
         assert body["thresholds"]["warning_percent"] == 60
         assert body["breakdown"] == {"recordings_raw_bytes": 1100, "recordings_processed_bytes": 10}
         assert body["oldest_recording_at"] == "2026-11-09T06:00:00Z"
-        assert body["growth_bytes_per_day"] == pytest.approx(500, rel=0.01)
+        # 1000 bytes in a 10-second segment: 100 bytes a second, all day
+        assert body["growth_bytes_per_day"] == pytest.approx(100 * DAY_S)
         if body["retention_level"] == "normal":
             assert body["days_until_cleanup"] > 0
         else:
             assert body["days_until_cleanup"] is None
+
+    async def test_growth_ignores_a_pause(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Ten hours without recording in the window do not lower the rate."""
+        mic = microphone()
+        now = datetime.now(UTC)
+        await station.add(mic)
+        await station.add(
+            recording(mic, now - timedelta(hours=20), raw_size_bytes=1000, processed_size_bytes=0),
+            # the Recorder stood still from here ...
+            recording(mic, now - timedelta(hours=8), raw_size_bytes=1000, processed_size_bytes=0),
+            # ... and an older segment, deleted since, still counts as written
+            recording(
+                mic,
+                now - timedelta(hours=23),
+                raw_size_bytes=1000,
+                processed_size_bytes=0,
+                deleted_at=now,
+            ),
+        )
+        body = await _get(client, "/api/v1/storage")
+        assert body["growth_bytes_per_day"] == pytest.approx(100 * DAY_S)
+
+    async def test_growth_of_a_young_station(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A station recording for minutes reports its full rate, not a day's average."""
+        first, second = microphone(), microphone()
+        now = datetime.now(UTC)
+        await station.add(first, second)
+        await station.add(
+            recording(
+                first, now - timedelta(minutes=5), raw_size_bytes=500, processed_size_bytes=0
+            ),
+            recording(
+                second, now - timedelta(minutes=5), raw_size_bytes=50, processed_size_bytes=0
+            ),
+            # outside the window: gone from the rate
+            recording(first, now - timedelta(hours=25), raw_size_bytes=10**9),
+        )
+        body = await _get(client, "/api/v1/storage")
+        # 50 and 5 bytes a second, both microphones at once
+        assert body["growth_bytes_per_day"] == pytest.approx(55 * DAY_S)
 
     async def test_held_for_archive(self, client: httpx.AsyncClient, station: Station) -> None:
         """Both streams of what the archive still owes; nothing without a target."""

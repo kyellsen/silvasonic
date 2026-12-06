@@ -5,10 +5,22 @@ and processed bytes of recordings neither settled nor deleted, while an
 archive target is set (``SyncStatus.target_state``), else 0.  The Janitor
 leaves those files alone at the retention levels ``warning`` and
 ``critical``; only ``emergency`` deletes them regardless (ADR-0040).
+
+``growth_bytes_per_day`` is how fast the disk fills while the station
+records: each microphone's rate while it recorded in the last 24 hours (its
+bytes over its recorded seconds), summed and taken over a whole day.  No
+recording schedule exists; the Recorder records around the clock (Data
+Capture Integrity), so a pause is an outage, not a plan, and must not make
+the forecast look better.  A rate over wall-clock time would: every stop in
+the window, the hours before a young station's first segment, and the
+segments not yet indexed lower it.  A recording schedule, once there,
+scales the rate by its share of the day, so a station recording only at
+night is not forecast as one recording all day.
 """
 
 import asyncio
 import shutil
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -18,7 +30,7 @@ from fastapi import APIRouter
 from silvasonic.api.deps import Session, Settings
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.sync import target_state
-from silvasonic.core.database.models import Recording, SettingsSection
+from silvasonic.core.database.models import Microphone, Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.settings import StorageSettings, valid_section
@@ -43,11 +55,12 @@ class DiskUsage(Protocol):
 
 router = APIRouter(tags=["Storage"])
 
-#: The growth rate is the average over this many days, or over the station's
-#: life if it is younger.
-GROWTH_WINDOW = timedelta(days=7)
+#: The growth rate is measured on the recordings that started in this window.
+GROWTH_WINDOW = timedelta(hours=24)
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())
+
+DAY = timedelta(days=1)
 
 
 def retention_level(used_percent: float, thresholds: StorageSettings) -> v1.RetentionLevel:
@@ -61,16 +74,18 @@ def retention_level(used_percent: float, thresholds: StorageSettings) -> v1.Rete
     return "normal"
 
 
-def growth_per_day(written_bytes: int, first: datetime | None, now: datetime) -> float | None:
-    """Average bytes recorded per day since ``first`` (at most ``GROWTH_WINDOW`` ago).
+def growth_per_day(written: Iterable[tuple[int, float]]) -> float | None:
+    """Bytes a day while every microphone of the window records around the clock.
 
-    ``None`` without recordings in the window.  A station younger than a day
-    is averaged over one day, so a first hour does not extrapolate wildly.
+    ``written`` holds each microphone's bytes and recorded seconds in the
+    window.  Its rate while recording is the one, so neither a pause nor a
+    young station's first hours lower it; a microphone without recorded
+    seconds counts nothing.  ``None`` without any.
     """
-    if first is None:
+    rates = [size / seconds for size, seconds in written if seconds > 0]
+    if not rates:
         return None
-    span = max(now - first, timedelta(days=1))
-    return written_bytes / (span / timedelta(days=1))
+    return sum(rates) * DAY.total_seconds()
 
 
 def days_until_cleanup(
@@ -152,6 +167,29 @@ async def held_for_archive(session: AsyncSession) -> int:
     return int(held)
 
 
+async def written_per_microphone(session: AsyncSession, since: datetime) -> list[tuple[int, float]]:
+    """Bytes (both streams, deleted segments too) and recorded seconds per microphone.
+
+    Only segments the Indexer has registered: the one being written is not
+    counted on either side, so the rate stays the same.  Read from the
+    microphones, a handful, each a range of its time index; grouped on the
+    recordings alone, SQLite would walk that index from end to end.
+    """
+    rows = await session.execute(
+        select(
+            func.sum(Recording.raw_size_bytes + Recording.processed_size_bytes),
+            func.sum(Recording.duration_s),
+        )
+        .select_from(Microphone)
+        .join(
+            Recording,
+            (Recording.microphone_id == Microphone.id) & (Recording.started_at >= since),
+        )
+        .group_by(Microphone.id)
+    )
+    return [(int(size), float(seconds)) for size, seconds in rows]
+
+
 @router.get("/storage", response_model=v1.Storage)
 async def get_storage(session: Session, settings: Settings) -> v1.Storage:
     """Disk usage of the recordings' filesystem, retention level and forecast."""
@@ -168,20 +206,8 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
             ).where(Recording.deleted_at.is_(None))
         )
     ).one()
-    now = datetime.now(UTC)
-    recent = (
-        await session.execute(
-            select(
-                func.coalesce(
-                    func.sum(Recording.raw_size_bytes + Recording.processed_size_bytes), 0
-                ),
-                func.min(_STARTED_US),
-            ).where(Recording.started_at >= now - GROWTH_WINDOW)
-        )
-    ).one()
-
     growth = growth_per_day(
-        int(recent[0]), from_epoch_us(recent[1]) if recent[1] is not None else None, now
+        await written_per_microphone(session, datetime.now(UTC) - GROWTH_WINDOW)
     )
     return v1.Storage(
         **current.model_dump(),
