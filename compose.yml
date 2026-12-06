@@ -209,7 +209,7 @@ services:
   # Immutable Tier 2 service. Managed by Controller via podman-py, NOT auto-started.
   # Multiple instances may run concurrently. No database access. No host ports.
   # This profile serves as documentation/template only (see ADR-0013).
-  # Resource limits are enforced at runtime by the Controller (see ADR-0020).
+  # Resource limits are passed at runtime by the Controller (see ADR-0020).
   recorder:
     build:
       context: .
@@ -414,10 +414,9 @@ services:
       retries: 5
       start_period: 15s
     # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
-    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 256m
     cpus: 0.5
-    oom_score_adj: 300
 
   # --- Fleet-Agent (status reports to a fleet server — ADR-0047) ---
   # Tier 1, optional: the profile ``fleet`` runs it, and scripts/compose.py
@@ -459,10 +458,9 @@ services:
       retries: 5
       start_period: 15s
     # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
-    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 128m
     cpus: 0.1
-    oom_score_adj: 300
 
   # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
   # Minimal read-only database viewer for development.
@@ -477,6 +475,12 @@ services:
     env_file: .env
     environment:
       SILVASONIC_API_ROOT_PATH: /db-viewer
+    # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired
+    # (R11), off on a station; not measured, sized like web-mock, a FastAPI
+    # tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 128m
+    cpus: 0.25
     depends_on:
       database-migrate:
         condition: service_completed_successfully
