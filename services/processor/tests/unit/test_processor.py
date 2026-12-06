@@ -381,6 +381,26 @@ class TestProcessorCycles:
         assert janitor_status["healthy"] is False
         assert "IntegrityError" in janitor_status["details"]
 
+    async def test_janitor_filesystem_fallback_turns_health_red(self) -> None:
+        """Deleting past the database is a fault: unhealthy, with the reason named."""
+        svc = _make_bare_service()
+        with patch(
+            "silvasonic.processor.__main__.janitor.run_cleanup_safe",
+            new_callable=AsyncMock,
+            return_value=JanitorResult(
+                mode=RetentionMode.PANIC,
+                disk_usage_percent=95.0,
+                recordings_deleted=3,
+                filesystem_fallback="no_deletable_rows",
+            ),
+        ):
+            await svc._run_janitor_cycle(MagicMock())
+
+        janitor_status = svc.health.get_status()["components"]["janitor"]
+        assert janitor_status["healthy"] is False
+        assert "filesystem fallback: no_deletable_rows" in janitor_status["details"]
+        assert svc._files_deleted_total == 3
+
     async def test_janitor_cycle_exception(self) -> None:
         """Exception during janitor cycle sets health to false."""
         svc = _make_bare_service()

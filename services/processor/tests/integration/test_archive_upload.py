@@ -400,8 +400,14 @@ class TestBudget:
     """The budget counts what went up and warns; it never holds anything back."""
 
     async def test_exhausted_budget_still_uploads(self, station: Station, remote: Any) -> None:
+        # A day either side: UTC midnight between this line and the worker's
+        # clock must not end the period (phase "ended" instead of "exhausted")
         today = datetime.now(UTC).date()
-        settings = _settings(budget_bytes=1, budget_start=today, budget_end=today)
+        settings = _settings(
+            budget_bytes=1,
+            budget_start=today - timedelta(days=1),
+            budget_end=today + timedelta(days=1),
+        )
         await station.recording("rode", datetime.now(UTC) - timedelta(minutes=5))
         worker = await _run(station, settings)
 

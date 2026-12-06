@@ -205,12 +205,15 @@ class ProcessorService(SilvaService):
             self._janitor_mode = jr.mode.value
             self._cloud_sync_fallback = jr.cloud_sync_fallback
             self._files_deleted_total += jr.recordings_deleted
-            healthy = jr.errors == 0
+            # Deleting past the database is a fault even when it works
+            healthy = jr.errors == 0 and jr.filesystem_fallback is None
             detail = f"{jr.mode.value} - deleted {jr.recordings_deleted}"
             if jr.error is not None:
                 detail += f", error: {jr.error}"
             elif jr.errors:
                 detail += f", {jr.errors} errors"
+            if jr.filesystem_fallback is not None:
+                detail += f", filesystem fallback: {jr.filesystem_fallback}"
             self.health.update_status("janitor", healthy, detail)
         except Exception:
             log.exception("processor.janitor_error")
