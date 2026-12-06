@@ -187,7 +187,7 @@ MIGRATE_IMAGE = image_of("database-migrate")
 
 #: The schema version each release left on its stations: what the step meets
 #: when the next release rolls out. Its fixture is that version's.
-RELEASED_SCHEMA_VERSIONS = {"v0.9.0-rc.1": 2}
+RELEASED_SCHEMA_VERSIONS = {"v0.9.0-rc.1": 2, "v0.9.0": 2}
 
 # Runs inside the image: a database at one version, built from the shipped
 # files up to it, with that version's fixture rows, as a station of that
