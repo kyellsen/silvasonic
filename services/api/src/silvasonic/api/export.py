@@ -25,7 +25,7 @@ fence (``routes/detections.py``): every detection that matched when the
 request arrived and was not deleted since.
 
 **Failure.**  A read that fails after the first byte, or finds more rows than
-the limit (:class:`~silvasonic.api.pagination.TooManyRowsError`), raises out of
+the limit (:class:`~silvasonic.apikit.pagination.TooManyRowsError`), raises out of
 the stream: the server drops the connection without the terminating chunk,
 and the client reports a failed download instead of keeping a short file.
 
@@ -47,8 +47,8 @@ from typing import Any, Literal
 import anyio
 import structlog
 from fastapi.responses import StreamingResponse
-from silvasonic.api.pagination import TooManyRowsError
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.pagination import TooManyRowsError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas import api as v1
 from starlette.types import Receive, Scope, Send
 

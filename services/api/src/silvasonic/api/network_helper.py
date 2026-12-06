@@ -38,7 +38,7 @@ from typing import Final
 
 import structlog
 from pydantic import BaseModel, ValidationError
-from silvasonic.api.problems import ApiError, pointer
+from silvasonic.apikit.problems import ApiError, pointer
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas import network
 from silvasonic.core.schemas.api import ProblemFieldError

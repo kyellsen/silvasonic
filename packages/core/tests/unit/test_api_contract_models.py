@@ -56,7 +56,7 @@ UNMAPPED: dict[str, str] = {
 
 #: Models written with ``exclude_none``: a ``None`` field is left out, not ``null``.
 DUMPED_WITHOUT_NONE: dict[type[BaseModel], str] = {
-    v1.Problem: "services/api/src/silvasonic/api/problems.py dumps it with exclude_none",
+    v1.Problem: "packages/apikit/src/silvasonic/apikit/problems.py dumps it with exclude_none",
 }
 
 #: Value sets the station keeps outside the response models, by the contract
