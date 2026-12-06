@@ -12,7 +12,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+import structlog
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.controller.worker_registry import BackgroundWorker
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
@@ -20,6 +21,8 @@ from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, status_dir_name
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.core.settings import DEFAULT_DB_PATH, DatabaseSettings
+
+log = structlog.get_logger()
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +290,16 @@ def _with_runtime_status(
 # OOM score is a fixed architectural constant (ADR-0020), not configurable.
 _RECORDER_OOM_SCORE_ADJ = -999  # Protected: OOM Killer kills this LAST
 
+# What SILVASONIC_RECORDER_MEMORY_LIMIT accepts: whole MiB or GiB, as in the
+# way back "512m", and not below the floor (ADR-0020 §2.1).
+_MEMORY_LIMIT_RE = re.compile(r"^\d+[mMgG]$")
+_RECORDER_MEMORY_FLOOR_MIB = 128
+
+
+def _mib(limit: str) -> int:
+    number, unit = int(limit[:-1]), limit[-1].lower()
+    return number * 1024 if unit == "g" else number
+
 
 class RecorderEnvConfig(BaseSettings):
     """Environment-based defaults for Recorder container specs."""
@@ -299,9 +312,9 @@ class RecorderEnvConfig(BaseSettings):
     # rest, 81 at a 19 s write stall (Pi 5, 2026-12-06); at the queue's 20 s
     # ceiling about 84, plus at most about 34 MiB dirty pages at this limit;
     # the rest is page cache, reclaimed inside it.  Gate run 42 measured a
-    # peak of 64 MiB across 15 Recorder containers at this limit.  A station
-    # goes back to 512m with one line in its .env:
-    # SILVASONIC_RECORDER_MEMORY_LIMIT=512m.
+    # peak of 64 MiB (cgroup memory.peak, page cache included) across 15
+    # Recorder containers at this limit.  A station goes back to 512m with
+    # one line in its .env: SILVASONIC_RECORDER_MEMORY_LIMIT=512m.
     RECORDER_MEMORY_LIMIT: str = "256m"
     RECORDER_CPU_LIMIT: float = 1.0
     RECORDER_WORKSPACE_LOCAL: str | None = None
@@ -314,6 +327,28 @@ class RecorderEnvConfig(BaseSettings):
     # After this many consecutive failures, Podman stops restarting the container.
     # Range: 1-20.  Default 5.
     RECORDER_RESTART_MAX_RETRIES: int = 5
+
+    @field_validator("RECORDER_MEMORY_LIMIT")
+    @classmethod
+    def _a_limit_podman_takes(cls, value: str) -> str:
+        """Fall back to the default on a value no Recorder could start with.
+
+        The override is the way back from a failed station proof, typed by
+        hand.  ``512`` (bytes, below Podman's minimum), ``512 m`` or ``0.5``
+        would fail every Recorder's create, after the drift check has removed
+        the running ones.  A start never fails for this variable: the value is
+        logged as an error and the default runs.
+        """
+        default = cls.model_fields["RECORDER_MEMORY_LIMIT"].default
+        if _MEMORY_LIMIT_RE.match(value) and _mib(value) >= _RECORDER_MEMORY_FLOOR_MIB:
+            return value
+        log.error(
+            "recorder.memory_limit_invalid",
+            value=value,
+            used=default,
+            expected=f"whole MiB or GiB such as 512m, at least {_RECORDER_MEMORY_FLOOR_MIB}m",
+        )
+        return default
 
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")

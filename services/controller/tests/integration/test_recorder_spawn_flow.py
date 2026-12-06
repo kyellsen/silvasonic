@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import Tier2ServiceSpec
+from silvasonic.controller.container_spec import RecorderEnvConfig, Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanner, UsbInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
@@ -737,8 +737,15 @@ class TestRecorderSpecIntegrity:
         self,
         tmp_path: Path,
         station_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Resource limits (ADR-0020) are present in spec (US-C04)."""
+        # The defaults, whatever a machine's .env overrides (pytest-dotenv loads it).
+        monkeypatch.delenv("SILVASONIC_RECORDER_MEMORY_LIMIT", raising=False)
+        monkeypatch.delenv("SILVASONIC_RECORDER_CPU_LIMIT", raising=False)
+        defaults = RecorderEnvConfig.model_fields
+        memory = defaults["RECORDER_MEMORY_LIMIT"].default
+        cpu = defaults["RECORDER_CPU_LIMIT"].default
         engine = create_station_engine(station_db)
         sf = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -770,8 +777,8 @@ class TestRecorderSpecIntegrity:
         spec = matching[0]
 
         # ADR-0020: Resource limits must be present and correct
-        assert spec.memory_limit == "256m", "Default memory limit must be 256m"
-        assert spec.cpu_limit == 1.0, "Default CPU limit must be 1.0"
+        assert spec.memory_limit == memory
+        assert spec.cpu_limit == cpu
         assert spec.oom_score_adj == -999, "Recorder OOM score must be -999 (protected)"
 
         # Verify these translate to correct podman kwargs
@@ -791,8 +798,8 @@ class TestRecorderSpecIntegrity:
         mgr.start(spec)
 
         call_kwargs = mock_podman.create_and_start.call_args.kwargs
-        assert call_kwargs["mem_limit"] == "256m"
-        assert call_kwargs["cpu_quota"] == 100_000  # 1.0 * 100_000
+        assert call_kwargs["mem_limit"] == memory
+        assert call_kwargs["cpu_quota"] == int(cpu * 100_000)
         assert call_kwargs["oom_score_adj"] == -999
 
         await engine.dispose()
