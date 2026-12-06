@@ -1,4 +1,4 @@
-"""The Station API's reads use the indexes migration 0002 made for them.
+"""The Station API's reads seek an index, most of them those migration 0002 made.
 
 Each test runs the real query function against the station schema at head,
 empty and without statistics as on a new station (the station never runs
@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from silvasonic.api import coverage
-from silvasonic.api.routes import microphones, station, sync
+from silvasonic.api.routes import microphones, station, storage, sync
 from silvasonic.core.archive import archived_bytes
 from silvasonic.core.database.schema import migrate
 from sqlalchemy import event
@@ -165,3 +165,19 @@ class TestRecordingReads:
         assert f"{RECORDINGS_INDEX} (microphone_id=? AND started_at<?)" in plan
         assert scans_no_big_table(plan)
         assert sorts_nothing(plan)
+
+
+@pytest.mark.unit
+class TestGrowthRead:
+    """``GET /storage`` measures the growth on the last day's recordings only."""
+
+    async def test_growth_reads_the_last_day_only(self, planner: Planner) -> None:
+        """A range of start times, not a walk of every recording."""
+        since = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        (plan,) = await planner.plans(
+            lambda session: storage.written_per_microphone(session, since)
+        )
+        (read,) = [step for step in plan.splitlines() if "recordings" in step]
+        assert read.startswith("SEARCH recordings")
+        assert "started_at>?" in read
+        assert scans_no_big_table(plan)  # the one sort groups the microphones, a handful
