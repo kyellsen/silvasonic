@@ -12,9 +12,9 @@ listener of its own (:mod:`silvasonic.fleet.listeners`):
     ``POST /reports``, ``GET /info`` and ``GET /health``.  Every other path
     does not exist there and answers ``404``.
 *   :func:`admin_app` answers the whole contract: reading, deleting a
-    station, station tokens.  Its listener binds to loopback unless
-    configured otherwise, and a request there that changes something needs
-    the Console's CSRF header.
+    station, station tokens, and serves the Console's static build.  Its
+    listener binds to loopback unless configured otherwise, and a request
+    there that changes something needs the Console's CSRF header.
 
 So a reverse proxy that forwards more than it should reaches a ``404``,
 not the station list or the token list.  The server terminates no TLS and
@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse
 from silvasonic.api.problems import ApiError, problem_response, register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
+from silvasonic.fleet.console import Console, has_build
 from silvasonic.fleet.csrf import CsrfMiddleware
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import Clock
@@ -227,10 +228,17 @@ def admin_app(server: FleetServer, *, lifespan: Lifespan | None = None) -> FastA
     """The application of the loopback listener: the whole contract.
 
     A request that changes something needs ``X-Silvasonic-Csrf: 1``
-    (:mod:`silvasonic.fleet.csrf`).
+    (:mod:`silvasonic.fleet.csrf`).  With a build in ``CONSOLE_DIR`` it also
+    serves the Console (:mod:`silvasonic.fleet.console`), as the router's
+    default: after every route, so a route's ``405`` and an unknown API
+    path's ``404`` stay problem documents.
     """
     app = _application(server, [admin_router], lifespan, csrf=True)
     app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)
+    directory = server.settings.CONSOLE_DIR
+    if has_build(directory):
+        app.router.default = Console(directory, fallback=app.router.default)
+    logger.info("fleet.console", directory=str(directory), served=has_build(directory))
     return app
 
 

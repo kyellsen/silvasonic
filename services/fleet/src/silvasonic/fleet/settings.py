@@ -47,6 +47,10 @@ class FleetServerSettings(BaseSettings):
     #: The server's own database file. Its directory must exist.
     DB_PATH: Path = Path("/data/fleet/fleet.db")
 
+    #: The Console's static build, which the image carries here.  Without an
+    #: ``index.html`` in it, the admin listener serves the API alone.
+    CONSOLE_DIR: Path = Path("/srv/console")
+
     #: Seconds without a report until a station is silent.
     SILENT_AFTER_S: float = Field(default=900, gt=0)
 
