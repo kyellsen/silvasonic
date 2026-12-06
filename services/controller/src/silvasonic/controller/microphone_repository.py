@@ -83,7 +83,9 @@ async def _claim_workspace_name(
     the same name (two models with one dummy serial under ``generic_usb``,
     serials ending in the same 4 characters, an old 4-character hub name),
     and the commit would then fail the scan for every device (K-02). The
-    numbered name is stored here.
+    numbered name is stored here.  With ``-2`` to ``-99`` taken too, no name
+    is stored and the microphone gets no Recorder; that is logged once as
+    ``device_scanner.workspace_name_exhausted``.
 
     A name is claimed once.  After that it is the microphone's identity:
     a changed or removed profile never moves or frees it, so the Recorder's
@@ -108,6 +110,13 @@ async def _claim_workspace_name(
             )
             microphone.workspace_name = candidate
             return
+    _report_collision_once(
+        "device_scanner.workspace_name_exhausted",
+        microphone.hardware_id,
+        device_info,
+        workspace_name=name,
+        numbered_up_to=99,
+    )
 
 
 def _hardware_facts(device_info: DeviceInfo) -> dict[str, Any]:
