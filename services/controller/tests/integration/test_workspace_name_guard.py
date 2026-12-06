@@ -174,12 +174,11 @@ class Station:
 
 
 @pytest.fixture
-async def station(
-    tmp_path: Path, station_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[Station]:
-    """The seeded station after its first cycle: the first microphone records."""
-    monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(tmp_path / "workspace"))
-    monkeypatch.delenv("SILVASONIC_RECORDER_WORKSPACE_LOCAL", raising=False)
+async def station(tmp_path: Path, station_db: Path) -> AsyncIterator[Station]:
+    """The seeded station after its first cycle: the first microphone records.
+
+    Its workspace is ``tmp_path / "workspace"`` (conftest.py: ``_own_workspace``).
+    """
     engine = create_station_engine(station_db)
     built = Station(engine)
     await built.seed(tmp_path)
@@ -292,10 +291,16 @@ class TestAProfileChange:
 
         assert await station.workspace_name(FIRST) == "guard-test-tea"
         assert station.started_for(FIRST) == [FIRST_RECORDER, FIRST_RECORDER]
-        # The name above carries the weight; nothing in the Controller deletes
-        # files, so this only states the intent: the segment stays where the
-        # Indexer resolves it.
-        assert segment.exists()
+        # The Recorder started under the new profile writes into the directory
+        # that holds the segment, in Podman's view and the Controller's.
+        restarted = [
+            spec
+            for spec in station.started
+            if spec.labels.get("io.silvasonic.device_id") == FIRST.stable_device_id
+        ][-1]
+        (workspace,) = [m for m in restarted.mounts if m.target == "/app/workspace"]
+        assert Path(workspace.source) == segment.parents[2]
+        assert Path(workspace.controller_source or "") == segment.parents[2]
 
     async def test_while_recording(self, station: Station) -> None:
         """The race the API cannot see: the Recorder restarts with the new config."""
