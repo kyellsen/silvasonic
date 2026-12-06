@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🚧 In progress — the `api` service serves 34 of the contract's 86 operations, one write among them behind `SILVASONIC_API_WRITES_ENABLED`; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked against `dev` f1266e5f on 2026-12-06
+> **Status:** 🚧 In progress — the `api` service serves 42 of the contract's 94 operations, six writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked against `dev` f1266e5f on 2026-12-06; the counts include the network operations added that day
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -42,7 +42,7 @@ The API is also the new reader of service status and logs. Before it is built on
 
 - [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md) (630b1820)
 - [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(the document is still hand-written. Contract tests cover the service: `test_contract_coverage.py` pins which operations it serves and their query parameters, `tests/integration/test_contract.py` validates responses against the document, `test_contract_settings_bounds.py` holds the settings schemas to the core models, and `test_contract_vocabulary.py` refuses stray keys. Missing per ADR-0032: generating the document from the service, and a gate step that refuses a generated document that differs from the committed one or breaks compatibility with `main`)*
-- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(34 of 86 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus one write, `PATCH /modules/{module_id}`. Still missing: 31 core operations (setup, auth, users, the audit log, events, and the writes on station, settings, microphones, profiles, recordings, detections and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
+- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(42 of 94 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus one write, `PATCH /modules/{module_id}`, and the eight network operations of ADR-0048, five of them writes. Still missing: 31 core operations (setup, auth, users, the audit log, events, and the writes on station, settings, microphones, profiles, recordings, detections and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
 - [x] Gateway routes `/api/` to the service (2440ea8c)
 
 ---
@@ -117,10 +117,11 @@ Service control (Phase 5), including the `modules` seed, is done.
 
 > **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md): Wi-Fi is part of the product, a station keeps known networks, and a password goes straight to NetworkManager. The host side, the network helper, is built with [v0.11.0](milestone_0_11_0.md); until it exists the routes answer `503`.
 
-- [ ] Contract: the eight network operations of ADR-0048 §2.8 in `docs/api/openapi.yaml`. It is a wagon of its own, announced to the Station app as a changed contract
-- [ ] `api`: routes for `/network` against the network helper's socket; `503 network_unavailable` without it; a password is never logged and never answered (`has_password`)
-- [ ] `api`: `409` without `confirm: true` when a change cuts the last uplink
-- [ ] Tests: contract and route tests against a fake helper socket
+- [x] Contract: the eight network operations of ADR-0048 §2.8 in `docs/api/openapi.yaml`. It is a wagon of its own, announced to the Station app as a changed contract
+- [x] `api`: routes for `/network` against the network helper's socket; `503 network_unavailable` without it; a password is never logged and never answered (`has_password`). The socket's messages are `silvasonic.core.schemas.network`, with golden examples the helper is built against
+- [x] `api`: `409 last_uplink` without `confirm=true` when a change cuts the last uplink; the helper decides, the API passes `confirm` through
+- [x] Tests: contract and route tests against a fake helper socket
+- [ ] `GET /system/network` (planned, ADR-0035: host names and trusted certificates) stands beside `GET /network`; decide whether the host names move into `/network` before either is built further
 
 ---
 
