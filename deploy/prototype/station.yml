@@ -47,6 +47,11 @@
     silvasonic_build_podman: >-
       podman --root {{ silvasonic_build_dir }}/storage
       --runroot {{ silvasonic_build_dir }}/run
+    # On the station: the tmpfs directory that holds the copy `podman load`
+    # keeps of each image, and the amount of dirty pages (kB) below which the
+    # station's disk counts as settled before the next image follows.
+    silvasonic_load_dir: /dev/shm/silvasonic-load
+    silvasonic_load_settled_kb: 65536
     silvasonic_commit: "{{ silvasonic_resolved.stdout }}"
     silvasonic_src: "{{ silvasonic_build_dir }}/src/{{ silvasonic_commit }}"
     silvasonic_path: "{{ silvasonic_home }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
@@ -71,6 +76,13 @@
           Expected Raspberry Pi OS Lite 64-bit on Debian 13 (Trixie), found
           {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
           on {{ ansible_facts['architecture'] }}.
+
+    # The last task counts the audio the Recorders lost from here on.
+    - name: Note when the rollout began
+      ansible.builtin.command:
+        cmd: date +%s
+      register: silvasonic_rollout_began
+      changed_when: false
 
     # --- Host ---------------------------------------------------------------
 
@@ -275,19 +287,35 @@
             label: "{{ item.key }}"
           changed_when: true
 
-        # Streamed, so no archive lands on the card; podman load unpacks gzip.
-        - name: Stream the images to the station
-          ansible.builtin.shell:
-            cmd: >-
-              set -o pipefail &&
-              {{ silvasonic_build_podman }} save -m --format docker-archive
-              {% for name in silvasonic_images %}
-              localhost/{{ silvasonic_project }}_{{ name }}:{{ silvasonic_commit }}
-              {% endfor %}
-              | gzip -1
-              | ssh -o BatchMode=yes {{ silvasonic_ssh_target }} podman load
-            executable: /bin/bash
+        # One image at a time, through RAM, with a pause until the station's
+        # disk has settled: transfer_image.sh says why. An image the station
+        # already has is not sent again.
+        - name: Transfer the images to the station one at a time
+          ansible.builtin.command:
+            argv:
+              - "{{ playbook_dir }}/transfer_image.sh"
+              - "localhost/{{ silvasonic_project }}_{{ item.item }}:{{ silvasonic_commit }}"
+          environment:
+            SILVASONIC_SAVE_PODMAN: "{{ silvasonic_build_podman }}"
+            # One directory per station: two stations in one run must not
+            # share an archive file.
+            SILVASONIC_WORK_DIR: "{{ silvasonic_build_dir }}/transfer/{{ inventory_hostname }}"
+            SILVASONIC_REMOTE: "{{ silvasonic_ssh_target }}"
+            SILVASONIC_LOAD_DIR: "{{ silvasonic_load_dir }}"
+            SILVASONIC_SETTLED_KB: "{{ silvasonic_load_settled_kb }}"
+          loop: "{{ silvasonic_present.results | rejectattr('rc', 'equalto', 0) | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+          register: silvasonic_transfer
           changed_when: true
+
+        # How long the station's disk took to settle after each image, and a
+        # wait that ran out, are what the rollout measures about itself.
+        - name: Show how each load went
+          ansible.builtin.debug:
+            msg: >-
+              {{ (silvasonic_transfer.results | map(attribute='stdout_lines') | flatten)
+                 + (silvasonic_transfer.results | map(attribute='stderr_lines') | flatten) }}
 
     # --- Database -----------------------------------------------------------
 
@@ -498,6 +526,34 @@
     - name: Show what runs
       ansible.builtin.debug:
         msg: "{{ silvasonic_ps.stdout_lines }}"
+
+    # Read-only, from the headers of the segments written since the play
+    # began. Audio lost in short segments is what the rollout cost the
+    # Recorders before it stopped them. A segment shows once its successor
+    # exists, so the run that has just started, and with it the length of the
+    # stop, shows only when the same command runs again a minute later.
+    - name: Count the audio the rollout cost
+      ansible.builtin.command:
+        argv:
+          - nice
+          - -n
+          - "19"
+          - python3
+          - "{{ silvasonic_home }}/measure_station.py"
+          - --workspace
+          - "{{ silvasonic_workspace }}"
+          - --audio-loss-since
+          - "{{ silvasonic_rollout_began.stdout }}"
+      register: silvasonic_audio_loss
+      changed_when: false
+
+    - name: Show the audio the rollout cost
+      ansible.builtin.debug:
+        msg: >-
+          {{ silvasonic_audio_loss.stdout_lines + [
+          'For the stop itself, on the station in a minute: python3 ' ~ silvasonic_home
+          ~ '/measure_station.py --workspace ' ~ silvasonic_workspace
+          ~ ' --audio-loss-since ' ~ silvasonic_rollout_began.stdout] }}
 
   handlers:
     - name: Reboot the station
