@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import traceback
 import uuid
@@ -13,13 +14,16 @@ import structlog
 from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analysis_steps
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
 from silvasonic.bats.detections import build_detection, clip_bounds_s
-from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
-from silvasonic.bats.selftest import self_test
+from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelFileError
+from silvasonic.bats.selftest import SelfTestError, self_test
 from silvasonic.bats.settings import BatsEnvSettings
 from silvasonic.bats.species import ANALYZER, label_species_id, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.bats.stats import BatsStats
-from silvasonic.core.database.analysis_models import register_analysis_model
+from silvasonic.core.database.analysis_models import (
+    AnalysisModelConflictError,
+    register_analysis_model,
+)
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
@@ -46,7 +50,7 @@ from silvasonic.core.schemas.analysis import (
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.schemas.settings import valid_section
-from silvasonic.core.service import SilvaService
+from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S, SilvaService
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -59,6 +63,14 @@ SKIP_BATCH = 500
 #: Seconds between two rounds of marking skipped recordings and counting the
 #: backlog. Both read every recording that has no entry of this analyzer yet.
 HOUSEKEEPING_INTERVAL_S = 30.0
+#: Errors at start that every later attempt in the same container meets
+#: again: weights that are not the pinned file, arithmetic that misses the
+#: golden values, a model row that describes the model differently.
+PERMANENT_INIT_ERRORS = (ModelFileError, SelfTestError, AnalysisModelConflictError)
+#: Seconds between two attempts to start after any other error, such as a
+#: read error of the weights. The backlog loses nothing by the wait, and
+#: every attempt reads the 83 MB weights from the disk the Recorder writes to.
+INIT_RETRY_INTERVAL_S = 300.0
 
 #: The model's spectrogram is defined for 384 kHz only (see ``spectrogram``).
 _ANALYSABLE = Recording.sample_rate_hz == SAMPLE_RATE
@@ -402,37 +414,65 @@ class BatsService(SilvaService):
             await super()._teardown()
 
     async def _ready_model(self) -> Classifier | None:
-        """Open the model and register its row; ``None`` once a held worker is stopped.
+        """Open the model and register its row; ``None`` once stopped without one.
 
-        Weights that are not the pinned file, arithmetic that misses the
-        golden values, a row that describes the model differently: a restart
-        fails the same way, so the worker holds instead of ending
-        (``hold_unhealthy``), and the next start of its container tries again.
+        An error of :data:`PERMANENT_INIT_ERRORS` holds the worker until it
+        is stopped (``hold_unhealthy``): another attempt in this container
+        fails the same way, and ending would make the Controller start it
+        into the same failure within seconds. The next start of its container
+        tries again. Any other error, a read error of the weights for
+        instance, is tried again after :data:`INIT_RETRY_INTERVAL_S`; the
+        health endpoint reports it meanwhile.
 
-        It lets go of the failed model before it holds, so that a held worker
-        keeps no ONNX session in its memory limit. The exception's frames
-        (the self-test's in the executor among them) hold the model as a
-        local, and the event loop and the executor's future keep the
+        It lets go of the failed model before either wait, so that a waiting
+        worker keeps no ONNX session in its memory limit. The exception's
+        frames (the self-test's in the executor among them) hold the model as
+        a local, and the event loop and the executor's future keep the
         exception after the ``except`` clause: their locals are cleared.
         """
-        model: Classifier | None = None
-        try:
-            model = await self._open_model()
-            # Results are stored only under a row that describes this model (ADR-0046)
-            await self._register_model(model.provenance)
-            return model
-        except Exception as e:
-            reason = str(e)
-            log.error("bats.init_failed", error=reason)
-            traceback.clear_frames(e.__traceback__)
-        del model
-        self._model = None
-        await self.hold_unhealthy("bats", reason)
-        return None
+        while True:
+            self.health.update_status("bats", True, "loading model")
+            model: Classifier | None = None
+            permanent = False
+            try:
+                model = await self._open_model()
+                # Results are stored only under a row that describes this model (ADR-0046)
+                await self._register_model(model.provenance)
+                return model
+            except PERMANENT_INIT_ERRORS as e:
+                permanent, reason = True, str(e)
+                log.error("bats.init_failed", error=reason)
+                traceback.clear_frames(e.__traceback__)
+            except Exception as e:
+                reason = str(e)
+                log.warning("bats.init_retry", error=reason, retry_in_s=INIT_RETRY_INTERVAL_S)
+                traceback.clear_frames(e.__traceback__)
+            del model
+            self._model = None
+            if permanent:
+                await self.hold_unhealthy("bats", reason)
+                return None
+            self.health.update_status("bats", False, reason)
+            await self._wait_or_stop(INIT_RETRY_INTERVAL_S)
+            if self._shutdown_event.is_set():
+                return None
+
+    async def _wait_or_stop(self, seconds: float) -> None:
+        """Wait *seconds* or until stopped, touching the liveness watchdog meanwhile."""
+        deadline = time.monotonic() + seconds
+        while not self._shutdown_event.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self.health.touch()
+            # Waits on the event itself, so a patched ``asyncio.sleep`` cannot make it spin
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(), min(left, HOLD_TOUCH_INTERVAL_S)
+                )
 
     async def run(self) -> None:
         """Open the model, then analyse recordings until shutdown."""
-        self.health.update_status("bats", True, "loading model")
         model = await self._ready_model()
         if model is None:
             return
