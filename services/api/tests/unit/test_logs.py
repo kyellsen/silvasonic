@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ from silvasonic.api.logs import (
     LogHub,
     LogsUnavailableError,
     TooManyStreamsError,
+    clean_text,
     parse_payload,
 )
 from silvasonic.core.database.session import create_station_engine
@@ -254,6 +256,11 @@ class TestLogLine:
         line = line_of(payload("\x1b[31mred\x1b[0m\x07 done\r\n\tnext"))
         assert line.message == "red done\n\tnext"
 
+    def test_c1_controls_and_bidirectional_overrides_are_removed(self) -> None:
+        """An 8-bit CSI, zero-width characters and bidi overrides do not reach a client."""
+        line = line_of(payload("\x9b31mred ‮evil‬ ⁦iso⁩ zero​width﻿"))
+        assert line.message == "31mred evil iso zerowidth"
+
     def test_markup_stays_text(self) -> None:
         """HTML is not interpreted or escaped here: the client shows text as text."""
         assert line_of(payload("<script>alert(1)</script>")).message == (
@@ -267,6 +274,32 @@ class TestLogLine:
         assert "s3cret" not in line.model_dump_json()
         plain = line_of(payload("fetching https://example.org/a:b@c"))
         assert plain.message == "fetching https://example.org/a:b@c"
+
+    def test_what_looks_like_a_secret_is_masked(self) -> None:
+        """Best effort: user information, key=value secrets, bearer tokens, enc: values."""
+        cases = {
+            "postgres://u:p@ss@h/db": "postgres://***@h/db",
+            "clone https://TOKEN123@github.com/x": "clone https://***@github.com/x",
+            "login password=hunter2 user=kyell": "login password=*** user=kyell",
+            'config {"token": "abc.def"}': 'config {"token": "***"}',
+            "Authorization: Bearer eyJhbGciOi.x.y": "Authorization: ***",
+            "sent bearer abcdefgh12345678": "sent bearer ***",
+            "stored enc:QUJDREVGRw== ok": "stored enc:*** ok",
+            "token_count=5 secretary=ok": "token_count=5 secretary=ok",
+        }
+        for raw, masked in cases.items():
+            assert line_of(payload(raw)).message == masked, raw
+
+    def test_a_pathological_line_is_cleaned_in_bounded_time(self) -> None:
+        """A long run of dotted tokens is cut before any pattern reads it."""
+        started = time.perf_counter()
+        line = line_of(payload("a." * 32_000))
+        assert time.perf_counter() - started < 0.5
+        assert line.fields["truncated"] is True
+        started = time.perf_counter()
+        text, _ = clean_text("a." * 32_000 + "://x@" + "-a" * 16_000, 200_000)
+        assert time.perf_counter() - started < 1.0
+        assert len(text) > 90_000
 
     def test_long_message_is_cut_and_marked(self) -> None:
         """A message longer than the cap is cut, and the line says so."""
@@ -377,8 +410,31 @@ class TestLogHub:
             message(payload("broken", level="error")),
             message(payload("call", service="bats", instance_id="bats")),
         )
-        assert [item.message for item in drain(errors)] == ["broken"]
-        assert [item.message for item in drain(bats)] == ["call"]
+        assert messages_of(errors) == ["broken"]
+        assert messages_of(bats) == ["call"]
+
+    async def test_a_line_is_serialised_once_for_every_stream(
+        self, running: tuple[LogHub, FakePubSub], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two streams that want a line share its bytes; none wanting it costs nothing."""
+        hub, pubsub = running
+        calls: list[v1.LogLine] = []
+        real = logs_module.sse_message
+
+        def counting(line: v1.LogLine) -> bytes:
+            calls.append(line)
+            return real(line)
+
+        monkeypatch.setattr(logs_module, "sse_message", counting)
+        first = hub.open_stream(LogFilter())
+        second = hub.open_stream(LogFilter())
+        await pubsub.send(message(payload("shared")))
+        assert len(calls) == 1
+        assert drain_one(first) is drain_one(second)
+        first.close()
+        second.close()
+        await pubsub.send(message(payload("nobody")))
+        assert len(calls) == 1
 
     async def test_a_slow_stream_loses_lines_not_memory(
         self, running: tuple[LogHub, FakePubSub]
@@ -420,6 +476,18 @@ def drain(stream: Any) -> Iterator[Any]:
         yield stream.queue.get_nowait()
 
 
+def drain_one(stream: Any) -> Any:
+    """The one item a stream's queue holds."""
+    items = list(drain(stream))
+    assert len(items) == 1
+    return items[0]
+
+
+def messages_of(stream: Any) -> list[str]:
+    """The messages of the lines a stream's queue holds now, in order."""
+    return [json.loads(item[len(b"data: ") :])["message"] for item in drain(stream)]
+
+
 @pytest.mark.unit
 class TestLogStreamEvents:
     """The bytes of one stream."""
@@ -441,6 +509,24 @@ class TestLogStreamEvents:
         with pytest.raises(StopAsyncIteration):
             await anext(events)
         assert hub.stream_count == 0
+
+    async def test_queued_lines_go_out_as_one_chunk(
+        self, running: tuple[LogHub, FakePubSub]
+    ) -> None:
+        """What piled up while the client was written to goes out in one write."""
+        hub, pubsub = running
+        stream = hub.open_stream(LogFilter())
+        events = stream.events()
+        assert await anext(events) == STREAM_OPENING
+        await pubsub.send(message(payload("one")), message(payload("two")))
+        hub.beat()
+        chunk = await anext(events)
+        parts = chunk.split(b"\n\n")
+        assert [json.loads(part[6:])["message"] for part in parts[:2]] == ["one", "two"]
+        assert parts[2] + b"\n\n" == HEARTBEAT_COMMENT
+        hub.end_streams()
+        with pytest.raises(StopAsyncIteration):
+            await anext(events)
 
     async def test_a_client_that_goes_away_releases_the_stream(
         self, running: tuple[LogHub, FakePubSub]
@@ -511,7 +597,7 @@ class TestLogHubSource:
         assert hub.available
         assert hub.stream_count == 1
         assert hub.rejected == 1
-        assert [item.message for item in drain(stream)] == ["Recording started", "after"]
+        assert messages_of(stream) == ["Recording started", "after"]
 
     async def test_rejections_are_warned_at_a_bounded_rate(self) -> None:
         """Many bad messages give one warning per interval, with the count."""
