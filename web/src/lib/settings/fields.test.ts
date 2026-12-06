@@ -68,6 +68,12 @@ describe("settings fields", () => {
   it("words an empty text, a zero that means never, and a day", () => {
     expect(formatSetting("station.name", "", "en")).toBe("Not set");
     expect(formatSetting("storage.wal_checkpoint_interval_s", 0, "en")).toBe("Never");
+    expect(formatSetting("storage.detection_max_age_days", 0, "en")).toBe(
+      formatSetting("storage.detection_max_age_days", null, "en"),
+    );
+    expect(formatSetting("storage.detection_max_age_days", 30, "en")).not.toBe(
+      formatSetting("storage.detection_max_age_days", null, "en"),
+    );
     expect(formatSetting("storage.cleanup_interval_s", 0, "en")).toBe("0 sec");
     expect(formatSetting("sync.archive.budget_start", "2026-12-06", "en")).toBe("Dec 6, 2026");
     expect(formatSetting("sync.archive.budget_end", "2026-02-30", "en")).toBe("2026-02-30");

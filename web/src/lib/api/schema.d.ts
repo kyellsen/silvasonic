@@ -2424,19 +2424,53 @@ export interface components {
             /** @default 5 */
             max_microphones: number;
         };
-        /** @description The three thresholds must rise */
+        /** @description The `storage` section. Mirrors `StorageSettings` in `silvasonic.core.schemas.settings` field for field; that model is the source, and a change there changes this schema. The three thresholds must rise strictly: warning, then critical, then emergency. A `readOnly` field is operational tuning of the Processor that no operator sets. */
         StorageSettings: {
-            /** @default 70 */
+            /**
+             * @description Disk usage at which the Janitor starts housekeeping
+             * @default 70
+             */
             warning_percent: number;
-            /** @default 80 */
+            /**
+             * @description Disk usage at which the Janitor deletes defensively
+             * @default 80
+             */
             critical_percent: number;
-            /** @default 90 */
+            /**
+             * @description Disk usage at which the Janitor deletes in panic
+             * @default 90
+             */
             emergency_percent: number;
             /**
-             * @description Delete recordings older than this regardless of free space; `null` keeps them until space runs out
+             * @description Detections older than this many days are deleted in batches, the rollups stay (ADR-0037). 0 means never delete: every detection is kept, as with `null`. A negative number of days is refused.
              * @default null
              */
-            max_age_days: number | null;
+            detection_max_age_days: number | null;
+            /**
+             * @description Seconds between the starts of two Janitor cycles
+             * @default 60
+             */
+            readonly cleanup_interval_s: number;
+            /**
+             * @description Recordings per deletion batch; one short transaction
+             * @default 50
+             */
+            readonly cleanup_batch_files: number;
+            /**
+             * @description Seconds the Indexer waits between two scans for new recordings
+             * @default 2
+             */
+            readonly index_interval_s: number;
+            /**
+             * @description Detections deleted per transaction of that retention, 1 to 1000.
+             * @default 500
+             */
+            readonly detection_cleanup_batch_rows: number;
+            /**
+             * @description Seconds between two WAL checkpoints of the Janitor (ADR-0037). 0 means never: the Janitor does not checkpoint. A negative interval is refused.
+             * @default 300
+             */
+            readonly wal_checkpoint_interval_s: number;
         };
         SyncSettings: {
             /**
@@ -2528,7 +2562,7 @@ export interface components {
              */
             min_confidence: number;
             /**
-             * @description Audio kept before and after a detection in its clip
+             * @description Audio kept before and after a detection's strongest window in its clip
              * @default 0.25
              */
             clip_padding_s: number;
