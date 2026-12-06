@@ -64,7 +64,7 @@ async function toggle(module: Schemas["Module"], enabled: boolean): Promise<void
   switching[module.id] = false;
   if (result.kind === "ok") {
     replace(result.data);
-    setTimeout(load, FOLLOW_MS);
+    setTimeout(() => load(), FOLLOW_MS);
   } else if (result.kind === "unreachable") {
     notice[module.id] = m.state_unreachable();
   } else {
@@ -81,17 +81,25 @@ async function toggle(module: Schemas["Module"], enabled: boolean): Promise<void
   }
 }
 
-function load(): void {
+/**
+ * Reads the list: `anew` after a switch, so an answer from before it cannot
+ * stay on screen; `again` as the clock ticks, skipped while a read is on its way.
+ */
+function load(how: "anew" | "again" = "anew"): void {
   if (modules.state.kind === "unavailable") return;
-  void modules.load(() => call(api.GET("/modules")));
+  const request = (signal: AbortSignal) => call(api.GET("/modules", { signal }));
+  void (how === "anew" ? modules.load(request) : modules.refresh(request));
 }
 
 onMount(() => {
   load();
   const timer = setInterval(() => {
-    if (document.visibilityState === "visible") load();
+    if (document.visibilityState === "visible") load("again");
   }, REFRESH_MS);
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    modules.abort();
+  };
 });
 
 const TONES: Record<string, Tone> = {

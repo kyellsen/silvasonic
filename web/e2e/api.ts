@@ -203,9 +203,18 @@ async function answer(route: Route, also: Record<string, unknown>): Promise<void
   await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
 }
 
-/** Fixes the clock and plays the recorded answers back to a page. */
-export async function playBack(page: Page, also: Record<string, unknown> = {}): Promise<void> {
-  await page.clock.setFixedTime(new Date(clock.now));
+/**
+ * Sets the clock and plays the recorded answers back to a page. The clock is
+ * fixed; with `ticking` it is installed instead, so a test moves it on with
+ * `page.clock.runFor` and the app's timers fire as they would.
+ */
+export async function playBack(
+  page: Page,
+  also: Record<string, unknown> = {},
+  { ticking = false }: { ticking?: boolean } = {},
+): Promise<void> {
+  if (ticking) await page.clock.install({ time: new Date(clock.now) });
+  else await page.clock.setFixedTime(new Date(clock.now));
   await page.route("**/api/v1/**", (route) => answer(route, also));
 }
 
