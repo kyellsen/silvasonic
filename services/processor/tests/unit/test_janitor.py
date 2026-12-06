@@ -486,7 +486,7 @@ def _cleanup_ctx() -> MagicMock:
 
 
 class TestNoDeletableRowsFallback:
-    """Panic with a healthy database that holds no deletable row (gap 3c)."""
+    """Panic with a healthy database that holds no deletable row: files the Indexer never booked."""
 
     async def test_falls_back_and_names_the_reason(self, tmp_path: Path) -> None:
         """No row, disk still full → oldest segments deleted by mtime, reason logged."""
