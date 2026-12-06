@@ -17,7 +17,7 @@ class TestUsedPercent:
         assert used_percent(usage) == pytest.approx(52.63, abs=0.01)
 
     def test_without_reserve_equals_total(self) -> None:
-        """A filesystem without a reserve (btrfs, tmpfs) gives ``used / total``."""
+        """A filesystem without a reserve (tmpfs) gives ``used / total``."""
         usage = SimpleNamespace(total=1000, used=500, free=500)
         assert used_percent(usage) == 50.0
 

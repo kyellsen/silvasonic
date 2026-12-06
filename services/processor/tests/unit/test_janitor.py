@@ -29,6 +29,7 @@ from silvasonic.processor.janitor import (
     delete_files,
     evaluate_mode,
     get_disk_usage,
+    get_disk_writable,
     panic_filesystem_fallback,
     run_cleanup,
 )
@@ -99,6 +100,17 @@ class TestGetDiskUsage:
         usage = SimpleNamespace(total=1000, used=500, free=450)
         with patch("shutil.disk_usage", return_value=usage):
             assert await get_disk_usage(tmp_path) == pytest.approx(52.63, abs=0.01)
+
+    async def test_writable_bytes_leave_out_the_reserve(self, tmp_path: Path) -> None:
+        """The base of the estimate after a batch is ``used + free``, not the total.
+
+        A batch's freed bytes lower the estimate by ``freed / writable``; with
+        the total as base the estimate would fall too slowly and the batches
+        go on past the threshold the measure already shows.
+        """
+        usage = SimpleNamespace(total=1000, used=500, free=450)
+        with patch("shutil.disk_usage", return_value=usage):
+            assert await get_disk_writable(tmp_path) == 950
 
 
 # ---------------------------------------------------------------------------
