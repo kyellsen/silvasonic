@@ -1,7 +1,9 @@
 """Analyse one recording: spectrogram, activity trigger, model, passes.
 
 Plain functions without database or event loop, so the worker runs them in a
-thread and the tests run them directly.
+thread and the tests run them directly. The worker runs the analysis in
+short steps (:func:`analysis_steps`), so that it can tell its liveness
+watchdog between two of them that it is still working.
 """
 
 from __future__ import annotations
@@ -18,8 +20,8 @@ from silvasonic.bats.spectrogram import (
     GROUP_SAMPLES,
     SAMPLE_RATE,
     FloatArray,
+    MelStream,
     mel_power,
-    mel_power_stream,
     segment,
     window_starts,
 )
@@ -88,6 +90,40 @@ def _mono(block: FloatArray) -> FloatArray:
     return block.mean(axis=1)
 
 
+def _last[T](steps: Iterator[T | None]) -> T:
+    """Run the steps; return what the last one yields."""
+    for result in steps:
+        if result is not None:
+            return result
+    raise RuntimeError("the steps ended without a result")
+
+
+def _read_steps(path: Path) -> Iterator[Spectrogram | None]:
+    """Read a recording into its spectrogram, one block per step.
+
+    Every step yields ``None``, the last the spectrogram. The file is closed
+    before that.
+
+    Raises:
+        UnsupportedSampleRateError: In the first step, if the file is at
+            another sample rate.
+    """
+    finite = True
+    stream = MelStream()
+    with sf.SoundFile(str(path)) as audio:
+        if audio.samplerate != SAMPLE_RATE:
+            raise UnsupportedSampleRateError(
+                f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
+            )
+        for block in audio.blocks(GROUP_SAMPLES, dtype="float32", always_2d=True):
+            # The type stubs do not tie the array's type to ``dtype``; no copy is made
+            mono = _mono(np.asarray(block, dtype=np.float32))
+            finite = finite and bool(np.isfinite(mono).all())
+            stream.add(mono)
+            yield None
+    yield Spectrogram(mel=stream.finish(), n_samples=stream.n_samples, samples_finite=finite)
+
+
 def read_spectrogram(path: Path) -> Spectrogram:
     """Read a 384 kHz recording block by block into its spectrogram.
 
@@ -99,23 +135,7 @@ def read_spectrogram(path: Path) -> Spectrogram:
     Raises:
         UnsupportedSampleRateError: If the file is at another sample rate.
     """
-    finite = True
-    with sf.SoundFile(str(path)) as audio:
-        if audio.samplerate != SAMPLE_RATE:
-            raise UnsupportedSampleRateError(
-                f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
-            )
-
-        def blocks() -> Iterator[FloatArray]:
-            nonlocal finite
-            for block in audio.blocks(GROUP_SAMPLES, dtype="float32", always_2d=True):
-                # The type stubs do not tie the array's type to ``dtype``; no copy is made
-                mono = _mono(np.asarray(block, dtype=np.float32))
-                finite = finite and bool(np.isfinite(mono).all())
-                yield mono
-
-        mel, n_samples = mel_power_stream(blocks())
-    return Spectrogram(mel=mel, n_samples=n_samples, samples_finite=finite)
+    return _last(_read_steps(path))
 
 
 def read_mono(path: Path) -> FloatArray:
@@ -167,6 +187,16 @@ def analyse_spectrogram(
         NonFiniteValuesError: If the spectrogram or the model output holds
             NaN or infinity.
     """
+    return _last(_spectrogram_steps(spectrogram, model, settings))
+
+
+def _spectrogram_steps(
+    spectrogram: Spectrogram, model: Classifier, settings: BatsSettings
+) -> Iterator[RecordingAnalysis | None]:
+    """Analyse a spectrogram: the trigger in one step, then one per batch of windows.
+
+    Every step yields ``None``, the last the result; see :func:`analyse_spectrogram`.
+    """
     mel = spectrogram.mel
     if not np.isfinite(mel).all():
         source = "the arithmetic" if spectrogram.samples_finite else "the recording's samples"
@@ -176,21 +206,20 @@ def analyse_spectrogram(
     active = active_windows(levels, settings.trigger_threshold_db)
     analysed = [start for start, is_active in zip(starts, active, strict=True) if is_active]
 
+    chunks: list[FloatArray] = []
+    for i in range(0, len(analysed), CHUNK_WINDOWS):
+        yield None
+        segments = np.stack([segment(mel, start) for start in analysed[i : i + CHUNK_WINDOWS]])
+        chunks.append(model.probabilities(segments))
+
     passes: list[BatPass] = []
     if analysed:
-        probabilities = np.concatenate(
-            [
-                model.probabilities(
-                    np.stack([segment(mel, start) for start in analysed[i : i + CHUNK_WINDOWS]])
-                )
-                for i in range(0, len(analysed), CHUNK_WINDOWS)
-            ]
-        )
+        probabilities = np.concatenate(chunks)
         if not np.isfinite(probabilities).all():
             raise NonFiniteValuesError("the model output is not finite")
         passes = merge_windows(analysed, probabilities, settings.min_confidence, len(mel))
 
-    return RecordingAnalysis(
+    yield RecordingAnalysis(
         passes=passes,
         duration_s=spectrogram.n_samples / SAMPLE_RATE,
         n_frames=len(mel),
@@ -201,6 +230,29 @@ def analyse_spectrogram(
     )
 
 
+def analysis_steps(
+    path: Path, model: Classifier, settings: BatsSettings
+) -> Iterator[RecordingAnalysis | None]:
+    """Analyse a recording in short steps; the result is that of :func:`analyse_file`.
+
+    A step reads and transforms one block of about a second, runs the
+    trigger, or sends one batch of ``CHUNK_WINDOWS`` windows to the model,
+    and yields ``None``; the last step yields the result. However long the
+    recording, no step takes long.
+
+    Raises:
+        UnsupportedSampleRateError: In the first step, if the file is at
+            another sample rate.
+        NonFiniteValuesError: If the spectrogram or the model output holds
+            NaN or infinity.
+    """
+    for spectrogram in _read_steps(path):
+        if spectrogram is None:
+            yield None
+        else:
+            yield from _spectrogram_steps(spectrogram, model, settings)
+
+
 def analyse_file(path: Path, model: Classifier, settings: BatsSettings) -> RecordingAnalysis:
     """Read a recording block by block and analyse it; see :func:`analyse_spectrogram`."""
-    return analyse_spectrogram(read_spectrogram(path), model, settings)
+    return _last(analysis_steps(path, model, settings))

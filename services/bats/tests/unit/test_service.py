@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import time
 import uuid
@@ -490,6 +491,35 @@ class TestHandle:
         service = _service(tmp_path, model=model)
         synth.write_wav(tmp_path / "recorder" / "mic" / "data" / "raw" / "seg.wav", synth.noise(1))
         await service._handle(_recording("mic/data/raw/seg.wav"), model)
+        assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_the_watchdog_is_touched_before_every_step(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A long recording is many short steps; the event loop touches the watchdog before each."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        touches: list[None] = []
+        touched_by_step: list[int] = []
+        analysis_steps = service_module.analysis_steps
+
+        def counted(*args: Any) -> Iterator[Any]:
+            for result in analysis_steps(*args):
+                touched_by_step.append(len(touches))
+                yield result
+
+        with (
+            patch.object(service.health, "touch", side_effect=lambda: touches.append(None)),
+            patch.object(service_module, "analysis_steps", side_effect=counted),
+        ):
+            await service._handle(_recording(), model)
+
+        assert len(touched_by_step) > 4, "four blocks of audio, then the trigger and the model"
+        assert touched_by_step[0] >= 1
+        assert all(b > a for a, b in itertools.pairwise(touched_by_step))
         assert pull.finish.await_args.args[2].state == "done"
 
     async def test_third_takeover_gives_up(

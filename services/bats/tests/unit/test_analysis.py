@@ -16,6 +16,7 @@ from silvasonic.bats.analysis import (
     UnsupportedSampleRateError,
     analyse_file,
     analyse_samples,
+    analysis_steps,
     read_mono,
     read_spectrogram,
 )
@@ -23,6 +24,7 @@ from silvasonic.bats.model import LABELS
 from silvasonic.bats.passes import merge_windows
 from silvasonic.bats.spectrogram import (
     FRAME_S,
+    GROUP_SAMPLES,
     N_MELS,
     SAMPLE_RATE,
     WINDOW_FRAMES,
@@ -327,3 +329,35 @@ class TestReadMono:
         path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
         result = analyse_file(path, fake_classifier({PIPISTRELLE: 0.9}), DEFAULTS)
         assert len(result.passes) == 1
+
+
+@pytest.mark.unit
+class TestAnalysisSteps:
+    """The analysis in short steps, as the worker runs it."""
+
+    def test_the_last_step_yields_what_analyse_file_returns(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        steps = list(analysis_steps(path, model, DEFAULTS))
+        assert steps[:-1] == [None] * (len(steps) - 1)
+        assert steps[-1] == analyse_file(path, model, DEFAULTS)
+
+    def test_a_block_of_audio_or_a_batch_of_windows_per_step(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        """No step reads more than one block or runs more than one batch of the model."""
+        seconds = 5.0
+        path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(seconds, [1.0, 3.0, 4.5]))
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        windows_by_step: list[int] = []
+        for _ in analysis_steps(path, model, DEFAULTS):
+            windows_by_step.append(model.windows)
+        blocks = -(-int(seconds * SAMPLE_RATE) // GROUP_SAMPLES)
+        batches = -(-model.windows // CHUNK_WINDOWS)
+        assert batches > 1
+        # One step per block, one for the rest of the spectrogram and the trigger, one per batch
+        assert len(windows_by_step) == blocks + 1 + batches
+        added = np.diff([0, *windows_by_step])
+        assert added.max() <= CHUNK_WINDOWS

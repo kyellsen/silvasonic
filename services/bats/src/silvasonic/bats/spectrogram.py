@@ -123,10 +123,7 @@ def mel_power(samples: FloatArray) -> FloatArray:
 def mel_power_stream(blocks: Iterable[FloatArray]) -> tuple[FloatArray, int]:
     """Compute the mel power spectrogram of audio that arrives in blocks.
 
-    Frames are transformed in groups of ``GROUP_FRAMES`` that start at frame
-    0, whatever the sizes of the blocks, so the result is the same however
-    the audio is cut. Only the unfinished group's samples are held, so the
-    memory needed beside the result does not grow with the recording.
+    See :class:`MelStream`, which this feeds one block after another.
 
     Args:
         blocks: Consecutive pieces of mono audio at ``SAMPLE_RATE``.
@@ -135,26 +132,53 @@ def mel_power_stream(blocks: Iterable[FloatArray]) -> tuple[FloatArray, int]:
         Mel power, shape ``(frame_count(n), N_MELS)``, and the number ``n``
         of samples the blocks held.
     """
-    half = N_FFT // 2
-    # Samples a full group of frames spans, counted in the padded signal
-    group_span = (GROUP_FRAMES - 1) * HOP + N_FFT
-    pending = np.zeros(half, dtype=np.float32)
-    parts: list[FloatArray] = []
-    n_samples = 0
+    stream = MelStream()
     for block in blocks:
-        n_samples += len(block)
-        pending = np.concatenate([pending, block])
+        stream.add(block)
+    return stream.finish(), stream.n_samples
+
+
+class MelStream:
+    """The mel power spectrogram of audio that is added block by block.
+
+    Frames are transformed in groups of ``GROUP_FRAMES`` that start at frame
+    0, whatever the sizes of the blocks, so the result is the same however
+    the audio is cut. Only the unfinished group's samples are held, so the
+    memory needed beside the result does not grow with the recording.
+    """
+
+    def __init__(self) -> None:
+        """Start without samples: the signal is padded by half a window in front."""
+        self._pending = np.zeros(N_FFT // 2, dtype=np.float32)
+        self._parts: list[FloatArray] = []
+        #: Samples added so far.
+        self.n_samples = 0
+
+    def add(self, block: FloatArray) -> None:
+        """Add the next block of mono audio; transform every group it completes."""
+        # Samples a full group of frames spans, counted in the padded signal
+        group_span = (GROUP_FRAMES - 1) * HOP + N_FFT
+        self.n_samples += len(block)
+        pending = np.concatenate([self._pending, block])
         start = 0
         while len(pending) - start >= group_span:
-            parts.append(_mel_frames(pending[start : start + group_span], GROUP_FRAMES))
+            self._parts.append(_mel_frames(pending[start : start + group_span], GROUP_FRAMES))
             start += GROUP_SAMPLES
-        pending = pending[start:]
-    # The last frames, unless the last full group already holds them: then
-    # fewer than N_FFT padded samples are left, and none of them is a frame.
-    rest = frame_count(n_samples) - len(parts) * GROUP_FRAMES
-    if rest > 0:
-        parts.append(_mel_frames(np.concatenate([pending, np.zeros(half, np.float32)]), rest))
-    return np.concatenate(parts), n_samples
+        self._pending = pending[start:]
+
+    def finish(self) -> FloatArray:
+        """Transform the last frames and return the spectrogram; call it once.
+
+        Returns:
+            Mel power, shape ``(frame_count(n_samples), N_MELS)``.
+        """
+        # The last frames, unless the last full group already holds them: then
+        # fewer than N_FFT padded samples are left, and none of them is a frame.
+        rest = frame_count(self.n_samples) - len(self._parts) * GROUP_FRAMES
+        if rest > 0:
+            tail = np.concatenate([self._pending, np.zeros(N_FFT // 2, np.float32)])
+            self._parts.append(_mel_frames(tail, rest))
+        return np.concatenate(self._parts)
 
 
 def _mel_frames(padded: FloatArray, count: int) -> FloatArray:
