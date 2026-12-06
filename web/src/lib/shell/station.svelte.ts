@@ -62,14 +62,14 @@ class StationState {
     };
   }
 
-  /** Reads the present state again. */
+  /** Reads the present state again; a read still under way is not asked twice. */
   async refresh(): Promise<void> {
-    const reads = [this.microphones.load(() => call(api.GET("/microphones")))];
+    const reads = [this.microphones.refresh((signal) => call(api.GET("/microphones", { signal })))];
     if (this.status.state.kind !== "unavailable") {
-      reads.push(this.status.load(() => call(api.GET("/station/status"))));
+      reads.push(this.status.refresh((signal) => call(api.GET("/station/status", { signal }))));
     }
     if (this.sync.state.kind !== "unavailable") {
-      reads.push(this.sync.load(() => call(api.GET("/sync"))));
+      reads.push(this.sync.refresh((signal) => call(api.GET("/sync", { signal }))));
     }
     await Promise.all(reads);
   }
