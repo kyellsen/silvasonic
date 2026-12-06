@@ -6,8 +6,8 @@ USB-audio device found.
 
 **A read error is never "no device".**  A card list that cannot be read
 raises :class:`DeviceScanError`: which microphones are connected is then
-unknown, and the reconciler aborts its cycle instead of taking every
-microphone for unplugged.  A USB-Audio card whose sysfs data cannot be read
+unknown, and the reconciler leaves every Recorder as it is for that cycle
+instead of taking every microphone for unplugged.  A USB-Audio card whose sysfs data cannot be read
 whole is unknown in this scan (:attr:`ScanResult.unknown_cards`): it is
 skipped instead of getting a different stable device id (a port-bound or
 ``alsa-cardN`` id would make it a new microphone, and the old one look
@@ -182,8 +182,9 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
     except CardUnreadableError:
         raise
     except Exception as e:
-        log.exception("device_scanner.usb_lookup_failed", card_index=card_index)
-        raise CardUnreadableError(f"card{card_index}: {e}") from e
+        # Debug: the reconciler logs the reason once, when the card turns unknown
+        log.debug("device_scanner.usb_lookup_failed", card_index=card_index, exc_info=True)
+        raise CardUnreadableError(f"card{card_index}: {type(e).__name__}: {e}") from e
 
     msg = f"card{card_index}: no USB parent device in sysfs"
     raise CardUnreadableError(msg)
@@ -201,6 +202,8 @@ class ScanResult:
     devices: list[DeviceInfo] = field(default_factory=list)
     #: ALSA indexes of USB-Audio cards whose identity could not be read.
     unknown_cards: list[int] = field(default_factory=list)
+    #: Why each of ``unknown_cards`` could not be read, by ALSA index.
+    errors: dict[int, str] = field(default_factory=dict)
 
 
 class DeviceScanner:
@@ -224,11 +227,8 @@ class DeviceScanner:
         try:
             text = self._cards_path.read_text()
         except OSError as e:
-            log.warning(
-                "device_scanner.cards_unreadable",
-                path=str(self._cards_path),
-                error=str(e),
-            )
+            # The reconciler logs a change of this state, not every scan
+            log.debug("device_scanner.cards_unreadable", path=str(self._cards_path), error=str(e))
             raise DeviceScanError(f"{self._cards_path}: {e}") from e
 
         cards = parse_asound_cards(text)
@@ -243,8 +243,10 @@ class DeviceScanner:
             try:
                 usb = _get_usb_info_for_card(index)
             except CardUnreadableError as e:
-                log.warning("device_scanner.card_unknown", card_index=index, error=str(e))
+                # Debug: the reconciler logs a change of the unknown cards
+                log.debug("device_scanner.card_unknown", card_index=index, error=str(e))
                 result.unknown_cards.append(index)
+                result.errors[index] = str(e)[:200]
                 continue
 
             info = DeviceInfo(
