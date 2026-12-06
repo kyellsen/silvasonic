@@ -14,6 +14,13 @@
 # `env_file:`).
 # ==============================================================================
 
+# The project, not the checkout's directory, names the images: podman-compose
+# builds <project>_<service>, and the Controller (container_spec.py,
+# worker_registry.py) and the system and smoke tests start
+# localhost/silvasonic_<service>. Built in a clone or worktree under another
+# name, the images were never the ones started (2026-12-06).
+name: silvasonic
+
 services:
   # --- Gateway (Caddy) ---
   # Tier 1 - Unified Entry Point for all web services

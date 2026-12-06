@@ -250,7 +250,9 @@ However, Tier 2 services **MUST** still be declared in `compose.yml` under
 `profiles: ["managed"]`. This serves three purposes:
 
 1. **Centralized build definitions** — `just build` uses Compose to build all
-   images, including managed ones, from a single command.
+   images, including managed ones, from a single command. `compose.yml` names
+   the project `silvasonic`, so every image is `localhost/silvasonic_<service>`,
+   the name the Controller starts, in whatever directory the station is built.
 2. **Resource-limit templates** — `mem_limit`, `cpus`, `oom_score_adj`, volumes,
    and healthchecks serve as declarative reference for the Controller's runtime
    container specs.
