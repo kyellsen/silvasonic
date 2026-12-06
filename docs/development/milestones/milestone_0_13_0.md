@@ -21,7 +21,7 @@ The privilege gain only holds if the Controller does not start units itself: a C
 | Milestone   | Feature                                                   |
 | ----------- | --------------------------------------------------------- |
 | **v0.8.1**  | Hardware measurement (decides the resource budget)        |
-| **v0.10.0** | Status without Redis (ADR-0041), if accepted              |
+| **v0.10.0** | Status without Redis (ADR-0041, first stage)              |
 
 ---
 
@@ -56,6 +56,7 @@ The privilege gain only holds if the Controller does not start units itself: a C
 - [ ] The Controller writes per-microphone configuration; the unit reads it at start
 - [ ] `WatchdogSec` with `sd_notify` from the services replaces the Controller's heartbeat eviction
 - [ ] Logs come from journald; the log forwarder is removed
+- [ ] Live logs leave Redis (ADR-0041, second stage): the API reads the log files of the runtime directory, and the `redis` container, its port and the `SILVASONIC_REDIS_*` variables leave the station
 - [ ] The Controller container no longer mounts the Podman socket and is no longer privileged
 
 ---
