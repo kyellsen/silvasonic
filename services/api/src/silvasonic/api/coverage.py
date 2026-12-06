@@ -24,8 +24,8 @@ Definitions, per microphone and bucket:
 Segment start times have a resolution of one second, hence the tolerance.
 The window and its number of buckets are settled before the islands are
 read: with ``from`` without the database, without it from the first
-recording (one step down ``ix_recordings_started_at``) and first sight.  A
-request beyond :data:`MAX_BUCKETS` is refused without scanning recordings.
+recording and first sight.  A request beyond :data:`MAX_BUCKETS` is
+refused before the islands are read.
 The newest :data:`LIVE_LAG` is not judged: its segment is still being
 written and indexed.  A bucket in which a microphone was neither expected
 nor recorded is left out.
@@ -70,6 +70,11 @@ def _without_index(column: ColumnElement[Any]) -> ColumnElement[Any]:
 
     How SQLite lets a query choose between ``ix_recordings_started_at`` and
     ``ix_recordings_microphone_id``; SQLAlchemy renders no ``INDEXED BY``.
+
+    Only while the schema has no ``(microphone_id, started_at)`` index.
+    Migration 0002 adds ``ix_recordings_microphone_id_started_at``; this
+    helper and its uses must go with it, or that index is not used (a
+    microphone's first recording turns from a seek into a walk).
     """
     return UnaryExpression(column, operator=operators.custom_op("+"), type_=column.type)
 
@@ -180,25 +185,22 @@ def spread(
 
 async def islands_by_microphone(
     session: AsyncSession,
-    start_us: int | None,
+    start_us: int,
     end_us: int,
     microphones: Sequence[uuid.UUID],
 ) -> dict[uuid.UUID, list[Island]]:
     """The islands of recordings that may reach into ``[start_us, end_us)``."""
     started = type_coerce(Recording.started_at, Integer())
     ended = started + cast(Recording.duration_s * _US, Integer())
-    conditions = [started < end_us]
-    if start_us is not None:
-        conditions.append(started >= start_us - int(MAX_SEGMENT.total_seconds() * _US))
+    conditions = [
+        started < end_us,
+        started >= start_us - int(MAX_SEGMENT.total_seconds() * _US),
+    ]
     if microphones:
-        # A bounded window walks the start times; on the microphone index
-        # SQLite would read every recording of those microphones.
-        microphone = (
-            Recording.microphone_id
-            if start_us is None
-            else _without_index(Recording.microphone_id.expression)
-        )
-        conditions.append(microphone.in_(microphones))
+        # Walk the window's start times: on ix_recordings_microphone_id SQLite
+        # would read every recording of those microphones.  This reads every
+        # microphone's recordings in the window.  See _without_index (0002).
+        conditions.append(_without_index(Recording.microphone_id.expression).in_(microphones))
     ordering = (started, Recording.id)
     window = select(
         Recording.microphone_id.label("microphone_id"),
@@ -270,6 +272,7 @@ async def first_recorded(
     started = type_coerce(Recording.started_at, Integer())
     query = select(started).where(started < end_us).order_by(started).limit(1)
     if microphones:
+        # See _without_index: with 0002, one min(started_at) seek per microphone.
         query = query.where(_without_index(Recording.microphone_id.expression).in_(microphones))
     first = (await session.execute(query)).scalar_one_or_none()
     return int(first) if first is not None else None
@@ -282,11 +285,12 @@ async def recorded_before(session: AsyncSession, microphone_id: uuid.UUID, momen
     are in insertion order, roughly the order of time: one with a recording
     before ``moment_us`` answers at its first entries.  One without reads
     all of its entries, i.e. every recording it made since ``moment_us``.
+    With 0002's ``ix_recordings_microphone_id_started_at`` it is one seek.
     """
     started = type_coerce(Recording.started_at, Integer())
     query = (
         select(Recording.id)
-        .where(Recording.microphone_id == microphone_id, _without_index(started) < moment_us)
+        .where(Recording.microphone_id == microphone_id, started < moment_us)
         .limit(1)
     )
     return (await session.execute(query)).first() is not None
@@ -320,6 +324,8 @@ async def recording_coverage(
     judged_end = min(end, now - LIVE_LAG) if end is not None else now - LIVE_LAG
     end_us = to_epoch_us(judged_end)
     start_us = to_epoch_us(start) if start is not None else None
+    # Without ``from`` the window starts by the first recording: none is older.
+    derived = start_us is None
     starts: list[datetime] = []
     if start_us is not None:
         # The window is known: count its buckets before reading anything.
@@ -352,6 +358,7 @@ async def recording_coverage(
         if (
             since is not None
             and since > start_us
+            and not derived
             and await recorded_before(session, mic.id, start_us)
         ):
             # Recorded before the window, so expected from its start on.
