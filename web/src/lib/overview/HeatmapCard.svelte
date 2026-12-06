@@ -15,11 +15,18 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ZoneNote from "#lib/range/ZoneNote.svelte";
-import { selection } from "#lib/shell/selection.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import { type HeatGrid, heatGrid } from "./buckets.ts";
 
-let { heatmap }: { heatmap: QueryState<Schemas["DetectionHeatmap"]> } = $props();
+let {
+  heatmap,
+  scope,
+}: {
+  heatmap: QueryState<Schemas["DetectionHeatmap"]>;
+  /** What the counts cover, for the inspector, where the page narrows them. */
+  scope?: PeriodScope;
+} = $props();
 
 let grid = $derived<HeatGrid | null>(
   heatmap.kind === "ok" ? heatGrid(heatmap.data.items, range.window, range.zone) : null,
@@ -90,6 +97,7 @@ function select(of: HeatGrid, index: number): void {
     window: cell.window,
     detectionCount: cell.detectionCount,
     speciesCount: null,
+    scope,
   });
 }
 

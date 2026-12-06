@@ -16,7 +16,13 @@ import { Query, type Request } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import ConfidenceCard from "#lib/discover/ConfidenceCard.svelte";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
-import { type Group, groupOf, speciesCategories, withGroup } from "#lib/discover/filters.ts";
+import {
+  type Group,
+  groupLabel,
+  groupOf,
+  speciesCategories,
+  withGroup,
+} from "#lib/discover/filters.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
 import { formatNumber } from "#lib/format/number.ts";
@@ -28,6 +34,7 @@ import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 import { page } from "$app/state";
 
 /** How many species each list shows. */
@@ -117,6 +124,19 @@ $effect(() => {
   });
 });
 
+// A bar or a cell opens with the group its counts are of. Another group
+// makes the period on screen one of another count: it closes.
+let scope = $derived<PeriodScope>({ term: m.discover_group(), value: groupLabel(group) });
+let shownGroup = untrack(() => group);
+$effect(() => {
+  const now = group;
+  untrack(() => {
+    if (now === shownGroup) return;
+    shownGroup = now;
+    if (selection.current?.kind === "period") selection.clear();
+  });
+});
+
 // Leaving the page calls off what is still on its way.
 $effect(() => () => {
   for (const query of QUERIES) query.abort();
@@ -160,10 +180,10 @@ const SUB = "text-sm text-muted-foreground";
     </div>
     <p class="text-xs text-muted-foreground" data-testid="statistics-counts-note">{m.discover_counts_note()}</p>
   </div>
-  <TimelineCard timeline={timeline.state} />
+  <TimelineCard timeline={timeline.state} {scope} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <HourProfileCard heatmap={heatmap.state} />
     <ConfidenceCard confidence={confidence.state} />
   </div>
-  <HeatmapCard heatmap={heatmap.state} />
+  <HeatmapCard heatmap={heatmap.state} {scope} />
 </div>
