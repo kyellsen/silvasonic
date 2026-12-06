@@ -1,10 +1,14 @@
 """Smoke tests: the Station API image on a real database, Redis and workspaces.
 
 What only the image can get wrong: the contract it carries (``planned``
-operations), ``numpy`` for spectrograms, read-only workspace mounts, and the
-heartbeats read from a real Redis.
+operations), ``numpy`` for spectrograms, read-only workspace mounts, the
+heartbeats read from a real Redis, and what the gateway does to a stream and
+to a download.
 """
 
+import csv
+import io
+import re
 import time
 import wave
 from datetime import UTC, datetime
@@ -13,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+from silvasonic.api.export import CSV_COLUMNS
 from silvasonic.core.database.models import Microphone, Recording
 from silvasonic.core.ids import uuid7
 from sqlalchemy import create_engine
@@ -156,3 +161,37 @@ class TestApi:
                 first = next(response.iter_raw())
             break
         assert first.startswith(b": stream open"), first
+
+    def test_detections_export_passes_the_gateway_as_a_download(
+        self,
+        api_container: DockerContainer,
+        gateway_container: DockerContainer,
+        gateway_credentials: tuple[str, str],
+    ) -> None:
+        """Through Caddy and its login, the CSV export arrives as a file and ends.
+
+        An export that fails while it streams ends without the terminating
+        chunk, and reading it raises: a body read to its end is a whole file.
+        On a database without detections that file is the header row; a row
+        another test left behind has as many cells as the header.
+        """
+        _ = api_container
+        host = gateway_container.get_container_host_ip()
+        port = int(gateway_container.get_exposed_port(80))
+        url = f"http://{host}:{port}/api/v1/detections/export?format=csv"
+
+        assert httpx.get(url, timeout=10).status_code == 401
+
+        response = httpx.get(url, auth=gateway_credentials, timeout=30)
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/csv")
+        assert re.fullmatch(
+            r'attachment; filename="silvasonic-detections-\d{8}T\d{6}Z\.csv"',
+            response.headers["content-disposition"],
+        ), response.headers["content-disposition"]
+
+        body = response.content
+        assert body.startswith(",".join(CSV_COLUMNS).encode() + b"\r\n"), body[:200]
+        assert body.endswith(b"\r\n")
+        rows = list(csv.reader(io.StringIO(body.decode(), newline="")))
+        assert all(len(row) == len(CSV_COLUMNS) for row in rows), rows

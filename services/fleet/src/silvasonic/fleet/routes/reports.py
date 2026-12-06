@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -64,25 +65,60 @@ def _int64(text: str) -> int:
     return value
 
 
+#: The answer to a body nested deeper than ``MAX_REPORT_DEPTH``.
+NESTED_TOO_DEEPLY = f"The body is nested too deeply: {MAX_REPORT_DEPTH} levels at most."
+
+#: A JSON string, escapes included; what lies inside one is no structure.  It
+#: ends at its closing quote or at the end of the body, a lone backslash
+#: included, so a match never fails and never starts over: a string that
+#: does not end would otherwise be tried again from each escaped quote in
+#: it, quadratic in the body (2026-12-06).  The possessive quantifiers never
+#: step back.
+_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+(?:"|\\?\Z)', re.DOTALL)
+#: Every byte but the four that open and close an array or an object.
+_NOT_BRACKETS = bytes(set(range(256)) - set(b"[]{}"))
+_OPENING = frozenset(b"[{")
+
+
+def nested_deeper_than(body: bytes, limit: int) -> bool:
+    """Whether ``body`` nests arrays and objects deeper than ``limit``.
+
+    Counted on the bytes, outside strings, before anything parses them: the
+    document is kept as it came, fields the models drop included, and SQLite
+    refuses one nested deeper than 1000 levels.  Whether the parser itself
+    gives up depends on the host's stack size, which is not the server's to
+    choose; on a large stack it took 100 000 levels.  Linear on every body:
+    one pass over at most ``MAX_REPORT_BYTES`` to remove the strings and one
+    to keep the brackets, both in C, then one over the brackets; about 2 to
+    6 ms for 256 KiB.  A body that is not JSON may be counted wrongly; the
+    parser refuses it next.
+    """
+    depth = 0
+    for byte in _STRING.sub(b"", body).translate(None, _NOT_BRACKETS):
+        if byte in _OPENING:
+            depth += 1
+            if depth > limit:
+                return True
+        else:
+            depth -= 1
+    return False
+
+
 def unstorable(value: Any) -> str | None:
     """Why the server cannot store ``value``, a validated report; ``None`` if it can.
 
     Validation turns a JSON string such as ``"99999999999999999999"`` into an
     integer for a field that holds one, which must fit the column as well,
-    and it accepts any time with an offset.  SQLite refuses a document
-    nested deeper than 1000 levels, and parser and validation take one far
-    deeper, so the depth is bounded here.  The walk keeps its own stack: a
-    document nested deeply enough would end a recursive one.
+    and it accepts any time with an offset.  The walk keeps its own stack,
+    which needs no depth of the interpreter's.
     """
-    stack: list[tuple[Any, int]] = [(value, 1)]
+    stack: list[Any] = [value]
     while stack:
-        item, depth = stack.pop()
-        if isinstance(item, dict | list | tuple) and depth > MAX_REPORT_DEPTH:
-            return f"A report may be nested {MAX_REPORT_DEPTH} levels deep at most."
+        item = stack.pop()
         if isinstance(item, dict):
-            stack.extend((child, depth + 1) for child in item.values())
+            stack.extend(item.values())
         elif isinstance(item, list | tuple):
-            stack.extend((child, depth + 1) for child in item)
+            stack.extend(item)
         elif isinstance(item, bool):
             continue
         elif isinstance(item, int) and not INT64_MIN <= item <= INT64_MAX:
@@ -169,13 +205,19 @@ async def _read_capped(request: Request, limit: int) -> bytes:
 def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
     """Validate a body as a report; return it with the document as received.
 
+    The depth is checked on the bytes first, so the parser never descends
+    into a body nested too deeply; its ``RecursionError`` stays caught as a
+    second net.
+
     Raises:
         ApiError: 422 ``validation_failed``, with one entry per invalid field.
     """
+    if nested_deeper_than(body, MAX_REPORT_DEPTH):
+        raise ApiError(422, "validation_failed", NESTED_TOO_DEEPLY)
     try:
         document = load_json(body)
     except RecursionError as exc:
-        raise ApiError(422, "validation_failed", "The body is nested too deeply.") from exc
+        raise ApiError(422, "validation_failed", NESTED_TOO_DEEPLY) from exc
     except NumberError as exc:
         raise ApiError(
             422,
@@ -189,7 +231,7 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
     try:
         report = StationReport.model_validate(document)
     except RecursionError as exc:
-        raise ApiError(422, "validation_failed", "The body is nested too deeply.") from exc
+        raise ApiError(422, "validation_failed", NESTED_TOO_DEEPLY) from exc
     except ValidationError as exc:
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise ApiError(

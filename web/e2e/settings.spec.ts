@@ -24,8 +24,10 @@ test("every section the station sends is shown with the app's labels", async ({ 
     await expect(panel.locator(`[data-section="${name}"]`)).toBeVisible();
   }
   const storage = panel.locator('[data-section="storage"]');
+  const warning = recorded.settings.storage?.warning_percent;
+  if (warning === undefined) throw new Error("the recording holds no storage section");
   await expect(storage.getByText("Clean-up starts at")).toBeVisible();
-  await expect(storage.getByText("70%")).toBeVisible();
+  await expect(storage.getByText(`${new Intl.NumberFormat("en").format(warning)}%`)).toBeVisible();
   await expect(panel.getByTestId("settings-invalid")).toHaveCount(0);
   await expect(page.getByTestId("settings-read-only")).toBeVisible();
 });
@@ -46,4 +48,29 @@ test("a section the station cannot read names its rejected fields, not its value
   await expect(invalid.getByText("Not accepted")).toBeVisible();
   await expect(storage.getByText("Clean-up starts at")).toHaveCount(0);
   await expect(page.locator('[data-section="recording"]')).toBeVisible();
+});
+
+test("the upload window is on the station's clock, and in UTC while it has no time zone", async ({
+  page,
+}) => {
+  const settings = {
+    ...recorded.settings,
+    sync: { ...recorded.settings.sync, window: { start: "22:00", end: "06:00" } },
+  };
+  // The recorded station has no time zone: the uploader counts in UTC.
+  expect(recorded.station.timezone).toBeNull();
+  await playBack(page, { "/settings": settings });
+  await page.goto("/settings");
+  const sync = page.locator('[data-section="sync"]');
+  await expect(sync.getByText("Upload window", { exact: true })).toBeVisible();
+  await expect(sync.getByText("22:00\u201306:00 (UTC)")).toBeVisible();
+
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await playBack(page, {
+    "/settings": settings,
+    "/station": { ...recorded.station, timezone: "Europe/Berlin" },
+  });
+  await page.reload();
+  await expect(sync.getByText("22:00\u201306:00", { exact: true })).toBeVisible();
+  await expect(sync.getByText("(UTC)")).toHaveCount(0);
 });
