@@ -1301,12 +1301,12 @@ class TestNoDeletableRowsFallback:
         assert all(path.exists() for path in unindexed)
         await engine.dispose()
 
-    async def test_row_booked_during_the_fallback_is_healed(
+    async def test_row_booked_during_the_fallback_is_booked(
         self, own_db: Path, tmp_path: Path
     ) -> None:
-        """The Indexer books a file the fallback then deletes; the next Panic pass books it."""
+        """The Indexer books a file the fallback then deletes; the fallback books the row."""
         import silvasonic.processor.janitor as janitor
-        from silvasonic.processor.janitor import run_cleanup, run_cleanup_safe
+        from silvasonic.processor.janitor import run_cleanup_safe
 
         recordings_dir = tmp_path / "recorder"
         backlog = self._unindexed(recordings_dir, 3)
@@ -1339,17 +1339,57 @@ class TestNoDeletableRowsFallback:
 
         assert result.filesystem_fallback == "no_deletable_rows"
         assert not backlog[0].exists()
-        assert await _deletion(factory, booked[0]) is None  # the row outlived its file
-
-        # The next Panic pass counts the missing file as removed and books it
-        async with factory() as session:
-            healed = await run_cleanup(
-                session,
-                recordings_dir,
-                StorageSettings(),
-                mode=RetentionMode.PANIC,
-                disk_pct=95.0,
-            )
-        assert (healed.recordings_deleted, healed.errors) == (1, 0)
+        # The fallback books the row of every file it deleted, at once
         assert await _deletion(factory, booked[0]) == "retention"
+        assert result.recordings_deleted == 1
+        await engine.dispose()
+
+    async def test_switch_to_defensive_then_empty_query_no_fallback(
+        self, own_db: Path, tmp_path: Path
+    ) -> None:
+        """Panic falls into Defensive's rules, which find no settled row: no fallback (r2 §1).
+
+        The pass deletes the oldest recording under Panic's rules; its estimate
+        falls below 90 %, so it goes on under Defensive's, which with an
+        archive take only settled recordings and find none.  The disk measured
+        afterwards is still above 90 % (the Recorder kept writing).  The
+        unsettled recording left must keep its file and its row.
+        """
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _enable_upload_config(factory)
+        await _seed_microphone(factory, "mic")
+        ids, paths = [], []
+        for hour in (8, 9):
+            raw = f"mic/data/raw/2026-12-06T0{hour}-00-00Z.wav"
+            processed = f"mic/data/processed/2026-12-06T0{hour}-00-00Z.wav"
+            _create_wav(recordings_dir / raw)
+            _create_wav(recordings_dir / processed)
+            paths.append(recordings_dir / raw)
+            ids.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="mic",
+                    raw_path=raw,
+                    processed_path=processed,
+                    started_at=datetime(2026, 12, 6, hour, tzinfo=UTC),
+                )
+            )
+
+        # Each row counts 576 000 bytes: on 10 MB the estimate falls 5.76 points
+        with (
+            patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
+            patch("silvasonic.processor.janitor.get_disk_total", return_value=10_000_000),
+        ):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings(cleanup_batch_files=1))
+
+        assert result.mode == RetentionMode.PANIC
+        assert (result.recordings_deleted, result.rows_exhausted) == (1, False)
+        assert result.filesystem_fallback is None
+        assert await _deletion(factory, ids[0]) == "retention"
+        assert await _deletion(factory, ids[1]) is None
+        assert paths[1].exists()
         await engine.dispose()
