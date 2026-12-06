@@ -14,7 +14,16 @@ The wire, interface version 1:
   most :data:`MAX_MESSAGE_BYTES`.
 - A request is ``{v, id, op, args}``; ``id`` is a UUIDv7 the client picks and
   the helper echoes.  An answer is ``{v, id, ok, result}`` or
-  ``{v, id, ok: false, error: {code, detail, errors}}``.
+  ``{v, id, ok: false, error: {code, detail, errors}}``, and its ``v`` is
+  always the helper's own.
+- Types are strict on both sides: a boolean is ``true`` or ``false``, never
+  ``1`` or ``"yes"`` (``confirm`` is the safety flag of ADR-0048 §2.4); an
+  integer is never ``1.0``; ``v`` is the integer ``1``.
+- A request the helper cannot read is still answered.  With its ``id``
+  readable, the helper echoes it and refuses: ``unsupported_version`` for
+  another ``v``, ``unsupported_operation`` for an unknown ``op``, ``invalid``
+  with the fields for anything else.  Without one (not JSON, no ``id``) it
+  answers ``invalid`` with ``"id": null`` (golden ``unreadable.error``).
 - Within ``v: 1`` changes are additive: new operations, new optional fields
   of an answer, new error codes.  An answer's unknown fields are ignored; a
   request's are refused, so a helper never drops an argument it does not
@@ -22,9 +31,17 @@ The wire, interface version 1:
 - An optional argument left unset is absent from the request, not ``null``:
   in ``update_network``, an absent ``password`` keeps the stored one and
   ``null`` makes the network open.
+- Arguments whose ``null`` means nothing are never ``null``: only
+  ``password`` may be (an open network).  An ``update_wifi`` or
+  ``update_network`` names at least one field to change.
 - The helper, not the API, decides whether a change would cut the station's
   only uplink (ADR-0048 §2.2): ``update_wifi`` and ``remove_network`` carry
   the client's ``confirm``, and the helper answers ``last_uplink`` without it.
+  :data:`REFUSALS` lists the refusals each operation may answer.
+- Values are the contract's, not NetworkManager's: a country not set is
+  ``null`` (never ``"00"``, the kernel's unset domain); an SSID is UTF-8 text,
+  with bytes that are not UTF-8 replaced by U+FFFD, and a scan leaves out
+  access points that hide their name.
 - ``connect``, and an ``update_network`` that changes the password of the
   network carrying the uplink, answer as soon as the trial has started
   (``outcome: running``); ``status`` serves the outcome as ``last_trial``.
@@ -42,6 +59,7 @@ tests answer from them, and the helper takes them as its template.
 from __future__ import annotations
 
 import json
+import re
 import string
 import uuid
 from collections.abc import Mapping
@@ -91,13 +109,9 @@ Operation = Literal[
     "connect",
 ]
 
-#: ``error.code`` values of interface version 1; a client treats any other as ``internal``.
-ERROR_CODES: Final = frozenset(
+#: Codes of the helper's own failures; any operation may answer them.
+FAILURE_CODES: Final = frozenset(
     {
-        "last_uplink",  # the change cuts the only uplink and ``confirm`` was not given
-        "trial_running",  # a write while a trial runs; reads run alongside
-        "not_found",  # no such profile, or not a Wi-Fi client profile
-        "invalid",  # ``errors`` names each field and why, never a value
         "networkmanager_unavailable",
         "unsupported_version",  # a ``v`` the helper does not speak
         "unsupported_operation",  # an ``op`` the helper does not know
@@ -105,9 +119,44 @@ ERROR_CODES: Final = frozenset(
     }
 )
 
+#: The refusals each operation may answer besides :data:`FAILURE_CODES`:
+#: ``last_uplink`` (the change cuts the only uplink and ``confirm`` was not
+#: given), ``trial_running`` (a write while a trial runs; reads run alongside),
+#: ``not_found`` (no such profile, or not a Wi-Fi client profile, such as an
+#: Ethernet one), ``invalid`` (``errors`` names each field and why, never a value).
+REFUSALS: Final[Mapping[Operation, frozenset[str]]] = {
+    "status": frozenset(),
+    "scan": frozenset(),
+    "list_networks": frozenset(),
+    "update_wifi": frozenset({"last_uplink", "trial_running", "invalid"}),
+    # A trial's checkpoint rolls back with DELETE_NEW_CONNECTIONS: a profile
+    # added during a trial would be deleted by a rollback.
+    "add_network": frozenset({"trial_running", "invalid"}),
+    "update_network": frozenset({"not_found", "trial_running", "invalid"}),
+    "remove_network": frozenset({"not_found", "last_uplink", "trial_running"}),
+    "connect": frozenset({"not_found", "trial_running"}),
+}
+
+#: ``error.code`` values of interface version 1; a client treats any other as ``internal``.
+ERROR_CODES: Final = FAILURE_CODES | frozenset().union(*REFUSALS.values())
+
 _COUNTRY = r"^[A-Z]{2}$"
 _PASSPHRASE_CHARACTERS = frozenset(chr(code) for code in range(0x20, 0x7F))
 _HEX_DIGITS = frozenset(string.hexdigits)
+
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _canonical_uuid(value: object) -> object:
+    if isinstance(value, str) and not _UUID.fullmatch(value):
+        raise PydanticCustomError("uuid_parsing", "A message id is a UUID with hyphens")
+    return value
+
+
+#: A message id: a UUID in its hyphenated text form, nothing looser.
+MessageId = Annotated[uuid.UUID, BeforeValidator(_canonical_uuid)]
+#: The interface version: the integer 1, not ``true`` or ``1.0``.
+Version = Annotated[int, Field(ge=PROTOCOL_VERSION, le=PROTOCOL_VERSION)]
 
 Country = Annotated[str, Field(pattern=_COUNTRY, examples=["DE"])]
 Priority = Annotated[int, Field(ge=-999, le=999)]
@@ -208,7 +257,8 @@ class WifiLink(BaseModel):
 class WifiRadio(BaseModel):
     """The Wi-Fi radio, its country, the setup access point and the link (``WifiRadio``)."""
 
-    enabled: bool = True
+    #: No default: an answer without it is not "radio on".
+    enabled: bool
     country: Country | None
     access_point_open: bool
     #: ``None`` while the station is in no Wi-Fi network.
@@ -265,13 +315,15 @@ class VisibleWifiNetwork(BaseModel):
 # --- What a client asks (bodies of the API) --------------------------------------
 
 
-class _Patch(BaseModel):
-    """A merge patch: at least one field, and none ``null`` unless ``null`` means something."""
+class _Guarded(BaseModel):
+    """No field ``null`` unless ``null`` means something; a change names a field."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    #: Fields whose ``null`` means something (``KnownWifiNetworkUpdate.password``).
+    #: Fields whose ``null`` means something: ``password``, an open network.
     _nullable: ClassVar[frozenset[str]] = frozenset()
+    #: Fields of which at least one must be set; empty where nothing is a change.
+    _changes: ClassVar[frozenset[str]] = frozenset()
 
     @field_validator("*", mode="before")
     @classmethod
@@ -281,14 +333,20 @@ class _Patch(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _one_field(self) -> _Patch:
-        if not self.model_fields_set:
+    def _one_change(self) -> _Guarded:
+        if self._changes and not self.model_fields_set & self._changes:
             raise PydanticCustomError("missing", "Name at least one field to change")
         return self
 
 
+class _Patch(_Guarded):
+    """A merge patch (``minProperties: 1``)."""
+
+
 class WifiUpdate(_Patch):
     """Switch the radio or set the country (``WifiUpdate``, a merge patch)."""
+
+    _changes: ClassVar[frozenset[str]] = frozenset({"enabled", "country"})
 
     enabled: bool | None = None
     country: Country | None = None
@@ -313,6 +371,7 @@ class KnownWifiNetworkUpdate(_Patch):
     """
 
     _nullable: ClassVar[frozenset[str]] = frozenset({"password"})
+    _changes: ClassVar[frozenset[str]] = frozenset({"password", "hidden", "priority"})
 
     password: WifiPassword | None = None
     hidden: bool | None = None
@@ -322,10 +381,10 @@ class KnownWifiNetworkUpdate(_Patch):
 # --- The socket: requests --------------------------------------------------------
 
 
-class _Args(BaseModel):
+class _Args(_Guarded):
     """The arguments of one operation; an optional one left unset is absent."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
 
     @model_serializer(mode="wrap")
     def _leave_out_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -347,6 +406,8 @@ class NoArgs(_Args):
 class UpdateWifiArgs(_Args):
     """``update_wifi``: the fields of :class:`WifiUpdate` and the client's ``confirm``."""
 
+    _changes: ClassVar[frozenset[str]] = WifiUpdate._changes
+
     enabled: bool | None = None
     country: Country | None = None
     confirm: bool = False
@@ -354,6 +415,8 @@ class UpdateWifiArgs(_Args):
 
 class AddNetworkArgs(_Args):
     """``add_network``: the fields of :class:`KnownWifiNetworkCreate`."""
+
+    _nullable: ClassVar[frozenset[str]] = frozenset({"password"})
 
     ssid: Ssid
     password: WifiPassword | None = None
@@ -363,6 +426,9 @@ class AddNetworkArgs(_Args):
 
 class UpdateNetworkArgs(_Args):
     """``update_network``: the profile and the fields of :class:`KnownWifiNetworkUpdate`."""
+
+    _nullable: ClassVar[frozenset[str]] = KnownWifiNetworkUpdate._nullable
+    _changes: ClassVar[frozenset[str]] = KnownWifiNetworkUpdate._changes
 
     network_id: str
     password: WifiPassword | None = None
@@ -384,10 +450,10 @@ class ConnectArgs(_Args):
 
 
 class _Request(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
 
-    v: Literal[1] = PROTOCOL_VERSION
-    id: uuid.UUID
+    v: Version = PROTOCOL_VERSION
+    id: MessageId
 
 
 class StatusRequest(_Request):
@@ -539,11 +605,14 @@ class HelperResponse(BaseModel):
     """The helper's answer to one request.
 
     ``v`` is any integer here, so that a client can tell an answer of another
-    interface version from a garbled one.
+    interface version from a garbled one.  ``id`` is ``None`` only in the
+    answer to a request whose ``id`` the helper could not read.
     """
 
+    model_config = ConfigDict(strict=True)
+
     v: int
-    id: uuid.UUID
+    id: MessageId | None
     ok: bool
     result: dict[str, Any] | None = None
     error: HelperError | None = None
@@ -559,7 +628,13 @@ class HelperResponse(BaseModel):
 
 def encode_response(response: HelperResponse) -> bytes:
     """The answer as it goes on the socket: one JSON line (the helper's side)."""
-    return response.model_dump_json(exclude_none=True).encode("utf-8") + b"\n"
+    message = response.model_dump(mode="json")  # "id": null stays, for an unreadable request
+    for key in ("result", "error"):
+        if message[key] is None:
+            del message[key]
+    if "error" in message:
+        message["error"] = {k: v for k, v in message["error"].items() if v is not None}
+    return json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
 def golden_message(name: str) -> dict[str, Any]:

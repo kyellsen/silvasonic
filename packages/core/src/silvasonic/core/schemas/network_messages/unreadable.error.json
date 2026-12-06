@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": null,
+  "ok": false,
+  "error": {
+    "code": "invalid",
+    "detail": "The request is not a JSON object with an id"
+  }
+}

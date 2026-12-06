@@ -8,25 +8,33 @@ echoed.  A test sets another answer per operation with :func:`golden`,
 :attr:`FakeNetworkHelper.received`: the requests as they crossed the socket,
 password in plain text.
 
-A request the core models refuse is answered ``invalid``, as the real helper
-does, and kept in :attr:`FakeNetworkHelper.refused`.
+A request the core models refuse is answered as the real helper answers it
+(``silvasonic.core.schemas.network``): ``unsupported_version`` for another
+``v``, ``unsupported_operation`` for an unknown ``op``, ``invalid`` with the
+fields for anything else, and the golden ``unreadable.error`` (``"id": null``)
+for a line without a readable ``id``.  It is kept in
+:attr:`FakeNetworkHelper.refused`.
 """
 
 import asyncio
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 from silvasonic.core.schemas import network
 
 #: What the fake answers to one request: a line, or ``None`` to close without one.
 type Answer = Callable[[dict[str, Any]], Awaitable[bytes | None]]
+
+_OPERATIONS = frozenset(get_args(network.Operation))
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _line(message: dict[str, Any]) -> bytes:
@@ -109,13 +117,17 @@ class FakeNetworkHelper:
             self.connections.add(task)
         try:
             line = await reader.readuntil(b"\n")
-            request: dict[str, Any] = json.loads(line)
+            try:
+                decoded: Any = json.loads(line)
+            except ValueError:
+                decoded = None
+            request: dict[str, Any] = decoded if isinstance(decoded, dict) else {}
             self.received.append(request)
             try:
                 network.decode_request(line)
-            except ValidationError:
+            except ValidationError as error:
                 self.refused.append(line)
-                answer: Answer = refusal("invalid", [])
+                answer: Answer = _refusal_of(line, error)
             else:
                 op = str(request["op"])
                 answer = self.answers.get(op, golden(f"{op}.response"))
@@ -131,6 +143,26 @@ class FakeNetworkHelper:
                 self.connections.discard(task)
 
 
+def _refusal_of(line: bytes, error: ValidationError) -> Answer:
+    """How the helper refuses a request line the core models do not accept."""
+    try:
+        message = json.loads(line)
+    except ValueError:
+        message = None
+    if not isinstance(message, dict) or not _UUID.fullmatch(str(message.get("id"))):
+        return raw(_line(network.golden_message("unreadable.error")))
+    if message.get("v") != network.PROTOCOL_VERSION or isinstance(message.get("v"), bool):
+        return refusal("unsupported_version")
+    if message.get("op") not in _OPERATIONS:
+        return refusal("unsupported_operation")
+    fields = []
+    for problem in error.errors():
+        location = [str(part) for part in problem["loc"]]
+        name = location[location.index("args") + 1] if "args" in location[:-1] else location[-1]
+        fields.append({"field": name, "code": "invalid"})
+    return refusal("invalid", fields)
+
+
 def short_socket_dir() -> Path:
     """A directory whose socket path stays within the 107 bytes ``AF_UNIX`` allows."""
     return Path(tempfile.mkdtemp(prefix="nh-"))
@@ -142,7 +174,7 @@ async def fake_network_helper() -> AsyncGenerator[FakeNetworkHelper]:
     directory = short_socket_dir()
     fake = FakeNetworkHelper(directory / "network-helper.sock")
     server = await asyncio.start_unix_server(
-        fake.handle, path=fake.path, limit=network.MAX_MESSAGE_BYTES
+        fake.handle, path=fake.path, limit=network.MAX_MESSAGE_BYTES - 1
     )
     try:
         yield fake

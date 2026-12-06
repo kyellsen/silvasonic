@@ -18,6 +18,8 @@ PASSWORD = "example-password"
 HEX_PASSWORD = "0123456789abcdef" * 4
 OPERATIONS: tuple[str, ...] = get_args(network.Operation)
 GOLDEN = sorted(path.stem for path in network.MESSAGES_DIR.glob("*.json"))
+#: The golden answer to a request the helper cannot read belongs to no operation.
+UNREADABLE = "unreadable"
 
 
 def requests() -> list[str]:
@@ -30,6 +32,11 @@ def answers() -> list[str]:
 
 def op_of(name: str) -> str:
     return name.split(".", 1)[0]
+
+
+def answer_of(name: str) -> network.HelperResponse:
+    """A golden answer, read as the client reads it: from JSON."""
+    return network.HelperResponse.model_validate_json(json.dumps(network.golden_message(name)))
 
 
 def golden_passwords() -> set[str]:
@@ -50,7 +57,27 @@ class TestGoldenMessages:
         for op in OPERATIONS:
             for kind in ("request", "response", "error"):
                 assert f"{op}.{kind}" in GOLDEN, f"no golden {op}.{kind}"
-        assert {op_of(name) for name in GOLDEN} == set(OPERATIONS)
+        assert {op_of(name) for name in GOLDEN} == {*OPERATIONS, UNREADABLE}
+
+    def test_null_cases_have_golden_requests(self) -> None:
+        """``"password": null`` for an open network, on add and on update."""
+        for name in ("add_network.request-open", "update_network.request-open"):
+            assert network.golden_message(name)["args"]["password"] is None
+
+    def test_fresh_station(self) -> None:
+        """No country set is ``null``, as are a missing uplink, link and trial."""
+        status = network.NetworkStatus.model_validate(
+            network.golden_message("status.response-fresh")["result"]
+        )
+        assert status.wifi.country is None
+        assert status.uplink is None and status.wifi.link is None and status.last_trial is None
+
+    def test_unreadable_request_is_answered_with_a_null_id(self) -> None:
+        """A request without a readable id still gets an answer, ``"id": null``."""
+        answer = answer_of(f"{UNREADABLE}.error")
+        assert answer.id is None and answer.error is not None
+        assert answer.error.code == "invalid"
+        assert json.loads(network.encode_response(answer))["id"] is None
 
     @pytest.mark.parametrize("name", requests())
     def test_request_round_trips_through_the_socket_encoding(self, name: str) -> None:
@@ -68,17 +95,22 @@ class TestGoldenMessages:
     def test_answer_validates_and_echoes_its_request(self, name: str) -> None:
         """An answer is ``v: 1``, echoes its request's id and carries a result or an error."""
         op = op_of(name)
-        answer = network.HelperResponse.model_validate(network.golden_message(name))
+        answer = answer_of(name)
         assert answer.v == network.PROTOCOL_VERSION
+        encoded = network.encode_response(answer)
+        assert json.loads(encoded) == network.golden_message(name)
+        assert len(encoded) <= network.MAX_MESSAGE_BYTES
+        if op == UNREADABLE:
+            return
         assert str(answer.id) == network.golden_message(f"{op}.request")["id"]
+        operation = cast(network.Operation, op)
         if ".response" in name:
             assert answer.ok
-            network.RESULTS[cast(network.Operation, op)].model_validate(answer.result)
+            network.RESULTS[operation].model_validate(answer.result)
         else:
             assert not answer.ok and answer.error is not None
-            assert answer.error.code in network.ERROR_CODES
-        encoded = network.encode_response(answer)
-        assert len(encoded) <= network.MAX_MESSAGE_BYTES
+            allowed = network.REFUSALS[operation] | network.FAILURE_CODES
+            assert answer.error.code in allowed
 
     @pytest.mark.parametrize("name", answers())
     def test_no_answer_carries_a_password(self, name: str) -> None:
@@ -89,7 +121,7 @@ class TestGoldenMessages:
 
     def test_an_invalid_refusal_names_fields_not_values(self) -> None:
         """``invalid`` lists ``{field, code}``, nothing else."""
-        answer = network.HelperResponse.model_validate(network.golden_message("add_network.error"))
+        answer = answer_of("add_network.error")
         assert answer.error is not None and answer.error.code == "invalid"
         assert answer.error.errors is not None
         for error in network.golden_message("add_network.error")["error"]["errors"]:
@@ -333,6 +365,69 @@ class TestSocketArguments:
             with pytest.raises(ValidationError):
                 network.decode_request(json.dumps(message).encode())
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            {"v": True, "op": "status", "args": {}},
+            {"v": 1.0, "op": "status", "args": {}},
+            {"op": "remove_network", "args": {"network_id": "n", "confirm": "yes"}},
+            {"op": "remove_network", "args": {"network_id": "n", "confirm": 1}},
+            {"op": "update_network", "args": {"network_id": "n", "priority": 1.0}},
+            {"op": "update_network", "args": {"network_id": "n", "hidden": "false"}},
+            {"op": "status", "args": {}, "id": uuid.UUID(int=1).hex},
+        ],
+        ids=[
+            "v-true",
+            "v-float",
+            "confirm-yes",
+            "confirm-one",
+            "priority-float",
+            "hidden-string",
+            "id-without-hyphens",
+        ],
+    )
+    def test_types_are_strict(self, message: dict[str, Any]) -> None:
+        """No coercion: ``confirm`` is ``true`` or nothing, ``v`` the integer 1."""
+        line = json.dumps({"v": 1, "id": str(uuid.UUID(int=1)), **message}).encode()
+        with pytest.raises(ValidationError):
+            network.decode_request(line)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"op": "update_wifi", "args": {"enabled": None, "confirm": False}},
+            {"op": "update_wifi", "args": {"country": None, "confirm": False}},
+            {"op": "update_wifi", "args": {"confirm": True}},
+            {"op": "update_network", "args": {"network_id": "n", "hidden": None}},
+            {"op": "update_network", "args": {"network_id": "n", "priority": None}},
+            {"op": "update_network", "args": {"network_id": "n"}},
+            {"op": "add_network", "args": {"ssid": "x", "hidden": None}},
+        ],
+        ids=[
+            "enabled-null",
+            "country-null",
+            "wifi-no-change",
+            "hidden-null",
+            "priority-null",
+            "network-no-change",
+            "add-hidden-null",
+        ],
+    )
+    def test_null_only_where_it_means_something(self, args: dict[str, Any]) -> None:
+        """The HTTP bodies' guards hold on the socket too; only ``password`` may be ``null``."""
+        line = json.dumps({"v": 1, "id": str(uuid.UUID(int=1)), **args}).encode()
+        with pytest.raises(ValidationError):
+            network.decode_request(line)
+
+    def test_every_operation_lists_its_refusals(self) -> None:
+        """``last_uplink`` only where ``confirm`` exists; ``not_found`` only with a profile id."""
+        assert set(network.REFUSALS) == set(OPERATIONS)
+        for op, codes in network.REFUSALS.items():
+            assert ("last_uplink" in codes) == (op in {"update_wifi", "remove_network"})
+            has_profile = op in {"update_network", "remove_network", "connect"}
+            assert ("not_found" in codes) == has_profile
+        assert network.ERROR_CODES >= network.FAILURE_CODES
+
 
 @pytest.mark.unit
 class TestAnswers:
@@ -341,15 +436,32 @@ class TestAnswers:
     def test_ok_answer_needs_a_result_and_a_refusal_an_error(self) -> None:
         """``ok`` and its counterpart field go together."""
         base = {"v": 1, "id": str(uuid.UUID(int=1))}
+        for message in ({**base, "ok": True}, {**base, "ok": False}):
+            with pytest.raises(ValidationError):
+                network.HelperResponse.model_validate_json(json.dumps(message))
+
+    @pytest.mark.parametrize(
+        "changes",
+        [{"v": True}, {"v": 1.0}, {"ok": "true"}, {"id": uuid.UUID(int=1).hex}],
+        ids=["v-true", "v-float", "ok-string", "id-without-hyphens"],
+    )
+    def test_answer_types_are_strict(self, changes: dict[str, Any]) -> None:
+        """An answer is refused rather than coerced."""
+        message = {"v": 1, "id": str(uuid.UUID(int=1)), "ok": True, "result": {}, **changes}
         with pytest.raises(ValidationError):
-            network.HelperResponse.model_validate({**base, "ok": True})
+            network.HelperResponse.model_validate_json(json.dumps(message))
+
+    def test_radio_without_enabled_is_refused(self) -> None:
+        """A missing ``enabled`` is not "radio on"."""
         with pytest.raises(ValidationError):
-            network.HelperResponse.model_validate({**base, "ok": False})
+            network.WifiRadio.model_validate(
+                {"country": "DE", "access_point_open": False, "link": None}
+            )
 
     def test_another_version_still_parses(self) -> None:
         """A client must tell ``v: 2`` from a garbled line, so ``v`` is any integer."""
-        answer = network.HelperResponse.model_validate(
-            {"v": 2, "id": str(uuid.UUID(int=1)), "ok": True, "result": {}}
+        answer = network.HelperResponse.model_validate_json(
+            json.dumps({"v": 2, "id": str(uuid.UUID(int=1)), "ok": True, "result": {}})
         )
         assert answer.v == 2
 
