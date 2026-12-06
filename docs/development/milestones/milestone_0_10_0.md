@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🚧 In progress — contract drafted; the `api` service serves a read-only slice of it (Phase 2)
+> **Status:** 🚧 In progress — the `api` service serves 34 of the contract's 86 operations, one write among them behind `SILVASONIC_API_WRITES_ENABLED`; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked against `dev` f1266e5f on 2026-12-06
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -29,8 +29,8 @@ The API is also the new reader of service status and logs. Before it is built on
 ### Tasks
 
 - [x] Accept or reject ADR-0032 (API-first station contract); accepted on 2026-12-02
-- [ ] Accept or reject ADR-0034 (authentication and authorization)
-- [ ] ADR-0041: service status and logs without Redis; on acceptance it amends ADR-0017, ADR-0019 and ADR-0022
+- [ ] Accept or reject ADR-0034 (authentication and authorization) *(still `Proposed`; nothing of Phase 3 can start before it)*
+- [ ] ADR-0041: service status and logs without Redis; on acceptance it amends ADR-0017, ADR-0019 and ADR-0022 *(still `Proposed`)*
 
 ---
 
@@ -40,10 +40,10 @@ The API is also the new reader of service status and logs. Before it is built on
 
 ### Tasks
 
-- [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md)
-- [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(contract tests exist for the implemented slice; the document is not yet generated from the service)*
-- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(23 read-only operations so far, media, spectrograms and live status included; `services/api/tests/unit/test_contract_coverage.py` lists the rest)*
-- [x] Gateway routes `/api/` to the service
+- [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md) (630b1820)
+- [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(the document is still hand-written. Contract tests cover the service: `test_contract_coverage.py` pins which operations it serves and their query parameters, `tests/integration/test_contract.py` validates responses against the document, `test_contract_settings_bounds.py` holds the settings schemas to the core models, and `test_contract_vocabulary.py` refuses stray keys. Missing per ADR-0032: generating the document from the service, and a gate step that refuses a generated document that differs from the committed one or breaks compatibility with `main`)*
+- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(34 of 86 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus one write, `PATCH /modules/{module_id}`. Still missing: 31 core operations (setup, auth, users, the audit log, events, and the writes on station, settings, microphones, profiles, recordings, detections and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
+- [x] Gateway routes `/api/` to the service (2440ea8c)
 
 ---
 
@@ -52,6 +52,8 @@ The API is also the new reader of service status and logs. Before it is built on
 **Goal:** Every request is authenticated and authorized; nothing ships with a default password.
 
 ### Tasks
+
+None of this phase is built. The contract defines the operations (`/setup`, nine under `/auth`, five under `/users`), the service serves none of them. The Controller's `AuthSeeder` still writes `admin` with `1234` from `config/defaults.yml` (bcrypt-hashed), and the Gateway guards every path with `basic_auth`. The one write route is off unless `SILVASONIC_API_WRITES_ENABLED` is set, and then it is guarded by that basic auth alone.
 
 - [ ] Server-side sessions in a cookie for browsers, revocable API tokens for everything else
 - [ ] Three roles, enforced per endpoint
@@ -63,6 +65,8 @@ The API is also the new reader of service status and logs. Before it is built on
 ## Phase 4: Status & Logs without Redis (if ADR-0041 is accepted)
 
 **Goal:** One failure mode less: no service depends on a broker for its status, and an outage of it cannot evict a Recorder.
+
+Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`. Heartbeats, the log forwarder, the nudge and the API's status and log reads all use it.
 
 ### Tasks
 
@@ -81,12 +85,33 @@ The API is also the new reader of service status and logs. Before it is built on
 
 ### Tasks
 
-- [ ] Seed the `modules` rows for Tier 2 singletons (`birdnet`, later `batdetect`, `weather`); Tier 1 and the Recorder are not seeded
-- [ ] The API writes `enabled`; the reconciler applies it within its loop (with Redis kept: plus the reconcile nudge, ADR-0017)
-- [ ] Unit: the seeder writes the expected rows; the reconciler stops a module with `enabled=false`
-- [ ] Integration: a fresh database contains the expected rows
+- [x] Seed the `modules` rows for Tier 2 singletons; Tier 1 and the Recorder are not seeded (`ModuleSeeder` in `services/controller/src/silvasonic/controller/seeder.py`: one row per `SYSTEM_WORKERS` entry, `birdnet` on and `bats` off, plus `cloud_sync` off. `batdetect` became `bats`; `weather` has no worker yet, so it has no row)
+- [x] The API writes `enabled`; the reconciler applies it within its loop (`PATCH /modules/{module_id}`, f0829cc5 and bb2363d9, behind `SILVASONIC_API_WRITES_ENABLED`. `SystemWorkerEvaluator` reads the row in the reconciler's one-second loop, `RECONCILE_INTERVAL_S`. The API sends no nudge, and with that loop it needs none)
+- [x] Unit: the seeder writes the expected rows; the reconciler stops a module with `enabled=false` (`test_seeder.py::test_seed_inserts_missing_modules`, `test_worker_evaluator.py::test_evaluate_enabled_workers_only`)
+- [x] Integration: a fresh database contains the expected rows (`tests/integration/test_seeder.py::test_all_seeders_populate_db` asserts `{"birdnet": True, "bats": False, "cloud_sync": False}`; the write path in `services/api/tests/integration/test_module_writes.py`)
 
 ---
+
+## Not in `dev` yet (2026-12-06)
+
+**Needed before a station can be operated without the Gateway's basic auth:**
+
+- ADR-0034 accepted.
+- `POST /setup`: the first administrator at first run, and the seeded `admin`/`1234` removed.
+- Sessions: `POST /auth/login`, `POST /auth/logout`, `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `PUT /auth/password`.
+- Revocable API tokens: `GET`/`POST /auth/tokens`, `DELETE /auth/tokens/{id}`.
+- Users and three roles enforced per endpoint: the five operations under `/users`.
+- The audit log (`GET /audit-log`) for the writes.
+- The Gateway's `basic_auth` retired.
+
+**The rest:**
+
+- ADR-0041 decided, and Phase 4 if accepted: Redis is still the status, log and nudge channel.
+- The document generated from the service and gate-checked (ADR-0032).
+- The remaining core writes: `PATCH /station`, `PATCH /settings/{section}`, `PATCH /microphones/{id}`, the profile writes, `DELETE /recordings/{id}`, `PATCH /detections/{id}` (review) and `/sync/target` with its test. `GET /events` and its stream.
+- The 21 planned operations.
+
+Service control (Phase 5), including the `modules` seed, is done.
 
 ## Out of Scope (Deferred)
 
