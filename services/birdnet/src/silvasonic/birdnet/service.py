@@ -188,25 +188,42 @@ def _analysis_field(name: str) -> Any:
 
 
 def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_use: T | None) -> T:
-    """The stored section as its model, or what to run on when the model rejects it.
+    """The stored section as its model, with every rejected field replaced.
 
-    A stored value the model rejects must not stop the analysis: the values in
-    use stay, or the defaults when there are none yet.  The error is logged
-    with every field at fault; the stored row is left as it is.
+    A stored value the model rejects must not stop the analysis, nor take
+    the other stored values with it: a bound tightened by a release (say
+    ``thread_count`` above the new maximum) costs that one field.  Each
+    rejected field takes its value in use, or its default when there is none
+    yet; the error is logged with every field at fault, and the stored row
+    is left as it is.  Where the remaining values still do not form a valid
+    section (a rule across fields), the whole section falls back the same way.
     """
     try:
         return model.model_validate(stored)
     except ValidationError as exc:
-        log.error(
-            "birdnet.settings_invalid",
-            section=section,
-            errors=[
-                {"field": ".".join(str(part) for part in error["loc"]), "error": error["msg"]}
-                for error in exc.errors()
-            ],
-            running_on="values in use" if in_use is not None else "defaults",
-        )
-        return in_use if in_use is not None else model()
+        errors = exc.errors()
+    fallback = in_use if in_use is not None else model()
+    rejected = {str(error["loc"][0]) for error in errors if error["loc"]}
+    result = fallback
+    replaced = "section"
+    if isinstance(stored, dict) and rejected:
+        kept = {key: value for key, value in stored.items() if key not in rejected}
+        try:
+            result = model.model_validate({**fallback.model_dump(), **kept})
+            replaced = "fields"
+        except ValidationError:
+            result = fallback
+    log.error(
+        "birdnet.settings_invalid",
+        section=section,
+        errors=[
+            {"field": ".".join(str(part) for part in error["loc"]), "error": error["msg"]}
+            for error in errors
+        ],
+        replaced=replaced,
+        running_on="values in use" if in_use is not None else "defaults",
+    )
+    return result
 
 
 class BirdNETService(SilvaService):
