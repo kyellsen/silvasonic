@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager
+from typing import NoReturn
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from silvasonic.test_utils.loops import loop_sleep as loop_sleep
 from silvasonic.test_utils.loops import stop_soon as stop_soon
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +20,56 @@ def model_registration() -> Iterator[AsyncMock]:
     """A unit test has no database: the worker's models are registered nowhere."""
     with patch("silvasonic.birdnet.service.register_models", new=AsyncMock()) as register:
         yield register
+
+
+#: What a session does on a station whose database file is missing.
+_STATEMENTS = (
+    "connection",
+    "delete",
+    "execute",
+    "flush",
+    "get",
+    "get_one",
+    "merge",
+    "refresh",
+    "scalar",
+    "scalars",
+    "stream",
+    "stream_scalars",
+)
+
+
+@pytest.fixture(autouse=True)
+def no_database() -> Iterator[None]:
+    """A unit test has no database: a session nobody faked cannot reach one.
+
+    The worker's loop opens sessions for more than a test scripts: the
+    release of what another model gave up, the backlog count, the lead-in
+    lookup, the config refresh.  With the real ``get_session`` each of them
+    connected to the database the environment names.  Here the session
+    opens, as the real one does without a connection, and every statement
+    fails as on a station whose database file is missing; the worker
+    carries on as it is built to.  A test that needs an answer patches
+    ``silvasonic.birdnet.service.get_session`` itself, which wins inside
+    its ``with`` block.
+    """
+
+    def unavailable(*_: object, **__: object) -> NoReturn:
+        cause = sqlite3.OperationalError("unable to open database file")
+        raise OperationalError("connect", None, cause)
+
+    @asynccontextmanager
+    async def session_without_database() -> AsyncGenerator[AsyncMock]:
+        session = AsyncMock(spec=AsyncSession)
+        for statement in _STATEMENTS:
+            getattr(session, statement).side_effect = unavailable
+        yield session
+
+    with (
+        patch("silvasonic.birdnet.service.get_session", new=session_without_database),
+        patch("silvasonic.core.database.session.get_session", new=session_without_database),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +80,7 @@ def pull_session() -> Iterator[None]:
     up run in ``silvasonic.core.database.pull``, reads and writes alike;
     a test fakes or fails the database by patching
     ``silvasonic.birdnet.service.get_session``, and the statements follow
-    that patch, or the real function where there is none.
+    that patch, or ``no_database`` where there is none.
     """
     from silvasonic.birdnet import service
 
