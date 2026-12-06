@@ -23,7 +23,7 @@ The Web Gate runs the Station app's own gate (``pnpm run gate`` in web/).
 Without pnpm or node it fails; SILVASONIC_WEB_GATE=skip skips it on purpose,
 which the summary shows as WARN. On GitHub the job ``ci`` sets that, because
 the job ``web`` runs the same gate; there the summary says so instead. A
-missing hadolint shows WARN with its name, never PASS.
+missing hadolint or ansible-lint shows WARN with its name, never PASS.
 
 Smoke tests are self-contained via testcontainers — no need to
 start/stop the real compose stack.
@@ -145,11 +145,27 @@ def _stage_system_tests() -> int:
     return _run_pytest_stage(cmd_system, "System Tests")
 
 
-def _stage_containerfile_lint() -> StageNote | None:
-    """Stage 3: Lint Containerfiles with hadolint + validate Compose YAML.
+# The deploy playbooks ansible-lint checks, relative to the project root.
+ANSIBLE_PLAYBOOKS: tuple[str, ...] = ("deploy/prototype/station.yml",)
 
-    Without hadolint the Containerfiles go unchecked: the stage says so (WARN)
-    instead of passing.
+# Where a lint tool may be installed although PATH does not name the
+# directory: Homebrew's bin on the developer machines is missing from the PATH
+# of a systemd unit, of cron and of `ssh host cmd`. Searched after PATH, and
+# PATH itself stays as it is: with Brew in front of /usr/bin, Brew's python3
+# would shadow the system's.
+EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
+
+
+def _find_tool(name: str) -> str | None:
+    """The tool's path: from PATH, else from a directory PATH may not name."""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_TOOL_DIRS))
+
+
+def _stage_containerfile_lint() -> StageNote | None:
+    """Stage 3: hadolint on the Containerfiles, ansible-lint on the deploy playbook, Compose YAML.
+
+    Without hadolint the Containerfiles go unchecked, without ansible-lint the
+    playbook: the stage says so (WARN) instead of passing.
     """
     failed = False
     missing: list[str] = []
@@ -169,6 +185,20 @@ def _stage_containerfile_lint() -> StageNote | None:
                 result = subprocess.run(["hadolint", str(cf)], cwd=PROJECT_ROOT)
                 if result.returncode != 0:
                     failed = True
+
+    # ── ansible-lint ──────────────────────────────────────────────────────
+    ansible_lint = _find_tool("ansible-lint")
+    if ansible_lint is None:
+        print("  ⚠️  ansible-lint not found — skipping the deploy playbook lint.")
+        print("  Install: https://github.com/ansible/ansible-lint")
+        missing.append("ansible-lint")
+    else:
+        for playbook in ANSIBLE_PLAYBOOKS:
+            print(f"  Linting {playbook} ...")
+            # --offline: nothing is fetched from Galaxy, the stage needs no network
+            result = subprocess.run([ansible_lint, "--offline", playbook], cwd=PROJECT_ROOT)
+            if result.returncode != 0:
+                failed = True
 
     # ── Compose Validation ────────────────────────────────────────────────
     if not shutil.which("podman-compose"):

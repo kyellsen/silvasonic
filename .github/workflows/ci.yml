@@ -59,6 +59,9 @@ jobs:
           sudo curl -fsSL -o /usr/local/bin/hadolint \
             https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64
           sudo chmod +x /usr/local/bin/hadolint
+          # ansible-lint (deploy playbook linter), pinned to the developer
+          # machines' version. The runner image has Ansible but not this.
+          pipx install ansible-lint==26.11.1
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2
