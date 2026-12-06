@@ -112,6 +112,8 @@ class _Station:
         self.workspace = tmp_path / "workspace"
         self.out = tmp_path / "written"
         self.paused = threading.Event()
+        self.closing = threading.Event()
+        self.readers: list[tuple[Path, threading.Thread]] = []
         self.sent = hashlib.sha256()
         self.config = FFmpegConfig(sample_rate_hz=rate, segment_duration_s=SEGMENT_S)
 
@@ -123,23 +125,50 @@ class _Station:
             for seq in range(int(RUN_S / SEGMENT_S) + 3):
                 fifo = buffer_dir / f"{run_id}_{seq:08d}.wav"
                 os.mkfifo(fifo)
-                threading.Thread(
+                reader = threading.Thread(
                     target=self._copy, args=(fifo, self.out / stream / fifo.name), daemon=True
-                ).start()
+                )
+                reader.start()
+                self.readers.append((fifo, reader))
 
     def _copy(self, fifo: Path, target: Path) -> None:
-        with fifo.open("rb") as src, target.open("wb") as dst:
-            while True:
-                while self.paused.is_set():
-                    time.sleep(0.01)
-                chunk = src.read(65536)
-                if not chunk:
-                    return
-                dst.write(chunk)
+        with fifo.open("rb") as src:
+            if self.closing.is_set():
+                return  # FFmpeg never wrote this segment: no file
+            with target.open("wb") as dst:
+                while True:
+                    while self.paused.is_set():
+                        time.sleep(0.01)
+                    chunk = src.read(65536)
+                    if not chunk:
+                        return
+                    dst.write(chunk)
+
+    def _release_readers(self) -> None:
+        """End the readers of the FIFOs FFmpeg never opened.
+
+        Such a reader blocks in ``open()`` until a writer comes.  A writer that
+        opens and closes at once lets it return; left blocked, it outlives the
+        test in the xdist worker.
+        """
+        self.closing.set()
+        for fifo, reader in self.readers:
+            deadline = time.monotonic() + 5
+            while reader.is_alive() and time.monotonic() < deadline:
+                # ENXIO: the reader has not reached open() yet
+                with contextlib.suppress(OSError):
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                reader.join(0.05)
 
     def record(self, output_args: list[str], run_id: str, period_frames: int) -> tuple[int, int]:
         """Record ``RUN_S`` with one write stall; return frames produced and dropped."""
         self._fifos(run_id)
+        try:
+            return self._record(output_args, period_frames)
+        finally:
+            self._release_readers()
+
+    def _record(self, output_args: list[str], period_frames: int) -> tuple[int, int]:
         read_fd, write_fd = os.pipe()
         # The ring buffer: FFmpeg 7.1's ALSA input holds at most 131072 frames.
         with contextlib.suppress(OSError):
@@ -255,6 +284,7 @@ class TestWriteStall:
 
         produced, dropped = station.record(args, "1a2b3c4d", period_frames)
 
+        assert not [r.name for _, r in station.readers if r.is_alive()]  # review L7
         assert dropped == 0, f"{dropped / rate:.3f} s dropped during a {STALL_S} s stall"
         assert station.frames("raw") == produced
         assert station.raw_digest() == station.sent.hexdigest()  # bit-perfect (ADR-0011)
