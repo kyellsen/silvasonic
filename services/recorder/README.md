@@ -39,7 +39,7 @@
     1.  **Raw:** Preserves original sample rate and bit depth (direct write via FFmpeg).
     2.  **Processed:** Resampled to 48 kHz / S16LE by FFmpeg for consistent ML input.
 *   **Segment Writing:** Files are written in configurable segments (default: 10 seconds, configurable via Microphone Profile).
-*   **Buffer → Data Workflow:** While a segment is being actively written by FFmpeg, it is stored in `.buffer/{stream}/`. A background promotion routine detects completed segments and atomically moves them to `data/{stream}/`. This ensures the Processor only picks up complete, valid files. Segments left in `.buffer/` by a hard stop (power loss, OOM kill) are moved to `data/` when the Recorder starts, under the name the promotion routine would have given them (start = file mtime minus the audio the file holds), so the Processor indexes them too.
+*   **Buffer → Data Workflow:** While a segment is being actively written by FFmpeg, it is stored in `.buffer/{stream}/`. A background promotion routine detects completed segments, syncs each to the disk and atomically moves it to `data/{stream}/`, then syncs that directory ([Power Loss](#power-loss)). This ensures the Processor only picks up complete, valid files that survive a power cut. Segments left in `.buffer/` by a hard stop (power loss, OOM kill) are moved to `data/` when the Recorder starts, under the name the promotion routine would have given them (start = file mtime minus the audio the file holds), so the Processor indexes them too.
 *   **Triple Stream Architecture** 🔮 Future (v1.1.0):
     3.  **Live (Opus):** Encodes to Ogg/Opus (64 kbps) and pushes to Icecast mount point. Best-effort — never compromises Data Capture Integrity (ADR-0011).
 
@@ -179,6 +179,15 @@ The Recorder implements multiple layers of protection to ensure Data Capture Int
 | 1     | **Subprocess Monitor** — monitors the FFmpeg process state and checks for errors or hangs       | Restarts the pipeline within the container |
 | 2     | **Container Restart** — Container engine restarts the entire container according to its policy  | Handles container-level crashes            |
 | 3     | **Controller Health Check** (reconciliation interval) — detects unresponsive Recorders and recreates them | Handles unrecoverable states               |
+
+### Power Loss
+
+> **Status:** AS-IS. The loss before the syncs was measured on the measurement device on 2026-12-06; the effect of the syncs is not measured yet.
+
+*   **What a promotion does.** It `fsync`s the closed segment, moves it into `data/` with `os.replace`, and `fsync`s `data/{stream}/` (`durable.py`). A segment that appears in `data/` is on the disk, file and name. Orphans moved from `.buffer/` at the start are synced the same way. Before, a hard power cut took the last ~30 s of each stream: the kernel writes dirty pages back after 30 s (`dirty_expire_centisecs` 3000), the segments promoted in that time came back as empty files, and the database already listed them.
+*   **What a power cut still costs.** The segment FFmpeg is writing, up to one segment length (10 s by default), and the one whose sync is under way. FFmpeg does not sync while it writes, so the orphan of that segment comes back with whatever part of it the kernel had written: often nothing. A disk that acknowledges a flush it has not done loses more, which no software can see.
+*   **A disk that does not answer delays promotion, never recording.** FFmpeg is its own process and writes other files; it never waits for a sync. The promoter waits at most `SYNC_TIMEOUT_S` (5 s) for one sync, then moves the file without it. While that sync is still running, the stream's next segments move without syncing, so at most one sync per stream is ever outstanding and `.buffer/` holds no more than the segment being written and the one being moved. A segment moved that way is as safe as before the syncs, no safer, and the Indexer may list it before it is on the disk.
+*   **What it costs, in the log.** `segment.sync_slow` names a durable promotion whose syncs took longer than 0.5 s, with `sync_s`. `segment.not_durable` names the reason (`sync_timeout`, `sync_pending`, `sync_failed`) at the 1st, 2nd, 4th, 8th … promotion in a row that was not durable, and `segment.durable_again` the end of such a run. `segment.sync_failed` is a write error the disk reported. The startup lines carry `sync_s` and `durable` per segment; `recording.summary` carries `sync_max_s`, `interval_not_durable` and `total_not_durable`.
 
 ### Retry Limits
 

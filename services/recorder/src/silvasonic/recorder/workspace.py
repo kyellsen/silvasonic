@@ -11,6 +11,7 @@ from pathlib import Path
 
 import structlog
 from silvasonic.recorder.clock import clock_synchronized
+from silvasonic.recorder.durable import DurableMover
 from silvasonic.recorder.ffmpeg_pipeline import (
     UNSYNCED_SUFFIX,
     TimestampRegistry,
@@ -73,7 +74,9 @@ def ensure_workspace(
     ``data/`` under the name the SegmentPromoter would have given them, so
     the Processor's Indexer registers them.  Naming reads one WAV header per
     orphan, at most a few files; a failure leaves the file under its buffer
-    name and never stops the start.
+    name and never stops the start.  Each orphan is moved durably like a
+    promoted segment; a disk that does not answer delays the start by at most
+    one sync wait (:mod:`silvasonic.recorder.durable`).
 
     Args:
         base: Workspace root path (e.g. ``/app/workspace``).
@@ -93,6 +96,7 @@ def ensure_workspace(
     # Indexer can pick them up.
     orphans_promoted = 0
     registry = TimestampRegistry()
+    mover = DurableMover("orphans")
     clock: list[bool | None] = []  # asked once, at the first orphan
     for stream in ("raw", "processed"):
         buffer_dir = base / ".buffer" / stream
@@ -107,9 +111,15 @@ def ensure_workspace(
                 name = wav.name
             dst = data_dir / name
             with contextlib.suppress(OSError):
-                wav.rename(dst)
+                moved = mover.move(wav, dst)
                 orphans_promoted += 1
-                log.info("workspace.orphan_promoted", stream=stream, filename=name)
+                log.info(
+                    "workspace.orphan_promoted",
+                    stream=stream,
+                    filename=name,
+                    durable=moved.durable,
+                    sync_s=round(moved.sync_s, 3),
+                )
 
     log.info(
         "workspace.ensured",

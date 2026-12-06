@@ -133,3 +133,28 @@ class TestRescuedSegmentNames:
 
         assert (tmp_path / "data" / "raw" / "1a2b3c4d_00000042.wav").exists()
         assert not list((tmp_path / ".buffer").rglob("*.wav"))
+
+
+@pytest.mark.unit
+class TestOrphansAreDurable:
+    """An orphan is synced before its move and its new directory after, like a segment."""
+
+    def test_orphan_is_synced_file_then_directory(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from silvasonic.recorder import workspace
+        from silvasonic.recorder.durable import DurableMover
+
+        (tmp_path / ".buffer" / "raw").mkdir(parents=True)
+        orphan = tmp_path / ".buffer" / "raw" / "orphan1.wav"
+        orphan.write_text("raw orphan")
+        synced: list[tuple[str, bool]] = []
+
+        def record(path: Path, *, directory: bool) -> None:
+            synced.append((path.name, directory))
+
+        with patch.object(workspace, "DurableMover", lambda name: DurableMover(name, fsync=record)):
+            workspace.ensure_workspace(tmp_path)
+
+        assert synced == [("orphan1.wav", False), ("raw", True)]
+        assert (tmp_path / "data" / "raw" / "orphan1.wav").exists()
