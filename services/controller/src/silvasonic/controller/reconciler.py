@@ -26,6 +26,7 @@ from silvasonic.controller.container_spec import (
 )
 from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
+from silvasonic.controller.podman_client import PodmanUnavailableError
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.start_backoff import HeldStart, StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
@@ -304,8 +305,16 @@ class ReconciliationLoop:
                 log.exception("reconciler.worker_evaluator_failed")
                 raise CycleAbortedError from None
 
-        # Step 3: Get actual running containers
-        actual = await asyncio.to_thread(self._manager.list_managed)
+        # Step 3: Get actual running containers.  A listing that failed or
+        # timed out is unknown, not empty: reconciling against nothing would
+        # stop no Recorder (sync_state only stops what is listed), but would
+        # start every desired container again and count short runs that never
+        # happened.  Leave everything as it is; the next cycle retries.
+        try:
+            actual = await asyncio.to_thread(self._manager.list_managed)
+        except PodmanUnavailableError as e:
+            log.warning("reconciler.listing_failed", error=str(e)[:200])
+            raise CycleAbortedError from None
 
         # Step 3.5: Health Evaluation (Issue 006)
         # Verify heartbeat freshness via Redis. A container whose heartbeat has
