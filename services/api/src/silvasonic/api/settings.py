@@ -22,11 +22,16 @@ class ApiSettings(BaseSettings):
     #: Listen port inside the container; compose pins it (port_allocation.md).
     API_PORT: int = 8000
 
-    #: Redis for the heartbeat (ADR-0019) and the live log lines (ADR-0022).
+    #: Redis for the live log lines (ADR-0022), and for the heartbeat where
+    #: there is no runtime directory (ADR-0019).
     REDIS_URL: str = "redis://redis:6379/0"
 
     #: Seconds between heartbeats.
     HEARTBEAT_INTERVAL_S: float = 10.0
+
+    #: The runtime directory (ADR-0041 §5): the API reads every service's
+    #: status file there.  Unset, it reads the Redis keys instead.
+    RUNTIME_PATH: Path | None = None
 
     #: A path on the filesystem that holds the recordings; ``GET /storage``
     #: reports its usage, as the Janitor measures it.
