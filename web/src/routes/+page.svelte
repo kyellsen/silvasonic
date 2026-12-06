@@ -11,7 +11,7 @@ import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
-import { refreshDue } from "#lib/overview/refresh.ts";
+import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
@@ -39,8 +39,10 @@ function load(how: "anew" | "again"): void {
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   // Detections and species of animal species only: sound classes such as
-  // engines or speech are no species (ANIMAL_CATEGORIES). The recording
-  // figures do not depend on a species.
+  // engines or speech are no species (ANIMAL_CATEGORIES), so the charts count
+  // what *All* counts on Discover › Statistics. The latest detections show
+  // every detection, as the list of Discover does; the recording figures do
+  // not depend on a species.
   const category = [...ANIMAL_CATEGORIES];
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
@@ -67,14 +69,17 @@ function load(how: "anew" | "again"): void {
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone } },
+        params: { query: { bucket: range.bucket, from, to, timezone, category } },
         signal,
       }),
     ),
   );
   read(heatmap, (signal) =>
     call(
-      api.GET("/stats/detections/heatmap", { params: { query: { from, to, timezone } }, signal }),
+      api.GET("/stats/detections/heatmap", {
+        params: { query: { from, to, timezone, category } },
+        signal,
+      }),
     ),
   );
   if (coverage.state.kind !== "unavailable") {
@@ -92,9 +97,7 @@ function load(how: "anew" | "again"): void {
   read(storage, (signal) => call(api.GET("/storage", { signal })));
 }
 
-/** The window read last, and when. */
-let readKey: string | null = null;
-let readAt = 0;
+const pace = new ReadPace();
 
 // Reads anew when the range changes. As the clock ticks it reads the same
 // window again once the pause of its bucket has passed (overview/refresh.ts),
@@ -104,14 +107,8 @@ $effect(() => {
   const key = range.key;
   const now = range.now.getTime();
   untrack(() => {
-    if (key !== readKey) {
-      readKey = key;
-      readAt = now;
-      load("anew");
-    } else if (refreshDue(range.bucket, readAt, now, document.visibilityState === "visible")) {
-      readAt = now;
-      load("again");
-    }
+    const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
+    if (how) load(how);
   });
 });
 

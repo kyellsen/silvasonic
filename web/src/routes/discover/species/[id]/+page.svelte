@@ -67,10 +67,11 @@ function loadRange(): void {
       }),
     ),
   );
-  void listing.load((cursor) =>
+  void listing.load((cursor, signal) =>
     call(
       api.GET("/detections", {
         params: { query: { from, to, species_id, sort: "-started_at", limit: PAGE_SIZE, cursor } },
+        signal,
       }),
     ),
   );
@@ -83,6 +84,9 @@ $effect(() => {
   void range.key;
   untrack(loadRange);
 });
+
+// Leaving the page calls off the list's request still under way.
+$effect(() => () => listing.abort());
 
 /** Discover with this species as its filter, in the same range. */
 let inDiscover = $derived.by(() => {
