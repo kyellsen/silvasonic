@@ -1,0 +1,245 @@
+"""Integration tests: GET /detections/export against a station database."""
+
+import csv
+import io
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.export import CSV_COLUMNS
+from silvasonic.api.routes import detections as detections_route
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.models import Detection, Microphone, Recording
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.test_utils.analysis_models import TEST_MODEL
+
+from ._factories import T0, StaticStatus, Station, detection, microphone, recording, species
+
+EXPORT = "/api/v1/detections/export"
+
+
+@dataclass
+class Rows:
+    """The rows ``_rows`` wrote."""
+
+    mic_a: Microphone
+    mic_b: Microphone
+    rec_a: Recording
+    rec_b: Recording
+    detections: list[Detection]
+
+
+async def _rows(station: Station) -> Rows:
+    """Two microphones, three species with awkward names, and detections of each.
+
+    One species' German name holds a comma and quotes, another's English
+    name starts like a spreadsheet formula.  Two detections share their
+    start; one detection has no species; one bat detection.
+    """
+    mic_a, mic_b = microphone(), microphone()
+    blackbird = species("Turdus merula", {"en": "Common Blackbird", "de": 'Amsel, "schwarz"'})
+    robin = species("Erithacus rubecula", {"en": "=HYPERLINK(1)", "de": "Rotkehlchen"})
+    bat = species("Myotis daubentonii", {"en": "Daubenton's Bat"}, category="bat")
+    rec_a = recording(mic_a, T0)
+    rec_b = recording(mic_b, T0 + timedelta(days=1))
+    await station.add(mic_a, mic_b, blackbird, robin, bat)
+    await station.add(rec_a, rec_b)
+    rows = [
+        detection(rec_a, blackbird, 1.0, 0.9, clip_path="clips/a.wav"),
+        detection(rec_a, robin, 1.0, 0.6),  # same start as the one before
+        detection(rec_a, blackbird, 5.0, 0.4, review_state="rejected", review_note="@noise"),
+        detection(rec_b, robin, 2.0, 0.8),
+        detection(rec_b, bat, 4.0, 0.95, analyzer="bats"),
+    ]
+    await station.detect(*rows, detection(rec_b, None, 6.0, 0.99))
+    return Rows(mic_a, mic_b, rec_a, rec_b, rows)
+
+
+def _csv(response: httpx.Response) -> list[dict[str, str]]:
+    reader = csv.DictReader(io.StringIO(response.content.decode(), newline=""))
+    assert reader.fieldnames == list(CSV_COLUMNS)
+    return list(reader)
+
+
+async def _listed(client: httpx.AsyncClient, params: dict[str, Any]) -> list[str]:
+    """The ids ``GET /detections`` shows for ``params``, oldest first."""
+    response = await client.get(
+        "/api/v1/detections", params={**params, "sort": "started_at", "limit": 500}
+    )
+    assert response.status_code == 200, response.text
+    return [item["id"] for item in response.json()["items"]]
+
+
+@pytest.fixture
+async def limited(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> AsyncIterator[httpx.AsyncClient]:
+    """The API with an export limit of three detections."""
+    reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+        API_EXPORT_MAX_ROWS=3,
+    )
+    app = create_app(settings, engine=reader, status_source=status)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        yield http
+    await reader.dispose()
+
+
+@pytest.mark.integration
+class TestDetectionsExport:
+    """Every detection the filters match, as one CSV or NDJSON file."""
+
+    async def test_empty_station(self, client: httpx.AsyncClient) -> None:
+        """No detections: a CSV of its header alone, an empty NDJSON file."""
+        response = await client.get(EXPORT, params={"format": "csv"})
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "text/csv; charset=utf-8; header=present"
+        disposition = response.headers["content-disposition"]
+        assert disposition.startswith('attachment; filename="silvasonic-detections-')
+        assert disposition.endswith('.csv"')
+        assert _csv(response) == []
+        ndjson = await client.get(EXPORT, params={"format": "ndjson"})
+        assert (ndjson.status_code, ndjson.content) == (200, b"")
+        assert ndjson.headers["content-type"] == "application/x-ndjson"
+        assert ndjson.headers["content-disposition"].endswith('.ndjson"')
+
+    async def test_csv_rows(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Oldest first, names in the requested language, quoting and formulas made safe."""
+        rows = await _rows(station)
+        response = await client.get(
+            EXPORT, params={"format": "csv"}, headers={"Accept-Language": "de"}
+        )
+        assert response.status_code == 200, response.text
+        assert "Accept-Language" in response.headers["vary"]
+        records = _csv(response)
+        assert [r["id"] for r in records] == await _listed(client, {})
+        assert len(records) == 5  # the detection without a species is left out, as in the list
+        first = records[0]
+        best = rows.detections[0]
+        assert first["started_at"] == "2026-11-09T06:00:01Z"
+        assert first["recording_id"] == str(rows.rec_a.id)
+        assert first["microphone_id"] == str(rows.mic_a.id)
+        assert first["species_id"] == "turdus-merula"
+        assert first["scientific_name"] == "Turdus merula"
+        assert first["common_name"] == 'Amsel, "schwarz"'
+        assert first["confidence"] == "0.9"
+        assert first["offset_s"] == "1.0"
+        assert first["analyzer"] == "birdnet"
+        assert first["model_version"] == TEST_MODEL.version
+        assert first["clock_synced"] == "true"
+        assert first["clip_url"] == f"/api/v1/detections/{best.id}/clip"
+        by_id = {r["id"]: r for r in records}
+        assert by_id[str(rows.detections[1].id)]["clip_url"] == ""
+        rejected = by_id[str(rows.detections[2].id)]
+        assert (rejected["review_state"], rejected["review_note"]) == ("rejected", "'@noise")
+        english = _csv(await client.get(EXPORT, params={"format": "csv"}))
+        robin = next(r for r in english if r["species_id"] == "erithacus-rubecula")
+        assert robin["common_name"] == "'=HYPERLINK(1)"
+
+    async def test_ndjson_rows_are_the_listed_detections(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Each line is the detection exactly as ``GET /detections`` lists it."""
+        await _rows(station)
+        response = await client.get(EXPORT, params={"format": "ndjson"})
+        assert response.status_code == 200, response.text
+        lines = [json.loads(line) for line in response.content.decode().splitlines()]
+        listed = await client.get("/api/v1/detections", params={"sort": "started_at"})
+        assert lines == listed.json()["items"]
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"species_id": "erithacus-rubecula"},
+            {"species_id": "turdus-merula,myotis-daubentonii"},
+            {"category": "bat"},
+            {"analyzer": "birdnet"},
+            {"min_confidence": 0.7},
+            {"review_state": "unreviewed"},
+            {"from": "2026-11-10T00:00:00Z"},
+            {"to": "2026-11-10T00:00:00Z", "min_confidence": 0.5},
+            {"analyzer": "bats", "category": "bird"},
+        ],
+    )
+    async def test_filters_match_the_list(
+        self, client: httpx.AsyncClient, station: Station, params: dict[str, Any]
+    ) -> None:
+        """What the list shows for a filter is what the file holds."""
+        await _rows(station)
+        response = await client.get(EXPORT, params={"format": "csv", **params})
+        assert response.status_code == 200, response.text
+        assert [r["id"] for r in _csv(response)] == await _listed(client, params)
+
+    async def test_microphone_and_recording_filters(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """The microphone and recording filters, as in the list."""
+        rows = await _rows(station)
+        for params in (
+            {"microphone_id": str(rows.mic_b.id)},
+            {"recording_id": str(rows.rec_a.id)},
+        ):
+            response = await client.get(EXPORT, params={"format": "csv", **params})
+            exported = [r["id"] for r in _csv(response)]
+            assert exported == await _listed(client, params)
+            assert exported
+
+    async def test_streams_in_chunks(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read two at a time, every detection comes once, ties at a chunk's edge included."""
+        await _rows(station)
+        monkeypatch.setattr(detections_route, "CHUNK_ROWS", 2)
+        for params in ({}, {"category": "bird"}, {"min_confidence": 0.5}):
+            response = await client.get(EXPORT, params={"format": "csv", **params})
+            exported = [r["id"] for r in _csv(response)]
+            assert exported == await _listed(client, params)
+        response = await client.get(EXPORT, params={"format": "ndjson"})
+        lines = response.content.splitlines()
+        assert [json.loads(line)["id"] for line in lines] == await _listed(client, {})
+
+    async def test_limit(self, limited: httpx.AsyncClient, station: Station) -> None:
+        """More matches than the limit: 422 before any byte; at the limit the file is whole."""
+        await _rows(station)
+        refused = await limited.get(EXPORT, params={"format": "csv"})
+        assert refused.status_code == 422
+        assert refused.headers["content-type"] == "application/problem+json"
+        body = refused.json()
+        assert body["code"] == "export_too_large"
+        assert "3" in body["detail"]
+        narrowed = await limited.get(
+            EXPORT, params={"format": "csv", "category": "bird", "min_confidence": 0.5}
+        )
+        assert narrowed.status_code == 200, narrowed.text
+        assert len(_csv(narrowed)) == 3
+
+    @pytest.mark.parametrize(
+        ("params", "pointer"),
+        [
+            ({}, "format"),
+            ({"format": "xlsx"}, "format"),
+            ({"format": "csv", "microphone_id": "mic-1"}, "microphone_id"),
+            ({"format": "csv", "review_state": "maybe"}, "review_state"),
+            ({"format": "csv", "from": "2026-11-10T00:00:00Z", "to": "2026-11-09T00:00:00Z"}, "to"),
+            ({"format": "csv", "min_confidence": 2}, "min_confidence"),
+        ],
+    )
+    async def test_invalid_parameters(
+        self, client: httpx.AsyncClient, params: dict[str, Any], pointer: str
+    ) -> None:
+        """A missing or unknown format and the list's invalid filters are a 422."""
+        response = await client.get(EXPORT, params=params)
+        assert response.status_code == 422
+        body = response.json()
+        assert body["code"] == "validation_failed"
+        assert [error["pointer"] for error in body["errors"]] == [pointer]

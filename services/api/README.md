@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [api.md](../../docs/user_stories/api.md)
 
-**AS-IS:** Serves a mostly read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, the modules with their switch and state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures from the workspaces, read-only, and spectrograms rendered from the audio. One write — switching a module — and only while `SILVASONIC_API_WRITES_ENABLED` is on; no event streams, no sign-in.
+**AS-IS:** Serves a mostly read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections and their export as a CSV or NDJSON file, species, statistics with recording coverage, storage and upload state, the modules with their switch and state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures from the workspaces, read-only, and spectrograms rendered from the audio. One write — switching a module — and only while `SILVASONIC_API_WRITES_ENABLED` is on; no event streams, no sign-in.
 **Target:** The whole contract of [ADR-0032](../../docs/adr/0032-api-first-station-contract.md): writes to desired state, media, Server-Sent Events, and authentication with roles ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). Milestone: [v0.10.0](../../docs/development/milestones/milestone_0_10_0.md).
 
 > [!WARNING]
@@ -42,7 +42,7 @@
 
 ### Outputs
 
-*   JSON responses, media files (`audio/wav`, `image/*`) streamed as they are stored, and greyscale spectrograms (`image/png`) rendered in memory. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
+*   JSON responses, detection exports (`text/csv`, `application/x-ndjson`) streamed in chunks, media files (`audio/wav`, `image/*`) streamed as they are stored, and greyscale spectrograms (`image/png`) rendered in memory. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
 
 ## 4. Operational Constraints & Rules
 
@@ -71,6 +71,7 @@
 | `SILVASONIC_API_STATUS_TIMEOUT_S`                | Longest a read of the heartbeats may take                      | `1.0`                          |
 | `SILVASONIC_API_WRITES_ENABLED`                  | Accept changes (`PATCH /modules/{id}`); off until sign-in exists (ADR-0034) | `false`                        |
 | `SILVASONIC_API_ANALYSIS_REFRESH_S`              | Seconds the analysis reading (alerts, `pending_count`) is reused | `60.0`                         |
+| `SILVASONIC_API_EXPORT_MAX_ROWS`                 | Most detections one export file holds; more is `422 export_too_large` | `1000000`             |
 | `SILVASONIC_API_CONTRACT_PATH`                   | The Station API contract (`openapi.yaml`); the image sets it   | `/app/docs/api/openapi.yaml`   |
 | `${SILVASONIC_WORKSPACE_PATH}/database`          | Database directory (read-write mount: SQLite keeps its WAL there) | `/data/database`            |
 | `${SILVASONIC_WORKSPACE_PATH}/recorder:ro`       | Recorder workspace, read-only (Consumer Principle)             | `/data/recorder`               |
@@ -118,6 +119,7 @@
 *   **Time zone.** `GET /station` gives the station's IANA time zone (`station.timezone`), `null` until it is set. It is the default of every statistic's `timezone` parameter; while it is unset, or names a zone the time zone database does not know, the statistics count in UTC. Every time on the wire stays UTC. The language is English until it becomes a setting.
 *   **Names by language** (`localization.py`). `common_name` and `description` follow one chain: the languages of `Accept-Language`, then English, then the scientific name (a description: `null`). A species carries its full dictionaries; a detection only the chosen name (a dictionary of dozens of languages per row would weigh more than the page). Detections and species answer with `Vary: Accept-Language`; they carry no `ETag` yet, so none has to tell languages apart.
 *   **Paging** is by cursor (keyset): stable while new rows arrive, cost independent of the page.
+*   **Detections export** (`GET /detections/export`, `export.py`). The filters of `GET /detections` (one dependency, `detection_filters`), always oldest first; CSV columns, quoting and the guard against spreadsheet formulas are in the contract. The matches are counted first, up to `SILVASONIC_API_EXPORT_MAX_ROWS` + 1 (default 1 000 000, just under a spreadsheet's 1 048 576 rows): more is `422 export_too_large` before the first byte, so an unfiltered export of a large station is refused rather than cut short. The file then streams in keyset chunks of 1000 rows, each read in its own short read transaction, and stops after the counted rows: memory holds one chunk and a slow download holds no WAL snapshot; the file is therefore not one snapshot. Without statistics SQLite would serve a species or microphone filter from its own index and sort every remaining match again for each chunk (quadratic: a common species took 0.6–0.8 s per chunk); the chunk query marks those filters `likely()`, so it walks `ix_detections_started_at` in order — the count keeps the planner's own choice, which is best for counting. Measured on the workstation (Core Ultra 9 285H) with 5 M detections over a year: one month (411 k rows, 108 MB CSV) in 16 s, about 25 000 rows/s CSV and 23 000 NDJSON; a species with 800 k rows over the whole year in 41 s after a 2.3 s count; a refused unfiltered export answers in 0.4 s; the server's resident memory stayed at 139 MB throughout. A Raspberry Pi 5 is expected to be two to three times slower.
 
 ## 9. References
 

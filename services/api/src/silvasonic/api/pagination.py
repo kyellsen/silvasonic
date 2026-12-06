@@ -14,13 +14,13 @@ import base64
 import binascii
 import json
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from silvasonic.api.problems import invalid_parameter
-from sqlalchemy import ColumnElement, Select, and_, or_
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import ColumnElement, Select, and_, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
 DEFAULT_LIMIT = 50
@@ -72,6 +72,16 @@ class SortOrder:
             )
         assert condition is not None  # a sort order has at least one column
         return condition
+
+    def from_key(self, key: Sequence[KeyValue]) -> ColumnElement[bool]:
+        """The rows at or beyond ``key``'s first column: implied by :meth:`after`.
+
+        SQLite does not derive a range from the ``OR`` of :meth:`after`; with
+        this bound beside it the scan of the first column's index starts at
+        ``key`` instead of at the beginning.
+        """
+        first, desc = self.columns[0], self.descending[0]
+        return first <= key[0] if desc else first >= key[0]
 
 
 def encode_cursor(order: SortOrder, key: Sequence[KeyValue]) -> str:
@@ -141,6 +151,63 @@ async def fetch_page[T](
     rows = (await session.execute(statement.order_by(*order.order_by()).limit(limit + 1))).all()
     next_cursor = encode_cursor(order, key_of(rows[limit - 1])) if len(rows) > limit else None
     return [item_of(row) for row in rows[:limit]], next_cursor
+
+
+async def count_up_to(
+    session: AsyncSession, statement: Select[*tuple[Any, ...]], cap: int, *, column: SortColumn
+) -> int:
+    """The rows of ``statement``, counted up to ``cap``: its cost stops there.
+
+    ``column`` is one column of the statement's tables; counting it alone
+    keeps the joins and filters but reads no other column.
+    """
+    bounded = statement.with_only_columns(column).limit(cap).subquery()
+    return (await session.execute(select(func.count()).select_from(bounded))).scalar_one()
+
+
+async def fetch_chunks[T](
+    sessions: async_sessionmaker[AsyncSession],
+    statement: Select[*tuple[Any, ...]],
+    order: SortOrder,
+    *,
+    chunk: int,
+    limit: int,
+    key_of: Callable[[Any], Sequence[KeyValue]],
+    item_of: Callable[[Any], T],
+) -> AsyncIterator[list[T]]:
+    """Every row of ``statement`` in ``order``, up to ``limit``, ``chunk`` at a time.
+
+    Each chunk is one keyset page read in a session (a read transaction) of
+    its own, closed before the chunk is yielded: memory holds one chunk, and
+    a slow consumer holds no database snapshot.  The rows are therefore not
+    one snapshot: a row written or deleted meanwhile may or may not appear.
+
+    Args:
+        sessions: Opens one read session per chunk.
+        statement: The filtered query, without order or limit.
+        order: The order to read in; its first column should have an index.
+        chunk: Rows per chunk.
+        limit: Rows in all, at most.
+        key_of: Returns the sort key of a result row, in ``order``'s columns.
+        item_of: Turns a result row into an item, inside its session.
+
+    Yields:
+        The items of each chunk; never an empty chunk.
+    """
+    key: Sequence[KeyValue] | None = None
+    left = limit
+    while left > 0:
+        size = min(chunk, left)
+        page = statement if key is None else statement.where(order.from_key(key), order.after(key))
+        async with sessions() as session:
+            rows = (await session.execute(page.order_by(*order.order_by()).limit(size))).all()
+            items = [item_of(row) for row in rows]
+        if items:
+            yield items
+        if len(rows) < size:
+            return
+        left -= len(rows)
+        key = key_of(rows[-1])
 
 
 def page_of_sorted[T](

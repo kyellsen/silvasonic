@@ -1,0 +1,122 @@
+"""Detections as a file (``GET /detections/export``): CSV or NDJSON, streamed.
+
+**Formats.**  NDJSON is one ``Detection`` of the contract per line, exactly
+as ``GET /detections`` lists it.  CSV is RFC 4180 (comma, ``"`` quoting,
+CRLF), UTF-8 without a byte order mark, with a header row; its columns are
+:data:`CSV_COLUMNS`, the contract's field names, the review flattened to
+``review_*`` and the analyzer-specific ``details`` left out.
+
+**Spreadsheets.**  A spreadsheet runs a cell that starts with ``=``, ``+``,
+``-`` or ``@`` (or a tab or carriage return before one) as a formula.  A text
+value that starts so gets a leading ``'``, which a spreadsheet shows as
+text (:func:`csv_cell`).  Numbers, booleans and timestamps are written by
+this module and never start so, except a negative number, which stays a
+number.
+
+**Memory and the database.**  Rows are read in keyset chunks of
+:data:`CHUNK_ROWS`, each in a read transaction of its own: memory holds one
+chunk, and no WAL snapshot lives longer than one chunk's query, however
+slowly the client reads.  The file is therefore not a snapshot: a detection
+written or deleted while it streams may or may not be in it.
+"""
+
+import csv
+import io
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from silvasonic.core.schemas import api as v1
+
+#: Detections read per chunk, in one short read transaction.
+CHUNK_ROWS = 1000
+
+ExportFormat = Literal["csv", "ndjson"]
+
+#: The CSV columns, in order: the ``Detection`` fields a table can hold.
+CSV_COLUMNS: tuple[str, ...] = (
+    "id",
+    "started_at",
+    "ended_at",
+    "offset_s",
+    "recording_id",
+    "microphone_id",
+    "species_id",
+    "scientific_name",
+    "common_name",
+    "confidence",
+    "analyzer",
+    "model_version",
+    "clock_synced",
+    "clip_url",
+    "review_state",
+    "corrected_species_id",
+    "review_note",
+)
+
+#: First characters that make a spreadsheet read a cell as a formula.
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_cell(value: Any) -> Any:
+    """One CSV cell: empty for ``None``, ``true``/``false``, text safe from formulas."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def csv_record(detection: v1.Detection) -> list[Any]:
+    """The CSV cells of one detection, in :data:`CSV_COLUMNS` order."""
+    fields = detection.model_dump(mode="json", exclude={"details", "review"})
+    review = detection.review
+    fields["review_state"] = review.state
+    fields["corrected_species_id"] = review.corrected_species_id
+    fields["review_note"] = review.note
+    return [csv_cell(fields[column]) for column in CSV_COLUMNS]
+
+
+def encode_csv(detections: Iterable[v1.Detection], *, header: bool) -> bytes:
+    """CSV lines of ``detections``, the header row first if ``header``."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    if header:
+        writer.writerow(CSV_COLUMNS)
+    writer.writerows(csv_record(detection) for detection in detections)
+    return buffer.getvalue().encode()
+
+
+def encode_ndjson(detections: Iterable[v1.Detection], *, header: bool) -> bytes:
+    """One JSON ``Detection`` per line; NDJSON has no header, so ``header`` is ignored."""
+    del header
+    return b"".join(detection.model_dump_json().encode() + b"\n" for detection in detections)
+
+
+@dataclass(frozen=True)
+class FileFormat:
+    """How one export format is served."""
+
+    media_type: str
+    extension: str
+    encode: Callable[..., bytes]
+
+
+FORMATS: dict[str, FileFormat] = {
+    "csv": FileFormat("text/csv; charset=utf-8; header=present", "csv", encode_csv),
+    "ndjson": FileFormat("application/x-ndjson", "ndjson", encode_ndjson),
+}
+
+
+async def encode_chunks(
+    chunks: AsyncIterator[Sequence[v1.Detection]], file_format: FileFormat
+) -> AsyncIterator[bytes]:
+    """The bytes of the file, one piece per chunk; a CSV header even without rows."""
+    header = True
+    async for chunk in chunks:
+        yield file_format.encode(chunk, header=header)
+        header = False
+    if header:
+        yield file_format.encode((), header=True)
