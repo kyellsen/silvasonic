@@ -1,5 +1,5 @@
 // The words for the network's open enums (ADR-0048, `GET /network`). A value
-// the app does not know shows as the station sends it.
+// the app does not know gets a word for "another one", never the raw key.
 import { formatNumber } from "#lib/format/number.ts";
 import { m } from "#lib/paraglide/messages.js";
 
@@ -29,21 +29,21 @@ const REASONS: Record<string, () => string> = {
 };
 
 export function uplinkLabel(type: string): string {
-  return UPLINKS[type]?.() ?? type;
+  return UPLINKS[type]?.() ?? m.network_value_other();
 }
 
 export function bandLabel(band: string): string {
-  return BANDS[band]?.() ?? band;
+  return BANDS[band]?.() ?? m.network_value_other();
 }
 
 export function securityLabel(security: string): string {
-  return SECURITY[security]?.() ?? security;
+  return SECURITY[security]?.() ?? m.network_security_other();
 }
 
 /** Why a trial rolled back, or null when the station gives no reason. */
 export function reasonLabel(reason: string | null | undefined): string | null {
   if (reason === null || reason === undefined) return null;
-  return REASONS[reason]?.() ?? reason;
+  return REASONS[reason]?.() ?? m.network_reason_other();
 }
 
 /** Whether the station can join a network of this kind: open or WPA2/WPA3 Personal. */
