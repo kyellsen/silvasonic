@@ -47,6 +47,7 @@ _FIELD_ERROR_CODES: Mapping[str, str] = {
     "int_from_float": "invalid_type",
     "float_parsing": "invalid_type",
     "float_type": "invalid_type",
+    "finite_number": "invalid_type",
     "bool_parsing": "invalid_type",
     "bool_type": "invalid_type",
     "uuid_parsing": "invalid_format",
@@ -58,6 +59,8 @@ _FIELD_ERROR_CODES: Mapping[str, str] = {
     "string_pattern_mismatch": "invalid_format",
     "string_too_long": "too_long",
     "string_too_short": "too_short",
+    "unknown_timezone": "unknown_timezone",
+    "hidden_character": "invalid_format",
 }
 
 # HTTP status -> problem code for errors Starlette raises itself.
@@ -117,13 +120,14 @@ def pointer(location: Sequence[str | int]) -> str:
     """Name the invalid field: a parameter by its name, the body by a JSON Pointer.
 
     FastAPI locates an error as ``("query", "limit")`` or
-    ``("body", "review", "note")``.
+    ``("body", "review", "note")``.  The body as a whole is ``""``, the
+    root in JSON Pointer (RFC 6901); ``"/"`` would name a key ``""``.
     """
     if not location:
         return ""
     source, *path = location
     if source == "body":
-        return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in path)
+        return "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path)
     return ".".join(str(part) for part in path) or str(source)
 
 
