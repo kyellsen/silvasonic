@@ -80,7 +80,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 ### Tasks
 
 - [ ] Recording list with sort and filter (time, microphone, duration, state) (Timeline lists the recordings of the time range, filtered by microphone and by what an analyzer found, sorted by start, 271a0508, `e2e/timeline.spec.ts`; no filter by duration or state)
-- [ ] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508; no Wavesurfer, and the API serves no audio or clip route yet, so nothing plays on a real station)
+- [ ] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508; no Wavesurfer. On a station a recording plays its processed stream and seeks, both streams answer a byte range, the spectrogram renders, a detection plays its clip, and a recording whose files are gone is shown as missing: `web/e2e-stack/plays.spec.ts`, against the seeded stack)
 - [ ] Detection overlay on the waveform (not started; there is no waveform yet)
 
 ---
