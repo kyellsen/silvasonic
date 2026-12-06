@@ -631,6 +631,10 @@ class BirdNETService(SilvaService):
             table = read_label_table(model, MODEL_DIR)
             return load_engine(model, MODEL_DIR, threads), table
 
+        # A switch loads up to two models in a row: each load starts the
+        # watchdog's interval afresh (touched on the event loop, see
+        # ``_process_recording``)
+        self.health.touch()
         engine, table = await asyncio.get_running_loop().run_in_executor(None, _load)
         await self._register_models(model)
         self.model = model

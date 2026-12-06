@@ -118,6 +118,19 @@ class TestLivenessDuringAnalysis:
         assert live == [True] * 4
         assert service.health.is_live()
 
+    async def test_each_model_load_touches_the_watchdog_first(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """A switch loads up to two models in a row; each starts the interval afresh."""
+        order: list[str] = []
+        model_runtime.load_engine.side_effect = lambda *_a, **_k: order.append("load")
+
+        with patch.object(service.health, "touch", side_effect=lambda: order.append("touch")):
+            await service._activate_model("birdnet-2.4")
+            await service._activate_model("birdnet-plus-3.0-10k-bnl")
+
+        assert order == ["touch", "load", "touch", "load"]
+
     async def test_an_inference_that_does_not_return_lapses_the_watchdog(
         self, service: BirdNETService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
