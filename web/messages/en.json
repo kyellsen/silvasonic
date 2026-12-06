@@ -526,6 +526,7 @@
   "spectrogram_unavailable": "The station does not draw spectrograms yet.",
   "state_busy": "The station is busy for a moment. The page asks again by itself.",
   "state_loading": "Loading",
+  "state_not_listed": "No longer in the list",
   "state_reported": "Last reported: {state}",
   "state_stale_as_of": "As of {time}",
   "state_unavailable_text": "The station does not offer this through its API yet.",

@@ -72,15 +72,27 @@ export type Request<T> = (signal: AbortSignal) => Promise<ApiResult<T>>;
  * `refresh` is the same read again (the clock ticked): it is skipped while
  * one is under way, so a slow answer never piles up requests on the station.
  * When it fails as `keepsData` says, the last data stays, marked `stale`;
- * the next good answer clears the mark.
+ * the next good answer clears the mark. Only data of the read under way is
+ * kept: until a new read has had a good answer, the data of the one before
+ * it is never kept as its own.
  * `abort` calls off the read for good, when its view goes away.
+ *
+ * A read of a live view passes `within`: a request without an answer by then
+ * is called off and counts as no answer, so that a hanging request never
+ * keeps an old state on screen as the present.
  */
 export class Query<T> {
   state = $state<QueryState<T>>({ kind: "loading" });
   #run = 0;
   #controller: AbortController | null = null;
-  /** The time of the last good answer, for the mark of data kept after it. */
+  /** The time of the last good answer of the current read, for the mark of data kept after it. */
   #okAt: Date | null = null;
+  /** How long a request may go without an answer, in milliseconds; none if null. */
+  readonly #within: number | null;
+
+  constructor({ within = null }: { within?: number | null } = {}) {
+    this.#within = within;
+  }
 
   /** The data of the last good answer, or null. */
   get data(): T | null {
@@ -115,6 +127,8 @@ export class Query<T> {
   async #start(request: Request<T>, again: boolean): Promise<void> {
     this.#controller?.abort();
     const run = ++this.#run;
+    // What is on screen is the answer to another read: never kept as this one's.
+    if (!again) this.#okAt = null;
     if (this.state.kind !== "ok") this.state = { kind: "loading" };
     await this.#ask(request, run, 0, again);
   }
@@ -122,10 +136,14 @@ export class Query<T> {
   async #ask(request: Request<T>, run: number, attempt: number, again: boolean): Promise<void> {
     const controller = new AbortController();
     this.#controller = controller;
+    // Called off for want of an answer, not by a later run: the request then
+    // ends as no answer (`call` sorts the abort so), and the run goes on.
+    const limit = this.#within === null ? null : setTimeout(() => controller.abort(), this.#within);
     let result: ApiResult<T>;
     try {
       result = await request(controller.signal);
     } finally {
+      if (limit !== null) clearTimeout(limit);
       if (this.#controller === controller) this.#controller = null;
     }
     if (run !== this.#run) return;
