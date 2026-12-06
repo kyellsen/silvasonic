@@ -1,14 +1,14 @@
 """Full CI pipeline.
 
 Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Web → Unit → Int → Clear
-→ Build → System → Smoke → E2E.
+→ Build → Recorder Image → System → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 16 stages in order and prints a unified final summary
+Orchestrates 17 stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
@@ -77,16 +77,25 @@ SKIPPED_BY_DEFAULT: set[str] = set()
 
 def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
     """Run a pytest command, parse JUnit XML for skipped tests, return skip count."""
-    import xml.etree.ElementTree as ET
+    xml_path = _junit_path(label)
+    cmd = [*cmd_func(), f"--junitxml={xml_path}"]
+    result = run_capped(cmd, stage=label, cwd=PROJECT_ROOT)
+    exit_on_pytest_failure(result.returncode, label)
+    return _skipped_in(xml_path)
 
+
+def _junit_path(label: str) -> Path:
+    """Where a stage's pytest writes its JUnit XML; an earlier run's is removed."""
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():
         xml_path.unlink()
+    return xml_path
 
-    cmd = [*cmd_func(), f"--junitxml={xml_path}"]
-    result = run_capped(cmd, stage=label, cwd=PROJECT_ROOT)
-    exit_on_pytest_failure(result.returncode, label)
+
+def _skipped_in(xml_path: Path) -> int:
+    """How many tests a stage's JUnit XML reports as skipped (0 without one)."""
+    import xml.etree.ElementTree as ET
 
     skipped = 0
     if xml_path.exists():
@@ -397,6 +406,82 @@ def _stage_build() -> None:
     build.main()
 
 
+# The Recorder's integration tests with the FFmpeg of its image, which a station
+# runs (testing.md §4): the Containerfile's `test` target, under its own name.
+RECORDER_CONTAINERFILE = "services/recorder/Containerfile"
+RECORDER_TEST_IMAGE = "localhost/silvasonic_recorder-test:latest"
+# Workers of its pytest run: the write-stall cases take 8 s each in real time,
+# 108 s in a row (2026-12-06); the CI runner has 4 vCPUs.
+RECORDER_IMAGE_TEST_WORKERS = 4
+
+
+def recorder_image_test_commands(build_id: str, junit_dir: Path) -> list[list[str]]:
+    """The build and the run of the Recorder's test image, in that order.
+
+    The build takes the layers it shares with the runtime image Build Images
+    just made (system, FFmpeg, sources) from the build cache and installs the
+    Recorder with the test group of the lockfile. The run has no network:
+    test_recorder_lifecycle.py needs Redis and stays in the host's
+    Integration Tests.
+    """
+    import build
+
+    return [
+        [
+            "podman",
+            "build",
+            "--target",
+            "test",
+            "--tag",
+            RECORDER_TEST_IMAGE,
+            "--file",
+            RECORDER_CONTAINERFILE,
+            "--label",
+            f"{build.BUILD_LABEL}={build_id}",
+            ".",
+        ],
+        [
+            "podman",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--volume",
+            f"{junit_dir}:/junit:z",
+            RECORDER_TEST_IMAGE,
+            "pytest",
+            "-m",
+            "integration",
+            "-n",
+            str(RECORDER_IMAGE_TEST_WORKERS),
+            "-p",
+            "no:cacheprovider",
+            "services/recorder/tests/integration",
+            "--ignore=services/recorder/tests/integration/test_recorder_lifecycle.py",
+            "--junitxml=/junit/junit.xml",
+        ],
+    ]
+
+
+def _stage_recorder_image_tests() -> int:
+    """After Build Images: the Recorder's integration tests inside its own image."""
+    import build
+
+    label = "Recorder Image Tests"
+    junit_dir = PROJECT_ROOT / ".tmp" / "recorder-image-tests"
+    junit_dir.mkdir(parents=True, exist_ok=True)
+    (junit_dir / "junit.xml").unlink(missing_ok=True)
+    build_cmd, run_cmd = recorder_image_test_commands(
+        os.environ.get(build.BUILD_ID_VAR, ""), junit_dir
+    )
+    if subprocess.run(build_cmd, cwd=PROJECT_ROOT, check=False).returncode != 0:
+        print(f"  ❌ {label}: building {RECORDER_TEST_IMAGE} failed")
+        sys.exit(1)
+    result = run_capped(run_cmd, stage=label, cwd=PROJECT_ROOT)
+    exit_on_pytest_failure(result.returncode, label)
+    return _skipped_in(junit_dir / "junit.xml")
+
+
 def _stage_smoke_tests() -> int:
     """Stage 11: Smoke tests via testcontainers (self-contained).
 
@@ -433,6 +518,7 @@ def main() -> None:
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),
         ("Build Images", _stage_build),
+        ("Recorder Image Tests", _stage_recorder_image_tests),
         ("System Tests", _stage_system_tests),
         ("Smoke Tests", _stage_smoke_tests),
         ("E2E Tests", _stage_e2e_tests),

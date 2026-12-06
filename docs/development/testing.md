@@ -263,6 +263,7 @@ The `just ci` command runs these stages in order:
 | Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
 | Clear              | Always   | Clean workspace                                   |
 | Build Images       | Always   | `just build`                                      |
+| Recorder Image Tests | Yes    | Recorder integration tests in its image, no network |
 | System Tests       | Yes      | `@pytest.mark.system` (real Podman, needs images) |
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
@@ -304,6 +305,17 @@ check:
 
 Run on their own (`just test-system`, `just test-smoke`), the stages check
 no ID: they warn and give the images' age.
+
+**Recorder Image Tests** proves the Recorder's FFmpeg statements with the
+FFmpeg a station records with (§4): it builds the `test` target of
+`services/recorder/Containerfile`, which shares its base (system, FFmpeg,
+sources) with the `runtime` stage Build Images just made, from the build
+cache, and installs the Recorder with the lockfile's `test` group, the root
+`conftest.py` and the audio fixtures; then it runs the Recorder's integration
+tests in it with `--network none` and four workers. `test_recorder_lifecycle.py` needs Redis and stays in the
+host's Integration Tests. `runtime` is the Containerfile's last stage, which
+compose and the deploy playbook build without naming a target, so no station
+image holds the test group.
 
 ---
 
