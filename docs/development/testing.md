@@ -247,12 +247,22 @@ A Web Gate that cannot install or fails is a failure. On GitHub the job
 `ci` sets `SILVASONIC_WEB_GATE=skip`, since the job `web` runs the same gate;
 `just c` and `just v` have no Web Gate.
 
-**Build Images** labels every image with a build ID of this run
-(`SILVASONIC_BUILD_ID`, label `org.silvasonic.build`). The System and Smoke
-Tests check it before their first test and fail when an image they would
-start is missing or comes from another build. Run on their own
-(`just test-system`, `just test-smoke`), they warn instead and give the
-images' age.
+**Build Images** labels every image it builds with a build ID of this run
+(`SILVASONIC_BUILD_ID`, label `org.silvasonic.build`) and removes the
+unnamed images earlier runs left behind (only those with the label). What
+the System and Smoke Tests then check:
+
+- **Fail** before their first test: an image this build made is missing or
+  carries another build's ID.
+- **Skip**, with the image's name and its build in the reason: an image a
+  test starts that this build did not make, such as fleet-agent without a
+  fleet URL, the fleet server, db-viewer when it is off, or an image an
+  override such as `SILVASONIC_RECORDER_IMAGE` names.
+- **Unchecked**: images pulled from a registry (Redis, MinIO, the SFTP
+  server), which carry no build ID.
+
+Run on their own (`just test-system`, `just test-smoke`), the stages check
+no ID: they warn and give the images' age.
 
 ---
 

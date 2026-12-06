@@ -20,9 +20,9 @@ from typing import Any
 import pytest
 from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.core.database.snapshot import SNAPSHOT_PATH, WRITE_COMMAND
+from silvasonic.test_utils.built_images import require_image
 from silvasonic.test_utils.schema import REBUILD_MODULES, schema_version
 
-from ._system_helpers import image_exists
 from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 
 pytestmark = [
@@ -82,8 +82,7 @@ print(json.dumps(report))
 
 
 def _require_controller_image() -> None:
-    if not image_exists(CONTROLLER_IMAGE):
-        pytest.skip(f"Image '{CONTROLLER_IMAGE}' not found — run 'just build' first")
+    require_image(CONTROLLER_IMAGE)
 
 
 def _run(*arguments: str, volumes: list[str] | None = None) -> subprocess.CompletedProcess[str]:

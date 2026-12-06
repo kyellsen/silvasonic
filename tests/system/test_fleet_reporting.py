@@ -18,12 +18,12 @@ from typing import Any
 
 import pytest
 from redis import Redis
+from silvasonic.test_utils.built_images import require_image
 
 from ._system_helpers import (
     DB_PATH_IN_CONTAINER,
     count_wav_files,
     db_query,
-    image_exists,
     make_recorder_env,
     podman_logs,
     podman_run,
@@ -45,8 +45,7 @@ pytestmark = [
 
 def _require_images() -> None:
     for image in (API_IMAGE, AGENT_IMAGE, FLEET_IMAGE):
-        if not image_exists(image):
-            pytest.skip(f"{image} not built")
+        require_image(image)
 
 
 def _exec(container: str, *command: str) -> str:

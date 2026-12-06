@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from redis import Redis
 from silvasonic.core.ids import uuid7
+from silvasonic.test_utils.built_images import require_image
 
 PROCESSOR_IMAGE = "localhost/silvasonic_processor:latest"
 REDIS_IMAGE = "docker.io/library/redis:8-alpine"
@@ -88,31 +89,19 @@ def wait_for_log_pattern(
 # ---------------------------------------------------------------------------
 
 
-def image_exists(image: str) -> bool:
-    """Check if a container image is built locally."""
-    result = subprocess.run(
-        ["podman", "image", "exists", image],
-        capture_output=True,
-    )
-    return result.returncode == 0
-
-
 def require_processor_image() -> None:
     """Skip if the Processor image is not built."""
-    if not image_exists(PROCESSOR_IMAGE):
-        pytest.skip("Processor image not built (run 'just build' first)")
+    require_image(PROCESSOR_IMAGE)
 
 
 def require_birdnet_image() -> None:
     """Skip if the BirdNET image is not built."""
-    if not image_exists(BIRDNET_IMAGE):
-        pytest.skip("BirdNET image not built (run 'just build' first)")
+    require_image(BIRDNET_IMAGE)
 
 
 def require_bats_image() -> None:
     """Skip if the bat worker's image is not built."""
-    if not image_exists(BATS_IMAGE):
-        pytest.skip("Bats image not built (run 'just build' first)")
+    require_image(BATS_IMAGE)
 
 
 # ---------------------------------------------------------------------------
