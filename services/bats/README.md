@@ -44,6 +44,7 @@
 
 *   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
 *   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
+*   **Species pictures and descriptions:** for each bat species it detected, an English and a German description and a picture from Wikipedia, with source, author and licence in its `species` row and the picture in the workspace under `wiki/img/` ([Species Enrichment](#species-enrichment)).
 *   **Redis heartbeats:** With the backlog, the counters of the analysis and the model (its `analysis_models` id, name, version, SHA-256 of the weights, licence) in the metadata (ADR-0019).
 
 ---
@@ -103,6 +104,7 @@
 *   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045).
 *   **Audio I/O:** `soundfile` (read recordings, cut clips).
 *   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database).
+*   **HTTP:** `httpx`, through `silvasonic-core`'s extra `enrichment` (Wikipedia lookups of the species enrichment).
 *   **Model:** BSG-BAT v0.21, checkpoint `r1`, in the ONNX conversion [`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT) — see [Model](#model).
 *   **Base image:** `python:3.14-slim-trixie` (Containerfile).
 
@@ -219,12 +221,23 @@ A detection stores `analyzer = "bats"`, `model_id` (the model's row in `analysis
 
 What ADR-0046 asks for with every result (model, version, SHA-256 of the weights, licence) is in the model's row, not repeated in `details`. A species the worker meets for the first time gets a `species` row of the label set `bsg-bat-0-21`, category `bat`; an existing row is never touched.
 
+### Species Enrichment
+
+Bat species get what bird species get, from the same code (`silvasonic.core.enrichment`, described with BirdNET: [Species Enrichment](../birdnet/README.md#processing) and [Species Enrichment Task](../birdnet/README.md#species-enrichment-task)). The worker runs the enrichment task for its own species (`species.analyzer = "bats"`): started with the analysis loop, seeded from the `species` table, handed the labels of each recording once its result is stored, stopped in teardown. The article is the one of the scientific name the model reports (*Pipistrellus pipistrellus*), in English and German; the picture comes from Wikimedia Commons only, with the author, licence and file page Commons names, and lands in `wiki/img/{species_id}.jpg` of this workspace, where the Station API reads it by the row's analyzer (`GET /species/{id}/image`).
+
+*   **Never in the analysis loop.** Handing over is a set insert; the lookups run in their own asyncio task. A lookup that hangs, fails or finds Wikipedia unreachable holds up no recording: offline, the species stays queued and the task asks again after a pause of one minute, doubling up to one hour.
+*   **`Background` is never looked up.** It forms no pass, so it gets neither a detection nor a `species` row, and the enricher asks Wikipedia only about a row of this analyzer.
+*   **Network.** The worker reaches Wikipedia and Wikimedia Commons from the station network, as BirdNET does; only the scientific name leaves the station. Without internet the analysis runs as before and a species simply has no description or picture yet.
+*   **Limits.** The queue is in memory and rebuilt from the table at the next start. With both analyzers switched on, each runs its own task, so Wikipedia sees at most two lookups at a time from one station. A species reported by both analyzers has one row, filled by the analyzer that registered it first.
+
 ### Workspace & Path Structure
 
 ```
 /data/bats/                          # own workspace, read-write
-└── clips/
-    └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+├── clips/
+│   └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+└── wiki/img/
+    └── {species_id}.jpg             # picture from Wikipedia, one per species
 
 /data/recorder/                      # read-only mount
 └── {workspace_dir}/data/raw/*.wav   # input: 384 kHz
