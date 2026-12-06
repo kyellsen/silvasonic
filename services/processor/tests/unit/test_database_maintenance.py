@@ -20,10 +20,8 @@ from silvasonic.core.database.maintenance import WalCheckpointResult
 from silvasonic.processor import database_maintenance as dm
 from silvasonic.processor.database_maintenance import (
     BATCH_PAUSE_S,
-    MAX_BATCH_ROWS,
     WAL_SIZE_WARNING_BYTES,
     ExpiredDetection,
-    clamp_batch_rows,
     delete_clips,
     delete_expired_detections,
     detection_cutoff,
@@ -93,10 +91,13 @@ class TestDetectionCutoff:
         """No setting → no cutoff, the retention is off."""
         assert detection_cutoff(NOW, None) is None
 
-    @pytest.mark.parametrize("days", [0, -1])
-    def test_off_for_non_positive_days(self, days: int) -> None:
-        """Zero or negative days never delete everything: the retention is off."""
-        assert detection_cutoff(NOW, days) is None
+    def test_off_for_zero_days(self) -> None:
+        """0 days is the model's "never delete": the retention is off."""
+        assert detection_cutoff(NOW, 0) is None
+
+    def test_off_for_negative_days(self) -> None:
+        """A negative horizon, which the model refuses, never deletes everything."""
+        assert detection_cutoff(NOW, -1) is None
 
     def test_cutoff_is_now_minus_days(self) -> None:
         """30 days → detections that started before now - 30 d are expired."""
@@ -113,18 +114,6 @@ class TestDetectionCutoff:
 
         assert cutoff is not None
         assert cutoff.year < 100
-
-
-class TestClampBatchRows:
-    """Tests for clamp_batch_rows()."""
-
-    @pytest.mark.parametrize(
-        ("configured", "expected"),
-        [(500, 500), (0, 1), (-5, 1), (MAX_BATCH_ROWS + 1, MAX_BATCH_ROWS)],
-    )
-    def test_clamped_to_range(self, configured: int, expected: int) -> None:
-        """A batch holds at least one row and at most MAX_BATCH_ROWS."""
-        assert clamp_batch_rows(configured) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -208,15 +197,15 @@ class TestDeleteExpiredDetectionsBatching:
         assert io.find.await_args_list[0].args[3] is None
         assert io.find.await_args_list[1].args[3] == (first[-1].started_at_us, first[-1].id)
 
-    async def test_cutoff_and_clamped_batch_size_reach_the_query(self) -> None:
-        """The read gets the cutoff and a batch size within the allowed range."""
+    async def test_cutoff_and_batch_size_reach_the_query(self) -> None:
+        """The read gets the cutoff and the batch size as configured."""
         with _Patched([[]]) as io:
             await delete_expired_detections(
-                _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=10**9
+                _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=1000
             )
 
         assert io.find.await_args_list[0].args[1] == CUTOFF
-        assert io.find.await_args_list[0].args[2] == MAX_BATCH_ROWS
+        assert io.find.await_args_list[0].args[2] == 1000
 
     async def test_detection_with_undeletable_clip_stays(self) -> None:
         """A row whose clip could not be removed is not deleted and counts as error."""
@@ -355,8 +344,8 @@ class TestDeleteClips:
 class TestIsCheckpointDue:
     """Tests for is_checkpoint_due()."""
 
-    @pytest.mark.parametrize("interval_s", [0, -1])
-    def test_never_due_when_switched_off(self, interval_s: int) -> None:
+    @pytest.mark.parametrize("interval_s", [0, 0.0, -1])
+    def test_never_due_when_switched_off(self, interval_s: float) -> None:
         """An interval of 0 or less switches the Janitor's checkpoint off."""
         assert is_checkpoint_due(interval_s, None, 1000.0) is False
         assert is_checkpoint_due(interval_s, 0.0, 1000.0) is False

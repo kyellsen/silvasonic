@@ -161,6 +161,69 @@ class TestProcessorLoadConfig:
         assert svc._settings.cleanup_batch_files == 25
         assert svc._settings.index_interval_s == 1.0
 
+    async def test_load_config_refused_field_costs_only_itself(self) -> None:
+        """A stored value outside the bounds keeps its value in use; the rest applies."""
+        svc = _make_bare_service()
+        svc._settings = StorageSettings(detection_cleanup_batch_rows=200)
+
+        mock_row = MagicMock()
+        mock_row.value = {
+            "warning_percent": 65.0,
+            "critical_percent": 75.0,
+            "emergency_percent": 85.0,
+            "detection_max_age_days": -3,
+            "detection_cleanup_batch_rows": 5000,
+            "wal_checkpoint_interval_s": 0,
+        }
+
+        with (
+            patch("silvasonic.processor.__main__.get_session") as mock_session,
+            patch("silvasonic.processor.__main__.log") as mock_log,
+        ):
+            mock_ctx = AsyncMock()
+            mock_ctx.get.return_value = mock_row
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await svc.load_config()
+
+        assert svc._settings.warning_percent == 65.0
+        assert svc._settings.wal_checkpoint_interval_s == 0
+        assert svc._settings.detection_max_age_days is None
+        assert svc._settings.detection_cleanup_batch_rows == 200
+        event, *_ = mock_log.error.call_args.args
+        assert event == "processor.settings_invalid"
+        fields = [item["field"] for item in mock_log.error.call_args.kwargs["errors"]]
+        assert fields == ["detection_max_age_days", "detection_cleanup_batch_rows"]
+        assert mock_log.error.call_args.kwargs["replaced"] == "fields"
+
+    @pytest.mark.parametrize("stored", [None, [], "storage", 42])
+    async def test_load_config_row_without_mapping_keeps_section(self, stored: object) -> None:
+        """A row that is no mapping is refused as a whole and logged, not skipped."""
+        svc = _make_bare_service()
+        in_use = StorageSettings(warning_percent=65.0, critical_percent=75.0)
+        svc._settings = in_use
+
+        mock_row = MagicMock()
+        mock_row.value = stored
+
+        with (
+            patch("silvasonic.processor.__main__.get_session") as mock_session,
+            patch("silvasonic.processor.__main__.log") as mock_log,
+        ):
+            mock_ctx = AsyncMock()
+            mock_ctx.get.return_value = mock_row
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await svc.load_config()
+
+        assert svc._settings == in_use
+        event, *_ = mock_log.error.call_args.args
+        assert event == "processor.settings_invalid"
+        assert mock_log.error.call_args.kwargs["replaced"] == "section"
+        assert [item["field"] for item in mock_log.error.call_args.kwargs["errors"]] == [""]
+
     async def test_load_config_uses_defaults_when_no_row(self) -> None:
         """load_config() keeps Pydantic defaults when DB row is absent."""
         svc = _make_bare_service()
