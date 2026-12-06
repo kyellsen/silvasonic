@@ -9,12 +9,11 @@ database (SQLite, ADR-0037) in a pytest temp dir: SQLite needs every
 client to see the same files, which a per-container tmpfs cannot give.
 """
 
-import subprocess
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from silvasonic.test_utils.built_images import check_built_images
+from silvasonic.test_utils.built_images import check_built_images, require_image
 from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
@@ -43,17 +42,11 @@ def _images_of_this_build() -> None:
 
 
 def _require_image(image: str) -> None:
-    """Skip the test if a container image is not available locally.
+    """Skip the test if an image is missing, or inside ``just ci`` not built by this run.
 
-    Uses ``podman image exists`` to check. Produces a clear skip reason
-    instead of a cryptic container-start failure.
+    Produces a clear skip reason instead of a cryptic container-start failure.
     """
-    result = subprocess.run(
-        ["podman", "image", "exists", image],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip(f"Image '{image}' not found — run 'just build' first")
+    require_image(image)
 
 
 # ── Shared Network ────────────────────────────────────────────────────────────
