@@ -1,16 +1,16 @@
 """Entry point: ``python -m silvasonic.api`` serves the Station API with Uvicorn."""
 
 import socket
+import sys
 from collections.abc import Callable
 
 import uvicorn
 from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 
-#: Seconds Uvicorn waits for open responses on SIGTERM before it cancels them.
-#: Log streams end before that wait begins (``StationServer``); this bounds
-#: every other response, such as a slow download.
-GRACEFUL_SHUTDOWN_S = 5
+#: Exit status when the server never started (lifespan or bind failed), as
+#: ``uvicorn.run`` exits.
+STARTUP_FAILURE = 3
 
 
 class StationServer(uvicorn.Server):
@@ -18,7 +18,9 @@ class StationServer(uvicorn.Server):
 
     On SIGTERM Uvicorn stops accepting, then waits for every open response
     to finish, and only then runs the lifespan's shutdown.  A Server-Sent
-    Events stream never finishes by itself, so the streams are ended first.
+    Events stream never finishes by itself, so the streams are ended first;
+    every other response keeps Uvicorn's own wait, without a limit of its
+    own (Podman's stop timeout bounds it).
     """
 
     def __init__(self, config: uvicorn.Config, before_shutdown: Callable[[], None]) -> None:
@@ -43,9 +45,11 @@ def main() -> None:
         log_level="info",
         proxy_headers=True,
         forwarded_allow_ips="*",
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
-    StationServer(config, before_shutdown=app.state.log_hub.end_streams).run()
+    server = StationServer(config, before_shutdown=app.state.log_hub.end_streams)
+    server.run()
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
 
 
 if __name__ == "__main__":
