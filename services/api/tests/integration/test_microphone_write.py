@@ -357,10 +357,10 @@ class TestRefused:
         [
             ({"enabled": False}, {"profile_slug": OTHER_SLUG}),
             ({"enrollment_state": "pending"}, {"profile_slug": OTHER_SLUG}),
-            ({"enabled": False}, {"profile_slug": None, "enrollment_state": "pending"}),
+            ({"enabled": False}, {"profile_slug": None, "enrollment_state": "ignored"}),
             ({"enrollment_state": "ignored"}, {"profile_slug": None}),
         ],
-        ids=["switched-off", "pending", "removed-and-pending", "removed-while-ignored"],
+        ids=["switched-off", "pending", "removed-and-ignored", "removed-while-ignored"],
     )
     async def test_profile_changes_before_the_first_recording(
         self,
@@ -404,9 +404,9 @@ class TestRefused:
         [
             {"profile_slug": OTHER_SLUG},
             {"profile_slug": OTHER_SLUG, "enabled": False},
-            {"profile_slug": None, "enrollment_state": "pending"},
+            {"profile_slug": None, "enrollment_state": "ignored"},
         ],
-        ids=["change", "change-and-switch-off", "remove-and-pending"],
+        ids=["change", "change-and-switch-off", "remove-and-ignore"],
     )
     async def test_profile_is_kept_while_recording(
         self,
@@ -425,16 +425,33 @@ class TestRefused:
         assert _writes(logs) == []
         assert await _row(station, mic.id) == before
 
-    async def test_removing_the_profile_of_an_enrolled_microphone(
-        self, writable: httpx.AsyncClient, station: Station
+    @pytest.mark.parametrize(
+        ("stored", "body"),
+        [
+            ({"enabled": False}, {"profile_slug": None}),
+            ({"enabled": False}, {"profile_slug": None, "enrollment_state": "pending"}),
+            ({"enrollment_state": "pending"}, {"profile_slug": None}),
+        ],
+        ids=["enrolled", "set-pending", "stored-pending"],
+    )
+    async def test_a_profile_is_removed_only_when_ignored(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        contract: dict[str, Any],
+        stored: dict[str, Any],
+        body: dict[str, Any],
     ) -> None:
-        """422 ``profile_required`` at the profile: an enrolled microphone keeps one."""
-        mic = await _added(station, profile_slug=SLUG, enabled=False)
+        """422 ``ignored_required``: a pending microphone without one gets it back from the scan."""
+        mic = await _added(station, profile_slug=SLUG, **stored)
         before = await _row(station, mic.id)
-        response = await _patch(writable, mic.id, {"profile_slug": None})
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, mic.id, body)
         _assert_problem(response, 422, "validation_failed")
+        assert_conforms(contract, response)
         error = response.json()["errors"][0]
-        assert (error["pointer"], error["code"]) == ("/profile_slug", "profile_required")
+        assert (error["pointer"], error["code"]) == ("/profile_slug", "ignored_required")
+        assert _writes(logs) == []
         assert await _row(station, mic.id) == before
 
     async def test_rename_of_an_enrolled_microphone_without_profile(
