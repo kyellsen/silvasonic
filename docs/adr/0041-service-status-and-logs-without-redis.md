@@ -1,6 +1,6 @@
 # ADR-0041: Service Status and Logs without Redis
 
-> **Status:** Proposed • **Date:** 2026-11-10 • **Amends on acceptance:** [ADR-0017](0017-service-state-management.md), [ADR-0019](0019-unified-service-infrastructure.md), [ADR-0022](0022-live-log-streaming.md)
+> **Status:** Accepted for the status, in two stages (§5) • **Date:** 2026-11-10 • **Decided by Kyell on 2026-12-06:** the status files are built with v0.10.0, the logs move with v0.13.0 • **Amends:** [ADR-0017](0017-service-state-management.md), [ADR-0019](0019-unified-service-infrastructure.md) with the first stage, [ADR-0022](0022-live-log-streaming.md) with the second
 
 ## 1. Context & Problem
 
@@ -68,11 +68,17 @@ The wake-up has become redundant on its own: the Controller reconciles every sec
     *   A change of desired state waits for the next reconciliation. If the interval is ever raised to save CPU, the latency rises with it, and a wake-up needs a new mechanism.
     *   The memory Redis frees is small and unmeasured; this decision is about moving parts, not about RAM.
 *   **Not ported:** `web-mock`, which v0.11.0 replaces.
-*   **On acceptance these documents change:**
-    *   ADR-0017: where actual state lives; the Reconcile-Nudge.
-    *   ADR-0019: §2.2 and §2.3 (the Redis connection and the heartbeat channel), §2.5 (`silvasonic.core.redis`).
-    *   ADR-0022: the transport of live logs.
-    *   `docs/arch/messaging_patterns.md`, `docs/arch/filesystem_governance.md` (the runtime directory), `docs/arch/port_allocation.md`.
-    *   `docs/services/api.md` (inputs and outputs), `services/controller/README.md`.
-    *   `VISION.md` (the service table), `AGENTS.md` §5 (the Redis row), `.env.example` and `compose.yml` (`SILVASONIC_REDIS_*`, the `redis` service).
-    *   The v1.0.0 milestone: the tasks that exist only "if ADR-0041 keeps Redis".
+*   **These documents change, each with the stage that makes it true (§5):**
+    *   With the status stage: ADR-0017 (where actual state lives; the Reconcile-Nudge), ADR-0019 §2.3 (the heartbeat channel), `docs/arch/messaging_patterns.md` and `docs/arch/filesystem_governance.md` (the runtime directory), `docs/services/api.md` and `services/api/README.md` (where status is read), `services/controller/README.md` (the watchdog), `compose.yml` and the Controller's container specifications (the runtime mounts).
+    *   With the log stage: ADR-0019 §2.2 and §2.5 (the Redis connection, `silvasonic.core.redis`), ADR-0022 (the transport of live logs), `docs/arch/port_allocation.md`, `VISION.md` (the service table), `AGENTS.md` §5 (the Redis row), `.env.example` and `compose.yml` (`SILVASONIC_REDIS_*`, the `redis` service), and the v1.0.0 milestone: the tasks that exist only "if ADR-0041 keeps Redis".
+
+## 5. Stages (decided by Kyell on 2026-12-06)
+
+The decision is built in two stages. Status leaves Redis now, because it lies in the path that stops a Recorder and the stations are to run without interruption from 2027-01-01. Logs follow with v0.13.0, when systemd starts the services and ADR-0042 (not yet written) decides where their lines come from; building the log files now would rebuild the log path twice.
+
+1.  **Status, v0.10.0.** In two steps, each reversible on its own:
+    *   *Writer and readers.* `silvasonic.core.heartbeat` writes `<runtime>/<instance_id>/status.json` as §2 describes, beside the Redis key it writes today. The payload gets a typed schema in `silvasonic.core.schemas`, which the writer and every reader use. `compose.yml` and the Controller's container specifications mount the runtime directory as §2 describes. The API reads the status of `GET /station/status`, of the modules and of each microphone's recording state from the files, with the freshness rule of §2. The Controller's watchdog still reads Redis; it only has to swap its reader in the next step. In this step no status file can stop a Recorder, and its tests show that a missing, stale or unreadable file changes nothing the watchdog does.
+    *   *The watchdog.* The Controller's watchdog reads the files with the same grace period and the same monotonic-clock rule as today: a status that stopped changing replaces its Recorder, which is what the watchdog is for. A runtime directory the Controller cannot read is judged like Redis out of reach today: the watchdog judges nothing in that cycle and stops no Recorder, so a broken mount cannot restart every Recorder in turn. Then the heartbeat stops writing the Redis key and publishing `silvasonic:status`, and the Reconcile-Nudge goes.
+2.  **Logs, v0.13.0.** Until then Redis stays on the station for one purpose, the live logs of ADR-0022: the Controller's log forwarder publishes them and the API subscribes. With this stage the log files of §2 replace that channel, and the `redis` service, its port and the `SILVASONIC_REDIS_*` variables leave the station.
+
+Between the stages the Consequences above hold only in part: the Recorder's watchdog no longer depends on a broker, but the station still runs one, for its logs.

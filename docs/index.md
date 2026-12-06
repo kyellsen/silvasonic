@@ -80,7 +80,7 @@
 - [ADR-0038: Connection Classes and the Upload Path](adr/0038-connection-classes-and-upload-path.md) *(proposed)*
 - [ADR-0039: Schema Migrations as Numbered SQL Files](adr/0039-schema-migrations.md)
 - [ADR-0040: Storage — What a Station Keeps, Archives and Runs On](adr/0040-storage-classes.md)
-- [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(proposed)*
+- [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(accepted for the status; logs with v0.13.0)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
