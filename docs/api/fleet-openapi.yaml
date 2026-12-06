@@ -4,7 +4,7 @@ info:
   version: 1.0.0-draft.1
   summary: What a fleet server accepts from its stations and shows to its Console.
   description: |
-    **Status: partial — design draft of stage 1** (ADR-0047, Proposed). The
+    **Status: partial — stage 1** (ADR-0047, accepted on 2026-12-06). The
     fleet server (`services/fleet`) implements every `core` operation,
     raises and resolves the alerts and sends their messages, and its second
     listener serves the Console's static build. The Console is the Station
