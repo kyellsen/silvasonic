@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from common import Colors, fmt_duration, print_error, print_success, print_warning
+from memory_cap import Stopped
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,11 @@ def _run_stage(
             print_success(f"{label}{warn_msg} — {fmt_duration(elapsed)}")
             return label, True, elapsed, critical, skipped_count, None
         print_error(f"{label} FAILED (exit {e.code}) — {fmt_duration(elapsed)}")
+        if isinstance(e, Stopped):
+            # This script was sent SIGTERM: the whole run ends here, with the
+            # status a shell expects. A command that exited 143 itself is
+            # only a failed stage.
+            raise
         return label, False, elapsed, critical, skipped_count, None
     except Exception as e:
         elapsed = time.monotonic() - start

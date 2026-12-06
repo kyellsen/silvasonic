@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import signal
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import memory_cap
 import pytest
 from memory_cap import (
     DEFAULT_MEMORY_MAX,
@@ -21,7 +23,10 @@ from memory_cap import (
     MEMORY_MAX_VAR,
     RUNTIME_MAX_VAR,
     STOP_TIMEOUT_S,
+    SYSTEMCTL_TIMEOUT_S,
+    Stopped,
     cap_available,
+    reset_stale_scopes,
     run_capped,
     scope_prefix,
     scope_result,
@@ -53,9 +58,12 @@ class TestCapAvailable:
         with (
             patch("memory_cap.shutil.which", return_value="/usr/bin/x"),
             patch("memory_cap.subprocess.run", return_value=_done(0)) as run,
+            patch("memory_cap.reset_stale_scopes") as reset,
         ):
             assert cap_available() is True
         assert run.call_args.args[0][:3] == ["systemd-run", "--user", "--scope"]
+        # A run killed before its cleanup left a failed scope; it goes now.
+        reset.assert_called_once()
 
     @pytest.mark.parametrize("var", ["CI", "GITHUB_ACTIONS"])
     def test_never_on_ci(self, monkeypatch: pytest.MonkeyPatch, var: str) -> None:
@@ -263,7 +271,7 @@ class TestSignalsDuringStartAndCleanup:
             patch("memory_cap.cap_available", return_value=False),
             patch("memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGTERM, proc)),
             patch("memory_cap.end_process_group") as end,
-            pytest.raises(SystemExit) as exit_info,
+            pytest.raises(Stopped) as exit_info,
         ):
             run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         assert exit_info.value.code == 128 + signal.SIGTERM
@@ -309,7 +317,7 @@ class TestSignalsDuringStartAndCleanup:
                 side_effect=lambda _unit: signal.raise_signal(signal.SIGTERM) or "",
             ),
             patch("memory_cap._end_scope") as end,
-            pytest.raises(SystemExit) as exit_info,
+            pytest.raises(Stopped) as exit_info,
         ):
             run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         assert exit_info.value.code == 128 + signal.SIGTERM
@@ -324,6 +332,78 @@ class TestSignalsDuringStartAndCleanup:
         ):
             run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         assert signal.getsignal(signal.SIGTERM) is before
+
+
+@pytest.mark.unit
+class TestSecondSignalAndFailedStart:
+    """The first signal raises; every later one waits, and none is ever lost."""
+
+    def test_a_second_signal_waits_for_the_cleanup(self) -> None:
+        with memory_cap._signals_held() as gate:
+            gate.release()
+            with pytest.raises(SystemExit):
+                signal.raise_signal(signal.SIGTERM)
+            # Unwinding into the cleanup: a second SIGTERM is held, not raised.
+            signal.raise_signal(signal.SIGTERM)
+            assert gate.held == signal.SIGTERM
+            gate.held = None
+
+    def test_a_held_signal_survives_a_failing_start(self, tmp_path: Path) -> None:
+        """Popen fails while a SIGTERM is held: the script ends by the signal."""
+
+        def _start(*_args: object, **_kwargs: object) -> MagicMock:
+            signal.raise_signal(signal.SIGTERM)
+            raise OSError("systemd-run vanished")
+
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", side_effect=_start),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        assert isinstance(exit_info.value.__context__, OSError)
+
+
+@pytest.mark.unit
+class TestCleanupIsBounded:
+    """Signals are held during the cleanup, so each systemctl call has a limit."""
+
+    def test_reading_the_result_gives_up_after_its_timeout(self) -> None:
+        with patch(
+            "memory_cap.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="systemctl", timeout=SYSTEMCTL_TIMEOUT_S),
+        ) as run:
+            assert scope_result("silvasonic-test-1-unit") == ""
+        assert run.call_args.kwargs["timeout"] == SYSTEMCTL_TIMEOUT_S
+
+    def test_ending_the_scope_gives_up_after_its_timeout(self) -> None:
+        with patch(
+            "memory_cap.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="systemctl", timeout=SYSTEMCTL_TIMEOUT_S),
+        ) as run:
+            memory_cap._end_scope("silvasonic-test-1-unit")
+        assert run.call_count == 2
+        assert all(c.kwargs["timeout"] == SYSTEMCTL_TIMEOUT_S for c in run.call_args_list)
+
+
+@pytest.mark.unit
+class TestStaleScopes:
+    def test_only_the_failed_scopes_of_dead_runs_are_reset(self) -> None:
+        dead = 2**22 + 12345  # beyond pid_max, so never alive
+        listed = (
+            f"silvasonic-test-{dead}-system-tests.scope loaded failed failed x\n"
+            f"silvasonic-test-{os.getpid()}-unit-tests.scope loaded failed failed x\n"
+        )
+        with patch(
+            "memory_cap.subprocess.run",
+            side_effect=[subprocess.CompletedProcess([], 0, stdout=listed), _done(0)],
+        ) as run:
+            reset_stale_scopes()
+        reset = [c.args[0] for c in run.call_args_list[1:]]
+        assert reset == [
+            ["systemctl", "--user", "reset-failed", f"silvasonic-test-{dead}-system-tests.scope"]
+        ]
 
 
 def _shown(state: str, result: str) -> subprocess.CompletedProcess[str]:
