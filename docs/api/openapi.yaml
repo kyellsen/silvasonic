@@ -582,16 +582,18 @@ paths:
         switched on reads `failed` (`no_heartbeat`) until its Recorder's first
         heartbeat. A microphone records once it is
         enabled, enrolled and has a profile, so `enrollment_state: enrolled` without a
-        profile, stored or sent, is `422` (`profile_required`). A microphone without a
-        profile takes one the station has; a profile the station does not have is `422`
-        (`unknown_profile`), and one whose settings do not validate is `422`
-        (`invalid_profile`). A microphone that has a profile keeps it: changing or
-        removing it is `409` (`profile_assigned`), because the Recorder's workspace
-        directory is named after the profile, and the last segments of the old Recorder
-        would lie where no microphone is filed. The lock falls once the Controller keeps
-        a microphone's workspace across a profile change; until then a profile assigned
-        by mistake cannot be changed through this API. Names need not be unique. Send the
-        `ETag` of `GET /microphones/{microphone_id}` in `If-Match`.
+        profile, stored or sent, is `422` (`profile_required`), and so is removing the
+        profile of an enrolled microphone without setting it to `pending`. A profile the
+        station does not have is `422` (`unknown_profile`), and one whose settings do not
+        validate is `422` (`invalid_profile`). A profile changes only before the
+        microphone's first recording: once it has one, it keeps its profile, `409`
+        (`profile_assigned`), because the Recorder's workspace directory is named after
+        the profile and the recordings are filed under it. Before that, a profile assigned
+        by mistake is changed or removed while the microphone, as stored, records nothing:
+        switch it off (`enabled: false`) or set it to `pending` first, in a change of its
+        own; else `409` (`microphone_active`). The new profile takes effect with the
+        Controller's next scan. Names need not be unique. Send the `ETag` of
+        `GET /microphones/{microphone_id}` in `If-Match`.
       x-maturity: core
       x-required-role: operator
       parameters: [{$ref: '#/components/parameters/IfMatch'}]
@@ -604,7 +606,7 @@ paths:
         '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
-          description: The microphone keeps the profile it has until the Controller keeps its workspace across a change (`profile_assigned`)
+          description: 'The profile does not change now: the microphone has recordings (`profile_assigned`), or it is switched on and enrolled (`microphone_active`)'
           content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
@@ -2367,7 +2369,7 @@ components:
         name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
-        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Taken only while the microphone has no profile; `null` there changes nothing'}
+        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed or removed (`null`) only before the first recording and while the microphone is switched off or not enrolled'}
     MicrophonePage:
       type: object
       required: [items, next_cursor]

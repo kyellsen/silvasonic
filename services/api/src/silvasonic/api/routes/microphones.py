@@ -11,15 +11,19 @@ reconcile loop and starts or stops this microphone's Recorder; the API sends
 no nudge, as for ``PATCH /modules``.  Nothing else is written: the Controller
 owns the connection, the hardware facts and the workspace name.
 
-*   **A profile is assigned once.**  A microphone without one takes any
-    profile the station has whose settings validate (``422 unknown_profile``,
-    ``422 invalid_profile``).  One that has a profile keeps it: changing or
-    removing it is ``409 profile_assigned``.  The Recorder's workspace
-    directory is named after the profile (``generate_workspace_name``), so a
-    new profile would start a Recorder in a new directory, and the last
-    segments of the old one would lie in a directory the Indexer no longer
-    knows a microphone for.  The lock falls once the Controller keeps a
-    microphone's workspace across a profile change.
+*   **A profile changes only before the first recording.**  A microphone
+    takes any profile the station has whose settings validate
+    (``422 unknown_profile``, ``422 invalid_profile``).  Once it has a
+    recording, it keeps its profile (``409 profile_assigned``): the
+    Recorder's workspace directory is named after the profile
+    (``generate_workspace_name``), and the Indexer files a directory under
+    the microphone whose ``workspace_name`` it is.  Before that, a profile
+    is changed or removed only while the stored state records nothing —
+    switched off or not enrolled (``409 microphone_active``); the Controller's
+    scan then lets the workspace name follow, and keeps the old one while
+    its directory still holds a segment.  The state the Recorders report is
+    no condition: it is a moment's reading, and a Recorder before its first
+    heartbeat would read as idle.
 *   **Enrolled needs a profile.**  Enrolling a microphone that has no
     profile, stored or sent along, is ``422 profile_required``: the
     Controller records only enrolled microphones with a profile.
@@ -178,9 +182,30 @@ def profile_assigned() -> ApiError:
     return ApiError(
         409,
         "profile_assigned",
-        "This microphone keeps the profile it has: its Recorder's workspace is named "
-        "after it. The lock falls once the Controller keeps the workspace across a change.",
+        "This microphone has recordings, filed under the workspace its profile names; "
+        "it keeps that profile.",
     )
+
+
+def microphone_active() -> ApiError:
+    """The microphone records as stored: switch it off first (409, ``microphone_active``)."""
+    return ApiError(
+        409,
+        "microphone_active",
+        "This microphone is switched on and enrolled; switch it off or set it to pending "
+        "before its profile changes.",
+    )
+
+
+async def _profile_changeable(writer: AsyncSession, microphone: Microphone) -> None:
+    """Refuse to change a stored profile once there is a recording, or while it records."""
+    recorded = await writer.scalar(
+        select(Recording.id).where(Recording.microphone_id == microphone.id).limit(1)
+    )
+    if recorded is not None:
+        raise profile_assigned()
+    if microphone.enabled and microphone.enrollment_state == "enrolled":
+        raise microphone_active()
 
 
 async def _assignable(writer: AsyncSession, slug: str) -> None:
@@ -212,14 +237,23 @@ async def _judged(
     }
     if "profile_slug" in changes:
         if microphone.profile_slug is not None:
-            raise profile_assigned()
-        await _assignable(writer, changes["profile_slug"])
+            await _profile_changeable(writer, microphone)
+        if changes["profile_slug"] is not None:
+            await _assignable(writer, changes["profile_slug"])
     profile = changes.get("profile_slug", microphone.profile_slug)
-    if changes.get("enrollment_state") == "enrolled" and profile is None:
+    enrollment = changes.get("enrollment_state", microphone.enrollment_state)
+    moved = "profile_slug" in changes or "enrollment_state" in changes
+    if moved and enrollment == "enrolled" and profile is None:
+        if "enrollment_state" in changes:
+            raise invalid_parameter(
+                "/enrollment_state",
+                "profile_required",
+                "A microphone is enrolled with a profile; assign one in the same change.",
+            )
         raise invalid_parameter(
-            "/enrollment_state",
+            "/profile_slug",
             "profile_required",
-            "A microphone is enrolled with a profile; assign one in the same change.",
+            "An enrolled microphone keeps a profile; set it to pending in the same change.",
         )
     return changes
 
