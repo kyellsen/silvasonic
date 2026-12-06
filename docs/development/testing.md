@@ -146,6 +146,7 @@ that list, visible in review.
 - Use the `station_db` fixture (a SQLite file per test process) for the database and `testcontainers` for Redis.
 - Do **NOT** rely on the Compose stack — integration tests must be self-contained.
 - Use `polyfactory` for generating Pydantic model instances as test data.
+- Integration tests that run FFmpeg use the host's: they must pass with FFmpeg 6.1 (the CI runner, Ubuntu 24.04), 7.1 (the Recorder and Processor images, which is the FFmpeg that records and encodes on a station) and 9.0 (the workstation). A case an older FFmpeg cannot run is skipped with the limit it hit in its reason, never left out silently; the product never uses the host's FFmpeg.
 
 ### System Tests (`@pytest.mark.system`)
 
