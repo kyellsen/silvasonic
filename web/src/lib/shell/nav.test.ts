@@ -4,6 +4,7 @@ import {
   entryOf,
   MORE_ENTRIES,
   NAV_GROUPS,
+  recordingPath,
   selectables,
   speciesPath,
   TABS,
@@ -51,6 +52,13 @@ describe("navigation (web_interface_shell.md §8)", () => {
     expect(selectables("/discover")).toHaveLength(1);
     expect(selectables("/discover/statistics")).toHaveLength(2);
     expect(selectables("/discover/species")).toEqual([]);
+  });
+
+  it("has the page of a recording inside Timeline, where a detection is selected", () => {
+    const path = recordingPath("0b6f2f0e-0000-4000-8000-000000000001");
+    expect(path).toBe("/timeline/recordings/0b6f2f0e-0000-4000-8000-000000000001");
+    expect(entryOf(path)?.id).toBe("timeline");
+    expect(selectables(path)).toHaveLength(1);
   });
 
   it("lists under More every menu entry that is no tab", () => {

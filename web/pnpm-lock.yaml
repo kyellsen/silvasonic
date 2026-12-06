@@ -202,6 +202,9 @@ importers:
       tailwind-variants:
         specifier: 3.3.1
         version: 3.3.1(tailwind-merge@3.7.0)(tailwindcss@4.3.5)
+      wavesurfer.js:
+        specifier: 7.12.12
+        version: 7.12.12
     devDependencies:
       '@biomejs/biome':
         specifier: 2.6.7
@@ -1524,6 +1527,9 @@ packages:
       jsdom:
         optional: true
 
+  wavesurfer.js@7.12.12:
+    resolution: {integrity: sha512-fyKNuREQTliCl4b9w7pUzpFXQIkX5tcdYu1o6vBdH+NlUXvTxshvfbG2hj8OxDevzQNZlDTHzZGyAT3FhuutWw==}
+
   webpack-virtual-modules@0.6.2:
     resolution: {integrity: sha512-66/V2i5hQanC51vBQKPH4aI8NMAcBW59FVBs+rC7eGHupMyfn34q7rZIE+ETlJ+XTevqfUhVVBgSUNSW2flEUQ==}
 
@@ -2546,6 +2552,8 @@ snapshots:
       '@types/node': 26.6.6
     transitivePeerDependencies:
       - msw
+
+  wavesurfer.js@7.12.12: {}
 
   webpack-virtual-modules@0.6.2: {}
 
