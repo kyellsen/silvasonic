@@ -20,7 +20,12 @@ from silvasonic.core.schemas.fleet import (
 )
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Now, Session, Settings, WriteSession
-from silvasonic.fleet.reports import accept_report, too_soon
+from silvasonic.fleet.reports import (
+    MIN_REPORT_INTERVAL,
+    accept_report,
+    rate_limited,
+    too_soon,
+)
 from silvasonic.fleet.tokens import find_token
 
 logger = structlog.get_logger()
@@ -280,12 +285,18 @@ async def _submit(
     await reader.rollback()
     if token_id is None:
         raise unauthenticated()
-    attempts: dict[uuid.UUID, datetime] = request.app.state.report_attempts
-    # The last body read counts, taken or refused: validation of a refused
-    # one may cost the event loop as much as a taken one.
-    last = max((at for at in (last_used_at, attempts.get(token_id)) if at), default=None)
-    if (refusal := too_soon(last, now)) is not None:
+    if (refusal := too_soon(last_used_at, now)) is not None:
         raise refusal
+    # The last body read counts too, taken or refused: validation of a
+    # refused one may cost the event loop as much as a taken one.  Timed on
+    # the monotonic clock and after the lookup, so neither a wall clock
+    # stepped back nor requests whose lookups finish out of order let a
+    # second body through.
+    attempts: dict[uuid.UUID, float] = request.app.state.report_attempts
+    started = request.app.state.monotonic()
+    interval_s = MIN_REPORT_INTERVAL.total_seconds()
+    if (last_s := attempts.get(token_id)) is not None and started - last_s < interval_s:
+        raise rate_limited(interval_s - (started - last_s))
     uploads: set[uuid.UUID] = request.app.state.uploads
     if token_id in uploads:
         raise ApiError(
@@ -295,7 +306,7 @@ async def _submit(
             headers={"Retry-After": str(math.ceil(READ_TIMEOUT_S))},
         )
     uploads.add(token_id)
-    attempts[token_id] = now
+    attempts[token_id] = started
     try:
         body = await read_capped(request, MAX_REPORT_BYTES)
         report, document = parse_report(body)
