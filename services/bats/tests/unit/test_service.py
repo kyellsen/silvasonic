@@ -171,13 +171,13 @@ class TestHeartbeat:
 class TestModelStart:
     """Opening the model."""
 
-    async def test_missing_weights_end_the_worker(
+    async def test_missing_weights_hold_the_worker(
         self, tmp_path: Path, pull: SimpleNamespace
     ) -> None:
-        """No model, nothing to do: report unhealthy and return."""
+        """No model, nothing to do: report unhealthy and hold until stopped."""
         service = _service(tmp_path)
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         pull.claim.assert_not_called()
         status = service.health.get_status()
@@ -213,16 +213,14 @@ class TestModelStart:
         check.assert_called_once_with(model)
         pull.model.assert_awaited_once_with(model.provenance)
 
-    async def test_a_failed_self_test_ends_the_worker(
+    async def test_a_failed_self_test_holds_the_worker(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
     ) -> None:
-        """Wrong arithmetic stops the worker as wrong weights do: no row, no claim."""
+        """Wrong arithmetic holds the worker as wrong weights do: no row, no claim."""
         service = _service(tmp_path)
-        with (
-            # The fake's answers are not the golden logits: the real self-test refuses them
-            patch.object(service_module, "BsgBatModel", return_value=fake_classifier()),
-            patch("asyncio.sleep", new=AsyncMock()),
-        ):
+        service._shutdown_event.set()
+        # The fake's answers are not the golden logits: the real self-test refuses them
+        with patch.object(service_module, "BsgBatModel", return_value=fake_classifier()):
             await service.run()
 
         pull.model.assert_not_called()
@@ -268,32 +266,63 @@ class TestModelStart:
             await service.run()
         check.assert_not_called()
 
-    async def test_wrong_weights_end_the_worker(
+    async def test_wrong_weights_hold_the_worker(
         self, tmp_path: Path, pull: SimpleNamespace
     ) -> None:
         service = _service(tmp_path)
-        with (
-            patch.object(service_module, "BsgBatModel", side_effect=ModelFileError("wrong hash")),
-            patch("asyncio.sleep", new=AsyncMock()),
-        ):
+        service._shutdown_event.set()
+        with patch.object(service_module, "BsgBatModel", side_effect=ModelFileError("wrong hash")):
             await service.run()
         pull.claim.assert_not_called()
         pull.model.assert_not_called()
+        assert service.health.get_status()["components"]["bats"]["healthy"] is False
 
-    async def test_a_conflicting_model_row_ends_the_worker(
+    async def test_a_conflicting_model_row_holds_the_worker(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
     ) -> None:
         """No result is stored under a row that describes another model (ADR-0046)."""
         pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
         service = _service(tmp_path, model=fake_classifier())
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         pull.claim.assert_not_called()
         status = service.health.get_status()
         assert status["components"]["bats"]["healthy"] is False
         assert "different license" in status["components"]["bats"]["details"]
         assert service.get_extra_meta()["model"] is None
+
+    async def test_a_held_worker_stays_until_it_is_stopped(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Ending would make the Controller start it into the same failure, again and again."""
+        service = _service(tmp_path)
+        task = asyncio.create_task(service.run())
+        for _ in range(500):
+            if service.health.get_status()["components"].get("bats", {}).get("healthy") is False:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert "not found" in service.health.get_status()["components"]["bats"]["details"]
+
+        service._shutdown_event.set()
+        await asyncio.wait_for(task, 5)
+        pull.claim.assert_not_called()
+
+    async def test_a_database_error_while_registering_is_waited_out(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """A locked database says nothing about the model: retried, never held."""
+        pull.model.side_effect = [
+            OperationalError("INSERT INTO analysis_models", {}, Exception("database is locked")),
+            "fake-bat-0-0-abababab",
+        ]
+        service = _service(tmp_path, model=fake_classifier())
+        _stop_after(service, pull.claim, 1)
+        await service.run()
+        assert pull.model.await_count == 2
+        pull.claim.assert_awaited()
 
 
 @pytest.mark.unit

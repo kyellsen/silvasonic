@@ -31,6 +31,7 @@ from silvasonic.core.database.pull import (
     mark_skipped,
     release,
 )
+from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
@@ -46,6 +47,7 @@ from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.schemas.settings import valid_section
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
 
@@ -360,6 +362,29 @@ class BatsService(SilvaService):
         except Exception as exc:
             log.warning("bats.claim_release_failed", recording_id=recording_id, error=str(exc))
 
+    async def _register_model(self, info: AnalysisModelInfo) -> None:
+        """Register the model's row, waiting out a database that is not available.
+
+        A row that describes the model differently is final
+        (``AnalysisModelConflictError`` is raised). An error of the database
+        (locked, unavailable, an I/O error, a refused schema version) says
+        nothing about the model: the worker reports ``database_unavailable``
+        and tries again after ``DB_RETRY_INTERVAL_S`` (ADR-0030), until it is
+        stopped. Anything else is a fault of the code and is raised.
+        """
+        while True:
+            try:
+                await register_model(info)
+                return
+            # A raw sqlite3 error while connecting arrives wrapped as an SQLAlchemyError
+            except (SQLAlchemyError, OSError, SchemaVersionError) as exc:
+                if self._shutdown_event.is_set():
+                    raise
+                log.warning("bats.model_registration_retry", error=str(exc))
+                self.health.update_status("bats", False, "database_unavailable")
+            self.health.touch()
+            await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+
     async def _teardown(self) -> None:
         """Stop the enrichment task, then the shared infrastructure."""
         try:
@@ -373,12 +398,14 @@ class BatsService(SilvaService):
         try:
             model = await self._open_model()
             # Results are stored only under a row that describes this model (ADR-0046)
-            await register_model(model.provenance)
+            await self._register_model(model.provenance)
         except Exception as e:
+            # Weights that are not the pinned file, arithmetic that misses the
+            # golden values, a row that describes the model differently: a
+            # restart fails the same way, so the worker holds instead of
+            # ending, and the next start of its container tries again.
             log.error("bats.init_failed", error=str(e))
-            self.health.update_status("bats", False, str(e))
-            await asyncio.sleep(5)
-            # Crash fast: without the model there is nothing to do
+            await self.hold_unhealthy("bats", str(e))
             return
 
         self._provenance = model.provenance
