@@ -6,9 +6,11 @@ from silvasonic.api.routes import (
     alerts,
     detections,
     meta,
+    microphone_profiles,
     microphones,
     modules,
     recordings,
+    settings,
     species,
     station,
     stats,
@@ -21,6 +23,7 @@ for _module in (
     meta,
     station,
     microphones,
+    microphone_profiles,
     recordings,
     detections,
     species,
@@ -28,6 +31,7 @@ for _module in (
     storage,
     sync,
     modules,
+    settings,
     alerts,
 ):
     router.include_router(_module.router)

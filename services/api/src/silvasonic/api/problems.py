@@ -139,22 +139,30 @@ def field_errors(errors: Sequence[Mapping[str, Any]]) -> list[ProblemFieldError]
     ]
 
 
-def problem_response(request: Request, problem: ApiError) -> JSONResponse:
-    """Render ``problem`` for ``request``, with its request ID."""
-    request_id = getattr(request.state, "request_id", None)
-    document = Problem(
+def problem_document(request: Request, problem: ApiError, instance: str | None = None) -> Problem:
+    """The problem document of ``problem`` for ``request``, with its request ID.
+
+    ``instance`` names the resource the problem is about; the request's path
+    by default.
+    """
+    return Problem(
         type=PROBLEM_TYPE_BASE + problem.code,
         title=HTTPStatus(problem.status).phrase,
         status=problem.status,
         code=problem.code,
         detail=problem.detail,
-        instance=request.url.path,
-        request_id=request_id,
+        instance=instance or request.url.path,
+        request_id=getattr(request.state, "request_id", None),
         errors=problem.errors or None,
     )
+
+
+def problem_response(request: Request, problem: ApiError) -> JSONResponse:
+    """Render ``problem`` for ``request``, with its request ID."""
+    document = problem_document(request, problem)
     headers = dict(problem.headers)
-    if request_id is not None:
-        headers["X-Request-Id"] = request_id
+    if document.request_id is not None:
+        headers["X-Request-Id"] = document.request_id
     return JSONResponse(
         document.model_dump(mode="json", exclude_none=True),
         status_code=problem.status,
