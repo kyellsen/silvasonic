@@ -195,5 +195,8 @@ onMount(() => {
       </ol>
     {/if}
     <p class="mt-3 text-sm text-muted-foreground" data-testid="logs-coverage">{m.logs_coverage()}</p>
+    <!-- Under HTTP/1.1 a browser keeps six connections per station; each
+         followed panel holds one of them while its window is visible. -->
+    <p class="mt-1 text-sm text-muted-foreground" data-testid="logs-windows">{m.logs_windows_note()}</p>
   {/if}
 </Panel>

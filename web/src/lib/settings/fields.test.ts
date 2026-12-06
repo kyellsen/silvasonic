@@ -54,6 +54,11 @@ describe("settings fields", () => {
       "22:00\u201306:00",
     );
     expect(formatSetting("sync.window", null, "en")).toBe("Always");
+    // On the station's clock; in UTC while the station has no time zone.
+    expect(formatSetting("sync.window", { start: "22:00", end: "06:00" }, "en", true)).toBe(
+      "22:00\u201306:00 (UTC)",
+    );
+    expect(formatSetting("sync.window", null, "en", true)).toBe("Always");
     expect(formatSetting("sync.bandwidth_limit_bytes_per_s", null, "en")).toBe("Unlimited");
     expect(formatSetting("storage.something_new", null, "en")).toBe("Not set");
     expect(formatSetting("sync.archive.release_silent", [], "en")).toBe("None");
@@ -80,7 +85,7 @@ describe("settings fields", () => {
       "en",
     );
     expect(rows.map((row) => [row.key, row.term, row.value])).toEqual([
-      ["window", "Upload window (UTC)", "01:00\u201305:00"],
+      ["window", "Upload window", "01:00\u201305:00"],
       ["archive.budget_bytes", "Upload budget", "No budget"],
     ]);
   });
