@@ -404,7 +404,10 @@ paths:
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
-        '503': {$ref: '#/components/responses/DatabaseBusy'}
+        '503':
+          description: The station has no identity yet (`station_not_initialized`), or its database stayed locked (`database_busy`); retry after `Retry-After` seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
   /station/status:
     get:
@@ -1759,7 +1762,8 @@ components:
       description: The entry exists but its media was deleted (`media_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     PreconditionFailed:
-      description: The resource changed since it was read (`precondition_failed`); read it again
+      description: The resource changed since it was read (`precondition_failed`); read it again. `ETag` names the current version
+      headers: {ETag: {$ref: '#/components/headers/ETag'}}
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     PreconditionRequired:
       description: '`If-Match` is missing (`precondition_required`)'
@@ -2030,15 +2034,24 @@ components:
             architecture: {type: [string, 'null'], examples: [aarch64]}
             serial_number: {type: [string, 'null']}
         created_at: {$ref: '#/components/schemas/Timestamp', description: When the station was set up}
+    LocationUpdate:
+      type: object
+      additionalProperties: false
+      required: [latitude, longitude]
+      description: Where the station stands, as a client sets it. Numbers must be finite JSON numbers; a string or a boolean is `invalid_type`. The elevation is not writable yet, so `elevation_m` is an unknown key here; `Location.elevation_m` stays `null`.
+      properties:
+        latitude: {type: number, minimum: -90, maximum: 90}
+        longitude: {type: number, minimum: -180, maximum: 180}
     StationUpdate:
       type: object
+      additionalProperties: false
       minProperties: 1
       properties:
-        name: {type: string, minLength: 1, maxLength: 100, pattern: '\S', description: Not only white space}
+        name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`'}
         location:
-          anyOf: [{$ref: '#/components/schemas/Location'}, {type: 'null'}]
-          description: '`null` removes the location. An object replaces latitude and longitude; `elevation_m` absent keeps the stored elevation (merge patch)'
-        timezone: {type: string, description: 'IANA time zone name the station''s time zone database knows (`unknown_timezone` otherwise)', examples: [Europe/Berlin]}
+          anyOf: [{$ref: '#/components/schemas/LocationUpdate'}, {type: 'null'}]
+          description: '`null` removes the location. An object replaces latitude and longitude (merge patch)'
+        timezone: {type: [string, 'null'], description: 'IANA time zone name the station''s time zone database knows (`unknown_timezone` otherwise). `null` removes it: local views then use UTC', examples: [Europe/Berlin]}
         language:
           $ref: '#/components/schemas/LanguageTag'
           description: 'Only the station''s current language (`en`) until the station keeps a language of its own; another is `not_allowed`'
