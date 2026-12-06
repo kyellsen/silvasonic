@@ -16,6 +16,12 @@ export default defineConfig({
   // The test's own directory, mounted into the container: the tree stays read-only.
   outputDir: process.env.SILVASONIC_E2E_RESULTS ?? "test-results",
   fullyParallel: true,
+  // At most four browsers at once: the browser container has 2 GiB
+  // (tests/e2e/_browser.py, MEMORY_LIMIT), and Playwright's default, half the
+  // host's cores, was 8 on a developer machine, where 8 specs took 1.27 GB at
+  // their peak (run 34; 6 specs 0.79 GB, run 31). The memory grows with every
+  // spec, and a browser killed for it is a red run with no fault in the code.
+  workers: 4,
   // No retries: a retry hides a flake instead of reporting it.
   retries: 0,
   forbidOnly: true,
