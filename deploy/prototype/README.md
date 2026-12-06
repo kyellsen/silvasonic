@@ -62,7 +62,7 @@ The stack is stopped, the database file and its `-wal` and `-shm` files are rena
 
 ### Wi-Fi
 
-Wi-Fi is the station's network by default. The playbook switches the radio on, keeps the country of `silvasonic_wifi_country` on the kernel's command line and sets it in the running kernel, and leaves the Wi-Fi device to NetworkManager; it refuses to run without a country, because the channels a station may use depend on it. `silvasonic_wifi: false` switches the radio off instead. None of this stops a service or touches the wired connection.
+Wi-Fi is the station's network by default. The playbook switches the radio on, keeps the country of `silvasonic_wifi_country` on the kernel's command line and sets it in the running kernel, and leaves the Wi-Fi device to NetworkManager; it refuses to run without a country, because the channels a station may use depend on it. `silvasonic_wifi: false` switches the radio off instead, and the playbook refuses that while its own connection to the station runs over Wi-Fi. None of this stops a service or touches the wired connection. The steps need NetworkManager, which Raspberry Pi OS brings. Switching the radio on from off has not run on a device yet; the measurement device's radio was switched on by hand before.
 
 The network itself is the operator's: the playbook takes no network name or password and creates no profile, so the password never passes through the control machine or this repository. Once, on the station:
 
