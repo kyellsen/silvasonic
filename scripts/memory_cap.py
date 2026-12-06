@@ -19,7 +19,11 @@ user scope:
 
 Elsewhere (the CI runner, a container) the stage runs in a process group of
 its own, which is ended the same way: SIGTERM, then SIGKILL after a grace
-period. Strictly relies on the Python Standard Library (no .venv required).
+period.
+
+A SIGTERM or Ctrl-C that arrives while the stage is being started or cleaned
+up is held until that is done, so that it never leaves the stage running.
+Strictly relies on the Python Standard Library (no .venv required).
 """
 
 import contextlib
@@ -142,24 +146,67 @@ def end_process_group(
         os.killpg(pgid, signal.SIGKILL)
 
 
+def _raise_for(signum: int) -> None:
+    """Raise what Python raises for Ctrl-C, or SystemExit for SIGTERM."""
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
+class _SignalGate:
+    """Holds SIGTERM, and Ctrl-C, while a stage is started or cleaned up.
+
+    Raised during ``subprocess.Popen``, the exception leaves no process to
+    clean up; raised inside ``finally``, it cuts the cleanup short. Either
+    way the stage's processes live on. A held signal is raised on
+    ``release``. Blocking the signals instead is no way out: the child
+    would inherit the mask.
+    """
+
+    def __init__(self) -> None:
+        self.holding = True
+        self.held: int | None = None
+
+    def hold(self) -> None:
+        """Hold signals from now on."""
+        self.holding = True
+
+    def release(self) -> None:
+        """Stop holding; raise a signal that arrived meanwhile."""
+        self.holding = False
+        signum, self.held = self.held, None
+        if signum is not None:
+            _raise_for(signum)
+
+
 @contextlib.contextmanager
-def _sigterm_raises() -> Generator[None]:
-    """Turn SIGTERM into SystemExit, so that the cleanup in ``finally`` runs.
+def _signals_held() -> Generator[_SignalGate]:
+    """Install the gate's handler: SIGTERM and Ctrl-C raise, or wait while held.
 
     Python's default SIGTERM ends the process at once, without ``finally``.
+    Ctrl-C is handled only where Python's own handler is installed.
     """
+    gate = _SignalGate()
     if threading.current_thread() is not threading.main_thread():
-        yield
+        gate.holding = False
+        yield gate
         return
 
-    def _raise(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
+    def _handle(signum: int, _frame: object) -> None:
+        if gate.holding:
+            gate.held = gate.held or signum
+            return
+        _raise_for(signum)
 
-    previous = signal.signal(signal.SIGTERM, _raise)
+    signums = [signal.SIGTERM]
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signums.append(signal.SIGINT)
+    previous = {signum: signal.signal(signum, _handle) for signum in signums}
     try:
-        yield
+        yield gate
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def scope_result(unit: str, settle_s: float = SETTLE_S) -> str:
@@ -226,11 +273,12 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
     argv = [*scope_prefix(unit), *cmd] if capped else cmd
 
     reason = ""
-    with _sigterm_raises():
+    with _signals_held() as gate:
         # In a scope the stage stays in the terminal's process group and gets
         # Ctrl-C itself; without one it leads a group of its own.
         proc = subprocess.Popen(argv, cwd=cwd, start_new_session=not capped)
         try:
+            gate.release()
             returncode = proc.wait()
         except KeyboardInterrupt:
             if not capped:
@@ -242,6 +290,7 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
                 proc.wait(timeout=GRACE_S)
             raise
         finally:
+            gate.hold()
             if capped:
                 reason = scope_result(unit)
                 _end_scope(unit)
@@ -249,6 +298,8 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
                 end_process_group(proc.pid, reap=proc.poll)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=GRACE_S)
+        # A signal held during the cleanup ends the script now.
+        gate.release()
 
     _report(stage, returncode, reason)
     return subprocess.CompletedProcess(argv, returncode)

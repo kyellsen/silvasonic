@@ -231,6 +231,101 @@ class TestRunCapped:
         assert capsys.readouterr().out == ""
 
 
+def _signalling(signum: int, proc: MagicMock) -> object:
+    """A stand-in for Popen that gets ``signum`` while it is still starting."""
+
+    def _start(*_args: object, **_kwargs: object) -> MagicMock:
+        signal.raise_signal(signum)
+        return proc
+
+    return _start
+
+
+@pytest.fixture
+def _python_ctrl_c() -> Iterator[None]:
+    """Python's own Ctrl-C handler, whatever the test runner installed."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.unit
+class TestSignalsDuringStartAndCleanup:
+    """A signal while the stage starts or is cleaned up still ends all of it.
+
+    Raised during Popen, the exception left no process to clean up, and the
+    stage's group lived on (seen once on 2026-12-06: rc 143, grandchild alive).
+    """
+
+    def test_sigterm_while_starting_ends_the_group(self, tmp_path: Path) -> None:
+        proc = _popen(0)
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGTERM, proc)),
+            patch("memory_cap.end_process_group") as end,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        end.assert_called_once()
+        assert end.call_args.args[0] == 4242
+        # The stage itself was never waited for as if it had run.
+        assert proc.wait.call_args_list[0].kwargs == {"timeout": GRACE_S}
+
+    def test_sigterm_while_starting_ends_the_scope(self, tmp_path: Path) -> None:
+        with (
+            patch("memory_cap.cap_available", return_value=True),
+            patch(
+                "memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGTERM, _popen(0))
+            ),
+            patch("memory_cap.scope_result", return_value=""),
+            patch("memory_cap._end_scope") as end,
+            pytest.raises(SystemExit),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        end.assert_called_once_with(unit_name("Unit Tests"))
+
+    @pytest.mark.usefixtures("_python_ctrl_c")
+    def test_ctrl_c_while_starting_reaches_the_group(self, tmp_path: Path) -> None:
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGINT, _popen())),
+            patch("memory_cap.os.killpg") as killpg,
+            patch("memory_cap.end_process_group") as end,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        killpg.assert_called_once_with(4242, signal.SIGINT)
+        end.assert_called_once()
+
+    def test_sigterm_during_the_cleanup_lets_it_finish(self, tmp_path: Path) -> None:
+        """The cleanup runs to its end; the signal ends the script afterwards."""
+        proc = _popen(0)
+        with (
+            patch("memory_cap.cap_available", return_value=True),
+            patch("memory_cap.subprocess.Popen", return_value=proc),
+            patch(
+                "memory_cap.scope_result",
+                side_effect=lambda _unit: signal.raise_signal(signal.SIGTERM) or "",
+            ),
+            patch("memory_cap._end_scope") as end,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        end.assert_called_once()
+
+    def test_the_previous_handlers_come_back(self, tmp_path: Path) -> None:
+        before = signal.getsignal(signal.SIGTERM)
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", return_value=_popen(0)),
+            patch("memory_cap.end_process_group"),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert signal.getsignal(signal.SIGTERM) is before
+
+
 def _shown(state: str, result: str) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(
         args=[], returncode=0, stdout=f"ActiveState={state}\nResult={result}\n"
