@@ -378,6 +378,14 @@ class TestStorage:
         assert storage_route.growth_per_day(700, now - timedelta(days=7), now) == 100
         assert storage_route.growth_per_day(100, now - timedelta(hours=1), now) == 100
 
+    def test_usage_is_a_share_of_the_writable_space(self) -> None:
+        """Root's reserve left out: 88 % of the total is the Janitor's 92.6 %, Panic."""
+        usage = SimpleNamespace(total=1000, used=880, free=70)
+        current = storage_route.usage_of(usage, StorageSettings())
+        assert (current.total_bytes, current.used_bytes, current.free_bytes) == (1000, 880, 70)
+        assert current.used_percent == 92.63
+        assert current.retention_level == "emergency"
+
     def test_days_until_cleanup(self) -> None:
         """Remaining room to the warning threshold divided by the growth."""
         assert storage_route.days_until_cleanup("normal", 1000, 500, 70.0, 100.0) == 2.0

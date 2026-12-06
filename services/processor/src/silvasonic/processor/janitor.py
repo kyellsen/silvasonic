@@ -55,6 +55,7 @@ from typing import NamedTuple
 
 import structlog
 from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.disk import used_percent, writable_bytes
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.clips import resolve_clip
@@ -134,7 +135,10 @@ class JanitorResult:
 
 
 async def get_disk_usage(path: Path) -> float:
-    """Return disk usage percentage for the filesystem containing *path*.
+    """Return the use of the filesystem containing *path*, in percent.
+
+    A share of the space the services can write, root's reserve left out
+    (:func:`silvasonic.core.disk.used_percent`), as ``GET /storage`` reports it.
 
     Args:
         path: Any path on the target filesystem.
@@ -142,18 +146,12 @@ async def get_disk_usage(path: Path) -> float:
     Returns:
         Usage percentage (0.0-100.0).
     """
-
-    def _sync_usage() -> float:
-        usage = shutil.disk_usage(path)
-        return (usage.used / usage.total) * 100.0
-
-    return await asyncio.to_thread(_sync_usage)
+    return used_percent(await asyncio.to_thread(shutil.disk_usage, path))
 
 
-async def get_disk_total(path: Path) -> int:
-    """Return the size in bytes of the filesystem containing *path*."""
-    usage = await asyncio.to_thread(shutil.disk_usage, path)
-    return int(usage.total)
+async def get_disk_writable(path: Path) -> int:
+    """Return the bytes the services can fill on the filesystem containing *path*."""
+    return writable_bytes(await asyncio.to_thread(shutil.disk_usage, path))
 
 
 def evaluate_mode(disk_pct: float, settings: StorageSettings) -> RetentionMode:
@@ -625,8 +623,9 @@ def _filesystem_fallback_sync(
     if not order:
         return outcome
     usage = shutil.disk_usage(recordings_dir)
+    writable = writable_bytes(usage)
     if stop_below_percent is not None:
-        needed = usage.used - usage.total * stop_below_percent / 100
+        needed = usage.used - writable * stop_below_percent / 100
         if needed <= 0:
             return outcome  # below the threshold by now (late freeing caught up)
         if totals[0] < needed:
@@ -649,9 +648,9 @@ def _filesystem_fallback_sync(
             _unlink_segment(recordings_dir, streams_of.get(workspace, []), stem, outcome)
         if stop_below_percent is None:
             break  # one batch
-        measured = shutil.disk_usage(recordings_dir)
-        estimated = (usage.used - outcome.bytes_freed) * 100.0 / max(usage.total, 1)
-        if min(measured.used * 100.0 / max(measured.total, 1), estimated) < stop_below_percent:
+        measured = used_percent(shutil.disk_usage(recordings_dir))
+        estimated = (usage.used - outcome.bytes_freed) * 100.0 / max(writable, 1)
+        if min(measured, estimated) < stop_below_percent:
             break
         if time.monotonic() >= deadline:
             log.warning(
@@ -943,7 +942,7 @@ async def _delete_in_batches(
     mode = result.mode
     batch_size = settings.cleanup_batch_files
     deadline = time.monotonic() + time_budget_s
-    total_bytes = 0  # measured once, when the first batch is booked
+    writable = 0  # measured once, when the first batch is booked
     after: tuple[int, str] | None = None
 
     while True:
@@ -974,9 +973,9 @@ async def _delete_in_batches(
             if result.recordings_deleted >= batch_size:
                 return
         else:
-            total_bytes = total_bytes or await get_disk_total(recordings_dir)
+            writable = writable or await get_disk_writable(recordings_dir)
             measured = await get_disk_usage(recordings_dir)
-            estimated = result.disk_usage_percent - result.bytes_freed * 100.0 / max(total_bytes, 1)
+            estimated = result.disk_usage_percent - result.bytes_freed * 100.0 / max(writable, 1)
             now_mode = evaluate_mode(min(measured, estimated), settings)
             if now_mode not in (RetentionMode.DEFENSIVE, RetentionMode.PANIC):
                 return

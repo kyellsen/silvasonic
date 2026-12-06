@@ -19,6 +19,7 @@ from typing import Any
 import psutil
 import structlog
 from pydantic import BaseModel
+from silvasonic.core.disk import used_percent
 
 logger = structlog.get_logger()
 
@@ -48,14 +49,19 @@ class HostResources(BaseModel):
 
 
 def _collect_disk_usage(path: Path) -> tuple[float, float, float] | None:
-    """Return (used_gb, total_gb, percent) for *path*, or None."""
+    """Return (used_gb, total_gb, percent) for *path*, or None.
+
+    The percent is a share of the writable space, root's reserve left out
+    (:func:`silvasonic.core.disk.used_percent`), as the Janitor and
+    ``GET /storage`` measure it; the total is the filesystem's size.
+    """
     if not path.exists():
         return None
     usage = shutil.disk_usage(path)
     return (
         round(usage.used / 1024**3, 2),
         round(usage.total / 1024**3, 2),
-        round(usage.used / usage.total * 100, 1),
+        round(used_percent(usage), 1),
     )
 
 

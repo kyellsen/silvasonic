@@ -15,6 +15,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,6 +29,7 @@ from silvasonic.processor.janitor import (
     delete_files,
     evaluate_mode,
     get_disk_usage,
+    get_disk_writable,
     panic_filesystem_fallback,
     run_cleanup,
 )
@@ -92,6 +94,23 @@ class TestGetDiskUsage:
         pct = await get_disk_usage(tmp_path)
         assert isinstance(pct, float)
         assert 0.0 <= pct <= 100.0
+
+    async def test_root_reserve_is_left_out(self, tmp_path: Path) -> None:
+        """5 % reserved for root: the share of the writable space, as GET /storage."""
+        usage = SimpleNamespace(total=1000, used=500, free=450)
+        with patch("shutil.disk_usage", return_value=usage):
+            assert await get_disk_usage(tmp_path) == pytest.approx(52.63, abs=0.01)
+
+    async def test_writable_bytes_leave_out_the_reserve(self, tmp_path: Path) -> None:
+        """The base of the estimate after a batch is ``used + free``, not the total.
+
+        A batch's freed bytes lower the estimate by ``freed / writable``; with
+        the total as base the estimate would fall too slowly and the batches
+        go on past the threshold the measure already shows.
+        """
+        usage = SimpleNamespace(total=1000, used=500, free=450)
+        with patch("shutil.disk_usage", return_value=usage):
+            assert await get_disk_writable(tmp_path) == 950
 
 
 # ---------------------------------------------------------------------------
@@ -496,10 +515,14 @@ class TestNoDeletableRowsFallback:
         data.mkdir(parents=True)
         (data / "old.wav").write_bytes(b"\x00" * 10)
         no_rows = JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True)
+        # The booking runs for real against a session whose query finds no row
+        ctx = _cleanup_ctx()
+        session = ctx.__aenter__.return_value
+        session.execute.return_value = MagicMock(fetchall=MagicMock(return_value=[]))
         with (
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
             patch("shutil.disk_usage", return_value=_usage(1000, 905)),
-            patch("silvasonic.core.database.session.get_session", return_value=_cleanup_ctx()),
+            patch("silvasonic.core.database.session.get_session", return_value=ctx),
             patch("silvasonic.processor.janitor.run_cleanup", return_value=no_rows),
             patch("silvasonic.processor.janitor.log") as mock_log,
         ):
@@ -520,6 +543,11 @@ class TestNoDeletableRowsFallback:
         assert [c.kwargs["reason"] for c in complete] == ["no_deletable_rows"]
         assert complete[0].kwargs["oldest_file"] == "mic/data/raw/old.wav"
         assert "janitor.db_unavailable_skipped" not in str(mock_log.warning.call_args_list)
+        # The booking looked up the deleted file's row, found none and booked nothing
+        [booking] = session.execute.await_args_list
+        assert booking.args[1] == {"paths": ["mic/data/raw/old.wav"]}
+        assert complete[0].kwargs["rows_booked"] == 0
+        assert "janitor.fallback_booking_failed" not in str(mock_log.error.call_args_list)
 
     async def test_disk_below_emergency_after_the_cycle_keeps_files(self, tmp_path: Path) -> None:
         """No row, but the disk measured after the cycle is below emergency → no fallback."""
@@ -676,6 +704,20 @@ class TestFallbackTouchesOnlyFinishedSegments:
         # The estimate from the bytes freed: 930, 910, 890 → three batches
         assert deleted == 6
         assert not list(data.glob("*.wav"))
+
+    async def test_threshold_is_a_share_of_the_writable_space(self, tmp_path: Path) -> None:
+        """With root's reserve, 88 % of the total is 92.6 % of what can be written."""
+        data = self._segments(tmp_path, 6)
+        # 880 used, 70 free, 50 reserved: 90 % of 950 needs 25 bytes
+        reserved = SimpleNamespace(total=1000, used=880, free=70)
+        with patch("shutil.disk_usage", return_value=reserved):
+            deleted = await panic_filesystem_fallback(
+                tmp_path, batch_size=2, stop_below_percent=90.0
+            )
+
+        # 860 of 950 is 90.5 %, 840 is 88.4 %: two batches
+        assert deleted == 4
+        assert sorted(p.name for p in data.glob("*.wav")) == ["seg_4.wav", "seg_5.wav"]
 
     async def test_stops_below_the_threshold_leaving_the_rest(self, tmp_path: Path) -> None:
         """Once below the threshold the newest segments stay."""
