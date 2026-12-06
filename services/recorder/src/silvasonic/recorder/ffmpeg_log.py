@@ -57,6 +57,18 @@ LOG_BURST = 10
 LOG_WINDOW_S = 60.0
 #: Lines kept for ``recent()`` (health and the watchdog's diagnosis).
 RECENT_LINES = 100
+#: Characters of a line kept for the log, ``recent()`` and the heartbeat's
+#: ``last_line``: FFmpeg's stderr has no length limit, the status files the
+#: API reads stop at 64 KiB.
+MAX_LINE_CHARS = 400
+
+
+def shorten(text: str) -> str:
+    """``text``, cut to :data:`MAX_LINE_CHARS` with a marker that says how much is missing."""
+    if len(text) <= MAX_LINE_CHARS:
+        return text
+    cut = len(text) - MAX_LINE_CHARS
+    return f"{text[:MAX_LINE_CHARS]}… [+{cut} chars]"
 
 
 def with_log_flags(loglevel: str) -> str:
@@ -131,10 +143,11 @@ class FFmpegLog:
         if level == "warning" and any(known.match(text) for known in _KNOWN_WARNINGS):
             with self._lock:
                 self._last_counted = False
-            log.info("ffmpeg.known_warning", level=level, line=text)
+            log.info("ffmpeg.known_warning", level=level, line=shorten(text))
             return
         lowered = text.lower()
         overrun = "xrun" in lowered or "overrun" in lowered
+        text = shorten(text)  # classified on the whole line, kept shortened
         with self._lock:
             if level in _ERROR_LEVELS:
                 self._errors += 1

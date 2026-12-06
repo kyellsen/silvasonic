@@ -7,7 +7,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.recorder import ffmpeg_log
-from silvasonic.recorder.ffmpeg_log import LOG_BURST, LOG_WINDOW_S, FFmpegLog, with_log_flags
+from silvasonic.recorder.ffmpeg_log import (
+    LOG_BURST,
+    LOG_WINDOW_S,
+    MAX_LINE_CHARS,
+    FFmpegLog,
+    with_log_flags,
+)
 
 _AT = datetime.datetime(2026, 12, 6, 13, 22, 19, tzinfo=datetime.UTC)
 
@@ -180,6 +186,45 @@ class TestKnownWarnings:
             seen.feed("Last message repeated 2 times")
         assert (seen.snapshot()["warnings"], seen.snapshot()["overruns"]) == (1, 1)
         assert seen.snapshot()["last_line"] == "[alsa @ 0x1] ALSA buffer xrun."
+
+
+@pytest.mark.unit
+class TestLongLines:
+    """FFmpeg's stderr has no length limit; the heartbeat's status file has (64 KiB)."""
+
+    def test_a_long_line_is_kept_shortened_and_marked(self) -> None:
+        seen = FFmpegLog()
+        tail = "x" * 100_000
+        with patch.object(ffmpeg_log, "log") as log:
+            seen.feed(f"[out#0 @ 0x1] [error] Error writing {tail}")
+
+        kept = seen.snapshot()["last_line"]
+        cut = len("[out#0 @ 0x1] Error writing ") + len(tail) - MAX_LINE_CHARS
+        assert kept == f"[out#0 @ 0x1] Error writing {tail}"[:MAX_LINE_CHARS] + f"… [+{cut} chars]"
+        assert seen.recent() == [kept]
+        assert log.warning.call_args.kwargs["line"] == kept
+        assert seen.snapshot()["errors"] == 1
+
+    def test_a_line_at_the_limit_is_kept_whole(self) -> None:
+        seen = FFmpegLog()
+        line = "y" * MAX_LINE_CHARS
+        with patch.object(ffmpeg_log, "log"):
+            seen.feed(f"[warning] {line}")
+        assert seen.snapshot()["last_line"] == line
+
+    def test_an_overrun_is_seen_beyond_the_cut(self) -> None:
+        seen = FFmpegLog()
+        with patch.object(ffmpeg_log, "log"):
+            seen.feed("[alsa @ 0x1] [warning] " + "z" * 1000 + " ALSA buffer xrun.")
+        assert seen.snapshot()["overruns"] == 1
+
+    def test_a_repeat_counts_the_shortened_line(self) -> None:
+        seen = FFmpegLog()
+        with patch.object(ffmpeg_log, "log"):
+            seen.feed("[warning] " + "w" * 1000)
+            seen.feed("Last message repeated 2 times")
+        assert seen.snapshot()["warnings"] == 3
+        assert len(seen.snapshot()["last_line"]) < MAX_LINE_CHARS + 20
 
 
 @pytest.mark.unit
