@@ -68,6 +68,13 @@ class TestBuildRecorderSpecPrivileged:
 
         assert "/dev/snd:/dev/snd" in spec.devices
 
+    @patch.dict("os.environ", {**_RECORDER_ENV, "SILVASONIC_DEVELOPMENT_MODE": "true"})
+    def test_spec_logs_json(self) -> None:
+        """A Recorder logs structlog JSON, whatever the Controller's own mode."""
+        spec = build_recorder_spec(_make_microphone(), _make_profile())
+
+        assert spec.environment["SILVASONIC_DEVELOPMENT_MODE"] == "false"
+
     @patch.dict("os.environ", _RECORDER_ENV)
     def test_spec_has_no_security_opt(self) -> None:
         """No security_opt field needed with privileged mode."""

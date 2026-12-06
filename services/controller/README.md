@@ -396,7 +396,8 @@ Service → stdout (structlog) → Controller (podman logs --follow) → PUBLISH
 *   Each log line is published as JSON to the `silvasonic:logs` Redis channel; when a follow task falls 1000 lines behind, further lines are dropped.
 *   **Fire-and-forget:** If no subscriber is connected, log messages are simply discarded (no backpressure, no persistence).
 *   The Station API holds one subscription per process, keeps the newest lines in memory and delivers them to the browser via Server-Sent Events (SSE); see the [API README](../api/README.md) §8 *Log lines*.
-*   The Tier 2 containers do not set `SILVASONIC_DEVELOPMENT_MODE`, so they log with structlog's console renderer, not JSON, and every line arrives as `raw`; a JSON line keeps only `event`, `level`, `timestamp`, `logger`, `exc_info` and `stack_info`.
+*   The Controller starts every Tier 2 container with `SILVASONIC_DEVELOPMENT_MODE=false` (`TIER2_DEVELOPMENT_MODE` in `container_spec.py`), so structlog renders JSON and a line arrives with its level. A line that is no JSON object (FFmpeg's, a crash before logging is set up) arrives as `raw`.
+*   A JSON line's other keys — everything beside `event`, `level`, `timestamp`, `service` and `logger`, structlog's `exception` included — travel as `fields`. A value is at most 8 KiB as JSON; a larger one goes as its text, cut with `…`, and is named in `fields.truncated_fields`. A payload stays under 32 KiB: the largest fields are dropped and named in `fields.dropped_fields`. No line, however it is made, stops the forwarder; one it cannot read goes out as `raw` text.
 
 ---
 

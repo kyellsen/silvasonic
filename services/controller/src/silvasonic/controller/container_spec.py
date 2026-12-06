@@ -107,6 +107,11 @@ class Tier2ServiceSpec(BaseModel):
         return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
+# Every Tier 2 container logs structlog JSON (``silvasonic.core.logging``):
+# the log forwarder passes each line on with its level and fields, where the
+# console renderer's lines would arrive as ``raw`` text.  Fixed, not a setting.
+TIER2_DEVELOPMENT_MODE = "false"
+
 # What `podman run --group-add` takes to keep the host user's supplementary
 # groups in a rootless container. It is not a group name.
 KEEP_HOST_GROUPS = "keep-groups"
@@ -287,6 +292,9 @@ def build_recorder_spec(
             "SILVASONIC_RECORDER_CONFIG_JSON": runtime_payload.model_dump_json(),
             "SILVASONIC_REDIS_URL": env.REDIS_URL,
             "SILVASONIC_INSTANCE_ID": device_id,
+            # structlog JSON lines, which the log forwarder passes on with
+            # their level and fields; the console renderer is for a terminal
+            "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
             # Force PortAudio to use raw ALSA (not PulseAudio/PipeWire).
             # Prevents "Invalid sample rate" errors on hosts with desktop
             # audio stacks that cannot handle high sample rates (384kHz).
@@ -370,6 +378,7 @@ def build_worker_spec(
     environment = {
         "SILVASONIC_INSTANCE_ID": worker.name,
         "SILVASONIC_REDIS_URL": env.REDIS_URL,
+        "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
         "SILVASONIC_DB_PATH": str(DEFAULT_DB_PATH),
     }
 
