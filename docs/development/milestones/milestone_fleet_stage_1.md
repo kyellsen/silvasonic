@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🧩 Begun — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for the contract file's status: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06: the server goes onto `brain` as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
+> **Status:** 🧩 Begun — Phases 1 to 5 are built and tested: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06: the server goes onto `brain` as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -36,7 +36,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [x] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
 - [x] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
-- [ ] `docs/api/index.md` and the service documents lose "proposal" — ADR-0047 is accepted; `docs/api/index.md` changes together with the status of `docs/api/fleet-openapi.yaml`, which still says "design draft", a change to the contract file
+- [x] `docs/api/index.md` and the service documents lose "proposal" — ADR-0047 is accepted; `docs/api/index.md` changes together with the status of `docs/api/fleet-openapi.yaml`, a change to the contract file's description only (branch `claude/fleet-contract-accepted`; the generated `web/src/lib/api/fleet-schema.d.ts` is unchanged)
 
 ### Test
 
