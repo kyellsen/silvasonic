@@ -1,0 +1,62 @@
+# ==============================================================================
+# Silvasonic fleet server (ADR-0047) — reference Quadlet unit
+#
+# The same server as compose.yml, for a machine that runs its containers as
+# Podman Quadlets. The machine's own provisioning writes this file, filled in,
+# to /etc/containers/systemd/ (rootful) or ~/.config/containers/systemd/
+# (rootless); `systemctl daemon-reload` turns it into silvasonic-fleet.service.
+# docs/deployment/fleet_server.md §1 says what each line answers.
+#
+# Before the first start:
+#   - the image, for the machine's architecture, under the name in Image=
+#   - the data directory in Volume=, empty or holding a moved fleet.db
+#   - the environment file in EnvironmentFile=, from .env.example, mode 0600:
+#     its NOTIFY_URLS hold the channels' secrets
+# ==============================================================================
+
+[Unit]
+Description=Silvasonic fleet server
+# Quadlet adds Wants= and After=network-online.target by itself.
+
+[Container]
+ContainerName=silvasonic-fleet
+# Built from a checkout, the name compose.yml uses. From a registry, the
+# tag of a release rather than :latest, so a new image is a change of this line.
+Image=localhost/silvasonic_fleet:latest
+
+# Host network: the listener for reading and administration binds the
+# machine's loopback (127.0.0.1:8001) and nothing else reaches it; the public
+# listener binds SILVASONIC_FLEET_SERVER_HOST from the environment file.
+Network=host
+
+EnvironmentFile=/etc/silvasonic-fleet/fleet.env
+Environment=SILVASONIC_FLEET_SERVER_DB_PATH=/data/fleet/fleet.db
+
+# The database: station tokens, stations, alerts, history.
+Volume=/var/lib/silvasonic-fleet:/data/fleet:Z
+
+# 503 when the watch has stopped or alarms have not left for 15 minutes.
+# Asks the public listener on loopback, which answers while
+# SILVASONIC_FLEET_SERVER_HOST is 0.0.0.0 or 127.0.0.1. A listener bound to one
+# other address needs that address here (compose.yml reads it from .env; a
+# unit file cannot without systemd expanding the variable first).
+HealthCmd=curl -fsS http://127.0.0.1:8000/api/v1/health
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+# Limits for a machine with other duties: measured with two stations
+# (services/fleet/README.md §4), the same as compose.yml.
+PodmanArgs=--memory=256m --cpus=0.5
+
+# The server closes its database and ends its watch on SIGTERM; give it time.
+StopTimeout=30
+
+[Service]
+Restart=always
+# Above StopTimeout, so systemd does not kill what Podman is still stopping.
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target default.target

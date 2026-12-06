@@ -7,7 +7,7 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 ## 1. What this repository delivers
 
 *   **The image** `localhost/silvasonic_fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
-*   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`. Both containers use the host's network, so the listener for reading and administration stays on the machine's loopback.
+*   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`; and `silvasonic-fleet.container`, the same server as a reference Quadlet unit for a machine that runs its containers that way. Every container uses the host's network, so the listener for reading and administration stays on the machine's loopback.
 *   **A command to create station tokens** inside the container: `podman exec silvasonic-fleet python -m silvasonic.fleet token create --name <station>`.
 
 ### What a machine's infrastructure repository takes from here
@@ -17,11 +17,11 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 | Directory | One directory with `compose.yml`, `.env`, `data/` and, with the proxy, `Caddyfile` and `caddy/` | Everything the server keeps. Copied while stopped, it moves the server ([README, Moving](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine)) |
 | Image | `localhost/silvasonic_fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
 | Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet. Without a proxy only where every device that reaches it is the operator's ([Before a public address](#before-the-server-goes-to-a-public-address)) |
-| Port 8001 | Reading and administration | `127.0.0.1` always, or a private address such as the tailnet's; never public |
+| Port 8001 | Reading and administration | `127.0.0.1`, with `tailscale serve` in front on a home machine ([below](#on-a-home-machine-the-console-from-the-tailnet)); or a private address such as the tailnet's; never public |
 | Ports 80, 443 | Caddy, profile `proxy` | VM only. Rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` |
 | Variables | `SILVASONIC_FLEET_SERVER_*` in `.env` | The table in the [service README §5](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment). `NOTIFY_URLS` holds secrets and comes from where the machine keeps its secrets |
 | Limits | Server `256m`, `0.5` CPU; Caddy `128m`, `0.5` CPU | Set in the template; measured in the service README §4 |
-| Start at boot | `podman-compose up -d` from the directory, or Quadlet units the infrastructure repository generates from the template | Whichever the machine already uses for its containers |
+| Start at boot | `podman-compose up -d` from the directory, or the reference Quadlet unit `silvasonic-fleet.container`, filled in by the machine's provisioning: image, environment file (mode `0600`), data directory | Whichever the machine already uses for its containers. The unit was tried by starting the image with the arguments Quadlet generates from it: healthy within seconds, the limits applied, stopped cleanly |
 
 ## 2. What the server has to provide
 
@@ -39,12 +39,27 @@ The second listener asks nobody for a password. It listens on loopback behind th
 | A machine that runs day and night | Stations report every minute | 2 vCPU, 2 GB memory, 20 GB disk; Podman with compose | Whatever it has; the server takes at most `256m` and half a CPU |
 | A way in for stations | Stations call it from behind their routers | Inbound 443 and 80, nothing else; a DNS name with A and AAAA records | The LAN, and the tailnet once stations have Tailscale (v0.12.0); nothing from the internet |
 | Encryption on the way | The token travels with every report | HTTPS: Caddy obtains and renews a certificate from Let's Encrypt | In the LAN plain HTTP with `SILVASONIC_FLEET_ALLOW_HTTP=true` on the station; over the tailnet WireGuard, or HTTPS through `tailscale serve` |
-| A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | Caddy forwards the public paths without a login and everything else after one credential | The second listener on loopback or the tailnet address; no proxy |
-| A backup | The database is one SQLite file | A daily copy made with SQLite's backup command, kept off the machine | The same |
+| A login for people | The server authenticates stations, not people, until [ADR-0034](../adr/0034-authentication-and-authorization.md) is implemented | Caddy forwards the public paths without a login and everything else after one credential | None: the second listener stays on loopback and is reached from the tailnet through `tailscale serve` ([below](#on-a-home-machine-the-console-from-the-tailnet)) |
+| A backup | The database is one SQLite file | A daily copy taken while the server runs, kept off the machine. The database is in WAL mode, so `sqlite3 fleet.db "VACUUM INTO '<copy>'"` or SQLite's backup command gives a consistent copy without stopping the server | The same |
 | A synchronised clock | The server's clock dates every contact and measures each station's clock | NTP | NTP; the server keeps judging without the internet, so the clock must hold through an outage |
 | A message channel | Alarms have to leave the server | ntfy, e-mail or both, as Apprise URLs in `SILVASONIC_FLEET_SERVER_NOTIFY_URLS`, from where the machine keeps its secrets | The same. When the house is offline, messages wait; `GET /api/v1/health` then answers `503` (`messages_undelivered`) |
 | A watcher outside the machine | A server that is down raises no alarm | Home Assistant on `brain`, or any monitor, requests `GET /api/v1/health` every few minutes | A monitor outside the house; Home Assistant on the same machine sees `messages_undelivered`, not a dead machine |
 | Short proxy logs | The server stores no sender address; the proxy's log would | Access log kept seven days at most | No proxy |
+
+### On a home machine: the Console from the tailnet
+
+**TO-BE, the recommended way** for a server that people reach from the tailnet only (ADR-0047 §2.3). It is not yet tried on a tailnet.
+
+The second listener stays where the server puts it by default, on the machine's loopback, and Tailscale's own proxy serves it to the tailnet with a certificate:
+
+1.  On the machine, once: `tailscale serve --bg --https=443 http://127.0.0.1:8001`. This needs HTTPS certificates switched on in the tailnet's settings; the machine's name then appears in the public Certificate Transparency logs.
+2.  In the server's environment: `SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES=<machine>.<tailnet>.ts.net,localhost,127.0.0.1` and `SILVASONIC_FLEET_SERVER_PUBLIC_URL=https://<machine>.<tailnet>.ts.net`, the link in every message. `SILVASONIC_FLEET_SERVER_ADMIN_HOST` stays unset.
+3.  The firewall opens nothing for port 8001.
+4.  Check from another device in the tailnet: the Console opens under that address and lists the stations. A refused host name in the server's log means the name in step 2 differs from the one the browser used.
+
+Why this way: the listener keeps the server's safest default, nobody outside the tailnet can reach it, and neither a proxy nor a firewall rule has to be kept. The alternative, `SILVASONIC_FLEET_SERVER_ADMIN_HOST` set to the machine's tailnet address, serves plain HTTP, fails to bind when the server starts before Tailscale, and needs a firewall that admits the port from the tailnet interface alone.
+
+The public listener is not affected: stations reach port 8000 in the LAN, and over the tailnet once they have Tailscale (v0.12.0).
 
 ### Before the server goes to a public address
 
