@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from silvasonic.core.database.session import get_db
+from silvasonic.test_utils.loops import budgeted
 from silvasonic.web_mock import mock_data
 from silvasonic.web_mock.__main__ import (
     app,
@@ -210,7 +211,10 @@ class TestSSEConsoleEvents:
         with patch("starlette.requests.Request.is_disconnected", new_callable=AsyncMock) as m_dis:
             # First iter: not disconnected, second iter: disconnected
             m_dis.side_effect = [False, True]
-            with patch("silvasonic.web_mock.__main__.asyncio.sleep", new_callable=AsyncMock):
+            # Budgeted: a stream that no longer ends fails instead of spinning
+            with patch(
+                "silvasonic.web_mock.__main__.asyncio.sleep", new=AsyncMock(side_effect=budgeted())
+            ):
                 response = client.get("/events/console?service=controller")
 
                 assert response.status_code == 200
@@ -228,7 +232,10 @@ class TestSSEConsoleEvents:
         """Unknown service falls back gracefully and still emits log lines."""
         with patch("starlette.requests.Request.is_disconnected", new_callable=AsyncMock) as m_dis:
             m_dis.side_effect = [False, True]
-            with patch("silvasonic.web_mock.__main__.asyncio.sleep", new_callable=AsyncMock):
+            # Budgeted: a stream that no longer ends fails instead of spinning
+            with patch(
+                "silvasonic.web_mock.__main__.asyncio.sleep", new=AsyncMock(side_effect=budgeted())
+            ):
                 response = client.get("/events/console?service=unknown-service-xyz")
 
                 assert response.status_code == 200

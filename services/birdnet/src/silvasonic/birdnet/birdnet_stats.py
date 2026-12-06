@@ -53,6 +53,10 @@ class BirdnetStats:
                 hits=hits,
             )
 
+    def record_gave_up(self) -> None:
+        """Count a recording given up on after it failed to finish too often."""
+        self.total_errors += 1
+
     def record_error(self, recording_id: uuid.UUID, exc: Exception) -> None:
         """Record an inference error."""
         self.total_errors += 1

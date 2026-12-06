@@ -198,6 +198,7 @@ A background hardware scanning routine runs inside the reconciliation loop (inte
 *   Correlates each card with its USB parent via `sysfs` to extract stable identifiers (VID, PID, Serial).
 *   Detects new devices → `microphones` row (new rows: `name` = model, `first_seen_at` = now) + profile matching + recorder spawning.
 *   Detects removed devices → debounces transient drops (grace period) → sets `connection_state=disconnected` + safely stops recorder.
+*   Checks the heartbeat of every Tier 2 container with a device label. A heartbeat that stopped changing (`stale_timeout_s`, 45 s) removes the container, and the next cycle creates it again. A heartbeat that is missing or unreadable does the same after 45 s for any container, and so does one that reports an error for a **Recorder**. An **analysis worker** (`birdnet`, `bats`) whose heartbeat reports an error is kept as long as it also reports `live`: its service loop runs and says why it cannot work (a model that does not load, a refused database version), and a new container would fix nothing but hash the model files again beside the Recorder (`reconciler.WORKER_SERVICES`, logged once as `reconciler.worker_error_kept`). A worker whose liveness watchdog has lapsed, because a step of its work never returned, is removed after 45 s (`reconciler.heartbeat_not_live`).
 
 **Timing:** USB plug → kernel detects (~50 ms) → next poll cycle (≤ 1 s) → DB write + reconcile → **microphone connected ≤ 1 second**. Disconnects are delayed by a configurable grace period (e.g. 3s) to prevent USB flapping.
 
