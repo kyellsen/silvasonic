@@ -8,7 +8,10 @@ cancelling a follow on a silent container ends its reader thread.
 Skipped when no Podman socket is reachable or no small image with ``sh`` is
 already in the local store.  Nothing is pulled or built, and no
 ``localhost/silvasonic_*`` image is used.  Each test starts one container
-named ``silvasonic-logfwd-test-<random>`` and removes it in ``finally``.
+named ``silvasonic-logfwd-test-<epoch>-<random>`` and removes it in
+``finally``, even when a pytest timeout interrupts the stop.  One that a
+killed run left behind is removed by a later test once it is older than
+``ORPHAN_AGE_S``.
 """
 
 from __future__ import annotations
@@ -45,6 +48,12 @@ FIRST_LINES_BUDGET_S = 40
 READER_EXIT_BUDGET_S = 10
 FOLLOW_TO_END_BUDGET_S = 40
 
+# A test container this much older than its test is an orphan of a killed run.
+# No test here runs longer than two minutes; other sessions share this Podman,
+# so a younger container may be another run's live one and is left alone.
+_CONTAINER_PREFIX = "silvasonic-logfwd-test-"
+ORPHAN_AGE_S = 15 * 60
+
 
 def _socket_path() -> Path:
     configured = os.environ.get("SILVASONIC_CONTAINER_SOCKET")
@@ -77,13 +86,24 @@ def shell_image(podman: PodmanClient) -> str:
     pytest.skip(f"none of {_CANDIDATE_IMAGES} is in the local store (nothing is pulled)")
 
 
+def _remove_orphans(podman: PodmanClient) -> None:
+    """Remove test containers of earlier runs older than ``ORPHAN_AGE_S``."""
+    now = time.time()
+    for container in podman.containers.list(all=True, filters={"name": _CONTAINER_PREFIX}):
+        epoch, _, _ = container.name.removeprefix(_CONTAINER_PREFIX).partition("-")
+        if epoch.isdigit() and now - int(epoch) > ORPHAN_AGE_S:
+            with contextlib.suppress(Exception):
+                container.remove(force=True)
+
+
 @contextlib.contextmanager
 def _throwaway_container(
     podman: PodmanClient, image: str, script: str, log_driver: str = "k8s-file"
 ) -> Generator[Any]:
     # k8s-file by default: the driver of the station, the one whose bursts
     # share a timestamp, and unlike journald it does not drop lines under load.
-    name = f"silvasonic-logfwd-test-{secrets.token_hex(4)}"
+    _remove_orphans(podman)
+    name = f"{_CONTAINER_PREFIX}{int(time.time())}-{secrets.token_hex(4)}"
     container = podman.containers.create(
         image,
         command=[script],
@@ -95,11 +115,15 @@ def _throwaway_container(
         container.start()
         yield container
     finally:
-        # ``sh`` as PID 1 ignores SIGTERM; kill at once instead of waiting 10 s
-        with contextlib.suppress(Exception):
-            container.stop(timeout=0)
-        with contextlib.suppress(Exception):
-            container.remove(force=True)
+        # The removal runs even when pytest-timeout's exception, which is no
+        # ``Exception``, interrupts the stop; that once left a container behind.
+        try:
+            # ``sh`` as PID 1 ignores SIGTERM; kill at once instead of waiting 10 s
+            with contextlib.suppress(Exception):
+                container.stop(timeout=0)
+        finally:
+            with contextlib.suppress(Exception):
+                container.remove(force=True)
 
 
 class _CountingClient:
