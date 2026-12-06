@@ -631,7 +631,11 @@ export interface components {
                 pending_count: number;
             };
             sync?: {
-                state?: string;
+                /**
+                 * @description As in `SyncStatus.state`
+                 * @enum {string}
+                 */
+                state?: "disabled" | "unconfigured" | "idle" | "uploading" | "waiting_for_window" | "failing";
                 /** @description As in `SyncStatus`; `null` unless an archive target is set */
                 pending_count?: number | null;
             };
@@ -716,9 +720,15 @@ export interface components {
                 recordings_raw_bytes?: number;
                 /** Format: int64 */
                 recordings_processed_bytes?: number;
-                /** Format: int64 */
+                /**
+                 * Format: int64
+                 * @description The analyzers' clips on the same filesystem, summed at most every five minutes; absent where the station cannot see them
+                 */
                 clips_bytes?: number;
-                /** Format: int64 */
+                /**
+                 * Format: int64
+                 * @description Everything else on the filesystem: `used_bytes` minus recordings and clips, never below 0; absent with `clips_bytes`
+                 */
                 other_bytes?: number;
             };
             /** @description Bytes a day at the rate the microphones recorded at in the last 24 hours; pauses and a young station's first hours do not lower it */

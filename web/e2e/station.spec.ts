@@ -113,6 +113,34 @@ test("storage shows usage, thresholds and the forecast", async ({ page }) => {
   );
 });
 
+test("storage lists clips and the rest only where the station can see them", async ({ page }) => {
+  // The recorded station sends no clips: the analyzers' workspaces are not on its filesystem.
+  expect(recorded.storage.breakdown.clips_bytes).toBeUndefined();
+  await playBack(page);
+  await page.goto("/station/storage");
+  const usage = page.getByTestId("storage-usage");
+  await expect(usage.getByText("Raw recordings")).toBeVisible();
+  await expect(usage.getByText("Clips")).toHaveCount(0);
+  await expect(usage.getByText("Other", { exact: true })).toHaveCount(0);
+
+  // A station that sees them sends both.
+  const breakdown = {
+    ...recorded.storage.breakdown,
+    clips_bytes: 2_500_000_000,
+    other_bytes: 4_000_000_000,
+  };
+  await page.route("**/api/v1/storage", (route) =>
+    route.fulfill({ json: { ...recorded.storage, breakdown } }),
+  );
+  await page.reload();
+  const term = (name: string) =>
+    usage
+      .locator("dt", { hasText: new RegExp(`^${name}$`) })
+      .locator("xpath=following-sibling::dd[1]");
+  await expect(term("Clips")).toHaveText("2.5 GB");
+  await expect(term("Other")).toHaveText("4.0 GB");
+});
+
 test("storage measures what is used against the space the station can write", async ({ page }) => {
   // Root's reserve is in the filesystem's size but no service can write it:
   // 400 GB used and 100 GB free are 80 % of 500 GB, not "of 600 GB".
@@ -434,6 +462,31 @@ test("deleted recordings are listed with when and by what, and open as recording
   await rows.first().click();
   const shown = details(page, phone).getByTestId("recording-details");
   await expect(shown).toContainText("Audio deleted");
+  await expect(shown.getByRole("button", { name: "Listen" })).toHaveCount(0);
+});
+
+test("a recording whose audio the station found missing says so, not that it was deleted", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [first, ...rest] = deleted;
+  if (!first) throw new Error("no deleted recording to change");
+  const missing = { ...first, deletion_reason: "missing" as const };
+  await playBack(page);
+  await page.route("**/api/v1/recordings?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("deleted") !== "only") return route.fallback();
+    await route.fulfill({ json: { items: [missing, ...rest], next_cursor: null } });
+  });
+  await page.goto("/station/storage");
+  const rows = page.getByTestId("deleted-recordings").getByRole("button");
+  await expect(rows.first()).toContainText("Missing on disk");
+  await rows.first().click();
+  const shown = details(page, phone).getByTestId("recording-details");
+  await expect(shown).toContainText("Audio missing");
+  await expect(shown).not.toContainText("Audio deleted");
+  await expect(shown).toContainText("Found missing on");
+  await expect(shown).not.toContainText("Deleted by");
   await expect(shown.getByRole("button", { name: "Listen" })).toHaveCount(0);
 });
 

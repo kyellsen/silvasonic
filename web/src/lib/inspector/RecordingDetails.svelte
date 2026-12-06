@@ -22,17 +22,15 @@ import { recordingCaption } from "#lib/shell/held.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
+import { audioGone, audioOf } from "#lib/timeline/audio.ts";
 
 let { recording }: { recording: Schemas["Recording"] } = $props();
 
 let microphone = $derived(station.microphoneName(recording.microphone_id));
 let when = $derived(formatDateTimeFull(new Date(recording.started_at), i18n.locale, range.zone));
-/** The file to listen to: the standard format where there is one, else the raw one. */
-let audio = $derived(
-  (recording.processed?.available ? recording.processed.audio_url : null) ??
-    (recording.raw.available ? recording.raw.audio_url : null) ??
-    null,
-);
+/** The file to listen to: the standard format where there is one, else the raw one (lib/timeline/audio.ts). */
+let audio = $derived(audioOf(recording));
+let gone = $derived(audioGone(recording));
 
 function play(): void {
   if (!audio) return;
@@ -80,7 +78,11 @@ let analysis = $derived(
   {#if audio}
     {#key recording.id}<Spectrogram {recording} />{/key}
   {:else}
-    <EmptyState kind="empty" title={m.recording_deleted()} text={m.recording_deleted_text()} />
+    <EmptyState
+      kind="empty"
+      title={gone === "missing" ? m.recording_missing() : m.recording_deleted()}
+      text={gone === "missing" ? m.recording_missing_text() : m.recording_deleted_text()}
+    />
   {/if}
 
   {#if !recording.clock_synced}
@@ -110,15 +112,19 @@ let analysis = $derived(
           : null,
       },
       ...analysis,
+      // Audio found missing was not deleted by anyone: the date says when it was found.
       {
-        term: m.recording_deleted_at(),
+        term: recording.deletion_reason === "missing" ? m.recording_missing_at() : m.recording_deleted_at(),
         value: recording.deleted_at
           ? formatDateTime(new Date(recording.deleted_at), i18n.locale, range.zone)
           : null,
       },
       {
         term: m.recording_deletion_reason(),
-        value: recording.deletion_reason ? deletionLabel(recording.deletion_reason) : null,
+        value:
+          recording.deletion_reason && recording.deletion_reason !== "missing"
+            ? deletionLabel(recording.deletion_reason)
+            : null,
       },
     ]}
   />

@@ -6,7 +6,8 @@ import { asked, onPhone, playBack, recorded } from "./api.ts";
 import { reported } from "./reported.ts";
 
 const number = new Intl.NumberFormat("en");
-const ANIMALS = ["bird", "bat", "mammal", "amphibian", "insect"];
+// The animal species of `SpeciesCategory`, as lib/labels.ts asks for them.
+const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 
 /** The animal species of a recorded page; sound classes are not species. */
 function animals(page: { items: { category: string; common_name: string }[] }) {
