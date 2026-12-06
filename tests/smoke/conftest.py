@@ -10,11 +10,14 @@ client to see the same files, which a per-container tmpfs cannot give.
 """
 
 import json
+import shutil
 import sqlite3
+import time
 import uuid
 from collections.abc import Generator
 from pathlib import Path
 
+import httpx
 import pytest
 from silvasonic.test_utils.built_images import check_built_images, require_image
 from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
@@ -533,3 +536,80 @@ def fleet_agent_container(
         yield container
     finally:
         container.stop()
+
+
+# ── Station API with writes on, behind its own gateway ───────────────────────
+
+
+def _wait_for_schema(api: DockerContainer) -> None:
+    """Wait until the API has built the schema of a new database file.
+
+    The API builds it when it first opens the file; before the ``station``
+    section exists, ``GET /station`` answers ``503 station_not_initialized``.
+    """
+    url = f"http://{api.get_container_host_ip()}:{api.get_exposed_port(8000)}/api/v1/station"
+    deadline = time.monotonic() + 30
+    while (status := httpx.get(url, timeout=10).status_code) != 503:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"GET /api/v1/station answered {status}, not 503, unseeded")
+        time.sleep(0.5)
+
+
+@pytest.fixture(scope="module")
+def writable_gateway(tmp_path_factory: pytest.TempPathFactory) -> Generator[DockerContainer]:
+    """The built gateway in front of a built API with writes on, on a station of its own.
+
+    The session's API runs with writes off, a station's default. This stack
+    has a network of its own, since the alias ``api`` the Caddyfile names is
+    the session's API on ``smoke_network``, and Redis and a database of its own.
+    """
+    _require_image("silvasonic_api")
+    _require_image("silvasonic_gateway")
+    database = tmp_path_factory.mktemp("writable-database")
+    database.chmod(0o777)  # container root is the host user under rootless Podman
+    try:
+        with Network() as network:
+            redis = (
+                _container("docker.io/library/redis:8-alpine")
+                .with_command("redis-server --save ''")
+                .with_network(network)
+                .with_network_aliases("test-redis")
+            )
+            api = (
+                _container("silvasonic_api")
+                .with_exposed_ports(8000)
+                .with_volume_mapping(str(database), "/data/database", "z")
+                .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
+                .with_env("SILVASONIC_API_WRITES_ENABLED", "true")
+                .with_network(network)
+                .with_network_aliases("api")
+            )
+            gateway = (
+                _container("silvasonic_gateway")
+                .with_exposed_ports(80)
+                .with_env("SILVASONIC_DOMAIN_NAME", "localhost")
+                .with_env("SILVASONIC_GATEWAY_USER", _GATEWAY_TEST_USER)
+                .with_env("SILVASONIC_GATEWAY_PASSWORD_HASH", _GATEWAY_TEST_PASSWORD_HASH)
+                .with_network(network)
+            )
+            redis.start()
+            try:
+                wait_for_log(redis, "Ready to accept connections")
+                api.start()
+                try:
+                    wait_for_http(api.get_container_host_ip(), int(api.get_exposed_port(8000)))
+                    _wait_for_schema(api)
+                    _seed_station(database)
+                    gateway.start()
+                    try:
+                        wait_for_log(gateway, "serving initial configuration")
+                        yield gateway
+                    finally:
+                        gateway.stop()
+                finally:
+                    api.stop()
+            finally:
+                redis.stop()
+    finally:
+        # The database file with its WAL: the stack leaves nothing behind.
+        shutil.rmtree(database, ignore_errors=True)
