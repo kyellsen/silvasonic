@@ -84,6 +84,7 @@ class TestInvalidStoredSettings:
                         "error": "Input should be greater than or equal to 0.01",
                     }
                 ],
+                "replaced": "fields",
                 "running_on": "defaults",
             }
         ]
@@ -100,7 +101,9 @@ class TestInvalidStoredSettings:
         await service.load_config()
 
         assert service.birdnet_config == BirdnetSettings(min_confidence=0.4)
-        assert service.station_config == StationSettings()
+        assert service.station_config == StationSettings.model_validate(
+            {**STATION, "latitude": None}
+        )
         assert [event["section"] for event in _events(logged, "birdnet.settings_invalid")] == [
             "station"
         ]
@@ -118,6 +121,36 @@ class TestInvalidStoredSettings:
         assert service.birdnet_config == BirdnetSettings(min_confidence=0.4)
         [event] = _events(logged, "birdnet.settings_invalid")
         assert event["running_on"] == "values in use"
+
+    async def test_a_value_above_a_tightened_bound_costs_only_its_field(
+        self, service: BirdNETService, monkeypatch: pytest.MonkeyPatch, logged: CapturingLogger
+    ) -> None:
+        """``thread_count: 8`` stored before the bound of 4: the other values stay."""
+        stored = {"model": "birdnet-plus-3.0-10k-bnl", "min_confidence": 0.4, "thread_count": 8}
+        _stored(monkeypatch, {"birdnet": stored, "station": STATION})
+
+        await service.load_config()
+
+        assert service.birdnet_config == BirdnetSettings(
+            model="birdnet-plus-3.0-10k-bnl", min_confidence=0.4
+        )
+        [event] = _events(logged, "birdnet.settings_invalid")
+        assert [error["field"] for error in event["errors"]] == ["thread_count"]
+        assert event["replaced"] == "fields"
+
+    async def test_a_rejected_field_takes_its_value_in_use(
+        self, service: BirdNETService, monkeypatch: pytest.MonkeyPatch, logged: CapturingLogger
+    ) -> None:
+        """At a refresh the rejected field keeps what the worker runs with."""
+        _stored(monkeypatch, {"birdnet": {"thread_count": 2}, "station": STATION})
+        await service.load_config()
+        _stored(
+            monkeypatch, {"birdnet": {"thread_count": 8, "min_confidence": 0.4}, "station": STATION}
+        )
+
+        await service.load_config()
+
+        assert service.birdnet_config == BirdnetSettings(thread_count=2, min_confidence=0.4)
 
     async def test_valid_sections_are_read_as_stored(
         self, service: BirdNETService, monkeypatch: pytest.MonkeyPatch, logged: CapturingLogger
