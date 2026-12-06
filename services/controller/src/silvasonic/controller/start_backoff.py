@@ -4,25 +4,38 @@ The reconciler starts every desired container that is not running, once a
 second (``RECONCILE_INTERVAL_S``).  A worker the kernel kills while it loads
 its model (out of memory) would come back every second without end, each
 time reading its model files from the disk the Recorder writes to.  Podman's
-own ``on-failure`` restarts never get their turn: the reconciler replaces
-the exited container first, and the new container starts Podman's count
-again.
+own ``on-failure`` policy restarts an ended container at once, up to 5 times,
+before the reconciler finds it gone; the reconciler's replacement starts
+Podman's count again.  So a hold follows a series of up to six runs, and a
+series of ``SHORT_RUN_S`` or longer counts as a long run (measured
+2026-12-06; see the Controller README).
 
 :class:`StartBackoff` remembers, per container name, when the reconciler last
 started it.  A container that is gone again within ``SHORT_RUN_S`` had a
 short run; the next start of a worker then waits, 10 s after the first short
-run and twice as long after each further one, up to 600 s.  A run of
-``SHORT_RUN_S`` or longer, or a new ``config_hash`` (another model, other
-settings, a new image), starts the count again.
+run and twice as long after each further one, up to 600 s.
 
-**A Recorder is never held.**  Its start is cheap and any delay costs
-recording (Data Capture Integrity); its short runs are only counted, so that
-they are logged and show in the health component.  Which containers are
-exempt follows from the spec's ``io.silvasonic.service`` label, not from a
-pattern of names.
+What starts the count again:
 
-The state lives in memory only: a restart of the Controller starts every
-count again.  The class does no I/O; the reconciler logs what it returns.
+*   a run of ``SHORT_RUN_S`` or longer;
+*   a container that is not desired in one cycle: switching a module off
+    and on again clears its hold, which is how an operator retries at once
+    after fixing the cause;
+*   a new ``config_hash``.  For a worker that is a change of the spec's
+    limits, mounts or environment, which come from the code and the worker
+    registry.  The model and the worker's settings are in the database and
+    the image is the mutable ``:latest`` tag, so switching the model or
+    rebuilding the image does **not** change it;
+*   a restart of the Controller: the state lives in memory only.
+
+**Only a worker is ever held** (``HELD_SERVICES``, the registry's workers).
+A Recorder's start is cheap and any delay costs recording (Data Capture
+Integrity).  A spec whose ``io.silvasonic.service`` label is missing or names
+no worker is never held, so a new or renamed kind of Recorder cannot be held
+by mistake; its short runs are only counted, so that they are logged and
+show in the health component.
+
+The class does no I/O; the reconciler logs what it returns.
 """
 
 from __future__ import annotations
@@ -31,6 +44,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from silvasonic.controller.container_spec import Tier2ServiceSpec
+from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 #: A container gone again within this many seconds of its start had a short run.
 SHORT_RUN_S = 120.0
@@ -38,8 +52,9 @@ SHORT_RUN_S = 120.0
 FIRST_DELAY_S = 10.0
 #: The longest wait; each further short run doubles it up to this.
 MAX_DELAY_S = 600.0
-#: ``io.silvasonic.service`` values whose containers are never held.
-NEVER_HELD_SERVICES = frozenset({"recorder"})
+#: ``io.silvasonic.service`` values whose containers may be held: the workers.
+#: Every other value, and a missing label, is never held.
+HELD_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 _SERVICE_LABEL = "io.silvasonic.service"
 
@@ -100,6 +115,7 @@ class StartBackoff:
         short_run_s: A run shorter than this is a short run.
         first_delay_s: The wait after the first short run.
         max_delay_s: The longest wait.
+        held_services: The ``io.silvasonic.service`` values that may be held.
     """
 
     def __init__(
@@ -108,11 +124,13 @@ class StartBackoff:
         short_run_s: float = SHORT_RUN_S,
         first_delay_s: float = FIRST_DELAY_S,
         max_delay_s: float = MAX_DELAY_S,
+        held_services: frozenset[str] = HELD_SERVICES,
     ) -> None:
         """Start with no history: every container counts as never started."""
         self._short_run_s = short_run_s
         self._first_delay_s = first_delay_s
         self._max_delay_s = max_delay_s
+        self._held_services = held_services
         self._tracks: dict[str, _Track] = {}
 
     def _delay(self, short_runs: int) -> float:
@@ -144,6 +162,8 @@ class StartBackoff:
             seen.add(name)
             config_hash = spec.config_hash
             track = self._tracks.get(name)
+            service = _service(spec)
+            holdable = service in self._held_services
 
             if name in running:
                 if track is None or track.config_hash != config_hash:
@@ -171,16 +191,17 @@ class StartBackoff:
                     admitted.append(spec)
                     continue
                 track.short_runs += 1
-                never_held = _service(spec) in NEVER_HELD_SERVICES
-                delay_s = 0.0 if never_held else self._delay(track.short_runs)
-                short_runs.append(ShortRun(name, _service(spec), track.short_runs, ran_s, delay_s))
-                if never_held:
+                delay_s = self._delay(track.short_runs) if holdable else 0.0
+                short_runs.append(ShortRun(name, service, track.short_runs, ran_s, delay_s))
+                if not holdable:
                     track.started_at = now
                     admitted.append(spec)
                     continue
                 track.retry_at = now + delay_s
 
-            if now < track.retry_at:
+            # Checked again here: a spec that may not be held is never held,
+            # whatever its track says.
+            if holdable and now < track.retry_at:
                 held.append(HeldStart(name, track.short_runs, track.retry_at - now))
                 continue
             track.retry_at = None
