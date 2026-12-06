@@ -48,7 +48,16 @@ The second listener asks nobody for a password. It listens on loopback behind th
 
 ### Before the server goes to a public address
 
-**AS-IS.** The review of 2026-12-05 found six faults that matter once anyone on the internet reaches the public listener. Each is fixed and covered by a test:
+**TO-BE.** The server is not ready for a public address yet. In the LAN or the tailnet the faults below wait; on a public address the server does not run until each is fixed and tested. All four are reached with a station token or without one, and a station token lives on a device in the field:
+
+| Fault | What it allows | The fix |
+| --- | --- | --- |
+| The body of a report is read before its token is looked up, without a time limit, and Uvicorn and Caddy limit neither connections nor bodies | A client without a token opens about a thousand slow uploads and the container runs out of memory; every restart starts the listening anew, so no station is ever reported silent | Look the token up before the body, a time limit on reading it, `limit_concurrency` on the public listener, and body size and timeouts in the Caddyfile |
+| A time near year 1 with an offset is accepted and then breaks the judging | One token stops the judging of every station | Judge each station on its own, and accept times only in a sensible range |
+| `detection_timeline` has no limit on its days, and daily counts are never pruned | One token fills the disk | Take only the last eight days or so, and check `start` |
+| No limit on microphones, station names or new alerts per station, and a message every channel refuses holds up the ones after it | One token floods the channels or blocks every message | Cap names and microphones, limit new alerts per station, and go on to the next message after a refusal |
+
+The six faults the review of 2026-12-05 found first are fixed. Each is covered by a test; the healthcheck's test runs its shell command, and the container was also tried by hand:
 
 | Fault | What it allowed | How the server holds now |
 | --- | --- | --- |

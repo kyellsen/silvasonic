@@ -51,6 +51,9 @@ info:
     version (`services/fleet/tests/fixtures/reports/`) and fails on such a
     field. A part a station serves in a shape this contract does not know
     is left out of its report (`null`), not sent for the server to refuse.
+    The other direction does not hold: a newer station may report a value
+    that a closed enum of an older server does not list, so the server is
+    updated before its stations.
 
     ## Maturity and roles
 
