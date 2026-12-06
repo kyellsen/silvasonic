@@ -1553,9 +1553,11 @@ paths:
       description: |-
         `200` for a network that does not carry the uplink. A new password for the network
         that does carry it is stored as a new profile and tried under a checkpoint (ADR-0048
-        §2.4): `202` with the trial, whose outcome `GET /network` serves. When it succeeds the
-        new profile replaces the old one under a new `network_id`; when it fails the old one
-        stays. A profile that is not a Wi-Fi client profile answers `404`.
+        §2.4): `202` with the trial, whose outcome `GET /network` serves. The trial's
+        `network_id` is the new profile and `replaces_network_id` the old one: when it succeeds
+        the old profile is deleted and the network goes on under the new id; when it fails the
+        new profile is deleted and the old id stays. A profile that is not a Wi-Fi client
+        profile answers `404`.
       x-maturity: core
       x-required-role: admin
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/KnownWifiNetworkUpdate'}}}}
@@ -2998,7 +3000,8 @@ components:
       type: object
       required: [network_id, ssid, outcome, started_at, finished_at]
       properties:
-        network_id: {type: string, description: The known network being tried}
+        network_id: {type: string, description: 'The profile being tried. After a new password for the network carrying the uplink it is the new profile, which keeps this id once the trial succeeds; the old id then no longer exists'}
+        replaces_network_id: {type: [string, 'null'], description: 'The profile the trial replaces when it succeeds: the old profile of a network whose password changed; `null` for a plain switch'}
         ssid: {type: string, examples: [example-network]}
         outcome:
           type: string
