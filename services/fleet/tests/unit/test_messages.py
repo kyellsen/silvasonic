@@ -5,7 +5,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet.messages import CATALOGUE, Notice, kept_running, message_for, span
+from structlog.testing import capture_logs
 
 RAISED = datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC)
 MICROPHONE = "Ultramic 384 EVO"
@@ -219,6 +221,50 @@ class TestEveryMessage:
         )
 
         assert "2027-01-01 06:30 UTC" in message_for(notice, language="en").body
+
+    def test_a_time_zone_too_long_for_a_file_name_is_read_as_utc(self) -> None:
+        """``ZoneInfo`` reads a file; a name of 300 characters raises ``OSError`` there."""
+        notice = Notice("Garten Nord", "x" * 300, "station.silent", _silent().params, RAISED, None)
+
+        assert "2027-01-01 06:30 UTC" in message_for(notice, language="en").body
+
+    @pytest.mark.parametrize(
+        ("timezone", "last_segment_at"),
+        [("Etc/GMT+12", "0001-01-01T05:00:00Z"), ("Pacific/Kiritimati", "9999-12-31T20:00:00Z")],
+    )
+    def test_a_time_outside_the_calendar_in_the_zone_is_an_unknown_time(
+        self, timezone: str, last_segment_at: str
+    ) -> None:
+        notice = Notice(
+            "Garten Nord",
+            timezone,
+            "recording.stalled",
+            {"microphone_name": MICROPHONE, "last_segment_at": last_segment_at},
+            RAISED,
+            None,
+        )
+
+        assert message_for(notice, language="en").body == "No segment since an unknown time."
+
+    def test_a_message_that_cannot_be_built_leaves_as_the_plain_sentence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An alarm with fewer words is better than one that never leaves."""
+
+        def broken(notice: Notice, words: Any) -> tuple[str, str]:
+            raise KeyError("a sentence nobody wrote")
+
+        monkeypatch.setattr(messages_module, "_stalled", broken)
+
+        with capture_logs() as logs:
+            message = message_for(_stalled(), language="en")
+
+        assert (message.title, message.body) == (
+            "Garten Nord: recording.stalled",
+            "Raised at 2027-01-01 06:45 UTC.",
+        )
+        assert message.urgent
+        assert [entry["event"] for entry in logs] == ["fleet.message_plain"]
 
     def test_params_the_server_cannot_read_do_not_stop_the_message(self) -> None:
         notice = Notice("Garten Nord", "UTC", "station.silent", {"last_report_at": 7}, RAISED, None)

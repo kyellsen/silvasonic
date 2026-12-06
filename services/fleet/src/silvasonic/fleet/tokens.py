@@ -37,15 +37,29 @@ def prefix_of(secret: str) -> str:
 
 
 async def create_token(
-    session: AsyncSession, name: str, *, now: datetime
+    session: AsyncSession, name: str, *, now: datetime, station_id: uuid.UUID | None = None
 ) -> tuple[models.Token, str]:
-    """Add a token that no station has used yet; return it with its secret."""
+    """Add a token and return it with its secret.
+
+    Args:
+        session: A write session; the caller commits.
+        name: Whom the token is for.
+        now: The server's time.
+        station_id: A known station to bind the token to at once; without
+            it, the token's first report binds it, and only to a station the
+            server does not know (review finding 6).
+
+    Raises:
+        LookupError: If ``station_id`` names no station.
+    """
+    if station_id is not None and await session.get(models.Station, station_id) is None:
+        raise LookupError(station_id)
     secret = new_secret()
     token = models.Token(
         name=name,
         token_hash=hash_secret(secret),
         token_prefix=prefix_of(secret),
-        station_id=None,
+        station_id=station_id,
         created_at=now,
         last_used_at=None,
     )

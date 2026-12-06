@@ -31,7 +31,7 @@ from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead
 from silvasonic.fleet import models
-from silvasonic.fleet.deps import Now, Session, Settings, StartedAt, WriteSession
+from silvasonic.fleet.deps import ListeningSince, Now, Session, Settings, WriteSession
 from silvasonic.fleet.judgement import SILENT, STATES, SilenceRule
 from silvasonic.fleet.reports import timezone_of
 from sqlalchemy import (
@@ -131,13 +131,13 @@ async def list_stations(
     session: Session,
     settings: Settings,
     now: Now,
-    started_at: StartedAt,
+    listening_since: ListeningSince,
     state: ListParam = None,
     limit: Limit = DEFAULT_LIMIT,
     cursor: Cursor = None,
 ) -> JSONResponse:
     """Every station that has reported, with its last report, ordered by name."""
-    rule = SilenceRule.at(now, started_at=started_at, silent_after=settings.silent_after)
+    rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
     statement = _STATIONS
     states = parse_choices("state", state, STATES)
     if states:
@@ -159,14 +159,14 @@ async def get_station(
     session: Session,
     settings: Settings,
     now: Now,
-    started_at: StartedAt,
+    listening_since: ListeningSince,
     station_id: uuid.UUID,
 ) -> JSONResponse:
     """One station with its last report."""
     row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
     if row is None:
         raise not_found("station", station_id)
-    rule = SilenceRule.at(now, started_at=started_at, silent_after=settings.silent_after)
+    rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
     return JSONResponse(station_document(row, rule))
 
 
