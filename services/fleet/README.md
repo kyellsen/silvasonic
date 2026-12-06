@@ -34,7 +34,7 @@
 
 ### Processing
 
-*   Checks the token, binds an unbound one to the station of its first report if the server does not know that station yet (a token for a known station is created with its id), refuses a body over 256 KiB, one slower than 15 seconds or a second report within ten seconds, and accepts a repeated report once. The token and its rate are checked before the body is read, a token sends one report at a time and one body in ten seconds, taken or refused, and every refusal closes the connection. The public listener parses with h11, takes 16 KiB of request line and headers and serves 64 connections at once.
+*   Checks the token, binds an unbound one to the station of its first report if the server does not know that station yet (a token for a known station is created with its id), refuses a body over 256 KiB, one slower than 15 seconds or a second report within ten seconds, and accepts a repeated report once. The token and its rate are checked before the body is read, a token sends one report at a time and one body in ten seconds, taken or refused, and every refusal closes the connection. The public listener parses with h11, takes 16 KiB of request line and headers per connection and serves 64 connections at once.
 *   Replaces the station's last report, appends one row of numbers to the history and updates the counts per day.
 *   Judges every station every 30 seconds and at once when a report arrives: silent, a microphone stalled, or neither. It raises and resolves alerts and sends one message for each change.
 *   Once a day it deletes the history rows older than the configured history.

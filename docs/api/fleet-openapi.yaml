@@ -146,11 +146,16 @@ paths:
           one day after, at most ten. Other items are left out; the report
           is taken.
         - A report within ten seconds of the token's last one, taken or
-          refused, and a report while that one is still being read, are
-          refused with `429` and `Retry-After`, before the body is read.
-        - Request line and headers above 16 KB are refused with `400` as
-          plain text, and the connection is closed.
-        - Every refusal carries `Connection: close`.
+          refused, and a report while that one is still being read or
+          stored, are refused with `429` and `Retry-After`, before the body
+          is read.
+        - Request line and headers above 16 KB are refused with `400` by
+          the HTTP parser, before the server sees the request: plain text,
+          not a problem document, and the connection is closed.
+        - Every refusal of the server closes the connection
+          (`Connection: close`), the `503` of a database that cannot be
+          used included. A proxy in front keeps its own connection to the
+          station as it chooses.
         - While the public listener holds 64 connections, a further one gets
           `503` as plain text, without `Retry-After`.
 
@@ -167,6 +172,11 @@ paths:
               two-microphones: {$ref: '#/components/examples/StationReport'}
       responses:
         '204': {description: Accepted}
+        '400':
+          description: Request line and headers above 16 KB, refused by the HTTP parser before the server sees the request. Plain text, not a problem document.
+          content:
+            text/plain:
+              schema: {type: string}
         '401': {$ref: 'openapi.yaml#/components/responses/Unauthenticated'}
         '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
         '408': {$ref: 'openapi.yaml#/components/responses/Problem'}
