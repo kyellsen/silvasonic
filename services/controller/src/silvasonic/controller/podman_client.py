@@ -4,6 +4,16 @@ Provides a managed connection to the host Podman engine via the
 mounted Unix socket.  Includes retry logic for startup scenarios
 where the socket may not be available immediately.
 
+**No call waits without end.**  podman-py takes a timeout per request:
+``(connect, read)``, where *read* is the silence allowed between two
+received bytes, not a total.  Every request has ``DEFAULT_TIMEOUT``; the
+create and start of a container ``START_TIMEOUT`` (a heavy start on a loaded
+Pi must not be cut off by mistake); a ping ``PING_TIMEOUT``, and only one
+ping runs at a time, so a hung Podman holds at most one thread with pings.
+``Container.stop(timeout=t)`` keeps podman-py's own ``1.5 * t``.  A call
+that times out has not necessarily failed on Podman's side: the caller
+must not take it for "nothing there" (see ``ContainerManager``).
+
 Usage::
 
     client = SilvasonicPodmanClient()
@@ -16,7 +26,9 @@ Usage::
 from __future__ import annotations
 
 import os
+import threading
 import time
+from datetime import datetime
 from typing import Any
 
 import structlog
@@ -27,10 +39,60 @@ log = structlog.get_logger()
 DEFAULT_SOCKET_PATH = "/var/run/container.sock"
 MAX_RETRIES = 5
 RETRY_DELAY_SECONDS = 2.0
+#: (connect, read) seconds for every request without its own limit.
+DEFAULT_TIMEOUT: tuple[float, float] = (5.0, 30.0)
+#: (connect, read) seconds for creating and for starting a container.
+START_TIMEOUT: tuple[float, float] = (5.0, 120.0)
+#: Seconds a ping may take.
+PING_TIMEOUT = 5.0
 
 
 class PodmanConnectionError(Exception):
     """Raised when the Podman socket cannot be reached after retries."""
+
+
+class PodmanUnavailableError(Exception):
+    """A Podman call failed or timed out: its answer is unknown, not empty."""
+
+
+def is_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` is, or was caused by, a request that timed out.
+
+    podman-py wraps the ``OSError`` of a timed-out request in an ``APIError``.
+    """
+    import requests
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (requests.exceptions.Timeout, TimeoutError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def created_age_s(c: Any, now: float | None = None) -> float | None:
+    """Seconds since Podman created the container, or ``None`` if unreadable.
+
+    Read from the inspect data's ``Created`` (RFC 3339 with nanoseconds).
+    Never raises.
+    """
+    try:
+        created = c.attrs.get("Created")
+        if not isinstance(created, str) or not created:
+            return None
+        text = created.replace("Z", "+00:00")
+        # Python parses at most microseconds: cut the fraction to six digits
+        if "." in text:
+            head, rest = text.split(".", 1)
+            digits = rest[: len(rest) - len(rest.lstrip("0123456789"))]
+            zone = rest[len(digits) :]
+            text = f"{head}.{digits[:6].ljust(6, '0')}{zone}"
+        stamp = datetime.fromisoformat(text).timestamp()
+        return (time.time() if now is None else now) - stamp
+    except Exception:
+        return None
 
 
 def container_info(c: Any) -> dict[str, object]:
@@ -95,6 +157,10 @@ class SilvasonicPodmanClient:
         socket_path: str | None = None,
         max_retries: int = MAX_RETRIES,
         retry_delay: float = RETRY_DELAY_SECONDS,
+        *,
+        timeout: tuple[float, float] = DEFAULT_TIMEOUT,
+        start_timeout: tuple[float, float] = START_TIMEOUT,
+        ping_timeout: float = PING_TIMEOUT,
     ) -> None:
         """Initialize with socket path and retry configuration.
 
@@ -103,14 +169,24 @@ class SilvasonicPodmanClient:
                 ``SILVASONIC_CONTAINER_SOCKET`` env var or ``/var/run/container.sock``.
             max_retries: Number of connection attempts before giving up.
             retry_delay: Seconds to wait between retries.
+            timeout: (connect, read) seconds for every request.
+            start_timeout: (connect, read) seconds to create and to start a container.
+            ping_timeout: Seconds a ping may take.
         """
         self._socket_path = socket_path or os.environ.get(
             "SILVASONIC_CONTAINER_SOCKET", DEFAULT_SOCKET_PATH
         )
         self._max_retries = max_retries
         self._retry_delay = retry_delay
+        self._timeout = timeout
+        self._start_timeout = start_timeout
+        self._ping_timeout = ping_timeout
         self._client: Any = None  # podman.PodmanClient instance
+        # A second client whose requests may take START_TIMEOUT (create, start)
+        self._start_client: Any = None
         self._connected = False
+        # Held while a ping runs; a ping that finds it held does not wait
+        self._ping_lock = threading.Lock()
 
     @property
     def is_connected(self) -> bool:
@@ -184,10 +260,20 @@ class SilvasonicPodmanClient:
         from podman import PodmanClient
 
         client = PodmanClient(base_url=self.socket_url)
-        if not client.ping():
+        # Per request, not in the constructor: podman-py hands a constructor
+        # timeout to its socket pool, which takes no (connect, read) pair.
+        # Each request passes it on to requests, which does (podman-py's
+        # annotation says float only, hence Any).
+        api: Any = client.api
+        api.timeout = self._timeout
+        if not api.head("/_ping", timeout=self._ping_timeout).ok:
             msg = "Podman ping returned False"
             raise ConnectionError(msg)
+        start_client = PodmanClient(base_url=self.socket_url)
+        start_api: Any = start_client.api
+        start_api.timeout = self._start_timeout
         self._client = client
+        self._start_client = start_client
         self._connected = True
         log.info("podman.connected", socket=self._socket_path)
 
@@ -198,9 +284,23 @@ class SilvasonicPodmanClient:
         socket was not up yet), each call makes one fresh connection attempt,
         so the client recovers as soon as the engine answers.
 
+        At most one ping runs at a time: a call that finds one running
+        returns the last known state at once instead of waiting, so a Podman
+        that does not answer binds one thread, not one per call.
+
         Returns:
             ``True`` if the engine responds, ``False`` otherwise.
         """
+        if not self._ping_lock.acquire(blocking=False):
+            log.debug("podman.ping_in_flight")
+            return self._connected
+        try:
+            return self._ping()
+        finally:
+            self._ping_lock.release()
+
+    def _ping(self) -> bool:
+        """One ping, or one connection attempt while no client exists."""
         if self._client is None:
             try:
                 self._open()
@@ -214,7 +314,7 @@ class SilvasonicPodmanClient:
                 return False
             return True
         try:
-            result: bool = self._client.ping()
+            result: bool = bool(self._client.api.head("/_ping", timeout=self._ping_timeout).ok)
             self._connected = result
             return result
         except ConnectionError, OSError:
@@ -235,8 +335,21 @@ class SilvasonicPodmanClient:
         Returns:
             List of container info dicts.  Empty list if not connected.
         """
-        if self._client is None:
+        try:
+            return self.list_containers_or_raise(**filters)
+        except PodmanUnavailableError:
             return []
+
+    def list_containers_or_raise(self, **filters: object) -> list[dict[str, object]]:
+        """List running containers; a listing that fails raises, never ``[]``.
+
+        Raises:
+            PodmanUnavailableError: Not connected, or the listing failed or
+                timed out.  Then what runs is unknown.
+        """
+        if self._client is None:
+            msg = "not connected"
+            raise PodmanUnavailableError(msg)
         try:
             # Running containers only (podman-py's default, ``all=False``): an
             # exited worker is then missing from the list, so ``sync_state``
@@ -244,13 +357,14 @@ class SilvasonicPodmanClient:
             containers = self._client.containers.list(filters=filters if filters else None)
             return [container_info(c) for c in containers]
         except Exception as e:
-            expected = isinstance(e, (ConnectionError, OSError))
+            expected = isinstance(e, (ConnectionError, OSError)) or is_timeout(e)
             log.warning(
                 "podman.list_containers_failed",
                 error_type=type(e).__name__,
+                timed_out=is_timeout(e),
                 exc_info=not expected,
             )
-            return []
+            raise PodmanUnavailableError(str(e)) from e
 
     def list_managed_containers(self, owner_profile: str = "controller") -> list[dict[str, object]]:
         """List containers owned by this Controller.
@@ -269,8 +383,48 @@ class SilvasonicPodmanClient:
         """
         return self.list_containers(label=f"io.silvasonic.owner={owner_profile}")
 
+    def create_and_start(self, **kwargs: Any) -> Any:
+        """Create a container and start it; never pulls an image.
+
+        podman-py's ``containers.run()`` pulls an image it does not find; a
+        station must never do that, so a missing image raises at once
+        (``ImageNotFound``).  Both requests may take ``START_TIMEOUT``.
+
+        A start that Podman refuses removes the created container again, so
+        the next cycle creates it afresh.  A start that times out leaves it:
+        Podman may still be starting it.
+
+        Args:
+            **kwargs: ``containers.create()`` arguments (``detach`` is ignored).
+
+        Returns:
+            The started container, reloaded.
+        """
+        if self._start_client is None:
+            msg = "not connected"
+            raise PodmanUnavailableError(msg)
+        kwargs.pop("detach", None)
+        container = self._start_client.containers.create(**kwargs)
+        try:
+            container.start()
+        except Exception as e:
+            if not is_timeout(e):
+                try:
+                    container.remove(force=True)
+                except Exception:
+                    log.debug("podman.remove_after_failed_start_failed", exc_info=True)
+            raise
+        container.reload()
+        return container
+
     def close(self) -> None:
         """Disconnect from the Podman socket."""
+        if self._start_client is not None:
+            try:
+                self._start_client.close()
+            except Exception:
+                log.debug("podman.close_error")
+            self._start_client = None
         if self._client is not None:
             try:
                 self._client.close()

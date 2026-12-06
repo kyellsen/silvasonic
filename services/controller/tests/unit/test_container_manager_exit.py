@@ -26,7 +26,10 @@ def _spec() -> Tier2ServiceSpec:
 
 
 class _Containers:
-    """One exited container with the given inspect data; ``run`` makes a new one."""
+    """One exited container with the given inspect data; ``run`` makes a new one.
+
+    ``run`` stands in for the client's ``create_and_start``.
+    """
 
     def __init__(self, attrs: Any) -> None:
         self.dead = MagicMock()
@@ -64,6 +67,7 @@ def _start(
     client = MagicMock()
     client.is_connected = True
     client.containers = containers
+    client.create_and_start = containers.run
     with capture_logs() as logs:
         result = ContainerManager(client).start(_spec())
     return containers, logs, result

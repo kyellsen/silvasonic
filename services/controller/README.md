@@ -318,6 +318,15 @@ On startup, the Controller queries all containers with `io.silvasonic.owner=cont
 *   **A fault in the backoff starts everything.** Should the step raise, the cycle goes on with every desired container, as without the backoff: logged as `reconciler.start_backoff_failed` (at 1, 2, 4 … faults in a row), shown in `start_backoff`, and not counted as a failed cycle.
 *   The counts live in the Controller's memory only.
 
+#### When Podman does not answer
+
+*   **No call waits without end** (`podman_client.py`). Every request has a timeout of 5 s to connect and 30 s of silence while reading (`DEFAULT_TIMEOUT`); creating and starting a container may read for 120 s (`START_TIMEOUT`), so a heavy start on a loaded Pi is not cut off by mistake; a stop keeps podman-py's own 1.5 × its grace period. A ping has 5 s (`PING_TIMEOUT`), and only one runs at a time: a call that finds one running returns the last known state at once, so a Podman that hangs binds one thread, not one per ping. Normal calls take milliseconds (list 2 ms, create and start 0.2 s, measured on the workstation 2026-12-06).
+*   **Never a pull.** A container is created and started without podman-py's `run()`, which pulls an image it does not find. A missing image fails the start at once (`container_manager.start.failed`).
+*   **An unknown answer is never "nothing there".** A listing that fails or times out aborts the cycle before any start or stop (`reconciler.listing_failed`, counted as a failed cycle): no container is stopped, replaced or removed, and no short run is counted. An inspect that fails skips that container's start in this cycle (`container_manager.start.inspect_failed`), because creating it could collide with one that runs.
+*   **A start that timed out is left to finish.** Podman goes on with a create or start when the client gives up, so the container may sit in `created`, `configured`, `initialized` or `stopping` for a while. Such a container is left alone for 120 s after its creation (`IN_PROGRESS_S`, logged as `container_manager.start.in_progress`), so it is not killed in the middle of its start; after that it counts as stuck and is replaced. A start that Podman refuses removes the created container at once.
+*   **Recorders first.** Within a cycle, `sync_state` starts or replaces every Recorder before it stops or starts any worker, and removes orphans last, so a worker whose stop takes its whole grace period does not delay a Recorder's start.
+*   **A cycle that hangs is seen.** A watchdog on the event loop checks the running cycle every 5 s: one over 10 s is logged once as `reconciler.cycle_slow` (with its length), one over 180 s (`CYCLE_STUCK_S`) as `reconciler.cycle_stuck` and turns the optional health component `reconciler` unhealthy ("cycle running for N s"); `reconciler.cycle_recovered` logs its length once it ends. The component is optional, so it changes neither `/healthy` nor the Compose healthcheck, and `GET /station/status` shows only the Controller's aggregate status and heartbeat, not this component.
+
 > See [Milestone v0.3.0](../../docs/development/milestone_0_3_0.md) for implementation details.
 
 ---
@@ -345,7 +354,7 @@ See [Microphone Profiles](../../docs/arch/microphone_profiles.md) for the full p
 
 | Scenario                      | Behavior                                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------ |
-| **Deliberate stop** (SIGTERM) | Controller stops all owned Tier 2 containers, waits for graceful shutdown, then exits.     |
+| **Deliberate stop** (SIGTERM) | The Controller exits and leaves its Tier 2 containers running (ADR-0013 §2.4); `just stop` (`scripts/stop.py`) stops and removes them before `compose down`. |
 | **Controller crash**          | Tier 2 containers **keep running**. A Recorder that ends is restarted by Podman (`on-failure`, at most 5 times); a worker that ends stays down until the Controller is back. |
 | **Controller restart**        | Reconciles via label query, adopts existing containers without restarting them.            |
 
