@@ -221,6 +221,54 @@ class TestLostAudio:
         report = analyse_stream([_segment(0, audio_s=10.0), _segment(1, audio_s=1.2)], elapsed_s=20)
         assert (report.short, report.lost_s) == (0, 0.0)
 
+    def test_fragments_of_a_clock_step_are_not_lost_audio(self) -> None:
+        """A clock step makes the Recorder write tiny segments and then a long one.
+
+        The pattern of the measurement device on 2026-12-06: the clock jumped
+        2.5 s after the Recorder began, seventeen segments of a few
+        milliseconds followed within a second, then one of 37.6 s; the audio
+        adds up to the 40 s the stretch took.
+        """
+        segments = [_segment(0, audio_s=2.5)]
+        segments += [_segment(0, seq=i, shift=2.0, audio_s=0.006) for i in range(1, 18)]
+        segments += [
+            _segment(0, seq=18, shift=3.0, audio_s=37.6),
+            _segment(4, seq=19, audio_s=10.0),
+            _segment(5, seq=20, audio_s=10.0),
+            _segment(6, seq=21, audio_s=4.0),
+        ]
+        report = analyse_stream(segments, elapsed_s=70)
+        assert (report.lost_s, report.short, report.missing) == (0.0, 0, 0)
+        assert report.fragments == 18
+        assert report.fragment_offset_s == pytest.approx(40 - (2.5 + 17 * 0.006 + 37.6), abs=0.05)
+
+    def test_a_stretch_whose_audio_falls_short_of_its_time_is_lost(self) -> None:
+        """Off the grid, audio missing beyond the names' rounding still counts."""
+        segments = [
+            _segment(0, audio_s=10.0),
+            _segment(1, shift=4.0, audio_s=6.0),  # starts 4 s late, the audio between is gone
+            _segment(2, shift=1.7, audio_s=8.3),
+            _segment(3, audio_s=10.0),
+            _segment(4, audio_s=10.0),
+        ]
+        report = analyse_stream(segments, elapsed_s=50)
+        assert report.lost_s == pytest.approx(4.0 + 1.7)
+        assert (report.short, report.fragments) == (2, 0)
+
+    def test_empty_files_of_a_power_loss_are_lost_audio(self) -> None:
+        """Segments whose samples never reached the card hold nothing.
+
+        A power loss leaves the files of the last half minute without data,
+        while the next boot starts a new run.
+        """
+        segments = [_segment(i, audio_s=10.0) for i in range(3)]
+        segments += [_segment(i, audio_s=None) for i in range(3, 6)]
+        segments += [_segment(14, run="run2", seq=0, audio_s=10.0)]
+        segments += [_segment(15, run="run2", seq=1, audio_s=10.0)]
+        report = analyse_stream(segments, elapsed_s=160)
+        assert (report.lost_s, report.short, report.unreadable) == (20.0, 2, 3)
+        assert report.restart_gap_s == pytest.approx(140 - 50)
+
     def test_scan_reads_durations_from_the_files(self, tmp_path: Path) -> None:
         """The scan measures each file, so a short one shows without any log."""
         stream = tmp_path / "recorder" / "rode" / "data" / "raw"
@@ -273,6 +321,30 @@ class TestLostAudio:
         assert code == 0
         out = capsys.readouterr().out
         assert "Stream rode/raw: 6.00 s of audio lost in 1 short and 0 missing segments" in out
+
+    def test_audio_loss_mode_names_empty_files_and_fragments(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An empty file is counted and named; fragments are named apart from losses."""
+        stream = tmp_path / "recorder" / "rode" / "data" / "raw"
+        stream.mkdir(parents=True)
+        names = {
+            "2027-01-15T08-00-00Z_10s_r_00000001.wav": _wav(3.0, rate=800),
+            "2027-01-15T08-00-03Z_10s_r_00000002.wav": _wav(0.01, rate=800),
+            "2027-01-15T08-00-03Z_10s_r_00000003.wav": _wav(17.0, rate=800),
+            "2027-01-15T08-00-20Z_10s_r_00000004.wav": _wav(10.0, rate=800),
+            "2027-01-15T08-00-30Z_10s_r_00000005.wav": b"",
+            "2027-01-15T08-00-40Z_10s_r_00000006.wav": _wav(10.0, rate=800),
+        }
+        for name, data in names.items():
+            (stream / name).write_bytes(data)
+
+        assert main(["--workspace", str(tmp_path), "--audio-loss-since", str(RUN_START)]) == 0
+
+        out = capsys.readouterr().out
+        assert "Stream rode/raw: 10.00 s of audio lost in 1 short and 0 missing segments" in out
+        assert "1 unreadable (counted as empty)" in out
+        assert "2 fragments with continuous audio (-0.0 s time minus audio)" in out
 
     def test_audio_loss_mode_without_segments_says_so(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

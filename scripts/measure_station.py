@@ -17,7 +17,9 @@ What it reports:
       and duration of write and flush requests (a database's fsync calls reach
       an SD card as flush requests);
     * the Recorder's segments written during the run: count, gaps, the audio
-      that is missing inside a run, and the volume extrapolated to a day.
+      that is missing inside a run (the time it took minus the audio its
+      files hold), fragments a clock step split off, and the volume
+      extrapolated to a day.
 
 With ``--audio-loss-since`` it measures nothing and only reads the segments
 written since that moment, which is how a rollout counts what it cost:
@@ -313,14 +315,20 @@ class StreamReport:
     missing: int = 0
     restarts: int = 0
     irregular: int = 0
-    # Audio missing inside a run: for every segment that has a successor in
-    # its own run, the nominal duration minus the audio the file holds, plus
-    # the nominal duration of every segment whose sequence number is missing.
-    # Read from the file sizes, so exact to the sample; the starts in the
-    # file names are rounded to the second and serve only the gap counts.
-    # ``short`` counts the segments that hold less than nominal.
+    # Audio missing inside a run, as the time the run took minus the audio
+    # its files hold (see analyse_stream). ``short`` counts the segments that
+    # hold less than nominal where audio went missing.
     short: int = 0
     lost_s: float = 0.0
+    # Files whose samples could not be found, such as the empty ones a power
+    # loss leaves behind; they count as holding no audio.
+    unreadable: int = 0
+    # Segments shorter than nominal inside a stretch whose audio adds up to
+    # the time it took: a clock step split the stream, nothing is missing.
+    fragments: int = 0
+    # Time minus audio across the irregular stretches that lost nothing,
+    # signed; within the rounding of the names to the second.
+    fragment_offset_s: float = 0.0
     # Seconds without audio where one run ends and the next begins.
     restart_gap_s: float = 0.0
     max_gap_s: float = 0.0
@@ -382,36 +390,99 @@ def wav_audio_seconds(path: Path, size: int) -> float | None:
     return None
 
 
+@dataclass
+class _Stretch:
+    """Consecutive segments of one run whose starts are off the grid."""
+
+    took_s: float = 0.0
+    held_s: float = 0.0
+    short: int = 0
+
+
+def _close_stretch(report: StreamReport, stretch: _Stretch) -> None:
+    """Book a stretch as lost audio or as fragments of a continuous stream."""
+    deficit = stretch.took_s - stretch.held_s
+    if deficit > SEGMENT_TOLERANCE_S:
+        report.lost_s += deficit
+        report.short += stretch.short
+    else:
+        report.fragments += stretch.short
+        report.fragment_offset_s += deficit
+
+
 def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
-    """Count gaps between consecutive segments of one stream."""
+    """Count the audio missing in one stream and the gaps between its runs.
+
+    Inside a run the audio lost is the time the run took minus the audio its
+    files hold. Where a segment starts on the grid of its predecessor, the
+    time it took is the nominal duration, and the loss is exact to the
+    sample. Where starts leave the grid, because a segment started late, one
+    is missing, or a clock step made the Recorder split the stream into
+    fragments, the time is read from the names over the whole stretch until
+    the grid returns, within their rounding to the second. A stretch that
+    holds its time in audio, within ``SEGMENT_TOLERANCE_S``, lost nothing:
+    its short segments are fragments, not short ones. A clock step inside a
+    run shows as a gap or an overlap of its size, which the time server's
+    log names.
+
+    The last segment of a run is cut short by the stop itself; it ends the
+    run and is not judged. A file whose samples cannot be found counts as
+    holding no audio, so an empty file left by a power loss is lost audio.
+    """
     report = StreamReport(segments=len(segments))
     ordered = sorted(segments, key=lambda s: (s.start, s.seq))
+    report.unreadable = sum(1 for s in ordered if s.audio_s is None)
+    stretch: _Stretch | None = None
     for previous, current in itertools.pairwise(ordered):
-        gap = current.start - previous.start - previous.duration_s
+        took = current.start - previous.start
+        gap = took - previous.duration_s
         report.max_gap_s = max(report.max_gap_s, gap)
-        held = previous.duration_s if previous.audio_s is None else previous.audio_s
+        held = previous.audio_s or 0.0
         if current.run != previous.run:
+            if stretch is not None:
+                _close_stretch(report, stretch)
+                stretch = None
             report.restarts += 1
-            report.restart_gap_s += max(current.start - previous.start - held, 0.0)
+            report.restart_gap_s += max(took - held, 0.0)
             continue
-        # The last segment of a run is cut short by the stop itself, so only
-        # a segment with a successor in its own run is judged.
-        deficit = previous.duration_s - held
-        if deficit >= SHORT_SEGMENT_S:
-            report.short += 1
-            report.lost_s += deficit
-        if current.seq != previous.seq + 1:
-            skipped = current.seq - previous.seq - 1
-            report.missing += skipped
-            report.lost_s += skipped * previous.duration_s
-        elif abs(gap) > SEGMENT_TOLERANCE_S:
-            report.irregular += 1
+        is_short = previous.duration_s - held >= SHORT_SEGMENT_S
+        skipped = current.seq - previous.seq - 1
+        report.missing += max(skipped, 0)
+        if skipped == 0 and abs(gap) <= SEGMENT_TOLERANCE_S:
+            if stretch is not None:
+                _close_stretch(report, stretch)
+                stretch = None
+            if is_short:
+                report.short += 1
+                report.lost_s += previous.duration_s - held
+            continue
+        report.irregular += skipped == 0
+        stretch = stretch or _Stretch()
+        stretch.took_s += took
+        stretch.held_s += held
+        stretch.short += is_short
+    if stretch is not None:
+        _close_stretch(report, stretch)
     report.lost_s = round(report.lost_s, 2)
+    report.fragment_offset_s = round(report.fragment_offset_s, 1)
     report.restart_gap_s = round(report.restart_gap_s, 1)
     report.bytes_written = sum(s.size for s in ordered)
     if elapsed_s > 0:
         report.gb_per_day = report.bytes_written / elapsed_s * 86400 / GB
     return report
+
+
+def describe_stream(s: StreamReport) -> str:
+    """The clauses of a stream's report beyond the audio lost, as one string."""
+    parts = []
+    if s.unreadable:
+        parts.append(f"{s.unreadable} unreadable (counted as empty)")
+    if s.fragments:
+        parts.append(
+            f"{s.fragments} fragments with continuous audio"
+            f" ({s.fragment_offset_s:+.1f} s time minus audio)"
+        )
+    return "".join(f" · {part}" for part in parts)
 
 
 def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, StreamReport]:
@@ -591,6 +662,7 @@ def print_summary(result: dict[str, Any]) -> None:
             f"Stream {key}: {s['segments']} segments · {s['missing']} missing"
             f" · {s['restarts']} restarts · {s['irregular']} irregular"
             f" · {s['lost_s']:.2f} s of audio lost in {s['short']} short segments"
+            f"{describe_stream(StreamReport(**s))}"
             f" · largest gap {s['max_gap_s']:.1f} s · {s['gb_per_day']:.1f} GB/day"
         )
 
@@ -598,16 +670,16 @@ def print_summary(result: dict[str, Any]) -> None:
 def print_audio_loss(streams: dict[str, StreamReport]) -> None:
     """Print for each stream the audio missing since a given moment.
 
-    The lost seconds are those of short segments and of whole missing ones.
-    A segment appears once its successor exists, so the newest run shows
-    about twenty seconds after its Recorder started.
+    The lost seconds are the time each run took minus the audio its files
+    hold (analyse_stream). A segment appears once its successor exists, so
+    the newest run shows about twenty seconds after its Recorder started.
     """
     if not streams:
         print("No segment was written since then.")
     for key, s in streams.items():
         print(
             f"Stream {key}: {s.lost_s:.2f} s of audio lost in {s.short} short"
-            f" and {s.missing} missing segments"
+            f" and {s.missing} missing segments{describe_stream(s)}"
             f" · {s.restart_gap_s:.1f} s without audio across {s.restarts} restarts"
             f" · {s.segments} segments"
         )
