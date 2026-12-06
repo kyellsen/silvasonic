@@ -18,6 +18,12 @@ export const FLEET_CAPABILITY = "fleet";
 /** How long the start waits for `GET /info` before it takes the server for a station. */
 export const INFO_WAIT_MS = 5_000;
 
+/**
+ * How long the start shows nothing while it waits for `GET /info`; a slower
+ * answer gets a quiet loading state, so a slow station does not look broken.
+ */
+export const SLOW_START_MS = 300;
+
 export type Mode = "station" | "fleet";
 
 /** The mode an answer of `GET /info` stands for; no answer is a station. */
