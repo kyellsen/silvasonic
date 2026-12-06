@@ -80,7 +80,9 @@ class TestSilvaService:
 
             mock_logging.assert_called_once_with("test")
             mock_health_server.assert_called_once_with(port=19999, monitor=ANY)
-            assert svc._ctx.heartbeat is None
+            assert svc._ctx.heartbeat is not None
+            assert svc._ctx.heartbeat.redis is None
+            await svc._ctx.teardown()
 
     @patch("silvasonic.core.service_context.start_health_server")
     @patch("silvasonic.core.service_context.configure_logging")
