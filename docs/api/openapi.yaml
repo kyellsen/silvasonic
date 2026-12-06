@@ -824,8 +824,13 @@ paths:
         `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
         a formula.
 
-        The file is read in chunks, not as one snapshot: a detection written or deleted while it streams
-        may or may not be in it.
+        **What the file holds.** Every detection that matched when the request arrived, except one deleted
+        while the file streams. A detection written after the request arrived is not in it (rarely, after
+        a deletion or database maintenance, one may be). The file is read in chunks, not as one snapshot:
+        a detection changed while it streams is in it as it was when its chunk was read. Should more
+        detections than the limit turn up while it streams, because changes made more of them match, the
+        server breaks the connection instead of finishing the file; a client then reports a failed
+        download, never a complete-looking short file.
       x-maturity: core
       x-required-role: viewer
       parameters:

@@ -42,7 +42,7 @@ from silvasonic.api.routes.recordings import AUDIO_WAV
 from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import ColumnElement, Integer, Select, func, select, type_coerce
+from sqlalchemy import ColumnElement, Integer, Select, func, literal_column, select, type_coerce
 
 router = APIRouter(tags=["Detections"])
 
@@ -51,6 +51,16 @@ DetectionSort = Literal["-started_at", "started_at", "-confidence"]
 REVIEW_STATES = ("unreviewed", "confirmed", "rejected")
 
 _STARTED_US = type_coerce(Detection.started_at, Integer())
+
+#: The row's place in SQLite's table B-tree; a new row gets one above all others.
+_ROWID = literal_column("detections.rowid", Integer())
+
+
+def under_fence(fence: int) -> ColumnElement[bool]:
+    """Detections whose ``rowid`` is at most ``fence``; ``likely()`` keeps other indexes in play."""
+    rowid = _ROWID
+    return func.likely(rowid <= fence)
+
 
 SORT_ORDERS: Mapping[str, SortOrder] = {
     "-started_at": SortOrder(
@@ -255,19 +265,30 @@ async def export_detections(
 ) -> StreamingResponse:
     """Every detection the filters of ``GET /detections`` match, as one file, oldest first.
 
-    The matches are counted first, up to one past the limit
-    (``API_EXPORT_MAX_ROWS``), in the function-scoped session: more than the
-    limit is a ``422`` before the first byte.  The file then streams in
-    keyset chunks, each read in a session of its own, and stops after as
-    many rows as were counted, so no last read scans the index for rows
-    that are not there (``silvasonic.api.export``).
+    **The fence.**  In the function-scoped session, one snapshot, the route
+    reads the largest ``rowid`` of ``detections`` and counts the matches at
+    or below it, up to one past the limit (``API_EXPORT_MAX_ROWS``): more
+    than the limit is a ``422`` before the first byte.  SQLite gives an
+    inserted row a ``rowid`` above every row that exists, so every detection
+    that matched when the request arrived lies under the fence and one an
+    analyzer writes later does not, unless it reuses the ``rowid`` of the
+    newest row, deleted meanwhile, or follows a ``VACUUM`` or a table
+    rebuild.  Those only renumber downwards: they can let a new row in,
+    never push an old one out.  The file then streams in keyset chunks
+    under the same fence, each read in a session of its own, until the
+    query runs dry (``silvasonic.api.export``): a row is missing only if it
+    was deleted meanwhile.  Should more rows than the limit turn up after
+    all, the transfer is aborted (:class:`TooManyRowsError`), never cut short.
 
     Raises:
         ApiError: 422 ``export_too_large`` when more detections match than
             the station exports in one file.
     """
     limit = settings.API_EXPORT_MAX_ROWS
-    matches = await count_up_to(session, filters.apply(statement()), limit + 1, column=Detection.id)
+    newest = select(func.max(_ROWID)).select_from(Detection)
+    fence = (await session.execute(newest)).scalar_one() or 0
+    fenced = filters.apply(statement()).where(under_fence(fence))
+    matches = await count_up_to(session, fenced, limit + 1, column=Detection.id)
     if matches > limit:
         raise ApiError(
             422,
@@ -278,10 +299,10 @@ async def export_detections(
     file_format = FORMATS[format_]
     chunks = fetch_chunks(
         request.app.state.sessions,
-        filters.apply(statement(), in_time_order=True),
+        filters.apply(statement(), in_time_order=True).where(under_fence(fence)),
         SORT_ORDERS["started_at"],
         chunk=CHUNK_ROWS,
-        limit=matches,
+        limit=limit,
         key_of=lambda row: sort_key("started_at", row.Detection),
         item_of=lambda row: detection_of(row, languages),
     )
