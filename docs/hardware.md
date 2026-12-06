@@ -6,45 +6,43 @@ This document defines the recommended hardware platforms and peripherals for the
 
 ## Compute & Storage Classifications
 
-### Recommended Specification (Production Target)
+Two configurations, decided on 2026-12-06 ([ADR-0049](adr/0049-reference-hardware-media-and-platforms.md)). Both run the same software; neither is a deviation.
 
-The standard deployment target for optimal performance and reliability.
+### Reference Station (Default)
 
-*   **SBC:** Raspberry Pi 5
-*   **RAM:** 8 GB
-*   **Storage:** 256 GB M.2 NVMe SSD (Gen 2/3) via PCIe HAT
-*   **Cooling:** Active Cooler (Mandatory)
-*   **Power:** Official 27W USB-C Power Supply
-
-### Minimum Specification
-
-Capable of running the core recording stack, though some analysis features may require tuning.
+What a station and a fleet are built from.
 
 *   **SBC:** Raspberry Pi 5
 *   **RAM:** 4 GB
-    *   *Note:* Running concurrent heavy inference models (e.g., BirdNET + BSG-BAT) may be memory-constrained.
-*   **Storage:** 128 GB M.2 NVMe SSD
-*   **Constraint:** **NVMe is mandatory.** SD Cards are strictly prohibited for production data storage due to low write endurance and throughput limits. See [ADR-0015](adr/0015-nvme-only-storage.md).
+*   **Storage:** 256 GB endurance SD card
+*   **Cooling:** Active Cooler
+*   **Power:** Official 27W USB-C Power Supply
 
-### Experimental / Legacy
+A 256 GB card holds 16 days of one 48 kHz mono microphone at the Housekeeping threshold, eight of a stereo one or of two mono ones, and under two of an ultrasonic microphone ([ADR-0049](adr/0049-reference-hardware-media-and-platforms.md) §2.2). Card wear is a known risk; the endurance card is its countermeasure (§2.3 there). That 4 GB holds every service at once is to be measured on the second station.
 
-Hardware that is technically capable but **not officially tested or supported** for long-term production usage.
+### Larger Configuration
 
-*   **SBC:** Raspberry Pi 4 Model B (4GB/8GB)
-*   **Storage:** External SSD via USB 3.0
-    *   *Warning:* USB-attached storage is less reliable than PCIe NVMe and may suffer from bus contention.
-    *   *Constraint:* USB Boot is supported for legacy Pi 4, but **SD Cards remain prohibited** (see [ADR-0015](adr/0015-nvme-only-storage.md)).
+For testing, the prototype, and stations with a high write load or many Recorders, an ultrasonic microphone among them. Likely too expensive for a fleet.
+
+*   **SBC:** Raspberry Pi 5
+*   **RAM:** 8 GB
+*   **Storage:** M.2 NVMe SSD (Gen 2 is many times what a station writes) on a PCIe HAT
+*   **Cooling:** Active Cooler (Mandatory)
+*   **Power:** Official 27W USB-C Power Supply, or PoE+ through a HAT that carries the NVMe too (the measurement device's, not yet measured on PoE)
+
+### Other Computers
+
+The product is to run on Debian, Ubuntu, Linux Mint, Fedora and comparable distributions, on arm64 and x86_64, from any local disk ([ADR-0049](adr/0049-reference-hardware-media-and-platforms.md) §2.4). Run so far: Fedora Atomic on x86_64 (the development workstation) and Raspberry Pi OS on the Raspberry Pi 5. The Raspberry Pi 4 is not tested.
 
 ---
 
-## Storage Policy: "NVMe Only"
+## Storage Media
 
-Silvasonic follows a strict storage policy to maximize data integrity and write endurance. See [ADR-0015](adr/0015-nvme-only-storage.md) for the full rationale.
+Silvasonic runs from an SD card or an SSD, by the same rules ([ADR-0049](adr/0049-reference-hardware-media-and-platforms.md)):
 
-1.  **Provisioning (over USB):** The operating system is written to the NVMe over USB with `rpiboot`. No SD card is involved (decided on 2026-12-05, [Milestone v0.14.0](development/milestones/milestone_0_14_0.md)).
-2.  **Production (No SD Card):** The system boots and runs entirely from the NVMe SSD. A card left in the slot **MUST be removed**.
-
-Whether a 48 kHz station may run from an endurance SD card without an NVMe is open; ADR-0040 decides it from a measurement ([Milestone v0.9.0](development/milestones/milestone_0_9_0.md)).
+1.  **Workspace and database on one file system.** Everything a station keeps lives under `SILVASONIC_WORKSPACE_PATH`; the Janitor's thresholds are shares of that file system's writable space, whatever device carries it.
+2.  **One boot medium.** The Raspberry Pi 5 boots from the card before the NVMe (`BOOT_ORDER=0xf461`): a station that boots from its NVMe has an empty card slot or a boot order set by the installer.
+3.  **Installation.** The flash script writes Raspberry Pi OS to a Raspberry Pi 5's NVMe over USB with `rpiboot`; a card is flashed with Raspberry Pi Imager ([prototype station](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md)). The image of [v0.14.0](development/milestones/milestone_0_14_0.md) goes onto the boot medium, card or NVMe.
 
 ---
 
@@ -89,7 +87,7 @@ The bench runs on the USB-C supply or on PoE, never on both at once.
 
 > **Status:** AS-IS — measured on 2026-12-05, indoors at a quiet desk, on the USB-C supply. One card, one evening; nothing about how long a card lasts.
 
-A SanDisk 128 GB endurance card (card name `SN128`, made 10/2025, running at UHS-I SDR104) was written from the running NVMe system over SSH and booted with the factory boot order; the NVMe stayed plugged in and unmounted. The same stack, the same two microphones, BirdNET analysing. [ADR-0040](adr/0040-storage-classes.md) §2.6 decides from these figures; the storage policy above is unchanged.
+A SanDisk 128 GB endurance card (card name `SN128`, made 10/2025, running at UHS-I SDR104) was written from the running NVMe system over SSH and booted with the factory boot order; the NVMe stayed plugged in and unmounted. The same stack, the same two microphones, BirdNET analysing. [ADR-0040](adr/0040-storage-classes.md) §2.6 and [ADR-0049](adr/0049-reference-hardware-media-and-platforms.md) decided from these figures.
 
 | | Two hours, log forwarder as it was | Five minutes, log forwarder fixed (`b042f41`) |
 | --- | --- | --- |
@@ -143,5 +141,5 @@ For technical details on how these devices are configured, see [Microphone Profi
 
 ## Power & Environment
 
-*   **Power Supply:** Use high-quality USB-C PD supplies (Official Pi Power Supply recommended). Voltage drops can cause NVMe instability.
+*   **Power Supply:** Use high-quality USB-C PD supplies (Official Pi Power Supply recommended). Voltage drops can corrupt writes to the card or the SSD.
 *   **Cooling:** **Active Cooling is recommended** for all deployments. The enclosure must provide sufficient airflow to prevent thermal throttling during daylight analysis processing.
