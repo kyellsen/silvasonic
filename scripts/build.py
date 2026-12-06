@@ -45,6 +45,13 @@ BUILD_LABEL = "org.silvasonic.build"
 # tests start (built_images.image_of), so that its system stage tests both
 # images of this run (ADR-0047).
 FLEET_SERVER = "fleet"
+
+# The Fleet-Agent's compose profile. compose() names it only where the agent
+# runs (SILVASONIC_FLEET_URL), and podman-compose knows no service of a
+# profile it was not given: `just ci` builds the agent everywhere, so it
+# names the profile itself, once (gate run 9, 2026-12-06).
+FLEET_AGENT = "fleet-agent"
+FLEET_PROFILE = "fleet"
 FLEET_SERVER_IMAGE = f"localhost/silvasonic_{FLEET_SERVER}:latest"
 FLEET_SERVER_CONTAINERFILE = "services/fleet/Containerfile"
 
@@ -64,11 +71,21 @@ def services_to_build(*, db_viewer: bool, fleet: bool, ci: bool = False) -> list
     if db_viewer:
         services.append("db-viewer")
     if fleet or ci:
-        services.append("fleet-agent")
+        services.append(FLEET_AGENT)
     services += MANAGED_SERVICES
     if ci:
         services.append(FLEET_SERVER)
     return services
+
+
+def build_compose_service(service: str) -> None:
+    """Build one compose service with the profile that makes it visible."""
+    if service in MANAGED_SERVICES:
+        compose("--profile", "managed", "build", service)
+    elif service == FLEET_AGENT and not fleet_agent_runs():
+        compose("--profile", FLEET_PROFILE, "build", service)
+    else:
+        compose("build", service)
 
 
 def _build_fleet_server() -> None:
@@ -164,15 +181,11 @@ def main() -> None:
             start = time.monotonic()
             _build_fleet_server()
             elapsed = time.monotonic() - start
-        elif service in MANAGED_SERVICES:
-            print_step(f"Building {service} (managed profile)...")
-            start = time.monotonic()
-            compose("--profile", "managed", "build", service)
-            elapsed = time.monotonic() - start
         else:
-            print_step(f"Building {service}...")
+            profile = " (managed profile)" if service in MANAGED_SERVICES else ""
+            print_step(f"Building {service}{profile}...")
             start = time.monotonic()
-            compose("build", service)
+            build_compose_service(service)
             elapsed = time.monotonic() - start
         timings.append((service, elapsed))
 
