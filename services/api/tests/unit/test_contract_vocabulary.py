@@ -1,4 +1,6 @@
-"""Every key of the contract's objects belongs to the OpenAPI 3.1 vocabulary.
+"""Every key of the contracts' objects belongs to the OpenAPI 3.1 vocabulary.
+
+Both contracts are read: the Station API's and the fleet server's.
 
 An unquoted comma in a YAML flow mapping ends the value before it: in
 ``{type: number, description: Seconds, deleted audio included}`` the
@@ -18,7 +20,9 @@ from typing import Any
 import pytest
 import yaml
 
-CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
+API_DIR = Path(__file__).resolve().parents[4] / "docs" / "api"
+#: The Station API's contract and the fleet server's, which refers to it.
+CONTRACTS = ("openapi.yaml", "fleet-openapi.yaml")
 
 #: JSON Schema 2020-12 (core, applicator, unevaluated, validation, meta-data,
 #: format, content) plus the Schema Object's OpenAPI keywords.
@@ -73,9 +77,9 @@ type Finding = str
 
 
 @cache
-def contract() -> dict[str, Any]:
-    """The contract as YAML reads it."""
-    return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+def contract(name: str) -> dict[str, Any]:
+    """The contract ``name`` in ``docs/api`` as YAML reads it."""
+    return yaml.safe_load((API_DIR / name).read_text(encoding="utf-8"))
 
 
 def stray(node: dict[str, Any], allowed: frozenset[str], where: str) -> Iterator[Finding]:
@@ -192,9 +196,10 @@ def findings(document: dict[str, Any]) -> list[Finding]:
 class TestContractVocabulary:
     """Keys the OpenAPI vocabulary does not know are refused."""
 
-    def test_the_contract_uses_only_known_keys(self) -> None:
+    @pytest.mark.parametrize("name", CONTRACTS)
+    def test_the_contract_uses_only_known_keys(self, name: str) -> None:
         """No stray key anywhere: a cut description shows up here."""
-        assert findings(contract()) == []
+        assert findings(contract(name)) == []
 
     @pytest.mark.parametrize(
         ("snippet", "key"),
@@ -205,6 +210,8 @@ class TestContractVocabulary:
                 "deleted audio included",
             ),
             ("{type: number, description: Lower bound, inclusive}", "inclusive"),
+            # And the two in the fleet server's contract (2026-12-06).
+            ("{type: object, description: The last report, as received}", "as received"),
         ],
     )
     def test_an_unquoted_comma_is_caught(self, snippet: str, key: str) -> None:
