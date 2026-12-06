@@ -114,7 +114,7 @@ The six faults the review of 2026-12-05 found first. Each fix of these tables is
 
 ## 4. Checking the stage without a server
 
-**Without hardware.** A system test starts the fleet server and two simulated stations (the Fleet-Agent in front of a stand-in Station API) with periods of seconds: both stations appear, one stops and is reported silent, it resumes and the alert resolves.
+**Without hardware.** A system test starts the fleet server from its image with a silence period of seconds and plays two stations of the same name, posting their reports as the Fleet-Agent does: both stations appear apart, one stops and is reported silent while the other is not, it resumes and its alert resolves (`tests/system/test_fleet_two_stations.py`). The Fleet-Agent itself reports once a minute at most; a second system test runs it in front of the real Station API (`tests/system/test_fleet_reporting.py`).
 
 **On a desk, with two stations and a workstation in one network.** The workstation runs the fleet server from `deploy/fleet/` without the proxy, its public listener bound to the workstation's address in the network and the second listener left on loopback, where the workstation's browser reads it. Each station gets `SILVASONIC_FLEET_URL=http://<workstation>:<public port>` and `SILVASONIC_FLEET_ALLOW_HTTP=true`. The silence and stall periods are set to 120 seconds and the message channel is left empty, so messages appear in the server's log.
 
