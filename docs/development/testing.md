@@ -227,7 +227,7 @@ The `just ci` command runs these stages in order:
 | ------------------ | -------- | ------------------------------------------------ |
 | Lock-File Check    | No       | `uv lock --check`                                |
 | Dep Audit          | No       | `pip-audit` (skipped by default in dev)           |
-| Containerfile Lint | No       | Hadolint + `podman-compose config` validation    |
+| Containerfile Lint | No       | Hadolint, ansible-lint, `podman-compose config`  |
 | Ruff Lint          | Yes      | Linting + formatting                              |
 | Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
 | ty                 | Yes      | Static type checking (`[tool.ty]`)                |
@@ -240,12 +240,15 @@ The `just ci` command runs these stages in order:
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
 
-The Containerfile Lint shows **WARN** with the tool's name when hadolint or
-`podman-compose` is missing here, counted as a non-critical warning, never
-PASS. The Web Gate fails without `pnpm` or `node`, when its install or gate
-fails, and when the install changes `web/`'s manifests (`package.json`,
-`pnpm-lock.yaml`, `pnpm-workspace.yaml`); only those are compared, since
-another session may edit the rest of a shared checkout meanwhile.
+The Containerfile Lint also runs `ansible-lint --offline` on the deploy
+playbook (`deploy/prototype/station.yml`). It shows **WARN** with the tool's
+name when hadolint, ansible-lint or `podman-compose` is missing here, counted
+as a non-critical warning, never PASS; ansible-lint is also looked for in
+Homebrew's `bin`, which not every PATH names. The Web Gate fails without
+`pnpm` or `node`, when its install or gate fails, and when the install changes
+`web/`'s manifests (`package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`);
+only those are compared, since another session may edit the rest of a shared
+checkout meanwhile.
 `SILVASONIC_WEB_GATE=skip` skips it on purpose, which the summary shows as
 WARN. On GitHub the job `ci` sets it, since the job `web` runs the same gate
 from a fresh checkout and checks that no tracked file changed; the summary
