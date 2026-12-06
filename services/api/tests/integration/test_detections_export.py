@@ -16,9 +16,9 @@ import pytest
 from fastapi import FastAPI
 from silvasonic.api.app import create_app
 from silvasonic.api.export import CSV_COLUMNS, RETRY_AFTER_S, ExportDeadlineError
-from silvasonic.api.pagination import TooManyRowsError
 from silvasonic.api.routes import detections as detections_route
 from silvasonic.api.settings import ApiSettings
+from silvasonic.apikit.pagination import TooManyRowsError
 from silvasonic.core.database.models import Detection, Microphone, Recording
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.test_utils.analysis_models import TEST_MODEL

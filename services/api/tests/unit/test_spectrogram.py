@@ -9,8 +9,8 @@ import anyio
 import numpy as np
 import pytest
 from silvasonic.api import spectrogram
-from silvasonic.api.problems import ApiError
 from silvasonic.api.spectrogram import SpectrogramRenderer, encode_png, etag, fft_size, render
+from silvasonic.apikit.problems import ApiError
 
 
 def write(path: Path, signal: np.ndarray, rate: int, width: int = 2) -> Path:

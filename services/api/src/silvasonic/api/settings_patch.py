@@ -36,7 +36,7 @@ from typing import Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
-from silvasonic.api.problems import field_error_code
+from silvasonic.apikit.problems import field_error_code
 from silvasonic.core.schemas.api import ProblemFieldError
 from silvasonic.core.schemas.settings import (
     API_DETECTION_MIN_AGE_DAYS,

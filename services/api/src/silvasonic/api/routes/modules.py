@@ -15,7 +15,6 @@ from datetime import UTC, datetime
 from fastapi import APIRouter
 from silvasonic.api.deps import Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.modules import analyzer_activity, category_of, module_state
-from silvasonic.api.problems import ApiError, not_found
 from silvasonic.api.routes.station import StationReading, read_station
 from silvasonic.api.routes.sync import SYNC_MODULE, sync_settings
 from silvasonic.api.station_status import (
@@ -24,6 +23,7 @@ from silvasonic.api.station_status import (
     processor_components,
 )
 from silvasonic.api.writes import Writers, audit, write
+from silvasonic.apikit.problems import ApiError, not_found
 from silvasonic.core.database.models import Module
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import select

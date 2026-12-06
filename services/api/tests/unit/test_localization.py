@@ -1,4 +1,4 @@
-"""Unit tests for the language choice (parameters and request IDs: packages/apikit)."""
+"""Unit tests for the language choice: Accept-Language, the station language, localized texts."""
 
 import pytest
 from silvasonic.api.localization import (
