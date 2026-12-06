@@ -147,12 +147,21 @@ KEEP_HOST_GROUPS = "keep-groups"
 #: may judge it by one.  A label, so not part of ``config_hash``.
 RUNTIME_MOUNT_LABEL = "io.silvasonic.runtime_mount"
 
+#: The variable that tells a container where its runtime directory is.
+RUNTIME_PATH_VARIABLE = "SILVASONIC_RUNTIME_PATH"
+
 
 def without_optional_mounts(spec: Tier2ServiceSpec) -> Tier2ServiceSpec:
-    """``spec`` without its optional mounts, labelled as such."""
+    """``spec`` without its optional mounts and their variable, labelled as such.
+
+    The copy keeps the desired spec's ``config_hash`` label, so its changed
+    environment and mounts never count as drift.
+    """
+    environment = {k: v for k, v in spec.environment.items() if k != RUNTIME_PATH_VARIABLE}
     return spec.model_copy(
         update={
             "mounts": [m for m in spec.mounts if not m.optional],
+            "environment": environment,
             "labels": {**spec.labels, RUNTIME_MOUNT_LABEL: "absent"},
         }
     )
@@ -205,7 +214,7 @@ def _with_runtime_status(
     if mount is None:
         return
     mounts.append(mount)
-    environment["SILVASONIC_RUNTIME_PATH"] = str(CONTAINER_RUNTIME_PATH)
+    environment[RUNTIME_PATH_VARIABLE] = str(CONTAINER_RUNTIME_PATH)
 
 
 # ---------------------------------------------------------------------------
