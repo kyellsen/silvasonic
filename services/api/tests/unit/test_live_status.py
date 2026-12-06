@@ -24,6 +24,7 @@ from silvasonic.api.routes.sync import (
     target_of,
     target_only,
     target_state_of,
+    without_userinfo,
 )
 from silvasonic.core.archive import within_window
 from silvasonic.core.database.models import Microphone
@@ -427,6 +428,25 @@ class TestSyncReading:
         assert settings.remote_type == remote_type
         assert settings.remote_config.get("host") == host
         assert settings.poll_interval_s == 30
+
+    @pytest.mark.parametrize(
+        ("address", "shown"),
+        [
+            ("https://cloud.example.org/dav", "https://cloud.example.org/dav"),
+            ("https://user:secret@cloud.example.org/dav", "https://***@cloud.example.org/dav"),
+            ("https://u:p@w@cloud.example.org/a@b", "https://***@cloud.example.org/a@b"),
+            ("sftp://station@nas:22", "sftp://***@nas:22"),
+            ("station@nas", "***@nas"),
+            ("nas.local", "nas.local"),
+            ("https://cloud.example.org/user@home?x=@", "https://cloud.example.org/user@home?x=@"),
+        ],
+    )
+    def test_a_target_address_never_shows_its_credentials(self, address: str, shown: str) -> None:
+        """User and password inside a URL are masked, as the contract's ``url`` promises."""
+        assert without_userinfo(address) == shown
+        target = target_of(SyncSettings(remote_type="webdav", remote_config={"url": address}))
+        assert target is not None
+        assert target.url == shown
 
     def test_target(self) -> None:
         """Encrypted values stay hidden; plain options and the server are shown."""
