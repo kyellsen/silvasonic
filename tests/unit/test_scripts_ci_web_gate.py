@@ -2,9 +2,9 @@
 
 ``just ci`` runs the Station app's gate (``pnpm run gate`` in web/) as a stage
 of its own. Without pnpm or node it fails; skipping it takes SILVASONIC_WEB_GATE=skip,
-which the summary names. A stage whose tool may be missing (hadolint and
-ansible-lint for the Containerfile Lint) says so as WARN instead of passing
-without having checked anything.
+which the summary names. A stage whose tool may be missing (hadolint,
+ansible-lint, Podman or the Caddy image for the Containerfile Lint) says so as
+WARN instead of passing without having checked anything.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import ci
 import pytest
@@ -261,7 +261,7 @@ class TestFindTool:
         monkeypatch.setattr(ci, "EXTRA_TOOL_DIRS", (str(in_brew.parent),))
         with patch("ci.subprocess.run", return_value=_done(0)) as run:
             note = ci._stage_containerfile_lint()
-        assert note == StageNote("hadolint and podman-compose not found")
+        assert note == StageNote("hadolint and podman-compose and podman not found")
         assert [c.args[0] for c in run.call_args_list] == [
             [str(in_brew), "--offline", "deploy/prototype/station.yml"]
         ]
@@ -393,3 +393,97 @@ class TestWhereTheWebGateRuns:
         assert "pnpm run gate" in web_job
         # Its fresh checkout checks every tracked file, not only the manifests.
         assert "git diff --exit-code -- ." in web_job
+
+
+def _commands(run: MagicMock) -> list[list[str]]:
+    """The commands a patched ``subprocess.run`` was called with."""
+    return [list(c.args[0]) for c in run.call_args_list]
+
+
+@pytest.mark.unit
+class TestComposeAndCaddyInTheLintStage:
+    """The fleet's Compose file and both Caddyfiles, with the local Caddy image only."""
+
+    def test_every_compose_file_is_validated_with_its_profiles(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", return_value=_done(0)) as run,
+        ):
+            assert ci._stage_containerfile_lint() is None
+        compose = [c for c in _commands(run) if c[0] == "podman-compose"]
+        assert compose == [
+            ["podman-compose", "-f", "compose.yml", "config", "--quiet"],
+            [
+                "podman-compose",
+                "-f",
+                "deploy/fleet/compose.yml",
+                "--profile",
+                "proxy",
+                "config",
+                "--quiet",
+            ],
+        ]
+
+    def test_every_validated_file_exists_with_its_placeholders(self) -> None:
+        """A moved file or a reworded placeholder would only show as a red stage."""
+        for compose_file, _ in ci.COMPOSE_FILES:
+            assert (ci.PROJECT_ROOT / compose_file).is_file(), compose_file
+        for caddyfile, stand_ins in ci.CADDYFILES.items():
+            text = (ci.PROJECT_ROOT / caddyfile).read_text(encoding="utf-8")
+            assert all(placeholder in text for placeholder in stand_ins), caddyfile
+
+    def test_the_caddyfiles_run_in_the_local_image_without_pull_or_network(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", return_value=_done(0)) as run,
+        ):
+            assert ci._stage_containerfile_lint() is None
+        validate = [c for c in _commands(run) if c[:2] == ["podman", "run"]]
+        assert len(validate) == len(ci.CADDYFILES)
+        for command in validate:
+            assert "--pull=never" in command
+            assert "--network=none" in command
+            assert ci.CADDY_IMAGE in command
+            assert command[-6:] == [
+                "caddy",
+                "validate",
+                "--config",
+                "/etc/caddy/Caddyfile",
+                "--adapter",
+                "caddyfile",
+            ]
+
+    def test_a_missing_image_is_a_named_warning_and_nothing_is_pulled(self) -> None:
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+            return _done(1 if cmd[:3] == ["podman", "image", "exists"] else 0)
+
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", side_effect=run) as called,
+        ):
+            note = ci._stage_containerfile_lint()
+        assert note == StageNote("caddy:2-alpine not found")
+        assert not [
+            c for c in _commands(called) if c[:2] in (["podman", "run"], ["podman", "pull"])
+        ]
+
+    def test_missing_podman_is_a_named_warning(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which("podman")),
+            patch("ci.subprocess.run", return_value=_done(0)),
+        ):
+            assert ci._stage_containerfile_lint() == StageNote("podman not found")
+
+    def test_an_invalid_caddyfile_fails_the_stage(self) -> None:
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["podman", "run"]:
+                return subprocess.CompletedProcess(cmd, 1, "", '{"level":"error","msg":"x"}')
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", side_effect=run),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            ci._stage_containerfile_lint()
+        assert exit_info.value.code == 1

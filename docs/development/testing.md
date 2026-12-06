@@ -250,7 +250,7 @@ The `just ci` command runs these stages in order:
 | ------------------ | -------- | ------------------------------------------------ |
 | Lock-File Check    | No       | `uv lock --check`                                |
 | Dep Audit          | No       | `pip-audit` (skipped by default in dev)           |
-| Containerfile Lint | No       | Hadolint, ansible-lint, `podman-compose config`  |
+| Containerfile Lint | No       | Hadolint, ansible-lint, Compose files, Caddyfiles |
 | Ruff Lint          | Yes      | Linting + formatting                              |
 | Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
 | Test Tiers         | Yes      | One tier marker per test, in its directory (§2)   |
@@ -265,8 +265,12 @@ The `just ci` command runs these stages in order:
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
 
 The Containerfile Lint also runs `ansible-lint --offline` on the deploy
-playbook (`deploy/prototype/station.yml`). It shows **WARN** with the tool's
-name when hadolint, ansible-lint or `podman-compose` is missing here, counted
+playbook (`deploy/prototype/station.yml`), `podman-compose config` on
+`compose.yml` and `deploy/fleet/compose.yml` (with its profile `proxy`), and
+`caddy validate` on `services/gateway/Caddyfile` and `deploy/fleet/Caddyfile`,
+in the local `caddy:2-alpine` image without a pull or a network; a stand-in
+bcrypt hash fills the logins. It shows **WARN** with the tool's name when
+hadolint, ansible-lint, `podman-compose`, Podman or the Caddy image is missing here, counted
 as a non-critical warning, never PASS; ansible-lint is also looked for in
 Homebrew's `bin`, which not every PATH names. The Web Gate fails without
 `pnpm` or `node`, when its install or gate fails, and when the install changes
