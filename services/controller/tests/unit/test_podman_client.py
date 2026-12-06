@@ -370,6 +370,26 @@ class TestSilvasonicPodmanClientListContainers:
         assert result[0]["name"] == "silvasonic-recorder-mic1"
         assert result[0]["status"] == "running"
 
+    def test_lists_running_containers_only(self) -> None:
+        """An exited worker must not count as running, or it is never created again.
+
+        ``list_containers`` leaves ``all`` out, and podman-py documents
+        ``all=False`` (running containers only) as its default.
+        """
+        from podman.domain.containers_manager import ContainersManager
+
+        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client._client = MagicMock()
+        client._client.containers.list.return_value = []
+        client._connected = True
+
+        client.list_managed_containers()
+
+        assert "all" not in client._client.containers.list.call_args.kwargs
+        assert "If False, only show running containers. Default: False." in (
+            ContainersManager.list.__doc__ or ""
+        )
+
     def test_list_containers_no_client(self) -> None:
         """Returns empty list when not connected."""
         client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)

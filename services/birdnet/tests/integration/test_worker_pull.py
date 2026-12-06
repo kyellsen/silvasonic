@@ -341,3 +341,153 @@ async def test_stale_claim_is_taken_over_fresh_one_is_not(
     assert stale.analysis_state["bats"] == other
     assert stale.analysis_state["birdnet"]["state"] == "done"
     assert alive.analysis_state["birdnet"]["state"] == "running"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_each_takeover_counts_as_an_attempt(station_db: Path, seeded_db: None) -> None:
+    """A claim that ran out is the next attempt; the worker gives up after the last one."""
+    from datetime import UTC, datetime, timedelta
+
+    from silvasonic.core.database.pull import MAX_ATTEMPTS, claim_attempt
+    from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    async def expire(recording_id: Any) -> None:
+        """Age the claim past the lease, as if its worker had died."""
+        async with get_session() as session:
+            rec = await session.get(Recording, recording_id)
+            assert rec is not None
+            stale = AnalysisClaim.at(datetime.now(UTC) - CLAIM_LEASE - timedelta(minutes=1))
+            entry = {**rec.analysis_state["birdnet"], **stale.to_json()}
+            rec.analysis_state = {**rec.analysis_state, "birdnet": entry}
+            await session.commit()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    attempts = [claim_attempt(first.analysis_state, "birdnet")]
+    for _ in range(MAX_ATTEMPTS):
+        await expire(first.id)
+        again = await svc._claim_next_recording()
+        assert again is not None
+        assert again.id == first.id, "the oldest recording is taken over first"
+        attempts.append(claim_attempt(again.analysis_state, "birdnet"))
+
+    assert attempts == list(range(1, MAX_ATTEMPTS + 2))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_released_claim_is_taken_again_at_the_same_attempt(
+    station_db: Path, seeded_db: None
+) -> None:
+    """An orderly stop gives the claim back: retaken at once, the attempt not counted."""
+    from silvasonic.core.database.pull import claim_attempt, release
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    await release("birdnet", first.id)
+    again = await svc._claim_next_recording()
+
+    assert again is not None
+    assert again.id == first.id, "a released claim is taken again at once"
+    assert claim_attempt(again.analysis_state, "birdnet") == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_only_the_first_release_is_uncounted(station_db: Path, seeded_db: None) -> None:
+    """Two releases of one recording give the attempt back once."""
+    from silvasonic.core.database.pull import claim_attempt, release
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    await release("birdnet", first.id)
+    again = await svc._claim_next_recording()
+    assert again is not None and again.id == first.id
+    assert again.analysis_state["birdnet"]["released"] is True, "the claim keeps the mark"
+    await release("birdnet", again.id)
+    third = await svc._claim_next_recording()
+
+    assert third is not None and third.id == first.id, "released at once, all the same"
+    assert claim_attempt(third.analysis_state, "birdnet") == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_recording_that_freezes_the_worker_is_given_up(
+    station_db: Path, seeded_db: None
+) -> None:
+    """Stopped on it again and again, the worker gives it up after the third counted attempt.
+
+    Each cycle is what a recording whose inference never returns does: the
+    worker claims it, the Controller stops the stuck worker, and the
+    cancelled analysis releases the claim (``_release_claim``).
+    """
+    from silvasonic.core.database.pull import MAX_ATTEMPTS, claim_attempt
+    from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    attempts: list[int] = []
+    for _ in range(MAX_ATTEMPTS + 1):
+        claimed = await svc._claim_next_recording()
+        assert claimed is not None
+        attempts.append(claim_attempt(claimed.analysis_state, "birdnet"))
+        frozen = claimed.id
+        await svc._release_claim(claimed.id)
+    claimed = await svc._claim_next_recording()
+    assert claimed is not None and claimed.id == frozen
+
+    assert attempts == [1, 1, 2, 3], "only the first stop is uncounted"
+    assert await svc._give_up_if_exhausted(claimed)
+    async with get_session() as session:
+        rec = await session.get(Recording, frozen)
+    assert rec is not None
+    assert rec.analysis_state["birdnet"]["state"] == "failed"
+    assert rec.analysis_state["birdnet"]["reason"] == REASON_ATTEMPTS_EXHAUSTED
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_release_leaves_a_stored_result(station_db: Path, seeded_db: None) -> None:
+    """Only a claim is given back: a result stored before the release stays."""
+    from silvasonic.core.database.pull import release
+    from silvasonic.core.schemas.analysis import AnalysisState
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    claimed = await svc._claim_next_recording()
+    assert claimed is not None
+    await svc._finish_recording(claimed.id, AnalysisState.done(0))
+    await release("birdnet", claimed.id)
+
+    async with get_session() as session:
+        rec = await session.get(Recording, claimed.id)
+    assert rec is not None
+    assert rec.analysis_state["birdnet"]["state"] == "done"

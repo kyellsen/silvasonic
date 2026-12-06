@@ -20,6 +20,11 @@ dependencies = [
 ]
 dynamic = ["version"]
 
+[project.optional-dependencies]
+# Species pictures and descriptions from Wikipedia (silvasonic.core.enrichment),
+# for the analyzers that look up their species; no other image needs an HTTP client.
+enrichment = ["httpx"]
+
 [tool.hatch.version]
 path = "src/silvasonic/core/__init__.py"
 

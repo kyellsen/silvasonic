@@ -30,7 +30,7 @@
 *   The station database, read-only (SQLite, ADR-0037); a second, writable engine only for write routes while writes are enabled.
 *   The services' heartbeats (ADR-0019), read from Redis behind the narrow `StatusSource` interface (`heartbeats.py`), which ADR-0041 would swap for files.
 *   The Recorder workspace, read-only: its disk usage, and the recordings' audio.
-*   The Analysis Worker workspaces (`birdnet`), read-only: detection clips and species pictures.
+*   The Analysis Worker workspaces (`birdnet`, `bats`), read-only: detection clips and species pictures, each in the workspace of the analyzer that stored it.
 *   The station computer's CPU, memory, temperature and uptime (`/proc`, `/sys/class/thermal`, via `psutil`).
 
 ### Processing
@@ -75,6 +75,7 @@
 | `${SILVASONIC_WORKSPACE_PATH}/database`          | Database directory (read-write mount: SQLite keeps its WAL there) | `/data/database`            |
 | `${SILVASONIC_WORKSPACE_PATH}/recorder:ro`       | Recorder workspace, read-only (Consumer Principle)             | `/data/recorder`               |
 | `${SILVASONIC_WORKSPACE_PATH}/birdnet:ro`        | BirdNET workspace, read-only: clips, species pictures          | `/data/birdnet`                |
+| `${SILVASONIC_WORKSPACE_PATH}/bats:ro`           | Bats workspace, read-only: clips, species pictures             | `/data/bats`                   |
 
 ### Application Settings (Dynamic)
 
