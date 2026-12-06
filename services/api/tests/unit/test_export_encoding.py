@@ -241,7 +241,10 @@ class TestExportQuery:
         [
             (DetectionFilters(species=["turdus-merula"]), "ix_detections_species_id"),
             (DetectionFilters(analyzers=["birdnet"]), "ix_detections_analyzer"),
-            (DetectionFilters(microphones=[uuid.UUID(int=3)]), "ix_recordings_microphone_id"),
+            (
+                DetectionFilters(microphones=[uuid.UUID(int=3)]),
+                "ix_recordings_microphone_id_started_at",
+            ),
         ],
         ids=["species", "analyzer", "microphone"],
     )
