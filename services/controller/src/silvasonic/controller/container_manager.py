@@ -31,7 +31,12 @@ from pathlib import Path
 import structlog
 from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
-from silvasonic.controller.container_spec import KEEP_HOST_GROUPS, Tier2ServiceSpec
+from silvasonic.controller.container_spec import (
+    KEEP_HOST_GROUPS,
+    Tier2ServiceSpec,
+    runtime_labels,
+    without_optional_mounts,
+)
 from silvasonic.controller.podman_client import (
     PodmanUnavailableError,
     SilvasonicPodmanClient,
@@ -127,6 +132,7 @@ class ContainerManager:
                 labels.get("io.silvasonic.config_hash") == spec.config_hash
             )
             young = age_s is not None and 0 <= age_s < IN_PROGRESS_S
+            refused = False
             # A start in flight from this process waits like any start in
             # progress; an old one whose start timed out before is replaced
             # below instead of being sent the same start again.
@@ -136,8 +142,15 @@ class ContainerManager:
                 and not self._podman.is_starting(spec.name)
                 and (spec.name not in self._timed_out_starts or young)
             ):
-                return self._start_created(spec, age_s)
-            if status in _IN_PROGRESS_STATES and young and age_s is not None:
+                info, deferred = self._start_created(spec, age_s)
+                if info is not None or deferred:
+                    return info, deferred
+                refused = True
+                # Refused (a mount source gone with the tmpfs after a reboot,
+                # say): sending the same start again would fail every cycle.
+                # Replaced below, and the fresh create may go without the
+                # optional mount.
+            if status in _IN_PROGRESS_STATES and young and age_s is not None and not refused:
                 log.info(
                     "container_manager.start.in_progress",
                     name=spec.name,
@@ -159,11 +172,10 @@ class ContainerManager:
             self.stop_and_remove(spec.name)
 
         try:
-            self._ensure_mount_dirs(spec)
+            spec = self._ensure_mount_dirs(spec)
             # Ensure the owner label matches this manager's identity (test isolation).
             spec.labels["io.silvasonic.owner"] = self._owner_profile
-            run_kwargs = self._build_run_kwargs(spec)
-            container = self._podman.create_and_start(**run_kwargs)
+            container = self._create_and_start(spec)
 
             log.info(
                 "container_manager.started",
@@ -180,16 +192,52 @@ class ContainerManager:
             )
             return None, _unknown_outcome(e)
 
+    def _create_and_start(self, spec: Tier2ServiceSpec) -> object:
+        """Create and start ``spec``; a refused start is tried once without optional mounts.
+
+        Podman refuses a bind mount whose source is missing on the host,
+        which the Controller cannot see from its container: the runtime
+        directory may have been made anew since the Controller started.  A
+        status file must never keep a Recorder from recording (ADR-0041 §5),
+        so the start is repeated without it.  A start whose outcome is
+        unknown (a timeout) is not repeated: Podman may still be starting it.
+        """
+        try:
+            return self._podman.create_and_start(**self._build_run_kwargs(spec))
+        except Exception as e:
+            if _unknown_outcome(e) or not any(m.optional for m in spec.mounts):
+                raise
+            log.warning(
+                "container_manager.start_without_optional_mounts",
+                name=spec.name,
+                error_type=type(e).__name__,
+                error=str(e),
+            )
+        return self._podman.create_and_start(
+            **self._build_run_kwargs(without_optional_mounts(spec))
+        )
+
     def _start_created(
         self, spec: Tier2ServiceSpec, age_s: float | None
     ) -> tuple[dict[str, object] | None, bool]:
-        """Send the start a container left in ``created`` never got."""
+        """Send the start a container left in ``created`` never got.
+
+        Its mount directories are made first, as for a fresh start: a tmpfs
+        is empty after a reboot.  One whose optional mount cannot be made is
+        not started (the caller replaces it, without the mount).
+
+        Returns:
+            As :meth:`_start`; ``(None, False)`` for a start that was refused
+            and may be replaced.
+        """
         log.info(
             "container_manager.start.starting_created",
             name=spec.name,
             age_s=None if age_s is None else round(age_s, 1),
         )
         try:
+            if self._ensure_mount_dirs(spec) is not spec:
+                return None, False
             container = self._podman.start_existing(spec.name)
         except Exception as e:
             timed_out = is_timeout(e)
@@ -207,17 +255,42 @@ class ContainerManager:
         return container_info(container), False
 
     @staticmethod
-    def _ensure_mount_dirs(spec: Tier2ServiceSpec) -> None:
-        """Create bind-mount source directories on the host if needed."""
+    def _ensure_mount_dirs(spec: Tier2ServiceSpec) -> Tier2ServiceSpec:
+        """Create bind-mount source directories on the host if needed.
+
+        Returns the spec to start: without an optional mount whose directory
+        cannot be made.  Its parent is never created: a missing runtime
+        directory means the Controller does not share it with the host, and
+        a directory made here would be the Controller's alone.
+
+        Raises:
+            OSError: a required mount's directory cannot be made.
+        """
+        kept = []
         for mount_spec in spec.mounts:
             mkdir_path = Path(mount_spec.controller_source or mount_spec.source)
             if not mount_spec.read_only and not mkdir_path.exists():
-                mkdir_path.mkdir(parents=True, exist_ok=True)
+                try:
+                    mkdir_path.mkdir(parents=not mount_spec.optional, exist_ok=True)
+                except OSError as exc:
+                    if not mount_spec.optional:
+                        raise
+                    log.warning(
+                        "container_manager.optional_mount_skipped",
+                        path=str(mkdir_path),
+                        name=spec.name,
+                        error=str(exc),
+                    )
+                    continue
                 log.info(
                     "container_manager.mkdir",
                     path=str(mkdir_path),
                     name=spec.name,
                 )
+            kept.append(mount_spec)
+        if len(kept) == len(spec.mounts):
+            return spec
+        return without_optional_mounts(spec)
 
     @staticmethod
     def _build_run_kwargs(spec: Tier2ServiceSpec) -> dict[str, object]:
@@ -238,7 +311,8 @@ class ContainerManager:
             "network_mode": "bridge",
             "networks": {spec.network: {}},
             "environment": spec.environment,
-            "labels": spec.labels,
+            # The runtime directory's host path is not hashed; the label keeps it.
+            "labels": {**spec.labels, **runtime_labels(spec)},
             "volumes": volumes,
             "privileged": spec.privileged,
             "restart_policy": {

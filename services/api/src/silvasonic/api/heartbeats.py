@@ -1,14 +1,17 @@
 """The services' live status, read behind one narrow interface.
 
 Every service publishes a heartbeat (ADR-0019, ``HeartbeatPayload``): its
-health, its activity and service-specific ``meta``, every ten seconds.  Today
-the heartbeat is a Redis key ``silvasonic:status:<instance_id>`` that expires
-after three intervals, so a missing key is a service that stopped reporting.
+health, its activity and service-specific ``meta``, every ten seconds.  It
+writes it to two places while ADR-0041 §5 is staged: the file
+``<runtime>/<instance_id>/status.json`` and the Redis key
+``silvasonic:status:<instance_id>``, which expires after three intervals.
 
-ADR-0041 (proposed) moves the heartbeat into a file per service in a runtime
-directory.  The routes therefore read heartbeats only as :class:`Heartbeats`
-from a :class:`StatusSource`; that decision replaces :class:`RedisStatusSource`
-and nothing else.
+The routes read heartbeats only as :class:`Heartbeats` from a
+:class:`StatusSource`.  Where the API has a runtime directory
+(``SILVASONIC_RUNTIME_PATH``) that is :class:`FileStatusSource`, otherwise
+:class:`RedisStatusSource`; dropping Redis later removes the second and
+nothing else.  A status file that has not changed for three of its writer's
+intervals counts as gone, measured on the API's own monotonic clock.
 
 A source that cannot be read answers :meth:`Heartbeats.unavailable`: then
 nothing is known about any service, which is not the same as "no service
@@ -18,15 +21,18 @@ broker slows a status request by at most that long and never fails it.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 import structlog
 from pydantic import ValidationError
 from redis.asyncio import Redis
-from silvasonic.core.heartbeat import HeartbeatPayload
+from silvasonic.core.runtime_status import Freshness, read_status_files
+from silvasonic.core.schemas.status import HeartbeatPayload
 
 logger = structlog.get_logger()
 
@@ -143,6 +149,70 @@ class RedisStatusSource:
         if self._redis is not None:
             await self._redis.aclose()
             self._redis = None
+
+
+class FileStatusSource:
+    """Heartbeats from the status files of the runtime directory (ADR-0041 §5).
+
+    A file that does not validate, names another instance than its
+    directory, or has not changed for its ``stale_after_s`` is left out: that
+    instance does not report.  A runtime directory that cannot be listed
+    makes the whole source unavailable.
+    """
+
+    def __init__(
+        self,
+        runtime_path: Path,
+        *,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        freshness: Freshness | None = None,
+    ) -> None:
+        """Read the directory ``runtime_path``; ``freshness`` replaces the clocks in tests."""
+        self._path = runtime_path
+        self._timeout_s = timeout_s
+        self._freshness = freshness or Freshness()
+        self._was_available = True
+
+    async def read(self) -> Heartbeats:
+        """List the directory, read each status file, keep the fresh ones."""
+        try:
+            files = await asyncio.wait_for(
+                asyncio.to_thread(read_status_files, self._path), timeout=self._timeout_s
+            )
+        except (OSError, TimeoutError) as exc:
+            if self._was_available:
+                logger.warning(
+                    "api.status_source_unavailable",
+                    source="files",
+                    path=str(self._path),
+                    error=str(exc) or type(exc).__name__,
+                )
+            self._was_available = False
+            return Heartbeats.unavailable()
+        if not self._was_available:
+            logger.info("api.status_source_available", source="files")
+        self._was_available = True
+
+        ages = self._freshness.ages(files)
+        by_instance: dict[str, HeartbeatPayload] = {}
+        for status in files:
+            try:
+                beat = HeartbeatPayload.model_validate_json(status.document)
+            except ValidationError as exc:
+                logger.debug("api.heartbeat_unreadable", instance=status.instance, error=str(exc))
+                continue
+            if beat.instance_id != status.instance:
+                logger.debug(
+                    "api.heartbeat_misplaced", instance=status.instance, claims=beat.instance_id
+                )
+                continue
+            if ages[status.instance] > beat.stale_after_s:
+                continue
+            by_instance[status.instance] = beat
+        return Heartbeats(available=True, by_instance=by_instance)
+
+    async def close(self) -> None:
+        """Nothing is held open."""
 
 
 # --- Reading a heartbeat ------------------------------------------------------

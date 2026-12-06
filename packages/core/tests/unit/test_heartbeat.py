@@ -290,3 +290,62 @@ class TestGetRedisConnection:
         result = await get_redis_connection("redis://localhost:6379/0")
 
         assert result is None
+
+
+@pytest.mark.unit
+class TestHeartbeatStatusFile:
+    """The heartbeat writes its status file, with or without Redis (ADR-0041 §5)."""
+
+    async def test_writes_status_file_without_redis(self, tmp_path: Any) -> None:
+        """No Redis client: the file is written, nothing else is attempted."""
+        from silvasonic.core.runtime_status import StatusFileWriter
+
+        writer = StatusFileWriter(tmp_path / "recorder-01")
+        pub = HeartbeatPublisher(
+            redis=None, service_name="recorder", instance_id="recorder-01", status_file=writer
+        )
+        await pub.publish_once({"cpu_percent": 1.0})
+
+        payload = HeartbeatPayload.model_validate_json(writer.path.read_text())
+        assert payload.instance_id == "recorder-01"
+        assert payload.interval_s == pub._interval
+        assert payload.meta["resources"]["cpu_percent"] == 1.0
+
+    async def test_file_written_even_when_redis_fails(self, tmp_path: Any) -> None:
+        """A broken Redis does not keep the status file from being written."""
+        from silvasonic.core.runtime_status import StatusFileWriter
+
+        redis_mock = AsyncMock()
+        redis_mock.set.side_effect = ConnectionError("Redis down")
+        writer = StatusFileWriter(tmp_path / "api")
+        pub = HeartbeatPublisher(
+            redis=redis_mock, service_name="api", instance_id="api", status_file=writer
+        )
+        await pub.publish_once({})
+
+        assert writer.path.is_file()
+
+    async def test_attach_redis_publishes_from_then_on(self) -> None:
+        """A client attached later receives the next heartbeat."""
+        pub = HeartbeatPublisher(redis=None, service_name="api", instance_id="api")
+        await pub.publish_once({})
+        redis_mock = AsyncMock()
+        pub.attach_redis(redis_mock)
+        await pub.publish_once({})
+
+        assert pub.redis is redis_mock
+        redis_mock.set.assert_awaited_once()
+        redis_mock.publish.assert_awaited_once()
+
+    async def test_a_failing_file_never_costs_the_redis_heartbeat(self) -> None:
+        """Whatever the status file raises, the watchdog's Redis key is still written."""
+        writer = MagicMock()
+        writer.write.side_effect = RuntimeError("unexpected")
+        redis_mock = AsyncMock()
+        pub = HeartbeatPublisher(
+            redis=redis_mock, service_name="recorder", instance_id="mic-1", status_file=writer
+        )
+        await pub.publish_once({})
+
+        redis_mock.set.assert_awaited_once()
+        redis_mock.publish.assert_awaited_once()

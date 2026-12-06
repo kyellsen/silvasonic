@@ -21,6 +21,17 @@
 # name, the images were never the ones started (2026-12-06).
 name: silvasonic
 
+# The runtime directory (ADR-0041 §5): status files in memory, at
+# SILVASONIC_RUNTIME_PATH on the host ($XDG_RUNTIME_DIR/silvasonic unless .env
+# says otherwise). scripts/compose.py creates it and each Tier 1 service's
+# subdirectory before podman-compose runs, and exports the variable; it falls
+# back to another directory rather than let a mount stop a start, unless no
+# candidate can be made at all. In a
+# container the directory is /run/silvasonic, and `environment:` says so over
+# the host path `env_file:` would pass. A service mounts its own subdirectory
+# read-write; the Controller mounts the whole directory read-write (it makes
+# the Tier 2 subdirectories), the API reads it whole.
+
 # Every image `just ci` builds carries that run's build ID, and its system and
 # smoke stages check it (silvasonic.test_utils.built_images). Empty otherwise.
 x-build-labels: &build-labels
@@ -100,6 +111,9 @@ services:
       SILVASONIC_RECORDER_WORKSPACE_LOCAL: /app/recorder-workspace
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
+      SILVASONIC_RUNTIME_PATH: /run/silvasonic
+      # Where Podman finds it, for the Tier 2 containers' mounts
+      SILVASONIC_RUNTIME_HOST_PATH: ${SILVASONIC_RUNTIME_PATH}
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_CONTROLLER_PORT:-9100}:9100"
     volumes:
@@ -109,6 +123,7 @@ services:
       - ${SILVASONIC_WORKSPACE_PATH}/controller:/app/workspace:z
       - ${SILVASONIC_WORKSPACE_PATH}/recorder:/app/recorder-workspace:z
       - ${SILVASONIC_PODMAN_SOCKET}:/var/run/container.sock:z
+      - ${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z  # Runtime directory (ADR-0041)
       - ./config:/app/config:ro,z  # Factory defaults + microphone profiles
     depends_on:
       database-migrate:
@@ -140,6 +155,7 @@ services:
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_PROCESSOR_PORT: "9200"  # Container port; .env picks the host port
+      SILVASONIC_RUNTIME_PATH: /run/silvasonic
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_PROCESSOR_PORT:-9200}:9200"
     volumes:
@@ -154,6 +170,8 @@ services:
       # Analysis Worker workspaces: RW — Janitor delete authority for clips (Issue 008)
       - ${SILVASONIC_WORKSPACE_PATH}/birdnet:/data/birdnet:z
       - ${SILVASONIC_WORKSPACE_PATH}/bats:/data/bats:z
+      # Its own runtime subdirectory: the status file (ADR-0041).
+      - ${SILVASONIC_RUNTIME_PATH}/processor:/run/silvasonic/processor:z
     depends_on:
       database-migrate:
         condition: service_completed_successfully
@@ -292,6 +310,7 @@ services:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_API_ROOT_PATH: /web-mock
       SILVASONIC_WEB_MOCK_PORT: "8001"  # Container port; .env picks the host port
+      SILVASONIC_RUNTIME_PATH: /run/silvasonic
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_WEB_MOCK_PORT:-8001}:8001"
     depends_on:
@@ -303,6 +322,7 @@ services:
       # Station database (SQLite, ADR-0037): the directory, because SQLite
       # keeps its WAL and lock index beside the file.
       - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
+      - ${SILVASONIC_RUNTIME_PATH}/web-mock:/run/silvasonic/web-mock:z
     networks:
       - silvasonic-net
     healthcheck:
@@ -328,6 +348,7 @@ services:
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_API_PORT: "8000"  # Container port; .env picks the host port
+      SILVASONIC_RUNTIME_PATH: /run/silvasonic
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_API_PORT:-8000}:8000"
     volumes:
@@ -342,6 +363,10 @@ services:
       # pictures served from them.
       - ${SILVASONIC_WORKSPACE_PATH}/birdnet:/data/birdnet:ro,z
       - ${SILVASONIC_WORKSPACE_PATH}/bats:/data/bats:ro,z
+      # Runtime directory: every service's status read-only, for
+      # /station/status and /modules; its own subdirectory read-write.
+      - ${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:ro,z
+      - ${SILVASONIC_RUNTIME_PATH}/api:/run/silvasonic/api:z
     depends_on:
       database-migrate:
         condition: service_completed_successfully
@@ -388,6 +413,9 @@ services:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_HEARTBEAT_INTERVAL_S: ${SILVASONIC_HEARTBEAT_INTERVAL_S:-10}
       SILVASONIC_DEVELOPMENT_MODE: ${SILVASONIC_DEVELOPMENT_MODE:-false}
+      SILVASONIC_RUNTIME_PATH: /run/silvasonic
+    volumes:
+      - ${SILVASONIC_RUNTIME_PATH}/fleet-agent:/run/silvasonic/fleet-agent:z
     depends_on:
       api:
         condition: service_healthy

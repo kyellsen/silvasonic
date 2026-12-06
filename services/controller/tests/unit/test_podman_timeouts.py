@@ -195,6 +195,7 @@ class TestCreateAndStart:
     def test_a_refused_start_removes_the_container(self) -> None:
         client = _connected()
         container = client._start_client.containers.create.return_value
+        container.attrs = {"State": {"Status": "created"}}
         container.start.side_effect = APIError("cannot start")
 
         with pytest.raises(APIError):
@@ -295,6 +296,7 @@ class TestStartExisting:
     def test_a_refused_start_removes_it(self) -> None:
         client = _connected()
         container = client._start_client.containers.get.return_value
+        container.attrs = {"State": {"Status": "created"}}
         container.start.side_effect = APIError("OCI runtime error")
         with pytest.raises(APIError):
             client.start_existing("rec")
@@ -306,6 +308,34 @@ class TestStartExisting:
         container = client._start_client.containers.get.return_value
         container.start.side_effect = requests.exceptions.ReadTimeout("slow")
         with pytest.raises(requests.exceptions.ReadTimeout):
+            client.start_existing("rec")
+        container.remove.assert_not_called()
+
+    def test_a_refused_start_of_a_container_running_meanwhile_keeps_it(self) -> None:
+        """L-4: an earlier start that timed out may finish while this one waits.
+
+        Podman then refuses this start ("must be in Created or Stopped
+        state"); the container runs, and force-removing it would kill a
+        Recorder that has just started, without a graceful stop.
+        """
+        client = _connected()
+        container = client._start_client.containers.get.return_value
+        container.attrs = {"State": {"Status": "created"}}
+        container.start.side_effect = APIError("container state improper")
+        container.reload.side_effect = lambda: container.attrs.update(
+            {"State": {"Status": "running"}}
+        )
+        assert client.start_existing("rec") is container
+        container.remove.assert_not_called()
+        assert not client.is_starting("rec")
+
+    def test_a_refused_start_whose_state_cannot_be_read_leaves_it(self) -> None:
+        """Running or not is unknown: nothing is removed, the outcome is unknown."""
+        client = _connected()
+        container = client._start_client.containers.get.return_value
+        container.start.side_effect = APIError("container state improper")
+        container.reload.side_effect = APIError("inspect failed")
+        with pytest.raises(PodmanUnavailableError):
             client.start_existing("rec")
         container.remove.assert_not_called()
 

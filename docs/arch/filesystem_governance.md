@@ -27,6 +27,12 @@ The system makes a strict distinction between immutable code (Repository) and mu
     *   This is the **only** location where containers are permitted to persist data.
     *   Deleting this directory is equivalent to a "Factory Reset".
 
+### The Runtime Directory (Volatile State)
+*   **Path:** `SILVASONIC_RUNTIME_PATH` (Default: `$XDG_RUNTIME_DIR/silvasonic`, a tmpfs); `/run/silvasonic` inside a container.
+*   **Content:** One subdirectory per service instance with its `status.json` (ADR-0041 §5). Nothing in it reaches the storage medium or survives a reboot.
+*   **Not a condition for a start:** Podman refuses a mount whose source is missing, so `scripts/compose.py` falls back, loudly, to `silvasonic-runtime-<uid>` in the temporary directory and then to the checkout's `.tmp/runtime` when the configured directory cannot be made. A missing runtime directory costs the status files their place in memory, not the start of the Controller or a Recorder, unless no candidate can be made at all (no runtime directory, an unusable temporary directory and a full checkout disk): the configured path is then exported anyway and Podman refuses the Tier 1 mounts as before. A Recorder's own runtime mount is optional either way (see the Controller's README). The station's user unit (`deploy/prototype/station.yml`) starts the stack with `just start`, which goes through the same code at every boot.
+*   **Access Rule:** `scripts/compose.py` creates it and the Tier 1 subdirectories before every compose command; the Controller creates the Tier 2 subdirectories. A service mounts only its own subdirectory read-write; the Controller mounts the whole directory read-write, the API reads it whole. It never holds data that must be kept.
+
 ---
 
 ## 2. Domain-Driven Workspace Structure
