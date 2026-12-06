@@ -1,0 +1,203 @@
+// The station's settings as rows a person reads (GET /settings). No field is
+// listed here: every field the station sends is shown, so a field a later
+// release adds to a section appears without a change to the app.
+//
+// - The label is the message `settings_field_<section>_<path>` (a nested
+//   field's path joined by `_`); a field without one is shown by its name, as
+//   it came (labels.ts does the same for enum values).
+// - The value is formatted by the unit its name ends in (contract,
+//   Conventions; ADR-0033): `_percent`, `_bytes_per_s`, `_bytes`, `_s`, `_h`,
+//   `_days`, `_hz`, `_db`; a `confidence` is 0–1. A daily window `{start,
+//   end}` reads as a span, a nested object as its own rows.
+import type { Schemas } from "#lib/api/client.ts";
+import { formatBytes } from "#lib/format/bytes.ts";
+import { formatDays, formatDuration, formatSampleRate } from "#lib/format/duration.ts";
+import { formatConfidence, formatPercent } from "#lib/format/number.ts";
+import { messageByKey } from "#lib/i18n/locale.svelte.ts";
+import { analyzerLabel } from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+
+/** The key of `GET /settings` that is no section. */
+export const INVALID_KEY = "invalid_sections";
+
+type Values = Record<string, unknown>;
+
+/** One row of a section: what it is, and its value for a person. */
+export interface SettingRow {
+  key: string;
+  term: string;
+  value: string;
+}
+
+/** One section as the page shows it: its rows, or the problem that keeps them back. */
+export interface SettingsSection {
+  name: string;
+  title: string;
+  rows: SettingRow[];
+  problem: Schemas["Problem"] | null;
+}
+
+const SECTION_TITLES: Record<string, () => string> = {
+  recording: () => m.settings_section_recording(),
+  storage: () => m.settings_section_storage(),
+  sync: () => m.settings_section_sync(),
+};
+
+/** A section's title: the app's words, an analyzer under its maker's name. */
+export function sectionTitle(name: string): string {
+  return SECTION_TITLES[name]?.() ?? analyzerLabel(name);
+}
+
+/** A field's label, or its path as it came. */
+export function fieldLabel(section: string, path: string[]): string {
+  return messageByKey(`settings_field_${section}_${path.join("_")}`) ?? path.join(" › ");
+}
+
+const WORDS: Record<string, () => string> = {
+  oldest_first: () => m.settings_order_oldest_first(),
+  newest_first: () => m.settings_order_newest_first(),
+};
+
+/** What `null` means for a field, where the station gives it a meaning. */
+const NULL_WORDS: Record<string, () => string> = {
+  "sync.bandwidth_limit_bytes_per_s": () => m.settings_value_unlimited(),
+  "sync.window": () => m.settings_value_always(),
+  "storage.detection_max_age_days": () => m.settings_value_keep(),
+  "sync.archive.budget_bytes": () => m.settings_value_no_budget(),
+};
+
+function isWindow(value: unknown): value is { start: string; end: string } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 2 &&
+    typeof (value as Values).start === "string" &&
+    typeof (value as Values).end === "string"
+  );
+}
+
+function decimal(value: number, locale: string, digits: number): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(value);
+}
+
+function unit(value: number, name: string, locale: string, digits: number): string {
+  return new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: name,
+    unitDisplay: "short",
+    maximumFractionDigits: digits,
+  }).format(value);
+}
+
+/** Seconds: below a minute with its fraction (`0.25 s`), above as a duration. */
+function seconds(value: number, locale: string): string {
+  return value >= 60 ? formatDuration(value, locale) : unit(value, "second", locale, 2);
+}
+
+function hertz(value: number, locale: string): string {
+  return value >= 1000 ? formatSampleRate(value, locale) : `${decimal(value, locale, 1)}\u00a0Hz`;
+}
+
+function number(name: string, value: number, locale: string): string {
+  if (name.endsWith("_percent"))
+    return formatPercent(value, locale, Number.isInteger(value) ? 0 : 1);
+  if (name.endsWith("_bytes_per_s"))
+    return m.settings_per_second({ amount: formatBytes(value, locale) });
+  if (name.endsWith("_bytes")) return formatBytes(value, locale);
+  if (name.endsWith("_s")) return seconds(value, locale);
+  if (name.endsWith("_h")) return unit(value, "hour", locale, 1);
+  if (name.endsWith("_days")) return formatDays(value, locale);
+  if (name.endsWith("_hz")) return hertz(value, locale);
+  if (name.endsWith("_db")) return `${decimal(value, locale, 1)}\u00a0dB`;
+  if (name.includes("confidence")) return formatConfidence(value, locale);
+  return decimal(value, locale, 2);
+}
+
+/** One value for a person; `where` is `section.path`, for the meaning of `null`. */
+export function formatSetting(where: string, value: unknown, locale: string): string {
+  const name = where.split(".").at(-1) ?? where;
+  if (value === null || value === undefined)
+    return NULL_WORDS[where]?.() ?? m.settings_value_not_set();
+  if (typeof value === "boolean") return value ? m.settings_value_yes() : m.settings_value_no();
+  if (typeof value === "number") return number(name, value, locale);
+  if (typeof value === "string") return WORDS[value]?.() ?? value;
+  if (Array.isArray(value)) {
+    return value.length === 0
+      ? m.settings_value_none()
+      : value.map((item) => formatSetting(where, item, locale)).join(", ");
+  }
+  if (isWindow(value)) return `${value.start}\u2013${value.end}`;
+  return JSON.stringify(value);
+}
+
+/** The rows of one section; a nested object (not a window) gives rows of its own. */
+export function settingRows(
+  section: string,
+  values: Values,
+  locale: string,
+  path: string[] = [],
+): SettingRow[] {
+  return Object.entries(values).flatMap(([name, value]) => {
+    const here = [...path, name];
+    const nested =
+      typeof value === "object" && value !== null && !Array.isArray(value) && !isWindow(value);
+    if (nested) return settingRows(section, value as Values, locale, here);
+    return [
+      {
+        key: here.join("."),
+        term: fieldLabel(section, here),
+        value: formatSetting([section, ...here].join("."), value, locale),
+      },
+    ];
+  });
+}
+
+/**
+ * The sections of `GET /settings` in the order the station sends them, the
+ * ones it cannot read after them with their problem.
+ */
+export function settingsSections(settings: Schemas["Settings"], locale: string): SettingsSection[] {
+  const invalid = settings.invalid_sections ?? {};
+  const read = Object.entries(settings as Record<string, unknown>)
+    .filter(([name, values]) => name !== INVALID_KEY && typeof values === "object" && values)
+    .map(([name, values]) => ({
+      name,
+      title: sectionTitle(name),
+      rows: settingRows(name, values as Values, locale),
+      problem: null,
+    }));
+  const broken = Object.entries(invalid).map(([name, problem]) => ({
+    name,
+    title: sectionTitle(name),
+    rows: [],
+    problem,
+  }));
+  return [...read, ...broken];
+}
+
+/**
+ * The rejected fields of an unreadable section, one row per field: what the
+ * station says is wrong with it (in its own words, like a problem's detail).
+ */
+export function problemRows(section: string, problem: Schemas["Problem"]): SettingRow[] {
+  const byField = new Map<string, string[]>();
+  for (const error of problem.errors ?? []) {
+    const reasons = byField.get(error.pointer) ?? [];
+    reasons.push(error.detail ?? error.code);
+    byField.set(error.pointer, reasons);
+  }
+  return [...byField].map(([pointer, reasons]) => ({
+    key: pointer,
+    term: pointerLabel(section, pointer),
+    value: reasons.join("; "),
+  }));
+}
+
+/** The field a problem's `errors` entry points at (`/archive/budget_bytes`), for a person. */
+export function pointerLabel(section: string, pointer: string): string {
+  const path = pointer
+    .split("/")
+    .slice(1)
+    .map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"));
+  return path.length === 0 ? m.settings_invalid_whole() : fieldLabel(section, path);
+}

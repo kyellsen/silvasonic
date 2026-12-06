@@ -2,13 +2,20 @@
 // Settings. Every setting has one home here (web_interface_shell.md §6):
 // language and appearance are the first two; the header of the wide shell
 // only offers shortcuts to them, and the phone shell has them here alone.
-// The station's own settings join once the API takes writes.
-import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
-import EmptyState from "#lib/components/EmptyState.svelte";
+// The station's own settings follow, read-only, section by section as
+// GET /settings sends them (lib/settings/fields.ts); changing them joins
+// once the API takes writes to them.
+import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
+import { onMount } from "svelte";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
+import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
-import { i18n, LANGUAGE_NAMES } from "#lib/i18n/locale.svelte.ts";
+import QueryView from "#lib/components/QueryView.svelte";
+import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { problemRows, settingsSections } from "#lib/settings/fields.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import type { ThemeChoice } from "#lib/theme/theme.ts";
 
@@ -20,6 +27,14 @@ const THEMES: { value: ThemeChoice; label: () => string }[] = [
 
 const OPTION =
   "flex min-h-11 flex-1 items-center justify-center rounded-md px-3 text-base text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring";
+
+const settings = new Query<Schemas["Settings"]>();
+
+// Read once on opening: settings change rarely, and not from here.
+onMount(() => {
+  void settings.load((signal) => call(api.GET("/settings", { signal })));
+  return () => settings.abort();
+});
 </script>
 
 <PageHead title={m.nav_settings()} />
@@ -66,10 +81,33 @@ const OPTION =
       </fieldset>
     </div>
   </Panel>
-  <EmptyState
-    kind="unavailable"
-    icon={SlidersHorizontal}
-    title={m.settings_station_title()}
-    text={m.settings_station_text()}
-  />
+
+  <Panel title={m.settings_station()}>
+    <p class="mb-4 text-sm text-muted-foreground" data-testid="settings-read-only">
+      {m.settings_station_read_only()}
+    </p>
+    <QueryView state={settings.state} lines={8}>
+      {#snippet children(data)}
+        <div class="space-y-5" data-testid="station-settings">
+          {#each settingsSections(data, i18n.locale) as section (section.name)}
+            <section data-section={section.name}>
+              <h3 class="mb-1 text-sm font-medium">{section.title}</h3>
+              {#if section.problem}
+                <div class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm" role="alert">
+                  <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
+                  <div class="min-w-0">
+                    <p class="text-danger-text">{problemText(section.problem)}</p>
+                    <p class="text-muted-foreground">{m.settings_invalid_text()}</p>
+                    <Facts rows={problemRows(section.name, section.problem)} />
+                  </div>
+                </div>
+              {:else}
+                <Facts rows={section.rows} />
+              {/if}
+            </section>
+          {/each}
+        </div>
+      {/snippet}
+    </QueryView>
+  </Panel>
 </div>
