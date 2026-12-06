@@ -18,6 +18,20 @@ import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "memory_cap.py"
 
+# Grows by 16 MiB at a time until something stops it.
+_GROW = "chunks = []\nwhile True:\n    chunks.append(bytearray(16 * 1024 * 1024))\n"
+
+
+def _unit_gone(unit: str) -> bool:
+    """The scope is neither running nor kept as failed."""
+    shown = subprocess.run(
+        ["systemctl", "--user", "list-units", f"{unit}.scope", "--all", "--no-legend"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return shown.stdout.strip() == ""
+
 
 def _load() -> ModuleType:
     spec = importlib.util.spec_from_file_location("memory_cap_under_test", _SCRIPT)
@@ -55,15 +69,61 @@ class TestRealScope:
         left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
         assert left.stdout == "", f"orphan still running: {left.stdout}"
 
+    def test_a_child_past_the_memory_cap_names_the_memory_cap(
+        self,
+        memory_cap: ModuleType,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The real form: pytest stays while one worker grows past the cap.
+
+        The kernel kills the child, systemd stops the rest with SIGTERM, and
+        the stage still names the memory cap.
+        """
+        monkeypatch.setenv(memory_cap.MEMORY_MAX_VAR, "64M")
+        parent = (
+            "import subprocess, sys, time\n"
+            f"subprocess.run([sys.executable, '-c', {_GROW!r}])\n"
+            "time.sleep(60)\n"
+        )
+        stage = f"oom child {uuid.uuid4().hex[:8]}"
+
+        result = memory_cap.run_capped([sys.executable, "-c", parent], stage=stage, cwd=tmp_path)
+
+        assert result.returncode != 0
+        assert "memory cap" in capsys.readouterr().out
+        assert _unit_gone(memory_cap.unit_name(stage))
+
+    def test_a_stage_past_the_runtime_cap_names_the_runtime_cap(
+        self,
+        memory_cap: ModuleType,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv(memory_cap.RUNTIME_MAX_VAR, "2")
+        stage = f"runtime {uuid.uuid4().hex[:8]}"
+
+        result = memory_cap.run_capped(["sleep", "60"], stage=stage, cwd=tmp_path)
+
+        assert result.returncode != 0
+        assert "runtime cap" in capsys.readouterr().out
+        assert _unit_gone(memory_cap.unit_name(stage))
+
     def test_a_stage_past_the_memory_cap_is_killed(
-        self, memory_cap: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        memory_cap: ModuleType,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Growing past MemoryMax ends the stage instead of the user's session."""
         monkeypatch.setenv(memory_cap.MEMORY_MAX_VAR, "64M")
-        grow = "chunks = []\nwhile True:\n    chunks.append(bytearray(16 * 1024 * 1024))\n"
 
         result = memory_cap.run_capped(
-            [sys.executable, "-c", grow], stage="memory cap probe", cwd=tmp_path
+            [sys.executable, "-c", _GROW], stage="memory cap probe", cwd=tmp_path
         )
 
         assert result.returncode in {137, -9}
+        assert "memory cap" in capsys.readouterr().out

@@ -14,6 +14,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from silvasonic.test_utils.built_images import check_built_images
 from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
@@ -27,6 +28,15 @@ def _container(image: str) -> DockerContainer:
     (database errors, startup lines) pass or fail without having read a line.
     """
     return DockerContainer(image).with_kwargs(log_config={"type": "k8s-file"})
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _images_of_this_build() -> None:
+    """Fail before the first test if the images to start are not this run's build.
+
+    Two gate runs on 2026-12-06 tested an older build under the same name.
+    """
+    check_built_images("Smoke tests")
 
 
 # ── Helper ────────────────────────────────────────────────────────────────────

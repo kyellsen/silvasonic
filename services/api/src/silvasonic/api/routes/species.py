@@ -4,7 +4,9 @@ The statistics of a species (``SpeciesStats``) come from the ``detections``
 table, because they need what the hourly rollups do not keep: exact times,
 confidence and the review.  Rejected detections do not count (contract).
 Once detection retention has deleted old detections, the statistics cover
-only those that remain; see the service README.
+only those that remain; see the service README.  The first detection ever
+(``first_ever_detected_at``) is asked for the species of the returned page
+only, so a request never groups the whole table.
 """
 
 from collections.abc import Mapping, Sequence
@@ -57,10 +59,17 @@ from sqlalchemy import (
     select,
     type_coerce,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Species"])
 
-SpeciesSort = Literal["-detection_count", "-last_detected_at", "-first_detected_at", "name"]
+SpeciesSort = Literal[
+    "-detection_count", "detection_count", "-last_detected_at", "-first_detected_at", "name"
+]
+
+#: The count a species never detected in the window sorts by in ``detection_count``
+#: (fewest first): above any real count, so that it comes last there as well.
+NEVER_DETECTED = 2**62
 
 #: ``Slug`` in the contract.
 SLUG_PATTERN = r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
@@ -102,17 +111,32 @@ def window_stats(
     )
 
 
-def first_ever(min_confidence: float | None) -> Subquery:
-    """Per species: the first detection ever (epoch µs), whatever the window."""
+def first_ever(species_ids: Sequence[str], min_confidence: float | None) -> Select[str | None, int]:
+    """Per species of ``species_ids``: the first detection ever (epoch µs), whatever the window.
+
+    Asked after the page is known, for its species only: this reads their
+    detections through ``ix_detections_species_id`` instead of grouping the
+    whole ``detections`` table on every request.
+    """
     return (
-        select(
-            Detection.species_id.label("species_id"),
-            func.min(_STARTED_US).label("first_ever_us"),
-        )
-        .where(*_counted(min_confidence))
+        select(Detection.species_id, func.min(_STARTED_US))
+        .where(Detection.species_id.in_(species_ids), *_counted(min_confidence))
         .group_by(Detection.species_id)
-        .subquery("first_ever")
     )
+
+
+async def first_detections(
+    session: AsyncSession, species_ids: Sequence[str], min_confidence: float | None
+) -> dict[str, int]:
+    """``first_ever`` as a lookup by species id; a species without detections is absent."""
+    if not species_ids:
+        return {}
+    rows = await session.execute(first_ever(species_ids, min_confidence))
+    return {
+        species_id: int(first_us)
+        for species_id, first_us in rows.tuples()
+        if species_id is not None  # never: the filter names the species
+    }
 
 
 def name_expression(languages: Sequence[str]) -> ColumnElement[str]:
@@ -134,6 +158,9 @@ def sort_order(sort: str, stats: Subquery, languages: Sequence[str]) -> SortOrde
             (False, False),
             (str, str),
         )
+    if sort == "detection_count":
+        fewest = func.coalesce(stats.c.detection_count, NEVER_DETECTED)
+        return SortOrder(sort, (fewest, Species.id), (False, False), (int, str))
     column = {
         "-detection_count": func.coalesce(stats.c.detection_count, 0),
         "-last_detected_at": func.coalesce(stats.c.last_us, -1),
@@ -157,26 +184,24 @@ def sort_key(sort: str, row: Any, languages: Sequence[str]) -> tuple[int | str, 
         return (name, species.id)
     value = {
         "-detection_count": row.detection_count or 0,
+        "detection_count": (
+            row.detection_count if row.detection_count is not None else NEVER_DETECTED
+        ),
         "-last_detected_at": row.last_us if row.last_us is not None else -1,
         "-first_detected_at": row.first_us if row.first_us is not None else -1,
     }[sort]
     return (int(value), species.id)
 
 
-def statement(stats: Subquery, ever: Subquery) -> Select[*tuple[Any, ...]]:
-    """Every species with its statistics; ``None`` where it was not detected."""
-    return (
-        select(
-            Species,
-            stats.c.detection_count,
-            stats.c.first_us,
-            stats.c.last_us,
-            stats.c.max_confidence,
-            ever.c.first_ever_us,
-        )
-        .outerjoin(stats, stats.c.species_id == Species.id)
-        .outerjoin(ever, ever.c.species_id == Species.id)
-    )
+def statement(stats: Subquery) -> Select[*tuple[Any, ...]]:
+    """Every species with its statistics in the window; ``None`` where it was not detected."""
+    return select(
+        Species,
+        stats.c.detection_count,
+        stats.c.first_us,
+        stats.c.last_us,
+        stats.c.max_confidence,
+    ).outerjoin(stats, stats.c.species_id == Species.id)
 
 
 def _time(epoch_us: int | None) -> datetime | None:
@@ -189,7 +214,7 @@ def _attribution(*parts: object) -> str | None:
     return text or None
 
 
-def species_of(row: Any, languages: Sequence[str]) -> v1.Species:
+def species_of(row: Any, languages: Sequence[str], first_ever_us: int | None) -> v1.Species:
     """The contract's representation of one species with its statistics."""
     species: Species = row.Species
     name = pick(species.common_names or {}, languages)
@@ -221,7 +246,7 @@ def species_of(row: Any, languages: Sequence[str]) -> v1.Species:
             first_detected_at=_time(row.first_us),
             last_detected_at=_time(row.last_us),
             max_confidence=row.max_confidence,
-            first_ever_detected_at=_time(row.first_ever_us),
+            first_ever_detected_at=_time(first_ever_us),
         ),
     )
 
@@ -245,7 +270,7 @@ async def list_species(
     """Species with their detection statistics over the window (or all history)."""
     check_range(from_, to)
     stats = window_stats(from_, to, min_confidence)
-    query = statement(stats, first_ever(min_confidence))
+    query = statement(stats)
     if detected:
         query = query.where(stats.c.detection_count.is_not(None))
     if q:
@@ -265,15 +290,17 @@ async def list_species(
         query = query.where(Species.watched.is_(watched))
 
     languages = parse_accept_language(accept_language)
-    items, next_cursor = await fetch_page(
+    rows, next_cursor = await fetch_page(
         session,
         query,
         sort_order(sort, stats, languages),
         limit=limit,
         cursor=cursor,
         key_of=lambda row: sort_key(sort, row, languages),
-        item_of=lambda row: species_of(row, languages),
+        item_of=lambda row: row,
     )
+    first = await first_detections(session, [row.Species.id for row in rows], min_confidence)
+    items = [species_of(row, languages, first.get(row.Species.id)) for row in rows]
     return v1.Page[v1.Species](items=items, next_cursor=next_cursor)
 
 
@@ -285,11 +312,12 @@ async def get_species(
 ) -> v1.Species:
     """Portrait of one species, with its statistics over the whole history."""
     stats = window_stats(None, None, None)
-    query = statement(stats, first_ever(None)).where(Species.id == species_id)
+    query = statement(stats).where(Species.id == species_id)
     row = (await session.execute(query)).first()
     if row is None:
         raise not_found("species", species_id)
-    return species_of(row, parse_accept_language(accept_language))
+    first = await first_detections(session, [species_id], None)
+    return species_of(row, parse_accept_language(accept_language), first.get(species_id))
 
 
 @router.api_route("/species/{species_id}/image", methods=["GET", "HEAD"], response_class=Response)
