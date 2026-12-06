@@ -34,7 +34,7 @@
 
 ### Processing
 
-*   Checks the token, binds it to the station of its first report, refuses a body over 256 KiB or a second report within ten seconds, and accepts a repeated report once.
+*   Checks the token, binds an unbound one to the station of its first report if the server does not know that station yet (a token for a known station is created with its id), refuses a body over 256 KiB or a second report within ten seconds, and accepts a repeated report once.
 *   Replaces the station's last report, appends one row of numbers to the history and updates the counts per day.
 *   Judges every station every 30 seconds and at once when a report arrives: silent, a microphone stalled, or neither. It raises and resolves alerts and sends one message for each change.
 *   Once a day it deletes the history rows older than the configured history.
@@ -69,6 +69,7 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 | `SILVASONIC_FLEET_SERVER_PORT`            | Port of the public listener                                                 | `8000`                      |
 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`      | Address of the listener for reading and administration. Loopback unless set; a private address such as the tailnet's at most, never a public one | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_ADMIN_PORT`      | Port of the listener for reading and administration                         | `8001`                      |
+| `SILVASONIC_FLEET_SERVER_FORWARDED_ALLOW_IPS` | The proxy whose `X-Forwarded-For` names the client in the access log; anyone else's is ignored | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
 | `SILVASONIC_FLEET_SERVER_SILENT_AFTER_S`  | Seconds without a report until a station is silent                          | `900`                       |
 | `SILVASONIC_FLEET_SERVER_STALLED_AFTER_S` | Seconds without a segment, by the station's clock, until a microphone is stalled | `900`                  |

@@ -31,18 +31,29 @@ T0 = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
 
 
 class FakeClock:
-    """The server's clock, set by the test."""
+    """The server's clock, set by the test, and the monotonic clock beside it."""
 
     def __init__(self, now: datetime = T0) -> None:
         self.now = now
+        self.stepped = timedelta(0)
 
     def __call__(self) -> datetime:
         return self.now
 
     def advance(self, **duration: float) -> datetime:
-        """Move the clock forward, e.g. ``advance(minutes=15)``."""
+        """Let time pass, e.g. ``advance(minutes=15)``: both clocks move."""
         self.now += timedelta(**duration)
         return self.now
+
+    def step(self, **duration: float) -> datetime:
+        """Set the wall clock forward (or back, with negative values); no time passes."""
+        self.now += timedelta(**duration)
+        self.stepped += timedelta(**duration)
+        return self.now
+
+    def monotonic(self) -> float:
+        """Seconds that only passing time moves."""
+        return (self.now - self.stepped).timestamp()
 
 
 def iso(value: datetime) -> str:
@@ -182,7 +193,12 @@ async def restarted(
     """A server started now on the same database."""
     reader = create_fleet_engine(settings.DB_PATH, read_only=True)
     app = create_app(
-        settings, engine=engine, reader=reader, clock=clock, notifier=outbox or Outbox()
+        settings,
+        engine=engine,
+        reader=reader,
+        clock=clock,
+        monotonic=clock.monotonic,
+        notifier=outbox or Outbox(),
     )
     try:
         transport = httpx.ASGITransport(app=app)

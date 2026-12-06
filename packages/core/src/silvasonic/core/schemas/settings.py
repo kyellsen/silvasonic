@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from silvasonic.core.schemas.bats import BatsSettings
 
 #: Wall-clock time ``HH:MM`` (24 h).
@@ -216,7 +216,10 @@ class BirdnetSettings(BaseModel):
     #: Below the 3 s analysis window, or the window step would be 0 or less.
     overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
     sensitivity: float = 1.0
-    thread_count: int = Field(1, ge=1)
+    #: Inference threads of the model, read when a model loads. At most the
+    #: reference station's four cores; above the worker's CPU limit
+    #: (ADR-0020) more threads are only throttled.
+    thread_count: int = Field(1, ge=1, le=4)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
 
 
@@ -231,3 +234,58 @@ SETTINGS_SECTIONS: dict[str, type[BaseModel]] = {
     "birdnet": BirdnetSettings,
     "bats": BatsSettings,
 }
+
+
+class RejectedField(NamedTuple):
+    """A stored value the section's model rejects, with the model's reason."""
+
+    #: Dotted path of the field; empty where the section as a whole is
+    #: rejected (a rule across fields, or a row that is no mapping).
+    field: str
+    error: str
+
+
+def valid_section[T: BaseModel](
+    model: type[T], stored: Any, in_use: T | None
+) -> tuple[T, list[RejectedField]]:
+    """The stored section as its model, with every rejected field replaced.
+
+    A stored value the model rejects must not stop a service, nor take the
+    other stored values with it: a bound tightened by a release (say
+    ``thread_count`` above the new maximum) costs that one field.  Each
+    rejected field takes its value in use, or its default when there is
+    none yet; the other stored values apply, and a field the row lacks
+    takes its default.  Where the remaining
+    values still do not form a valid section (a rule across fields), the
+    whole section falls back the same way, and the rejected fields end
+    with one whose ``field`` is empty.  The stored row is not touched; the
+    caller logs the rejected fields, since only it knows its service.
+
+    Args:
+        model: The section's model.
+        stored: The row's value as read from the ``settings`` table.
+        in_use: The section the caller runs on now, ``None`` before the first load.
+
+    Returns:
+        The section to run on, and the rejected fields (empty when the row is valid).
+    """
+    try:
+        return model.model_validate(stored), []
+    except ValidationError as exc:
+        errors = exc.errors()
+    rejected = [
+        RejectedField(".".join(str(part) for part in error["loc"]), error["msg"])
+        for error in errors
+    ]
+    fallback = in_use if in_use is not None else model()
+    fields = {str(error["loc"][0]) for error in errors if error["loc"]}
+    if isinstance(stored, dict) and fields and all(error["loc"] for error in errors):
+        in_use_values = fallback.model_dump()
+        replaced = {key: in_use_values[key] for key in fields if key in in_use_values}
+        kept = {key: value for key, value in stored.items() if key not in fields}
+        try:
+            return model.model_validate({**kept, **replaced}), rejected
+        except ValidationError as exc:
+            rule = "; ".join(error["msg"] for error in exc.errors())
+            return fallback, [*rejected, RejectedField("", rule)]
+    return fallback, rejected

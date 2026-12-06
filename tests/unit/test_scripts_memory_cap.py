@@ -201,6 +201,18 @@ def _alive(marker: str) -> str:
     return subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout
 
 
+def _grandchild_alive(marker: str) -> str:
+    """The grandchild itself: ``exec -a`` makes the marker its whole name.
+
+    ``pgrep -f marker`` also finds every process that carries the marker in
+    its arguments: the bash that starts the grandchild, and a driver script
+    that has not run a line yet.
+    """
+    return subprocess.run(
+        ["pgrep", "-x", "-f", f"{marker} 300"], capture_output=True, text=True
+    ).stdout
+
+
 def _wait_gone(marker: str, timeout_s: float = 10.0) -> str:
     deadline = time.monotonic() + timeout_s
     while _alive(marker) and time.monotonic() < deadline:
@@ -241,10 +253,14 @@ class TestNoOrphanWithoutSystemd:
         )
         proc = subprocess.Popen([sys.executable, "-c", driver], cwd=tmp_path)
         try:
+            # The grandchild runs only once the script is inside run_capped,
+            # with its SIGTERM handling in place. The script's own command
+            # line holds the marker from its first instant: waiting for that
+            # sent SIGTERM to an interpreter still starting on the CI runner.
             deadline = time.monotonic() + 10
-            while not _alive(marker) and time.monotonic() < deadline:
+            while not _grandchild_alive(marker) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            assert _alive(marker), "grandchild never started"
+            assert _grandchild_alive(marker), "grandchild never started"
             proc.send_signal(signal.SIGTERM)
             assert proc.wait(timeout=15) == 128 + signal.SIGTERM
             assert _wait_gone(marker) == "", "grandchild outlived the script"

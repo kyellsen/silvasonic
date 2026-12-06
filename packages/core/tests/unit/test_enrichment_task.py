@@ -8,8 +8,9 @@ Tests cover:
   lookup that gets through resets it
 - The queue is seeded from the ``species`` table; a failing seed is survived
 - Shutdown: ``stop()`` and the end of the starting task both cancel the task
+- The task looks up its own analyzer's species, as that analyzer names them
 
-``enrichment_io`` (conftest) fakes the task's two ways out: the seed read and
+``enrichment_io`` fakes the task's two ways out: the seed read and
 ``enrich_if_needed``.  No database, no network.
 
 Tests that record the task's pauses replace ``asyncio.sleep`` — for every
@@ -19,17 +20,19 @@ caller, the module is shared — so the helpers here keep the real one.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from silvasonic.birdnet import enrichment_task
-from silvasonic.birdnet.enrichment_task import EnrichmentTask
-from silvasonic.birdnet.wiki_enricher import WikiEnrichmentResult, WikiUnreachableError
+from silvasonic.core.enrichment import enrichment_task
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
+from silvasonic.core.enrichment.wiki_enricher import WikiEnrichmentResult, WikiUnreachableError
+from silvasonic.core.schemas.species import species_id
 
+ANALYZER = "birdnet"
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
 ROBIN = "Erithacus rubecula_European Robin"
 
@@ -47,9 +50,35 @@ async def _until(condition: Any) -> None:
         await _real_sleep(0.005)
 
 
+def _species_id_of(label: str) -> str:
+    """The species id of a label ``"<scientific name>_<common name>"``."""
+    return species_id(label.split("_")[0])
+
+
+@pytest.fixture(autouse=True)
+def enrichment_io() -> Iterator[SimpleNamespace]:
+    """The task reaches neither database nor network.
+
+    ``seed`` (the read of the ``species`` table) finds nothing, ``lookup``
+    (``enrich_if_needed``) settles every label at once.  A test changes
+    ``side_effect`` / ``return_value`` to script them.
+    """
+    with (
+        patch(
+            "silvasonic.core.enrichment.enrichment_task.labels_to_enrich",
+            new=AsyncMock(return_value=[]),
+        ) as seed,
+        patch(
+            "silvasonic.core.enrichment.enrichment_task.enrich_if_needed",
+            new=AsyncMock(return_value=WikiEnrichmentResult(settled=True)),
+        ) as lookup,
+    ):
+        yield SimpleNamespace(seed=seed, lookup=lookup)
+
+
 @pytest.fixture
 async def task(tmp_path: Path) -> AsyncIterator[EnrichmentTask]:
-    enrichment = EnrichmentTask(tmp_path)
+    enrichment = EnrichmentTask(tmp_path, ANALYZER, _species_id_of)
     yield enrichment
     await enrichment.stop()
 
@@ -136,6 +165,22 @@ class TestQueue:
         enrichment_io.lookup.assert_awaited_once()
         assert enrichment_io.lookup.await_args.args[0] == BLACKBIRD
 
+    async def test_seed_and_lookups_are_the_analyzers_own(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """The task reads its analyzer's rows and hands on how that analyzer names them."""
+        enrichment_io.seed.return_value = [BLACKBIRD]
+        task.start()
+        await _settle()
+
+        enrichment_io.seed.assert_awaited_once_with(ANALYZER)
+        assert enrichment_io.lookup.await_args.kwargs == {
+            "analyzer": ANALYZER,
+            "species_id_of": _species_id_of,
+        }
+        assert task._task is not None
+        assert task._task.get_name() == "birdnet-species-enrichment"
+
     async def test_failing_seed_is_survived(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace
     ) -> None:
@@ -158,7 +203,7 @@ class TestHangingAndFailingLookups:
     ) -> None:
         never = asyncio.Event()
 
-        async def hang(*_args: Any) -> WikiEnrichmentResult:
+        async def hang(*_args: Any, **_kwargs: Any) -> WikiEnrichmentResult:
             await never.wait()
             return WikiEnrichmentResult()
 
@@ -178,7 +223,7 @@ class TestHangingAndFailingLookups:
     async def test_lookup_over_its_time_limit_counts_as_unreachable(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace
     ) -> None:
-        async def hang(*_args: Any) -> WikiEnrichmentResult:
+        async def hang(*_args: Any, **_kwargs: Any) -> WikiEnrichmentResult:
             await asyncio.Event().wait()
             return WikiEnrichmentResult()
 
@@ -186,7 +231,7 @@ class TestHangingAndFailingLookups:
         pauses = _Pauses()
         with (
             patch.object(enrichment_task, "LOOKUP_TIMEOUT_S", 0.01),
-            patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses),
+            patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses),
         ):
             task.start()
             task.enqueue({BLACKBIRD})
@@ -203,7 +248,7 @@ class TestHangingAndFailingLookups:
             WikiEnrichmentResult(settled=True),
         ]
         pauses = _Pauses()
-        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
             task.start()
             task.enqueue({BLACKBIRD, ROBIN})
             await _settle()
@@ -254,7 +299,7 @@ class TestOffline:
             WikiEnrichmentResult(settled=True),
         ]
         pauses = _Pauses()
-        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
             task.start()
             task.enqueue({BLACKBIRD, ROBIN})
             await _settle(60)
@@ -284,7 +329,7 @@ class TestOffline:
 
         enrichment_io.lookup.side_effect = lookup
         pauses = _Pauses()
-        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
             task.start()
             task.enqueue({BLACKBIRD, ROBIN})
             await _settle(20)
@@ -299,7 +344,7 @@ class TestOffline:
     ) -> None:
         enrichment_io.lookup.side_effect = WikiUnreachableError("offline")
         pauses = _Pauses()
-        with patch("silvasonic.birdnet.enrichment_task.asyncio.sleep", new=pauses):
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
             task.start()
             task.enqueue({BLACKBIRD})
             await _settle(60)
@@ -334,7 +379,7 @@ class TestShutdown:
 
     async def test_task_ends_with_the_task_that_started_it(self, tmp_path: Path) -> None:
         """A cancelled worker loop takes its enrichment task with it."""
-        enrichment = EnrichmentTask(tmp_path)
+        enrichment = EnrichmentTask(tmp_path, ANALYZER, _species_id_of)
 
         async def worker_loop() -> None:
             enrichment.start()

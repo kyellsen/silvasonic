@@ -40,7 +40,7 @@ class _Server(uvicorn.Server):
         yield
 
 
-def _server(app: FastAPI, host: str, port: int) -> _Server:
+def _server(app: FastAPI, host: str, port: int, forwarded_allow_ips: str) -> _Server:
     return _Server(
         uvicorn.Config(
             app,
@@ -53,8 +53,9 @@ def _server(app: FastAPI, host: str, port: int) -> _Server:
             log_level="info",
             # The server stores no sender address; the proxy's header only
             # makes Uvicorn's access log name the client instead of the proxy.
+            # It is believed from the proxy alone (review finding 12).
             proxy_headers=True,
-            forwarded_allow_ips="*",
+            forwarded_allow_ips=forwarded_allow_ips,
         )
     )
 
@@ -66,8 +67,9 @@ class Listeners:
         """Prepare both listeners; :meth:`serve` opens them."""
         settings = server.settings
         self._fleet = server
-        self.public = _server(public_app(server), settings.HOST, settings.PORT)
-        self.admin = _server(admin_app(server), settings.ADMIN_HOST, settings.ADMIN_PORT)
+        trusted = settings.FORWARDED_ALLOW_IPS
+        self.public = _server(public_app(server), settings.HOST, settings.PORT, trusted)
+        self.admin = _server(admin_app(server), settings.ADMIN_HOST, settings.ADMIN_PORT, trusted)
 
     async def serve(self) -> None:
         """Serve on both until :meth:`stop` is called or one of them ends.

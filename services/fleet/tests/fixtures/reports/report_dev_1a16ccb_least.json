@@ -1,0 +1,162 @@
+{
+  "id": "019b7a2e-5a10-7000-8000-00000000c0de",
+  "sent_at": "2027-01-01T06:30:02Z",
+  "station": {
+    "id": "0193a000-0000-7000-8000-000000000001",
+    "name": "Garten Nord",
+    "location": {
+      "latitude": 54.32,
+      "longitude": 10.14
+    },
+    "timezone": "UTC",
+    "language": "en",
+    "software": {
+      "version": "0.10.0",
+      "api_version": "1.0.0-draft.1"
+    },
+    "hardware": {},
+    "created_at": "2026-12-20T10:00:00Z"
+  },
+  "status": {
+    "state": "ok",
+    "time": "2027-01-01T06:30:01Z",
+    "clock": {
+      "synced": true
+    },
+    "uptime_s": 864000,
+    "resources": {
+      "cpu_percent": 12.5,
+      "cpu_count": 4,
+      "memory_total_bytes": 8323072000,
+      "memory_used_bytes": 1310720000,
+      "temperature_c": 41.2
+    },
+    "storage": {
+      "total_bytes": 1000000000000,
+      "used_bytes": 310000000000,
+      "free_bytes": 690000000000,
+      "used_percent": 31.0,
+      "retention_level": "normal"
+    },
+    "recording": {
+      "recording_count": 2,
+      "expected_count": 2,
+      "last_segment_at": "2027-01-01T06:29:50Z"
+    },
+    "analysis": {
+      "pending_count": 3
+    },
+    "sync": {
+      "state": "idle",
+      "pending_count": 4
+    },
+    "alerts": {
+      "critical_count": 0,
+      "warning_count": 0
+    },
+    "components": [
+      {
+        "id": "capture:0193a000-0000-7000-8000-0000000000a1",
+        "kind": "capture",
+        "state": "running",
+        "updated_at": "2027-01-01T06:29:58Z"
+      },
+      {
+        "id": "indexing",
+        "kind": "indexing",
+        "state": "running",
+        "updated_at": "2027-01-01T06:29:59Z"
+      }
+    ]
+  },
+  "microphones": [
+    {
+      "id": "0193a000-0000-7000-8000-0000000000a1",
+      "hardware_id": "0869-0389-00000000034F",
+      "name": "Teich",
+      "model": "UltraMic 384K EVO",
+      "serial_number": "00000000034F",
+      "connection_state": "connected",
+      "first_seen_at": "2026-12-20T10:01:00Z",
+      "last_seen_at": "2027-01-01T06:29:58Z",
+      "enrollment_state": "enrolled",
+      "enabled": true,
+      "profile_slug": "ultramic_384_evo",
+      "capture": {
+        "sample_rate_hz": 384000,
+        "channels": 1,
+        "sample_format": "S16LE",
+        "segment_duration_s": 10,
+        "raw_enabled": true,
+        "processed_enabled": true,
+        "gain_db": 0.0
+      },
+      "recording": {
+        "state": "recording"
+      },
+      "hardware": {}
+    },
+    {
+      "id": "0193a000-0000-7000-8000-0000000000a2",
+      "hardware_id": "19f7-0003-usb-1.2",
+      "name": "Hecke",
+      "model": "RØDE NT-USB",
+      "serial_number": null,
+      "connection_state": "connected",
+      "first_seen_at": "2026-12-20T10:01:00Z",
+      "last_seen_at": "2027-01-01T06:29:58Z",
+      "enrollment_state": "enrolled",
+      "enabled": true,
+      "profile_slug": "rode_nt_usb",
+      "capture": {
+        "sample_rate_hz": 48000,
+        "channels": 2,
+        "sample_format": "S16LE",
+        "segment_duration_s": 10,
+        "raw_enabled": true,
+        "processed_enabled": true,
+        "gain_db": 0.0
+      },
+      "recording": {
+        "state": "recording"
+      },
+      "hardware": {}
+    }
+  ],
+  "storage": {
+    "total_bytes": 1000000000000,
+    "used_bytes": 310000000000,
+    "free_bytes": 690000000000,
+    "used_percent": 31.0,
+    "retention_level": "normal",
+    "thresholds": {
+      "warning_percent": 70.0,
+      "critical_percent": 80.0,
+      "emergency_percent": 90.0
+    },
+    "breakdown": {
+      "recordings_raw_bytes": 250000000000,
+      "recordings_processed_bytes": 40000000000
+    },
+    "growth_bytes_per_day": 43000000000.0,
+    "days_until_cleanup": 9.07,
+    "oldest_recording_at": "2026-12-24T00:00:00Z"
+  },
+  "detection_timeline": {
+    "bucket": "day",
+    "timezone": "UTC",
+    "items": [
+      {
+        "start": "2026-12-31T00:00:00Z",
+        "detection_count": 412,
+        "species_count": 19
+      },
+      {
+        "start": "2027-01-01T00:00:00Z",
+        "detection_count": 37,
+        "species_count": 6
+      }
+    ]
+  },
+  "dropped_count": 0
+}

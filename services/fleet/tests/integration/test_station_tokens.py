@@ -18,8 +18,11 @@ TOKENS = PREFIX + "/station-tokens"
 type Sessions = async_sessionmaker[AsyncSession]
 
 
-async def _create(client: httpx.AsyncClient, name: str) -> dict[str, Any]:
-    response = await client.post(TOKENS, json={"name": name})
+async def _create(
+    client: httpx.AsyncClient, name: str, station_id: str | None = None
+) -> dict[str, Any]:
+    body = {"name": name} if station_id is None else {"name": name, "station_id": station_id}
+    response = await client.post(TOKENS, json=body)
     assert response.status_code == 201, response.text
     created: dict[str, Any] = response.json()
     return created
@@ -155,7 +158,7 @@ class TestRevokingAToken:
         """Changing a token: create the new one, move the station, revoke the old one."""
         station = await fleet.add("Garten Nord")
         [old] = (await client.get(TOKENS)).json()["items"]
-        new = await _create(client, "Garten Nord, second token")
+        new = await _create(client, "Garten Nord, second token", station_id=station.id)
         await client.delete(f"{TOKENS}/{old['id']}")
         clock.advance(minutes=1)
 
@@ -164,6 +167,31 @@ class TestRevokingAToken:
 
         assert accepted.status_code == 204
         assert len((await client.get(PREFIX + "/stations")).json()["items"]) == 1
+
+    async def test_a_token_for_a_station_is_bound_to_it_from_the_start(
+        self, client: httpx.AsyncClient, fleet: Fleet, contract: Contract
+    ) -> None:
+        station = await fleet.add("Garten Nord")
+
+        response = await client.post(
+            TOKENS, json={"name": "Garten Nord, second token", "station_id": station.id}
+        )
+
+        assert response.status_code == 201
+        contract.assert_conforms(response)
+        assert response.json()["station_id"] == station.id
+
+    async def test_a_token_for_a_station_nobody_knows_is_not_found(
+        self, client: httpx.AsyncClient, sessions: Sessions, contract: Contract
+    ) -> None:
+        response = await client.post(
+            TOKENS, json={"name": "Garten Nord", "station_id": str(uuid.uuid4())}
+        )
+
+        assert response.status_code == 404
+        contract.assert_conforms(response)
+        async with sessions() as session:
+            assert (await session.execute(select(models.Token))).first() is None
 
     async def test_revoking_an_unknown_token_is_not_found(
         self, client: httpx.AsyncClient, contract: Contract

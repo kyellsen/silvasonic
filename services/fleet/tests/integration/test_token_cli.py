@@ -93,6 +93,13 @@ class TestTokenCommands:
         assert await _run(settings, "list") == 0
         assert token_id not in capsys.readouterr().out
 
+    async def test_create_for_a_station_nobody_knows_fails(
+        self, settings: FleetServerSettings, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        station = "0190f4a2-0000-7000-8000-000000000001"
+        assert await _run(settings, "create", "--name", "Garten Nord", "--station", station) == 1
+        assert station in capsys.readouterr().err
+
     async def test_revoking_an_unknown_token_fails(
         self, settings: FleetServerSettings, capsys: pytest.CaptureFixture[str]
     ) -> None:

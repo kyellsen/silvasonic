@@ -59,8 +59,11 @@ async def list_station_tokens(
 async def create_station_token(
     session: WriteSession, now: Now, body: StationTokenCreate
 ) -> StationTokenCreated:
-    """Create a token for one station; its first report binds it to that station."""
-    token, secret = await create_token(session, body.name, now=now)
+    """Create a token, for a new station or bound to a known one."""
+    try:
+        token, secret = await create_token(session, body.name, now=now, station_id=body.station_id)
+    except LookupError:
+        raise not_found("station", body.station_id) from None
     await session.commit()
     return StationTokenCreated(**token_of(token).model_dump(), token=secret)
 

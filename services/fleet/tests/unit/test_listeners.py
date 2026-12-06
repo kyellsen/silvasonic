@@ -1,6 +1,7 @@
 """Which routes each listener mounts, and where each listens by default."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -8,7 +9,9 @@ from pydantic import ValidationError
 from silvasonic.fleet.app import FleetServer, admin_app, create_app, public_app
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import API_PREFIX
+from silvasonic.fleet.listeners import Listeners
 from silvasonic.fleet.settings import FleetServerSettings
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 #: Everything a station and an outside monitor call; the public listener's whole surface.
 PUBLIC = frozenset(
@@ -35,7 +38,7 @@ def _routes(app: FastAPI) -> set[tuple[str, str]]:
 
 @pytest.fixture
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FleetServer:
-    for name in ("HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT"):
+    for name in ("HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT", "FORWARDED_ALLOW_IPS"):
         monkeypatch.delenv(f"SILVASONIC_FLEET_SERVER_{name}", raising=False)
     settings = FleetServerSettings(DB_PATH=tmp_path / "unused.db")
     engine = create_fleet_engine(settings.DB_PATH)
@@ -90,3 +93,58 @@ class TestDefaults:
     def test_both_may_take_a_free_port_of_the_system(self) -> None:
         settings = FleetServerSettings(PORT=0, ADMIN_PORT=0)
         assert (settings.PORT, settings.ADMIN_PORT) == (0, 0)
+
+
+async def _client_seen(listener: Any, client: str, forwarded_for: str) -> str:
+    """The client address the listener's application sees behind ``client``."""
+    config = listener.config
+    if not config.loaded:
+        config.load()
+    seen: dict[str, Any] = {}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        return None
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        seen["client"] = scope["client"][0]
+
+    # The middleware Uvicorn wraps around the application, with the
+    # listener's own settings; the application itself is replaced by a probe.
+    middleware = config.loaded_app
+    while not isinstance(middleware, ProxyHeadersMiddleware):
+        middleware = middleware.app
+    middleware.app = app
+    scope = {
+        "type": "http",
+        "client": (client, 50000),
+        "headers": [(b"x-forwarded-for", forwarded_for.encode())],
+        "scheme": "http",
+    }
+    await middleware(scope, receive, send)
+    return str(seen["client"])
+
+
+@pytest.mark.unit
+class TestForwardedHeaders:
+    async def test_a_stranger_cannot_name_another_client(self, server: FleetServer) -> None:
+        """Before review finding 12, any client wrote the address it liked into the log."""
+        listeners = Listeners(server)
+        for listener in (listeners.public, listeners.admin):
+            assert await _client_seen(listener, "203.0.113.7", "198.51.100.1") == "203.0.113.7"
+
+    async def test_the_proxy_on_this_machine_names_the_client(self, server: FleetServer) -> None:
+        listeners = Listeners(server)
+        for listener in (listeners.public, listeners.admin):
+            assert await _client_seen(listener, "127.0.0.1", "198.51.100.1") == "198.51.100.1"
+
+    def test_everyone_is_trusted_only_when_set_so(
+        self, server: FleetServer, tmp_path: Path
+    ) -> None:
+        settings = FleetServerSettings(DB_PATH=tmp_path / "unused.db", FORWARDED_ALLOW_IPS="*")
+        engine = create_fleet_engine(settings.DB_PATH)
+        listeners = Listeners(FleetServer(settings, engine=engine, reader=engine))
+        assert listeners.public.config.forwarded_allow_ips == "*"
+        assert server.settings.FORWARDED_ALLOW_IPS == "127.0.0.1"

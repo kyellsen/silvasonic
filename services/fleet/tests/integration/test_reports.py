@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -335,6 +336,35 @@ class TestRefusingReports:
         contract.assert_conforms(response)
         assert await _count(sessions, models.Station) == 1
 
+    async def test_an_unbound_token_cannot_take_over_a_known_station(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """A token that leaked before its use must not report as another station."""
+        await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
+        async with sessions() as session:
+            _, leaked = await create_token(session, "not yet used", now=clock())
+            await session.commit()
+        clock.advance(seconds=60)
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(leaked)
+        )
+
+        assert response.status_code == 409
+        assert response.json()["code"] == "station_mismatch"
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Sample) == 1
+        async with sessions() as session:
+            unbound = await session.execute(
+                select(models.Token).where(models.Token.station_id.is_(None))
+            )
+            assert len(unbound.all()) == 1
+
     async def test_a_second_token_can_take_over_a_station(
         self,
         client: httpx.AsyncClient,
@@ -343,10 +373,15 @@ class TestRefusingReports:
         secret: str,
         example: dict[str, Any],
     ) -> None:
-        """Rotation: issue a second token for the station, then revoke the first."""
+        """Rotation: create a second token for the station's id, then revoke the first."""
         await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
         async with sessions() as session:
-            _, second = await create_token(session, "Garten Nord, new", now=clock())
+            _, second = await create_token(
+                session,
+                "Garten Nord, new",
+                now=clock(),
+                station_id=uuid.UUID(example["station"]["id"]),
+            )
             await session.commit()
         clock.advance(seconds=60)
         response = await client.post(
@@ -356,6 +391,65 @@ class TestRefusingReports:
         assert response.status_code == 204
         assert await _count(sessions, models.Station) == 1
         assert await _count(sessions, models.Sample) == 2
+
+    @pytest.mark.parametrize(
+        ("path", "raw"),
+        [
+            (("storage", "used_percent"), "NaN"),
+            (("storage", "used_percent"), "Infinity"),
+            (("storage", "used_percent"), "-Infinity"),
+            (("storage", "used_percent"), "1e400"),
+            (("dropped_count",), str(2**63)),
+            (("dropped_count",), "1e30"),
+            (("status", "uptime_s"), str(2**64)),
+            (("status", "uptime_s"), str(-(2**63) - 1)),
+        ],
+    )
+    async def test_a_number_the_server_cannot_store_is_refused(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        path: tuple[str, ...],
+        raw: str,
+    ) -> None:
+        """Before review finding 8 each of these was a 500, every minute."""
+        report = build_report(example, clock())
+        target = report
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = "__NUMBER__"
+        body = json.dumps(report).replace('"__NUMBER__"', raw)
+
+        response = await client.post(
+            REPORTS,
+            content=body,
+            headers={**bearer(secret), "content-type": "application/json"},
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "validation_failed"
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Sample) == 0
+
+    async def test_the_largest_integer_that_fits_is_accepted(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        report = build_report(example, clock(), dropped_count=2**63 - 1)
+        report["status"]["uptime_s"] = 2**63 - 1
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        assert await _count(sessions, models.Sample) == 1
 
     async def test_a_body_that_is_too_large_is_refused(
         self,
@@ -461,6 +555,25 @@ class TestRefusingReports:
         assert response.headers["retry-after"] == "6"
         contract.assert_conforms(response)
         assert await _count(sessions, models.Sample) == 1
+
+    async def test_a_clock_set_back_refuses_no_report(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """A report after the server's clock was stepped back an hour is not too fast."""
+        await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
+        clock.advance(minutes=1)
+        clock.step(hours=-1)
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert response.status_code == 204, response.text
+        assert await _count(sessions, models.Sample) == 2
 
     async def test_a_refused_report_does_not_extend_the_wait(
         self,

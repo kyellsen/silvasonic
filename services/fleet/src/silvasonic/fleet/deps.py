@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import Depends, Request
+from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.settings import FleetServerSettings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -45,14 +46,14 @@ def get_now(request: Request) -> datetime:
     return clock()
 
 
-def get_started_at(request: Request) -> datetime:
-    """When this server started; silence is not judged from before that."""
-    started_at: datetime = request.app.state.started_at
-    return started_at
+def get_listening_since(request: Request) -> datetime:
+    """Since when the server has listened; silence is not judged from before that."""
+    listening: Listening = request.app.state.listening
+    return listening.since()
 
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 WriteSession = Annotated[AsyncSession, Depends(get_write_session)]
 Settings = Annotated[FleetServerSettings, Depends(get_settings)]
 Now = Annotated[datetime, Depends(get_now)]
-StartedAt = Annotated[datetime, Depends(get_started_at)]
+ListeningSince = Annotated[datetime, Depends(get_listening_since)]
