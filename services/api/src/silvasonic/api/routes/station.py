@@ -1,4 +1,13 @@
-"""Station: ``GET /station`` and ``GET /station/status``."""
+"""Station: ``GET /station``, ``PATCH /station`` and ``GET /station/status``.
+
+``PATCH /station`` is a write (``silvasonic.api.writes``): a merge patch of the
+``station`` settings section, conditional on the ``ETag`` of ``GET /station``
+(the row's ``revision``, which a database trigger raises on every update).
+The analyzers watch that revision (ADR-0031): BirdNET reads the new location
+before it claims its next recording and drops its species masks, so a change
+takes effect without a restart.  Each changed field logs one ``api.write``
+line.
+"""
 
 import platform
 import uuid
@@ -7,10 +16,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Header, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
     ANALYSIS_STALL,
@@ -28,7 +37,7 @@ from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session,
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.host import HostProbe
 from silvasonic.api.localization import STATION_LANGUAGE
-from silvasonic.api.problems import ApiError
+from silvasonic.api.problems import ApiError, invalid_parameter
 from silvasonic.api.routes.recordings import enabled_analyzers
 from silvasonic.api.routes.storage import storage_usage
 from silvasonic.api.routes.sync import (
@@ -49,6 +58,7 @@ from silvasonic.api.station_status import (
     overall_state,
     processor_components,
 )
+from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
 from silvasonic.core import __version__
 from silvasonic.core.database.models import Microphone, Module, Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
@@ -107,22 +117,35 @@ def _not_set_up() -> ApiError:
     )
 
 
-@router.get("/station", response_model=v1.Station)
-async def get_station(session: Session, response: Response) -> v1.Station:
-    """Identity, location and software of the station, with its ``ETag``."""
-    row = await session.get(SettingsSection, "station")
+def _etag(row: SettingsSection) -> str:
+    return f'"{row.revision}"'
+
+
+def _identity(row: SettingsSection | None) -> StationSettings:
+    """The stored identity, or ``station_not_initialized`` before the Controller made it."""
     if row is None:
         raise _not_set_up()
     settings = settings_of(row.value)
     if settings.id is None:
         raise _not_set_up()
+    return settings
 
-    response.headers["ETag"] = f'"{row.revision}"'
-    location = (
-        v1.Location(latitude=settings.latitude, longitude=settings.longitude)
-        if settings.latitude is not None and settings.longitude is not None
-        else None
-    )
+
+def _location(settings: StationSettings) -> v1.Location | None:
+    if settings.latitude is None or settings.longitude is None:
+        return None
+    # The station keeps no elevation yet (the contract's ``LocationUpdate``).
+    return v1.Location(latitude=settings.latitude, longitude=settings.longitude)
+
+
+@router.get("/station", response_model=v1.Station)
+async def get_station(session: Session, response: Response) -> v1.Station:
+    """Identity, location and software of the station, with its ``ETag``."""
+    row = await session.get(SettingsSection, "station")
+    settings = _identity(row)
+    assert row is not None and settings.id is not None  # _identity refused both
+    response.headers["ETag"] = _etag(row)
+    location = _location(settings)
     return v1.Station(
         id=settings.id,
         name=settings.name,
@@ -133,6 +156,56 @@ async def get_station(session: Session, response: Response) -> v1.Station:
         hardware=read_hardware(),
         created_at=created_at(settings.id, row.updated_at),
     )
+
+
+def _changes(update: v1.StationUpdate, stored: StationSettings) -> dict[str, Any]:
+    """The stored fields the merge patch changes, with their new values."""
+    new: dict[str, Any] = {}
+    if "name" in update.model_fields_set:
+        new["name"] = update.name
+    if "timezone" in update.model_fields_set:
+        new["timezone"] = update.timezone
+    if "location" in update.model_fields_set:
+        location = update.location
+        if location is None:
+            new |= {"latitude": None, "longitude": None}
+        else:
+            new |= {"latitude": location.latitude, "longitude": location.longitude}
+    return {field: value for field, value in new.items() if getattr(stored, field) != value}
+
+
+@router.patch("/station", response_model=v1.Station)
+async def update_station(
+    update: v1.StationUpdate,
+    writers: Writers,
+    session: Session,
+    response: Response,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> v1.Station:
+    """Rename the station or change its location or time zone."""
+    if if_match is None or not if_match.strip():
+        raise precondition_required()
+    if "language" in update.model_fields_set and update.language != STATION_LANGUAGE:
+        raise invalid_parameter(
+            "/language",
+            "not_allowed",
+            f"The station speaks {STATION_LANGUAGE!r} until it keeps a language of its own.",
+        )
+    now = datetime.now(UTC)
+    async with write(writers) as writer:
+        row = await writer.get(SettingsSection, "station")
+        stored = _identity(row)
+        assert row is not None  # _identity refused a missing row
+        require_match(if_match, _etag(row))
+        changes = _changes(update, stored)
+        if changes:
+            # A new dict: the JSON column notices assignment, not mutation.
+            row.value = {**row.value, **changes}
+    old = stored.model_dump()
+    for field, value in sorted(changes.items()):
+        audit("station", str(stored.id), field, old[field], value, now)
+    # The read session has not read yet: its snapshot holds the change.
+    return await get_station(session, response)
 
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())

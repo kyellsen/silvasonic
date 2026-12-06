@@ -21,10 +21,22 @@ and the field is left out of the JSON instead of being sent as ``null``.
 from __future__ import annotations
 
 import datetime as dt
+import unicodedata
 import uuid
-from typing import Annotated, Any, Literal
+from functools import cache
+from typing import Annotated, Any, ClassVar, Literal
+from zoneinfo import available_timezones
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
 
@@ -134,6 +146,84 @@ class StationHardware(BaseModel):
     model: str | None = None
     architecture: str | None = None
     serial_number: str | None = None
+
+
+@cache
+def _timezones() -> frozenset[str]:
+    return frozenset(available_timezones())
+
+
+#: Characters a station name refuses: control (``Cc``) and invisible format
+#: characters (``Cf``: zero-width spaces, bidirectional overrides).
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf"})
+
+
+class LocationUpdate(BaseModel):
+    """Where the station stands, as a client sets it (``LocationUpdate``).
+
+    Strict: finite numbers only, no string or boolean read as one, and no
+    key the contract does not name.  The elevation is not stored yet, so it
+    is not among them.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+
+
+class StationUpdate(BaseModel):
+    """Rename the station or change its location, time zone or language.
+
+    ``StationUpdate``, a merge patch: at least one field; ``location: null``
+    removes the location and ``timezone: null`` the time zone, and no other
+    field may be ``null``.  The name loses white space at either end and
+    refuses control and invisible characters.  Whether the language is one
+    the station speaks is the API's to judge.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    _nullable: ClassVar[frozenset[str]] = frozenset({"location", "timezone"})
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    location: LocationUpdate | None = None
+    timezone: str | None = None
+    language: str | None = None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _no_stray_null(cls, value: object, info: ValidationInfo) -> object:
+        if value is None and info.field_name not in cls._nullable:
+            raise PydanticCustomError("null_not_allowed", "This field cannot be null")
+        return value
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _tidy_name(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        value = unicodedata.normalize("NFC", value).strip()
+        if any(unicodedata.category(character) in _HIDDEN_CATEGORIES for character in value):
+            raise PydanticCustomError(
+                "hidden_character", "A name holds no control or invisible characters"
+            )
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str | None) -> str | None:
+        if value is not None and value not in _timezones():
+            raise PydanticCustomError(
+                "unknown_timezone", "Not an IANA time zone this station knows"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _one_field(self) -> StationUpdate:
+        if not self.model_fields_set:
+            raise PydanticCustomError("missing", "Name at least one field to change")
+        return self
 
 
 class Station(BaseModel):
