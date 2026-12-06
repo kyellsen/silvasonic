@@ -24,7 +24,7 @@ from silvasonic.core.database import session as database_session
 from silvasonic.core.database.models import Microphone
 from sqlalchemy import select, update
 
-from ._factories import StaticStatus, Station, microphone, profile
+from ._factories import StaticStatus, Station, microphone, profile, recording
 from .test_contract import CONTRACT_FILE, assert_conforms
 from .test_module_writes import _app
 
@@ -352,16 +352,45 @@ class TestRefused:
         _assert_problem(response, 404, "not_found")
         assert_conforms(contract, response)
 
+    @pytest.mark.parametrize(
+        ("stored", "body"),
+        [
+            ({"enabled": False}, {"profile_slug": OTHER_SLUG}),
+            ({"enrollment_state": "pending"}, {"profile_slug": OTHER_SLUG}),
+            ({"enabled": False}, {"profile_slug": None, "enrollment_state": "pending"}),
+            ({"enrollment_state": "ignored"}, {"profile_slug": None}),
+        ],
+        ids=["switched-off", "pending", "removed-and-pending", "removed-while-ignored"],
+    )
+    async def test_profile_changes_before_the_first_recording(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        contract: dict[str, Any],
+        stored: dict[str, Any],
+        body: dict[str, Any],
+    ) -> None:
+        """No recording yet and nothing recording as stored: the profile may change."""
+        mic = await _added(station, profile_slug=SLUG, **stored)
+        before = await _row(station, mic.id)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, mic.id, body)
+        assert response.status_code == 200, response.text
+        assert_conforms(contract, response)
+        assert await _row(station, mic.id) == {**before, **body}
+        assert ("profile_slug", SLUG, body["profile_slug"]) in _writes(logs)
+
     @pytest.mark.parametrize("new", [OTHER_SLUG, None], ids=["other", "null"])
-    async def test_profile_is_kept(
+    async def test_profile_is_kept_after_a_recording(
         self,
         writable: httpx.AsyncClient,
         station: Station,
         contract: dict[str, Any],
         new: str | None,
     ) -> None:
-        """409 ``profile_assigned``: an assigned profile is neither changed nor removed."""
-        mic = await _added(station, profile_slug=SLUG)
+        """409 ``profile_assigned``: recordings are filed under it, even switched off."""
+        mic = await _added(station, profile_slug=SLUG, enabled=False, enrollment_state="pending")
+        await station.add(recording(mic))
         before = await _row(station, mic.id)
         with structlog.testing.capture_logs() as logs:
             response = await _patch(writable, mic.id, {"name": "x", "profile_slug": new})
@@ -370,6 +399,52 @@ class TestRefused:
         assert _writes(logs) == []
         assert await _row(station, mic.id) == before
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"profile_slug": OTHER_SLUG},
+            {"profile_slug": OTHER_SLUG, "enabled": False},
+            {"profile_slug": None, "enrollment_state": "pending"},
+        ],
+        ids=["change", "change-and-switch-off", "remove-and-pending"],
+    )
+    async def test_profile_is_kept_while_recording(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        contract: dict[str, Any],
+        body: dict[str, Any],
+    ) -> None:
+        """409 ``microphone_active``: the stored state decides, not the same patch."""
+        mic = await _added(station, profile_slug=SLUG)
+        before = await _row(station, mic.id)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, mic.id, body)
+        _assert_problem(response, 409, "microphone_active")
+        assert_conforms(contract, response)
+        assert _writes(logs) == []
+        assert await _row(station, mic.id) == before
+
+    async def test_removing_the_profile_of_an_enrolled_microphone(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """422 ``profile_required`` at the profile: an enrolled microphone keeps one."""
+        mic = await _added(station, profile_slug=SLUG, enabled=False)
+        before = await _row(station, mic.id)
+        response = await _patch(writable, mic.id, {"profile_slug": None})
+        _assert_problem(response, 422, "validation_failed")
+        error = response.json()["errors"][0]
+        assert (error["pointer"], error["code"]) == ("/profile_slug", "profile_required")
+        assert await _row(station, mic.id) == before
+
+    async def test_rename_of_an_enrolled_microphone_without_profile(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A state the scan left behind does not block a change of something else."""
+        mic = await _added(station, profile_slug=None)
+        response = await _patch(writable, mic.id, {"name": "Teich"})
+        assert response.status_code == 200, response.text
+
     async def test_star_does_not_lift_the_lock(
         self, writable: httpx.AsyncClient, station: Station
     ) -> None:
@@ -377,7 +452,7 @@ class TestRefused:
         mic = await _added(station, profile_slug=SLUG)
         before = await _row(station, mic.id)
         response = await _patch(writable, mic.id, {"profile_slug": OTHER_SLUG}, "*")
-        _assert_problem(response, 409, "profile_assigned")
+        _assert_problem(response, 409, "microphone_active")
         assert await _row(station, mic.id) == before
 
     async def test_profile_that_does_not_validate(
