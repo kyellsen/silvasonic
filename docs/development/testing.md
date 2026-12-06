@@ -254,15 +254,17 @@ there says "runs in the web job".
 
 **Build Images** labels every image it builds with a build ID of this run
 (`SILVASONIC_BUILD_ID`, label `org.silvasonic.build`) and removes the
-unnamed images earlier runs left behind (only those with the label). What
-the System and Smoke Tests then check:
+unnamed images earlier runs left behind (only those with the label). It
+also builds the Fleet-Agent, with or without a fleet URL, and the fleet
+server, which no station runs (`localhost/silvasonic_fleet`), so that the
+fleet's system tests run on this build. What the System and Smoke Tests then
+check:
 
 - **Fail** before their first test: an image this build made is missing or
   carries another build's ID.
 - **Skip**, with the image's name and its build in the reason: an image a
-  test starts that this build did not make, such as fleet-agent without a
-  fleet URL, the fleet server, db-viewer when it is off, or an image an
-  override such as `SILVASONIC_RECORDER_IMAGE` names.
+  test starts that this build did not make, such as db-viewer when it is
+  off, or an image an override such as `SILVASONIC_RECORDER_IMAGE` names.
 - **Unchecked**: images pulled from a registry (Redis, MinIO, the SFTP
   server), which carry no build ID.
 
