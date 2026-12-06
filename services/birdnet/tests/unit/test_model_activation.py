@@ -26,6 +26,7 @@ from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+from sqlalchemy.exc import OperationalError
 
 LABEL_FIXTURES = Path(__file__).parent.parent / "fixtures" / "labels"
 
@@ -402,23 +403,23 @@ class TestFallbackAtStart:
         assert birdnet["healthy"] is False
         assert birdnet["details"] == "no model files"
 
-    async def test_holds_when_neither_the_new_nor_the_old_model_loads(
-        self,
-        service: BirdNETService,
-        model_runtime: SimpleNamespace,
-        stop_soon: Callable[[BirdNETService], None],
+    async def test_ends_when_neither_the_new_nor_the_old_model_loads(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
     ) -> None:
-        """A change to a model that fails, and the old one fails too: hold, claim nothing more."""
+        """The old model ran minutes ago: end for a fresh process instead of holding for good.
+
+        The Controller starts the container again; its start falls back to
+        V2.4, or holds when even that does not load.
+        """
         model_runtime.load_engine.side_effect = [
             MagicMock(name="v24"),
             RuntimeError("no such file"),
-            RuntimeError("gone as well"),
+            RuntimeError("out of memory"),
         ]
-        stop_soon(service)
 
         process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl", recordings=3)
 
-        assert service._shutdown_event.is_set(), "run() returned before it was stopped"
+        assert not service._shutdown_event.is_set(), "run() should end on its own"
         process.assert_awaited_once()
         birdnet = service.health.get_status()["components"]["birdnet"]
         assert birdnet["healthy"] is False
@@ -531,6 +532,10 @@ class TestNonFiniteScores:
         assert service.stats.total_errors == 1
 
 
+#: What aiosqlite raises through SQLAlchemy while another writer holds the lock.
+LOCKED = OperationalError("INSERT INTO analysis_models", {}, Exception("database is locked"))
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestLockedDatabaseAtRegistration:
@@ -545,7 +550,7 @@ class TestLockedDatabaseAtRegistration:
     ) -> None:
         """No fallback, no hold: the same model is registered once the database answers."""
         service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
-        model_registration.side_effect = [RuntimeError("database is locked"), None]
+        model_registration.side_effect = [LOCKED, None]
 
         sleep = loop_sleep(service)
         await service.run()
@@ -569,7 +574,7 @@ class TestLockedDatabaseAtRegistration:
         """The new model is registered after the wait and runs; nothing is marked failed."""
         old, new = MagicMock(name="v24"), MagicMock(name="bnl")
         model_runtime.load_engine.side_effect = [old, new]
-        model_registration.side_effect = [None, RuntimeError("database is locked"), None]
+        model_registration.side_effect = [None, LOCKED, None]
 
         # The second recording's claim ends the loop; the wait must not
         sleep = loop_sleep(service, shutdown_after=2)
@@ -579,6 +584,26 @@ class TestLockedDatabaseAtRegistration:
         assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
         assert service.failed_model is None
         sleep.assert_awaited_once_with(service.env_settings.DB_RETRY_INTERVAL_S)
+
+    async def test_a_fault_of_the_code_is_not_retried(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """A TypeError is no locked database: the model counts as failed, V2.4 runs."""
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        model_registration.side_effect = [TypeError("model_row() got 3 arguments"), None]
+
+        loop_sleep(service)
+        await service.run()
+
+        assert service.model is BIRDNET_V2_4
+        assert [c.args[0] for c in model_registration.await_args_list] == [
+            BIRDNET_PLUS_V3_0_10K_BNL,
+            BIRDNET_V2_4,
+        ]
 
     async def test_a_conflicting_row_is_still_final(
         self,

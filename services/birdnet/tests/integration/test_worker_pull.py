@@ -379,3 +379,51 @@ async def test_each_takeover_counts_as_an_attempt(station_db: Path, seeded_db: N
         attempts.append(claim_attempt(again.analysis_state, "birdnet"))
 
     assert attempts == list(range(1, MAX_ATTEMPTS + 2))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_released_claim_is_taken_again_at_the_same_attempt(
+    station_db: Path, seeded_db: None
+) -> None:
+    """An orderly stop gives the claim back: retaken at once, the attempt not counted."""
+    from silvasonic.core.database.pull import claim_attempt, release
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    await release("birdnet", first.id)
+    again = await svc._claim_next_recording()
+
+    assert again is not None
+    assert again.id == first.id, "a released claim is taken again at once"
+    assert claim_attempt(again.analysis_state, "birdnet") == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_release_leaves_a_stored_result(station_db: Path, seeded_db: None) -> None:
+    """Only a claim is given back: a result stored before the release stays."""
+    from silvasonic.core.database.pull import release
+    from silvasonic.core.schemas.analysis import AnalysisState
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    claimed = await svc._claim_next_recording()
+    assert claimed is not None
+    await svc._finish_recording(claimed.id, AnalysisState.done(0))
+    await release("birdnet", claimed.id)
+
+    async with get_session() as session:
+        rec = await session.get(Recording, claimed.id)
+    assert rec is not None
+    assert rec.analysis_state["birdnet"]["state"] == "done"

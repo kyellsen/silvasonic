@@ -29,10 +29,7 @@ from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.labels import LabelTable, read_label_table
 from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
-from silvasonic.core.database.analysis_models import (
-    AnalysisModelConflictError,
-    register_analysis_model,
-)
+from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.pull import (
@@ -41,7 +38,9 @@ from silvasonic.core.database.pull import (
     claim_next,
     count_pending,
     finish,
+    release,
 )
+from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import (
     REASON_ATTEMPTS_EXHAUSTED,
@@ -53,6 +52,7 @@ from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -557,6 +557,18 @@ class BirdNETService(SilvaService):
         """
         await finish(ANALYZER_KEY, recording_id, state, detections or ())
 
+    async def _release_claim(self, recording_id: uuid.UUID) -> None:
+        """Give the claim back without counting it (``silvasonic.core.database.pull.release``).
+
+        Shielded, so that the stop that cancelled the analysis does not
+        cancel this short transaction too.  When it fails, the claim stays,
+        runs out and counts as an attempt.
+        """
+        try:
+            await asyncio.shield(release(ANALYZER_KEY, recording_id))
+        except Exception as exc:
+            log.warning("birdnet.claim_release_failed", recording_id=recording_id, error=str(exc))
+
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
         """Describe detected labels as classes of the model's label set."""
         known = self.label_table.by_name() if self.label_table is not None else {}
@@ -599,19 +611,18 @@ class BirdNETService(SilvaService):
         """Register the model's rows, waiting out a database that is not available.
 
         A row that describes the model differently is final: the model must
-        not run (``AnalysisModelConflictError`` is raised).  Any other error
-        is the database's, locked or unavailable, and says nothing about the
-        model: it neither fails the model nor makes the worker fall back.  The
-        worker reports ``database_unavailable`` and tries again after
-        ``DB_RETRY_INTERVAL_S`` (ADR-0030), until it is stopped.
+        not run (``AnalysisModelConflictError`` is raised).  An error of the
+        database (locked, unavailable, an I/O error, a refused schema
+        version) says nothing about the model: it neither fails the model nor
+        makes the worker fall back.  The worker reports ``database_unavailable``
+        and tries again after ``DB_RETRY_INTERVAL_S`` (ADR-0030), until it is
+        stopped.  Anything else is a fault of the code and is raised.
         """
         while True:
             try:
                 await register_models(model)
                 return
-            except AnalysisModelConflictError:
-                raise
-            except Exception as exc:
+            except (SQLAlchemyError, OSError, SchemaVersionError) as exc:
                 if self._shutdown_event.is_set():
                     raise
                 log.warning("birdnet.model_registration_retry", model=model.key, error=str(exc))
@@ -754,7 +765,12 @@ class BirdNETService(SilvaService):
                 self._release_model()
                 switched = await self._switch_model(wanted, previous)
                 if switched is None:
-                    await self.hold_unhealthy("birdnet", "no model could be loaded")
+                    # The previous model ran minutes ago: its failure now is
+                    # most likely this process (memory the released model's
+                    # runtime kept), not the image.  End; the Controller
+                    # starts a fresh process, whose start falls back to V2.4
+                    # or holds.
+                    self.health.update_status("birdnet", False, "no model could be loaded")
                     return
                 engine, labels = switched
             # A new location invalidates every cached species mask
@@ -847,6 +863,13 @@ class BirdNETService(SilvaService):
                     self.stats.record_analyzed(recording.id, elapsed, len(detections))
                     if detections:
                         await self._enrich_species({d.label for d in detections})
+
+                except asyncio.CancelledError:
+                    # An orderly stop (SIGTERM cancels run()): the claim goes
+                    # back uncounted.  A hard kill leaves it to run out and
+                    # count, which gives up a recording workers die on.
+                    await self._release_claim(recording.id)
+                    raise
 
                 except NonFiniteScoresError as e:
                     # Not final: the claim stays ``running`` and is taken over

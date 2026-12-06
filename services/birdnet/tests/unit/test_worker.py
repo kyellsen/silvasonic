@@ -1,5 +1,6 @@
 """Unit tests for BirdNET worker loops."""
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -412,3 +413,55 @@ class TestAttempts:
         process.assert_awaited_once()
         [call] = finish.await_args_list
         assert call.args[1].state == "done"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestOrderlyStop:
+    """A stop in the middle of an analysis gives the claim back without counting it."""
+
+    @pytest.fixture
+    def service(self, tmp_path: Path) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {"SILVASONIC_INSTANCE_ID": "test-bnet", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def test_a_cancelled_analysis_releases_its_claim(self, service: BirdNETService) -> None:
+        """The cancel reaches run() unchanged; the claim is released, nothing is finished."""
+        recording = _claimed(2)
+        release = AsyncMock()
+        finish = AsyncMock()
+        with (
+            patch.object(
+                service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted([recording]))
+            ),
+            patch.object(
+                service, "_process_recording", new=AsyncMock(side_effect=asyncio.CancelledError)
+            ),
+            patch.object(service, "_finish_recording", new=finish),
+            patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
+            patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
+            patch("silvasonic.birdnet.service.Path.exists", return_value=True),
+            patch("silvasonic.birdnet.service.release", new=release),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await service.run()
+
+        release.assert_awaited_once_with("birdnet", "rec")
+        finish.assert_not_awaited()
+
+    async def test_a_failed_release_still_stops(self, service: BirdNETService) -> None:
+        """A locked database at the stop: the claim stays and counts, the stop goes on."""
+        with (
+            patch("silvasonic.birdnet.service.release", new=AsyncMock(side_effect=OSError("io"))),
+            patch("silvasonic.birdnet.service.log") as log,
+        ):
+            await service._release_claim(MagicMock())
+
+        assert log.warning.call_args.args[0] == "birdnet.claim_release_failed"
