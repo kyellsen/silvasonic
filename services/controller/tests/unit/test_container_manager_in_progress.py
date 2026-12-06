@@ -249,6 +249,38 @@ class TestCreatedLeftBehind:
         client.start_existing.side_effect = requests.exceptions.ReadTimeout("slow")
         assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
 
+    def test_an_old_one_whose_start_timed_out_is_replaced_next_time(self) -> None:
+        """A start that keeps timing out on a wedged container is not tried forever."""
+        existing = _left_behind(RECORDER)
+        existing.attrs["Created"] = _created(IN_PROGRESS_S + 10)
+        mgr, client = _manager(existing)
+        client.is_starting.return_value = False
+        client.start_existing.side_effect = requests.exceptions.ReadTimeout("slow")
+
+        with patch.object(mgr, "stop_and_remove") as stop:
+            assert mgr.start(RECORDER) is None  # timed out: deferred
+            stop.assert_not_called()
+            info = mgr.start(RECORDER)
+
+        client.start_existing.assert_called_once_with(RECORDER.name)
+        stop.assert_called_once_with(RECORDER.name)
+        client.create_and_start.assert_called_once()
+        assert info is not None
+        assert mgr._timed_out_starts == set()
+
+    def test_a_young_one_whose_start_timed_out_is_tried_again(self) -> None:
+        mgr, client = _manager(_left_behind(RECORDER))
+        client.is_starting.return_value = False
+        client.start_existing.side_effect = requests.exceptions.ReadTimeout("slow")
+
+        with patch.object(mgr, "stop_and_remove") as stop:
+            mgr.start(RECORDER)
+            mgr.start(RECORDER)
+
+        assert client.start_existing.call_count == 2
+        stop.assert_not_called()
+        client.create_and_start.assert_not_called()
+
     def test_a_start_that_podman_refuses_is_not_deferred(self) -> None:
         """A definite failure counts for the backoff, as a failed create does."""
         mgr, client = _manager(_left_behind(RECORDER))
