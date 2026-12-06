@@ -784,3 +784,37 @@ async def test_file_vanishing_before_encoding_skips_only_that_file(
     # Only the kept file's attempt is audited; the vanished one is no failure
     assert mock_log.call_count == 1
     assert mock_log.call_args.args[1] == uuid.UUID(int=2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("value", "reasons"),
+    [
+        (
+            {"remote_type": "sftp", "remote_config": "host=nas pass=geheim-123"},
+            "remote_config: Input should be a valid dictionary",
+        ),
+        (
+            {"poll_interval_s": "geheim-123", "remote_type": "sftp"},
+            "poll_interval_s: Input should be a valid integer, "
+            "unable to parse string as an integer",
+        ),
+        (["geheim-123"], "TypeError"),
+    ],
+)
+async def test_invalid_sync_settings_are_logged_without_their_values(
+    worker: UploadWorker, value: Any, reasons: str
+) -> None:
+    """The log names the field and the reason; a credential in the row never reaches it."""
+    sync_conf = MagicMock()
+    sync_conf.value = value
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(side_effect=lambda model, key: sync_conf if key == "sync" else None)
+
+    with capture_logs() as logs:
+        _, settings, _ = await worker._fetch_config()
+
+    assert settings is None
+    [entry] = [entry for entry in logs if entry["event"] == "upload_worker.config_invalid"]
+    assert entry["reasons"] == reasons
+    assert "geheim" not in repr(logs)
