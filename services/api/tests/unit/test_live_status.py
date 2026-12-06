@@ -433,7 +433,7 @@ class TestSyncReading:
         ("address", "shown"),
         [
             ("https://cloud.example.org/dav", "https://cloud.example.org/dav"),
-            ("https://kyell:geheim@cloud.example.org/dav", "https://***@cloud.example.org/dav"),
+            ("https://user:secret@cloud.example.org/dav", "https://***@cloud.example.org/dav"),
             ("https://u:p@w@cloud.example.org/a@b", "https://***@cloud.example.org/a@b"),
             ("sftp://station@nas:22", "sftp://***@nas:22"),
             ("station@nas", "***@nas"),
