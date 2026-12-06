@@ -11,8 +11,10 @@ to verify the full Janitor cycle against a real database:
 
 from __future__ import annotations
 
+import os
 import uuid
 import wave
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1136,4 +1138,101 @@ class TestJanitorBookkeeping:
         assert not list(recordings_dir.rglob("*.wav"))
         assert (healed.recordings_deleted, healed.errors) == (3, 0)
         assert [await _deletion(factory, rec_id) for rec_id in ids] == ["retention"] * 3
+        await engine.dispose()
+
+
+class TestNoDeletableRowsFallback:
+    """Panic past a healthy database that holds no deletable row (gap 3c).
+
+    Each test has a database of its own: the shared ``station_db`` keeps rows
+    of other tests, which would be deletable here.
+    """
+
+    @pytest.fixture
+    def own_db(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+        """An empty station database for this test alone, behind ``get_session``."""
+        db_path = tmp_path / "database" / "silvasonic.db"
+        db_path.parent.mkdir()
+        _get_engine.cache_clear()
+        _get_session_factory.cache_clear()
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(db_path))
+        yield db_path
+        _get_engine.cache_clear()
+        _get_session_factory.cache_clear()
+
+    @staticmethod
+    def _unindexed(recordings_dir: Path, count: int) -> list[Path]:
+        """Finished segments the Indexer never booked, oldest first by mtime."""
+        paths = []
+        for i in range(count):
+            path = recordings_dir / "mic" / "data" / "raw" / f"2026-12-06T08-00-{i:02d}Z.wav"
+            _create_wav(path)
+            os.utime(path, (1_000_000 + i, 1_000_000 + i))
+            paths.append(path)
+        return paths
+
+    async def test_files_without_rows_above_emergency(self, own_db: Path, tmp_path: Path) -> None:
+        """Real files, no rows, 95 % → the oldest batch goes by mtime; .buffer stays."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        segments = self._unindexed(recordings_dir, 5)
+        writing = recordings_dir / "mic" / ".buffer" / "raw" / "run_00000005.wav"
+        _create_wav(writing)
+        os.utime(writing, (1, 1))  # oldest of all, still never a candidate
+
+        settings = StorageSettings(cleanup_batch_files=3)
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            result = await run_cleanup_safe(recordings_dir, settings)
+
+        assert result.mode == RetentionMode.PANIC
+        assert (result.batches, result.error) == (0, None)
+        assert result.filesystem_fallback == "no_deletable_rows"
+        assert result.recordings_deleted == 3
+        assert [path.exists() for path in segments] == [False, False, False, True, True]
+        assert writing.exists()
+
+    async def test_below_emergency_no_fallback(self, own_db: Path, tmp_path: Path) -> None:
+        """Real files, no rows, 85 % (Defensive) → nothing is deleted past the database."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        segments = self._unindexed(recordings_dir, 3)
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=85.0):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings())
+
+        assert result.mode == RetentionMode.DEFENSIVE
+        assert result.filesystem_fallback is None
+        assert all(path.exists() for path in segments)
+
+    async def test_deletable_rows_no_fallback(self, own_db: Path, tmp_path: Path) -> None:
+        """A deletable row at 95 % → deleted through the database; unindexed files stay."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        unindexed = self._unindexed(recordings_dir, 2)  # older by mtime than the row
+        raw = "mic/data/raw/2026-12-06T09-00-00Z.wav"
+        processed = "mic/data/processed/2026-12-06T09-00-00Z.wav"
+        _create_wav(recordings_dir / raw)
+        _create_wav(recordings_dir / processed)
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "mic")
+        rec_id = await _seed_recording(
+            factory,
+            hardware_id="mic",
+            raw_path=raw,
+            processed_path=processed,
+            started_at=datetime(2026, 12, 6, 9, tzinfo=UTC),
+        )
+
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings())
+
+        assert result.filesystem_fallback is None
+        assert (result.recordings_deleted, result.batches) == (1, 1)
+        assert await _deletion(factory, rec_id) == "retention"
+        assert not (recordings_dir / raw).exists()
+        assert all(path.exists() for path in unindexed)
         await engine.dispose()
