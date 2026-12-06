@@ -2,6 +2,7 @@
 
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -122,7 +123,7 @@ class TestStation:
         """A file the API's code does not read is 503 with a code; the API stays up."""
         await station.identity()
         assert (await client.get("/api/v1/station")).status_code == 200
-        with sqlite3.connect(tmp_path / "silvasonic.db") as connection:
+        with closing(sqlite3.connect(tmp_path / "silvasonic.db")) as connection:
             connection.execute("PRAGMA user_version = 99")
         response = await client.get("/api/v1/station")
         assert response.status_code == 503
