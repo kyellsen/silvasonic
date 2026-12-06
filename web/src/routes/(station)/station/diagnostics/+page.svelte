@@ -11,7 +11,12 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDate, formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n, LANGUAGE_NAMES } from "#lib/i18n/locale.svelte.ts";
-import { componentMessage, componentStateLabel, stationStateLabel } from "#lib/labels.ts";
+import {
+  componentMessage,
+  componentStateLabel,
+  reportedLabel,
+  stationStateLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { isLocale } from "#lib/paraglide/runtime.js";
 import { range } from "#lib/range/range.svelte.ts";
@@ -70,16 +75,22 @@ const STATUS_UNAVAILABLE = {
 
   <Panel title={m.diagnostics_system()} follows="now">
     <QueryView state={station.status.state} lines={5} unavailable={STATUS_UNAVAILABLE}>
-      {#snippet children(data)}
+      {#snippet children(data, stale)}
         <Facts
           rows={[
-            { term: m.diagnostics_state(), value: stationStateLabel(data.state) },
+            {
+              term: m.diagnostics_state(),
+              value: reportedLabel(stationStateLabel(data.state), stale !== null),
+            },
             {
               term: m.status_microphones(),
-              value: m.status_recording_count({
-                recording: formatNumber(data.recording.recording_count, i18n.locale),
-                expected: formatNumber(data.recording.expected_count, i18n.locale),
-              }),
+              value: reportedLabel(
+                m.status_recording_count({
+                  recording: formatNumber(data.recording.recording_count, i18n.locale),
+                  expected: formatNumber(data.recording.expected_count, i18n.locale),
+                }),
+                stale !== null,
+              ),
             },
             {
               term: m.status_last_segment(),
@@ -126,9 +137,10 @@ const STATUS_UNAVAILABLE = {
               value:
                 data.clock.synced === null
                   ? null
-                  : data.clock.synced
-                    ? m.status_clock_synced()
-                    : m.status_clock_unsynced(),
+                  : reportedLabel(
+                      data.clock.synced ? m.status_clock_synced() : m.status_clock_unsynced(),
+                      stale !== null,
+                    ),
             },
             {
               term: m.diagnostics_analysis_pending(),
@@ -142,7 +154,7 @@ const STATUS_UNAVAILABLE = {
 
   <Panel title={m.diagnostics_services()} follows="now" class="lg:col-span-2">
     <QueryView state={station.status.state} lines={4} unavailable={STATUS_UNAVAILABLE}>
-      {#snippet children(data)}
+      {#snippet children(data, stale)}
         {#if data.components.length === 0}
           <p class="text-sm text-muted-foreground">{m.diagnostics_services_none()}</p>
         {:else}
@@ -155,7 +167,7 @@ const STATUS_UNAVAILABLE = {
                   aria-pressed={selection.key === `component:${component.id}`}
                   onclick={() => selection.select({ kind: "component", component })}
                 >
-                  <StateDot tone={componentTone(component.state)} />
+                  <StateDot tone={stale ? "unknown" : componentTone(component.state)} />
                   <span class="min-w-0 flex-1">
                     <span class="block truncate text-base">
                       {componentName(component, (id) => station.microphoneName(id))}
@@ -166,7 +178,9 @@ const STATUS_UNAVAILABLE = {
                       </span>
                     {/if}
                   </span>
-                  <span class="shrink-0 text-sm">{componentStateLabel(component.state)}</span>
+                  <span class="shrink-0 text-sm">
+                    {reportedLabel(componentStateLabel(component.state), stale !== null)}
+                  </span>
                 </button>
               </li>
             {/each}

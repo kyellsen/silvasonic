@@ -82,6 +82,181 @@ test("storage shows usage, thresholds and the forecast", async ({ page }) => {
   );
 });
 
+test("storage the station does not give again stays, as of when it came", async ({ page }) => {
+  await playBack(page, {}, { ticking: true });
+  await page.goto("/station/storage");
+  const forecast = page.getByTestId("storage-forecast");
+  await expect(forecast).toBeVisible();
+  await expect(page.getByTestId("query-stale")).toHaveCount(0);
+
+  const storage = (url: URL) => url.pathname === "/api/v1/storage";
+  await page.route(storage, (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "about:blank",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+      }),
+    }),
+  );
+  await page.clock.runFor(30_000);
+  // Usage and forecast both stay readable, each under the quiet line.
+  const stale = page.getByTestId("query-stale");
+  await expect(stale).toHaveCount(2);
+  for (const line of await stale.all()) {
+    await expect(line).toHaveText(
+      /^\s*As of 07:50\sPM · The station ran into an internal error\.$/,
+    );
+  }
+  await expect(forecast).toBeVisible();
+  await expect(page.getByTestId("storage-usage")).toBeVisible();
+
+  // A 4xx is the server's word on this read: it replaces the data as before.
+  await page.unroute(storage);
+  await page.route(storage, (route) =>
+    route.fulfill({
+      status: 404,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "about:blank",
+        title: "Not Found",
+        status: 404,
+        code: "not_found",
+      }),
+    }),
+  );
+  await page.clock.runFor(30_000);
+  await expect(stale).toHaveCount(0);
+  await expect(forecast).toHaveCount(0);
+});
+
+/** Answers a path with whatever `answer()` holds at the time; `"away"` is no answer at all. */
+async function playVarying(page: Page, path: string, answer: () => unknown): Promise<void> {
+  await page.route(
+    (url) => url.pathname === `/api/v1${path}`,
+    (route) => {
+      const body = answer();
+      return body === "away"
+        ? route.abort()
+        : route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify(body),
+          });
+    },
+  );
+}
+
+/** The recorded microphones, each with the recording state given. */
+function microphonesIn(state: "recording" | "failed", items = recorded.microphones.items) {
+  return {
+    ...recorded.microphones,
+    items: items.map((microphone) => ({
+      ...microphone,
+      recording: { ...microphone.recording, state },
+    })),
+  };
+}
+
+test("a microphone in the details follows the newest list, and is last reported once it is not", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let microphones: unknown = microphonesIn("recording");
+  await playBack(page, reported, { ticking: true });
+  await playVarying(page, "/microphones", () => microphones);
+  await page.goto("/station");
+  await page.getByTestId("microphone-card").first().click();
+  const shown = details(page, phone).getByTestId("microphone-details");
+  const dot = shown.locator("[data-tone]");
+  await expect(shown).toContainText("Recording");
+  await expect(dot).toHaveAttribute("data-tone", "success");
+
+  // The newest list, not the one of the moment it was selected.
+  microphones = microphonesIn("failed");
+  await page.clock.runFor(30_000);
+  await expect(shown).toContainText("Recording failed");
+  await expect(dot).toHaveAttribute("data-tone", "danger");
+
+  // The list cannot be read again: what it last said, dated, with a hollow dot.
+  microphones = "away";
+  await page.clock.runFor(30_000);
+  await expect(shown.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\./,
+  );
+  await expect(shown).toContainText("Last reported: Recording failed");
+  await expect(dot).toHaveAttribute("data-tone", "unknown");
+
+  // A list without it: as last seen, never as the present.
+  microphones = microphonesIn("recording", recorded.microphones.items.slice(1));
+  await page.clock.runFor(30_000);
+  await expect(shown.getByTestId("query-stale")).toHaveCount(0);
+  await expect(shown.getByTestId("not-listed")).toHaveText("No longer in the list");
+  await expect(shown).toContainText("Last reported: Recording failed");
+  await expect(dot).toHaveAttribute("data-tone", "unknown");
+});
+
+test("diagnostics and a service in the details are last reported while the status is old", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const status = reported["/station/status"];
+  let answer: unknown = status;
+  await playBack(page, reported, { ticking: true });
+  await playVarying(page, "/station/status", () => answer);
+  await page.goto("/station/diagnostics");
+  const services = page.getByTestId("services").getByRole("button");
+  const indexing = services.filter({ hasText: "Indexing" });
+  await expect(indexing).toContainText("Running");
+  await indexing.click();
+  const shown = details(page, phone).getByTestId("component-details");
+  await expect(shown.locator("[data-tone]")).toHaveAttribute("data-tone", "success");
+
+  answer = "away";
+  await page.clock.runFor(30_000);
+  const main = page.locator("main");
+  // System facts and services: one quiet line each, and their states as last reported.
+  await expect(main.getByTestId("query-stale")).toHaveCount(2);
+  await expect(main).toContainText("Last reported: Degraded");
+  await expect(main).toContainText("Last reported: 1 of 2 microphones");
+  await expect(indexing).toContainText("Last reported: Running");
+  for (const service of await services.all()) {
+    await expect(service.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+  }
+  await expect(shown.getByTestId("query-stale")).toBeVisible();
+  await expect(shown).toContainText("Last reported: Running");
+  await expect(shown.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+
+  // A status that no longer lists it: as last seen, never as the present.
+  answer = { ...status, components: status.components.filter((item) => item.id !== "indexing") };
+  await page.clock.runFor(30_000);
+  await expect(shown.getByTestId("not-listed")).toHaveText("No longer in the list");
+  await expect(shown).toContainText("Last reported: Running");
+  await expect(shown.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+});
+
+test("the upload card is last reported while the upload state is old", async ({ page }) => {
+  let answer: unknown = reported["/sync"];
+  await playBack(page, reported, { ticking: true });
+  await playUploads(page);
+  await playVarying(page, "/sync", () => answer);
+  await page.goto("/station/storage");
+  const sync = page.getByTestId("sync");
+  await expect(sync).toContainText("Up to date");
+  await expect(sync.locator("[data-tone]").first()).toHaveAttribute("data-tone", "success");
+
+  answer = "away";
+  await page.clock.runFor(30_000);
+  await expect(sync).toContainText("Last reported: Up to date");
+  await expect(sync.locator("[data-tone]").first()).toHaveAttribute("data-tone", "unknown");
+  await expect(page.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\./,
+  );
+});
+
 test("diagnostics hold the identity of the station", async ({ page }) => {
   await playBack(page);
   await page.goto("/station/diagnostics");
@@ -317,6 +492,36 @@ const MODULE = {
   message: null,
   updated_at: "2026-12-05T08:00:00Z",
 };
+
+test("modules the station does not give again are what it last reported, none in green", async ({
+  page,
+}) => {
+  await playBack(
+    page,
+    {
+      "/modules": {
+        items: [{ ...MODULE, id: "birdnet", enabled: true, state: "running", activity: {} }],
+        next_cursor: null,
+      },
+    },
+    { ticking: true },
+  );
+  await page.goto("/station/modules");
+  const birdnet = page.locator('[data-module="birdnet"]');
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Running");
+  await expect(birdnet.locator("[data-tone]")).toHaveAttribute("data-tone", "success");
+
+  await page.route(
+    (url) => url.pathname === "/api/v1/modules",
+    (route) => route.abort(),
+  );
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\. The page tries again by itself\.$/,
+  );
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Last reported: Running");
+  await expect(birdnet.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+});
 
 test("modules show whether they are wanted, their state and what they do", async ({ page }) => {
   await playBack(page, {

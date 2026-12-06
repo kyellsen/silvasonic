@@ -4,6 +4,11 @@
 // everything else. `unavailable` names what the station does not report yet.
 // The words speak of the station; a page that reads another server (the
 // Console, a fleet server) passes its own for every state but loading.
+// Data that a read again could not renew stays readable under a quiet line:
+// as of when, with the date once it is not today, and why; the line stays
+// as long as the data is old. The snippet gets the mark too, so that the
+// content can show what is no longer current as last reported.
+
 import CloudOff from "@lucide/svelte/icons/cloud-off";
 import Hourglass from "@lucide/svelte/icons/hourglass";
 import Info from "@lucide/svelte/icons/info";
@@ -11,10 +16,11 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import type { Snippet } from "svelte";
 import { isCalm, isTransient } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
-import type { QueryState } from "#lib/api/query.svelte.ts";
+import type { QueryState, Stale } from "#lib/api/query.svelte.ts";
 import { problemText as stationProblemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import EmptyState from "./EmptyState.svelte";
+import StaleLine from "./StaleLine.svelte";
 
 let {
   state: query,
@@ -26,7 +32,7 @@ let {
   lines = 3,
 }: {
   state: QueryState<T>;
-  children: Snippet<[T]>;
+  children: Snippet<[T, Stale | null]>;
   /** What the card says while the station does not offer the operation. */
   unavailable?: { title: string; text: string };
   /** What the card says while the server does not answer. */
@@ -41,7 +47,10 @@ let {
 </script>
 
 {#if query.kind === "ok"}
-  {@render children(query.data)}
+  {#if query.stale}
+    <StaleLine stale={query.stale} {unreachable} {busy} {problemText} />
+  {/if}
+  {@render children(query.data, query.stale ?? null)}
 {:else if query.kind === "loading"}
   <div class="space-y-2" aria-busy="true" aria-label={m.state_loading()}>
     {#each { length: lines } as _, line (line)}

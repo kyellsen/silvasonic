@@ -10,7 +10,7 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { retentionLabel, syncStateLabel } from "#lib/labels.ts";
+import { reportedLabel, retentionLabel, syncStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -90,14 +90,16 @@ let switchedOn = $derived(
               : m.status_unavailable_switched({ count: String(switchedOn) }),
         }}
       >
-        {#snippet children(data)}
+        {#snippet children(data, stale)}
           <p class={NUMBER}>
             {m.count_of({
               count: String(data.recording.recording_count),
               total: String(data.recording.expected_count),
             })}
           </p>
-          <p class={SUB}>{m.status_microphones()}</p>
+          <p class={SUB} data-testid="tile-recording-label">
+            {reportedLabel(m.status_microphones(), stale !== null)}
+          </p>
           {#if data.recording.last_segment_at}
             <p class={SUB}>
               {m.status_last_segment()}: {formatRelative(
@@ -147,13 +149,16 @@ let switchedOn = $derived(
         lines={2}
         unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
       >
-        {#snippet children(data)}
+        {#snippet children(data, stale)}
           {#if data.pending_count !== null}
             <p class={NUMBER}>{formatNumber(data.pending_count, i18n.locale)}</p>
-            <p class={SUB}>{m.sync_pending()} · {syncStateLabel(data.state)}</p>
+            <p class={SUB}>
+              {reportedLabel(`${m.sync_pending()} · ${syncStateLabel(data.state)}`, stale !== null)}
+            </p>
           {:else}
             <!-- No archive is set up, so nothing waits for one (`target_state`). -->
             <p class={NUMBER}>{syncStateLabel(data.state)}</p>
+            {#if stale}<p class={SUB}>{reportedLabel(m.status_upload(), true)}</p>{/if}
           {/if}
           {#if data.last_success_at}
             <p class={SUB}>

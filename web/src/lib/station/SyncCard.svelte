@@ -14,7 +14,13 @@ import { formatBytes } from "#lib/format/bytes.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { formatDate, formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { budgetPhaseLabel, syncStateLabel, syncTargetLabel, type Tone } from "#lib/labels.ts";
+import {
+  budgetPhaseLabel,
+  reportedLabel,
+  syncStateLabel,
+  syncTargetLabel,
+  type Tone,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -77,7 +83,7 @@ function unreachableSince(
     lines={3}
     unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
   >
-    {#snippet children(data)}
+    {#snippet children(data, stale)}
       <div data-testid="sync" data-target={data.target_state}>
         {#if data.target_state === "off"}
           <EmptyState
@@ -95,8 +101,8 @@ function unreachableSince(
           />
         {:else}
           <p class="flex items-center gap-2 text-base font-medium">
-            <StateDot tone={TONES[data.state] ?? "unknown"} />
-            {syncStateLabel(data.state)}
+            <StateDot tone={stale ? "unknown" : (TONES[data.state] ?? "unknown")} />
+            {reportedLabel(syncStateLabel(data.state), stale !== null)}
           </p>
           <div class="mt-2 grid gap-x-8 lg:grid-cols-2">
             <Facts

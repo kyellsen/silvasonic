@@ -5,19 +5,34 @@
 // report; then its open alerts. Quieter facts follow. Times of day are told
 // in the station's zone and name it, durations against `now`. Of a station
 // out of contact, nothing is coloured as the present: its microphones show
-// what it last reported, with hollow dots.
+// what it last reported, with hollow dots. So does every station while the
+// list could not be read again (`past`): its state is the server's last word.
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatPercent } from "#lib/format/number.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { recordingStateLabel, recordingTone, stationStateLabel } from "#lib/labels.ts";
+import {
+  recordingStateLabel,
+  recordingTone,
+  reportedLabel,
+  stationStateLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { cleanupForecast } from "#lib/station/forecast.ts";
 import { stateTone, zoneOf } from "./stations.ts";
 
-let { station, now }: { station: FleetSchemas["FleetStation"]; now: Date } = $props();
+let {
+  station,
+  now,
+  past = false,
+}: {
+  station: FleetSchemas["FleetStation"];
+  now: Date;
+  /** Whether the list is only what the server last said (`Query.stale`). */
+  past?: boolean;
+} = $props();
 
 let report = $derived(station.report);
 let silent = $derived(station.state === "silent");
@@ -33,9 +48,9 @@ let forecast = $derived.by(() => {
 let pending = $derived(report.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
 
-/** What the last report said, as such while the station is out of contact. */
+/** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
-  return silent ? m.fleet_reported_state({ state: text }) : text;
+  return reportedLabel(text, silent || past);
 }
 
 function silentSince(since: string): string {
@@ -50,11 +65,11 @@ function silentSince(since: string): string {
   data-state={station.state}
 >
   <header class="flex items-start gap-3">
-    <StateDot tone={stateTone(station.state)} class="mt-2" />
+    <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2" />
     <div class="min-w-0 flex-1">
       <h2 class="truncate text-base font-semibold">{station.name}</h2>
       <p class="text-sm text-muted-foreground">
-        {stationStateLabel(station.state)} · {m.fleet_last_contact()}: {formatRelative(
+        {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}: {formatRelative(
           new Date(station.last_report_at),
           now,
           i18n.locale,
@@ -106,7 +121,9 @@ function silentSince(since: string): string {
           {@const activity = microphone.recording}
           <li class="flex items-center gap-2 py-1.5">
             <StateDot
-              tone={silent || activity.state === "unknown" ? "unknown" : recordingTone(activity)}
+              tone={silent || past || activity.state === "unknown"
+                ? "unknown"
+                : recordingTone(activity)}
             />
             <span class="min-w-0 truncate">{microphone.name}</span>
             <span class="ml-auto shrink-0 text-muted-foreground">

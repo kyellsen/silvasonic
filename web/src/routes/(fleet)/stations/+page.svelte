@@ -27,8 +27,8 @@ const STATION_LIMIT = 100;
 /** Enough for every active alert of a stage-1 fleet on one page. */
 const ALERT_LIMIT = 100;
 
-const stations = new Query<FleetSchemas["FleetStationPage"]>();
-const alerts = new Query<FleetSchemas["FleetAlertPage"]>();
+const stations = new Query<FleetSchemas["FleetStationPage"]>({ within: REFRESH_MS });
+const alerts = new Query<FleetSchemas["FleetAlertPage"]>({ within: REFRESH_MS });
 let now = $state(new Date());
 
 function load(): void {
@@ -99,7 +99,7 @@ function stationName(alert: FleetSchemas["FleetAlert"]): string | null {
   </Panel>
 
   <QueryView state={stations.state} lines={4} {...words}>
-    {#snippet children(page)}
+    {#snippet children(page, stale)}
       {#if page.items.length === 0}
         <EmptyState
           kind="empty"
@@ -109,7 +109,7 @@ function stationName(alert: FleetSchemas["FleetAlert"]): string | null {
       {:else}
         <ul class="grid gap-3.5 md:grid-cols-2" data-testid="fleet-stations">
           {#each page.items.toSorted(byConcern) as station (station.id)}
-            <li><StationCard {station} {now} /></li>
+            <li><StationCard {station} {now} past={stale !== null} /></li>
           {/each}
         </ul>
         {#if page.next_cursor !== null}
