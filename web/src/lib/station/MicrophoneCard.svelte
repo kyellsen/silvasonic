@@ -2,8 +2,9 @@
 // A microphone on the Station page: state only (web_interface_shell.md §4);
 // its details and, later, its settings are in the inspector. The whole card
 // selects it. The recording state is what the API answers: `unknown` until
-// the station reports live state from the heartbeats. It reads no station
-// state: the present and the selection come in as props.
+// the station reports live state from the heartbeats; as last reported, with
+// a hollow dot, while the list could not be read again. It reads no station
+// state: the present, the selection and whether it is past come in as props.
 import Mic from "@lucide/svelte/icons/mic";
 import type { Schemas } from "#lib/api/client.ts";
 import StateDot from "#lib/components/StateDot.svelte";
@@ -15,6 +16,7 @@ import {
   enrollmentLabel,
   recordingStateLabel,
   recordingTone,
+  reportedLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
@@ -22,6 +24,7 @@ let {
   microphone,
   now,
   selected = false,
+  past = false,
   onselect,
 }: {
   microphone: Schemas["Microphone"];
@@ -29,6 +32,8 @@ let {
   now: Date;
   /** Whether the inspector shows this microphone. */
   selected?: boolean;
+  /** Whether its state is only what was last reported (`Query.stale`). */
+  past?: boolean;
   /** Called when the card is chosen. */
   onselect: () => void;
 } = $props();
@@ -65,8 +70,8 @@ let facts = $derived(
     {/if}
   </span>
   <span class="flex items-center gap-2 text-base">
-    <StateDot tone={activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
-    <span>{recordingStateLabel(activity.state)}</span>
+    <StateDot tone={past || activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
+    <span>{reportedLabel(recordingStateLabel(activity.state), past)}</span>
     <span class="ml-auto text-sm text-muted-foreground">
       {microphone.enabled ? m.microphone_switched_on() : m.microphone_switched_off()}
     </span>

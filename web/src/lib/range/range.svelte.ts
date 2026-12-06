@@ -2,7 +2,7 @@
 // holds it, so it survives a change of page and a link reproduces the view.
 // Pages read `range.window`; the header sets it with `range.set`.
 
-import { knownZone } from "#lib/format/time.ts";
+import { DEVICE_ZONE, knownZone } from "#lib/format/time.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
@@ -20,8 +20,7 @@ import {
   withRange,
 } from "./range.ts";
 
-/** The zone of the device the page is read on. */
-export const DEVICE_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+export { DEVICE_ZONE };
 
 class RangeState {
   /** The clock the presets are resolved at; `tick()` moves it. */

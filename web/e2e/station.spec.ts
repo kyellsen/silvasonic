@@ -82,6 +82,57 @@ test("storage shows usage, thresholds and the forecast", async ({ page }) => {
   );
 });
 
+test("storage the station does not give again stays, as of when it came", async ({ page }) => {
+  await playBack(page, {}, { ticking: true });
+  await page.goto("/station/storage");
+  const forecast = page.getByTestId("storage-forecast");
+  await expect(forecast).toBeVisible();
+  await expect(page.getByTestId("query-stale")).toHaveCount(0);
+
+  const storage = (url: URL) => url.pathname === "/api/v1/storage";
+  await page.route(storage, (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "about:blank",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+      }),
+    }),
+  );
+  await page.clock.runFor(30_000);
+  // Usage and forecast both stay readable, each under the quiet line.
+  const stale = page.getByTestId("query-stale");
+  await expect(stale).toHaveCount(2);
+  for (const line of await stale.all()) {
+    await expect(line).toHaveText(
+      /^\s*As of 07:50\sPM · The station ran into an internal error\.$/,
+    );
+  }
+  await expect(forecast).toBeVisible();
+  await expect(page.getByTestId("storage-usage")).toBeVisible();
+
+  // A 4xx is the server's word on this read: it replaces the data as before.
+  await page.unroute(storage);
+  await page.route(storage, (route) =>
+    route.fulfill({
+      status: 404,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "about:blank",
+        title: "Not Found",
+        status: 404,
+        code: "not_found",
+      }),
+    }),
+  );
+  await page.clock.runFor(30_000);
+  await expect(stale).toHaveCount(0);
+  await expect(forecast).toHaveCount(0);
+});
+
 test("diagnostics hold the identity of the station", async ({ page }) => {
   await playBack(page);
   await page.goto("/station/diagnostics");
@@ -317,6 +368,36 @@ const MODULE = {
   message: null,
   updated_at: "2026-12-05T08:00:00Z",
 };
+
+test("modules the station does not give again are what it last reported, none in green", async ({
+  page,
+}) => {
+  await playBack(
+    page,
+    {
+      "/modules": {
+        items: [{ ...MODULE, id: "birdnet", enabled: true, state: "running", activity: {} }],
+        next_cursor: null,
+      },
+    },
+    { ticking: true },
+  );
+  await page.goto("/station/modules");
+  const birdnet = page.locator('[data-module="birdnet"]');
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Running");
+  await expect(birdnet.locator("[data-tone]")).toHaveAttribute("data-tone", "success");
+
+  await page.route(
+    (url) => url.pathname === "/api/v1/modules",
+    (route) => route.abort(),
+  );
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\. The page tries again by itself\.$/,
+  );
+  await expect(birdnet.getByTestId("module-state")).toHaveText("Last reported: Running");
+  await expect(birdnet.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+});
 
 test("modules show whether they are wanted, their state and what they do", async ({ page }) => {
   await playBack(page, {

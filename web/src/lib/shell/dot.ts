@@ -2,8 +2,12 @@
 // Station app's header and the Console's list of stations judge alike.
 import type { Schemas } from "#lib/api/client.ts";
 
-/** The status dot of the header (web_interface_shell.md §2). `unknown`: the station does not report live status. */
-export type Dot = "ok" | "degraded" | "error" | "unknown";
+/**
+ * The status dot of the header (web_interface_shell.md §2). `unknown`: the
+ * station does not report live status; `stale`: it reported, but could not be
+ * read again, so its last state is not claimed for the present.
+ */
+export type Dot = "ok" | "degraded" | "error" | "unknown" | "stale";
 
 /**
  * The dot for a live status: green while every expected microphone records

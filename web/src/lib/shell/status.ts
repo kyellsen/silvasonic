@@ -13,6 +13,8 @@ export function dotLabel(dot: Dot): string {
       return m.status_dot_error();
     case "unknown":
       return m.status_dot_unknown();
+    case "stale":
+      return m.status_dot_stale();
   }
 }
 
@@ -25,6 +27,7 @@ export function dotTone(dot: Dot): "success" | "warning" | "danger" | "unknown" 
     case "error":
       return "danger";
     case "unknown":
+    case "stale":
       return "unknown";
   }
 }
