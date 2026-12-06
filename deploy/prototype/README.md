@@ -72,6 +72,15 @@ sudo nmcli --ask device wifi connect <network> ifname wlan0
 
 `--ask` asks for the password without echoing it. The profile is saved system-wide under `/etc/NetworkManager/system-connections/`, readable by root only, and connects after every boot without a login. The playbook's last lines say whether the radio is on, which country is set and whether a Wi-Fi profile exists and is connected, and repeat the command while there is none. Recording never depends on a network: a station without one records with the clock it kept.
 
+### Journal
+
+Raspberry Pi OS keeps the journal in RAM (`Storage=volatile`, a drop-in of the package `raspberrypi-sys-mods`), so after a power loss nothing logged before it is left, the containers' lines included: they log to journald. The playbook adds `/etc/systemd/journald.conf.d/60-silvasonic-persistent.conf`, which keeps the journal under `/var/log/journal/`, and restarts journald once so that the setting applies at once. The restart keeps the services' log streams and leaves the Recorders alone; on 2026-12-06 neither lost a sample across it.
+
+*   `SystemMaxUse=500M`: on 2026-12-06 the measurement device logged about 35 MB an hour, counted in journalctl's export format, which is larger than the compressed files; most of it is the Podman API's access log of the Controller's polling. 500 MB hold at least 14 hours. That is under half a percent of a 128 GB card, which the Janitor counts as used like anything else on it; journald's own default would be 10 % of the file system, up to 4 GB.
+*   `SyncIntervalSec=30s`: journald writes its files to disk every 30 s instead of every 5 min, so a power loss costs at most the last 30 s of log. The kernel writes dirty pages back after 30 s anyway, so the shorter interval adds little beyond the sync itself.
+
+`journalctl -b -1` shows the boot before the current one, `journalctl --list-boots` every boot kept, and `journalctl --disk-usage` the space it takes; the play's last line repeats that.
+
 ## Measure
 
 On the station, from the checkout so that the script finds `.env`:
