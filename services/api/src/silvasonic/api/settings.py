@@ -48,8 +48,10 @@ class ApiSettings(BaseSettings):
 
     #: The most detections ``GET /detections/export`` writes into one file;
     #: an export that matches more is refused before it starts.  It bounds
-    #: how long one download keeps the API reading.
-    API_EXPORT_MAX_ROWS: int = Field(default=1_000_000, ge=1)
+    #: how long one download keeps the API reading: 250 000 rows stream in
+    #: about 10 s on a workstation and an estimated minute in the API
+    #: container on the station (half a core of a Raspberry Pi 5).
+    API_EXPORT_MAX_ROWS: int = Field(default=250_000, ge=1)
 
     #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
     #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
