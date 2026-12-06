@@ -1,6 +1,7 @@
 """Unit tests for silvasonic.core.service_context module."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -155,6 +156,65 @@ class TestServiceContextTeardown:
         # Must not raise
         await ctx.teardown()
 
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_teardown_closes_the_redis_client(
+        self, mock_redis: AsyncMock, mock_rc: MagicMock, mock_logging: MagicMock
+    ) -> None:
+        """The client setup() connected is closed, not left to the process's exit."""
+        client = AsyncMock()
+        mock_redis.return_value = client
+        ctx = ServiceContext(service_name="test", service_port=9999, skip_health_server=True)
+        await ctx.setup()
+
+        await ctx.teardown()
+
+        client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_teardown_closes_the_client_that_never_reached_redis(
+        self, mock_redis: AsyncMock, mock_rc: MagicMock, mock_logging: MagicMock
+    ) -> None:
+        """The client of the retry task is closed too."""
+        mock_redis.return_value = None
+        redis_cls = _fake_redis_class(ConnectionError("down"))
+        with patch("silvasonic.core.service_context.Redis", redis_cls):
+            ctx = ServiceContext(service_name="test", service_port=9999, skip_health_server=True)
+            await ctx.setup()
+            await ctx.teardown()
+
+        redis_cls.from_url.return_value.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @patch("silvasonic.core.service_context.REDIS_CLOSE_TIMEOUT_S", 0.05)
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_a_hanging_redis_does_not_stretch_the_teardown(
+        self, mock_redis: AsyncMock, mock_rc: MagicMock, mock_logging: MagicMock
+    ) -> None:
+        """A Recorder's shutdown waits for Redis at most REDIS_CLOSE_TIMEOUT_S."""
+
+        async def hang() -> None:
+            await asyncio.sleep(3600)
+
+        client = AsyncMock()
+        client.aclose.side_effect = hang
+        mock_redis.return_value = client
+        ctx = ServiceContext(service_name="recorder", service_port=9500, skip_health_server=True)
+        await ctx.setup()
+
+        started = time.monotonic()
+        await asyncio.wait_for(ctx.teardown(), timeout=2.0)
+
+        assert time.monotonic() - started < 1.0
+        client.aclose.assert_awaited_once()
+
 
 @pytest.mark.unit
 class TestServiceContextDyingGasp:
@@ -274,6 +334,7 @@ def _fake_redis_class(ping_side_effect: object) -> MagicMock:
     client.ping = AsyncMock(side_effect=ping_side_effect)
     client.set = AsyncMock()
     client.publish = AsyncMock()
+    client.aclose = AsyncMock()
     redis_cls = MagicMock()
     redis_cls.from_url.return_value = client
     return redis_cls

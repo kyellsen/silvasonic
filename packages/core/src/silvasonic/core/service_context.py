@@ -71,6 +71,10 @@ _REDIS_RETRY_MAX_S = 15.0
 Controller's heartbeat-missing window (45 s), so it never removes a healthy
 container only because Redis was late at start."""
 
+REDIS_CLOSE_TIMEOUT_S = 1.0
+"""How long ``teardown()`` waits for the Redis client to close: a Redis that
+hangs must not stretch a Recorder's shutdown."""
+
 
 class ServiceContext:
     """Shared infrastructure for every Silvasonic service.
@@ -118,6 +122,7 @@ class ServiceContext:
         self._heartbeat: HeartbeatPublisher | None = None
         self._health_server: HTTPServer | None = None
         self._redis_retry_task: asyncio.Task[None] | None = None
+        self._redis: Redis | None = None
         self._meta_fn: StatusProvider | None = None
 
     # ------------------------------------------------------------------
@@ -182,6 +187,7 @@ class ServiceContext:
         #    or not Redis answers; if Redis is unreachable now, a background
         #    task keeps retrying and attaches it once Redis answers (K-04).
         redis = await get_redis_connection(self.redis_url)
+        self._redis = redis
         self._heartbeat = self._build_heartbeat(redis)
         self._heartbeat.start(self._resource_collector)
         if redis is None:
@@ -195,6 +201,7 @@ class ServiceContext:
                     "heartbeat_redis_disabled", reason="invalid_redis_url", error=str(exc)
                 )
             else:
+                self._redis = lazy_redis
                 logger.warning("heartbeat_redis_deferred", reason="redis_unavailable")
                 self._redis_retry_task = asyncio.create_task(
                     self._attach_redis_when_reachable(self._heartbeat, lazy_redis)
@@ -246,7 +253,18 @@ class ServiceContext:
                 await self._redis_retry_task
         if self._heartbeat:
             await self._heartbeat.stop()
+        await self._close_redis()
         logger.info("service_stopped", service=self.service_name)
+
+    async def _close_redis(self) -> None:
+        """Close the Redis client of ``setup()``, waiting at most ``REDIS_CLOSE_TIMEOUT_S``."""
+        redis, self._redis = self._redis, None
+        if redis is None:
+            return
+        try:
+            await asyncio.wait_for(redis.aclose(), timeout=REDIS_CLOSE_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("redis_close_failed", error=str(exc) or type(exc).__name__)
 
     async def publish_dying_gasp(self, exc: Exception) -> None:
         """Publish a final error heartbeat before an unexpected crash.
