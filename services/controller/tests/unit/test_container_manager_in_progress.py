@@ -261,6 +261,17 @@ class TestCreatedLeftBehind:
 class TestDeferredStarts:
     """``sync_state`` names the starts that could not be tried."""
 
+    def test_not_connected_is_deferred(self) -> None:
+        mgr, client = _manager(NotFound("no such container"))
+        client.is_connected = False
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+        client.create_and_start.assert_not_called()
+
+    def test_an_unwrapped_connection_error_is_deferred(self) -> None:
+        mgr, client = _manager(NotFound("no such container"))
+        client.create_and_start.side_effect = requests.exceptions.ConnectionError("refused")
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
     def test_an_inspect_that_fails_is_deferred(self) -> None:
         mgr, _ = _manager(OSError("timed out"))
         assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
