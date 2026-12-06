@@ -17,6 +17,8 @@ browser's request, and its token is its credential.  The public listener has
 no such check.
 """
 
+import contextlib
+import ipaddress
 from collections.abc import Iterable
 
 from silvasonic.api.problems import ApiError, problem_response
@@ -31,14 +33,14 @@ def host_name(host: str) -> str:
     host = host.strip().lower()
     if host.startswith("["):
         end = host.find("]")
-        return host if end == -1 else host[: end + 1]
+        if end == -1:
+            return host
+        # Compressed, as the setting writes it: [0:0::1] is [::1].
+        with contextlib.suppress(ValueError):
+            return f"[{ipaddress.IPv6Address(host[1:end]).compressed}]"
+        return host[: end + 1]
     name, _, _ = host.partition(":")
     return name.rstrip(".")
-
-
-def host_names(setting: str) -> frozenset[str]:
-    """The names of a comma-separated setting, as :func:`host_name` writes them."""
-    return frozenset(host_name(name) for name in setting.split(",") if name.strip())
 
 
 class HostMiddleware:
@@ -49,7 +51,11 @@ class HostMiddleware:
     """
 
     def __init__(self, app: ASGIApp, *, allowed: Iterable[str]) -> None:
-        """Wrap ``app``; ``allowed`` are names as :func:`host_name` writes them."""
+        """Wrap ``app``; ``allowed`` are names as :func:`host_name` writes them.
+
+        The settings check them at start
+        (:func:`silvasonic.fleet.settings.admin_host_name`); none is empty.
+        """
         self.app = app
         self.allowed = frozenset(allowed)
 

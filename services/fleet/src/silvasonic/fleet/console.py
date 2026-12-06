@@ -56,9 +56,13 @@ def is_app_path(path: str) -> bool:
 
     ``path`` is the request's path as :class:`StaticFiles` normalises it,
     relative to the build: ``//api/v1/x``, ``/API/v1/x`` and ``/a/../api``
-    all start with ``api`` here.
+    all start with ``api`` here.  A ``..`` above the root, as in
+    ``/../api`` or ``/%2e%2e/api``, is dropped, as a browser drops it.
     """
-    return path.split(os.sep, 1)[0].lower() not in NOT_THE_APP
+    parts = path.split(os.sep)
+    while parts and parts[0] == os.pardir:
+        parts.pop(0)
+    return not parts or parts[0].lower() not in NOT_THE_APP
 
 
 class Console(StaticFiles):

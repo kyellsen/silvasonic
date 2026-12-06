@@ -5,8 +5,8 @@
 > 📋 **User Stories:** n/a
 
 **AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a container from [`deploy/fleet/`](../../deploy/fleet/compose.yml) on a VM or on a home machine such as `brain`, and the [Fleet-Agent](../fleet-agent/README.md) reports to it.
-**AS-IS, the Console:** the image carries the static build of `web/` and the listener for reading and administration serves it (§8). The app reads `GET /info` at its start, knows the fleet server by the capability `fleet` and shows a holding page in place of the Station app; the Fleet API beside it works.
-**Target:** The Console's views in that fleet mode. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+**AS-IS, the Console:** the image carries the static build of `web/` and the listener for reading and administration serves it (§8). The app reads `GET /info` at its start, knows the fleet server by the capability `fleet` and opens with the list of stations, the one most in need first; a station's own view and the station tokens are not built yet.
+**Target:** The rest of the Console's views in that fleet mode. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 > [!WARNING]
 > **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. That route, `GET /api/v1/info` and `GET /api/v1/health` are all the public listener serves. Reading the fleet, deleting a station and the station tokens are on a second listener that answers whoever reaches its port; it binds to loopback unless `SILVASONIC_FLEET_SERVER_ADMIN_HOST` says otherwise. A login at the proxy in front of it, or a private network, keeps people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
@@ -70,7 +70,7 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 | `SILVASONIC_FLEET_SERVER_PORT`            | Port of the public listener                                                 | `8000`                      |
 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`      | Address of the listener for reading and administration. Loopback unless set; a private address such as the tailnet's at most, never a public one | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_ADMIN_PORT`      | Port of the listener for reading and administration                         | `8001`                      |
-| `SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES` | Host names that listener answers to, comma-separated; any other `Host` is refused. Add the proxy's name or the tailnet name people use; a list replaces the default | `localhost,127.0.0.1,[::1]` |
+| `SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES` | Host names that listener answers to, comma-separated; any other `Host` is refused. Add the proxy's name or the tailnet name people use; a list replaces the default. Checked at start: an empty entry, `*`, a URL, a port or a path stops the server; IPv6 with or without brackets | `localhost,127.0.0.1,[::1]` |
 | `SILVASONIC_FLEET_SERVER_FORWARDED_ALLOW_IPS` | The proxy whose `X-Forwarded-For` names the client in the access log; anyone else's is ignored | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
 | `SILVASONIC_FLEET_SERVER_CONSOLE_DIR`     | The Console's static build, which the image carries. Without an `index.html` in it at start, the admin listener serves the API alone | `/srv/console` |

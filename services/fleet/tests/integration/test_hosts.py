@@ -66,6 +66,35 @@ class TestTheAdminListener:
         assert problem["code"] == "invalid_host"
         assert problem["request_id"] == response.headers["x-request-id"]
 
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "localhost.evil.example",
+            "evil-localhost",
+            "evil.localhost",
+            "evil@localhost",
+            "localhost@evil.example",
+            "127.0.0.1.evil.example",
+            "[::2]:8001",
+        ],
+    )
+    async def test_a_name_that_only_contains_a_loopback_name_is_refused(
+        self, running: FleetServer, host: str
+    ) -> None:
+        """The match is the whole name: no prefix, suffix or user part counts."""
+        async with _client(admin_app(running), "http://localhost", Host=host) as http:
+            response = await http.get(PREFIX + "/stations")
+
+        assert response.status_code == 400
+
+    async def test_x_forwarded_host_is_not_read(self, running: FleetServer) -> None:
+        """Only the proxy's ``Host`` counts; a header the client writes does not."""
+        headers = {"Host": "attacker.example", "X-Forwarded-Host": "localhost"}
+        async with _client(admin_app(running), "http://localhost", **headers) as http:
+            response = await http.get(PREFIX + "/stations")
+
+        assert response.status_code == 400
+
     async def test_a_listed_name_is_answered(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

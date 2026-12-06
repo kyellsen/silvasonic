@@ -4,15 +4,50 @@ The periods, the history and the channels are the questions ADR-0047 leaves
 to the operator; each default is that ADR's recommendation.
 """
 
+import ipaddress
+import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: Addresses that bind a listener to every interface of the machine.
 EVERY_ADDRESS = frozenset({"0.0.0.0", "::", ""})
+
+#: A DNS name or an IPv4 address, as a ``Host`` header carries it.
+_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+
+
+def admin_host_name(entry: str) -> str:
+    """One entry of ``ADMIN_HOSTNAMES`` as a ``Host`` header names it, or ``ValueError``.
+
+    A name or an IPv4 address in lower case without a trailing dot; an IPv6
+    address in brackets, compressed, as a browser writes it, whether the
+    entry has the brackets or not.  An empty entry, ``*``, a URL, a port or a
+    path is refused: each would match nothing, or, empty, a request without
+    ``Host``.
+    """
+    name = entry.strip().lower()
+    if not name:
+        raise ValueError("ADMIN_HOSTNAMES has an empty entry")
+    bare = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+    if ":" in bare:
+        try:
+            return f"[{ipaddress.IPv6Address(bare).compressed}]"
+        except ValueError:
+            raise ValueError(
+                f"ADMIN_HOSTNAMES entry {entry.strip()!r} is no host name: "
+                "give a name or an address without scheme, port or path"
+            ) from None
+    name = name.rstrip(".")
+    if not _NAME.fullmatch(name):
+        raise ValueError(
+            f"ADMIN_HOSTNAMES entry {entry.strip()!r} is no host name: "
+            "give a name or an address without scheme, port, path or wildcard"
+        )
+    return name
 
 
 class FleetServerSettings(BaseSettings):
@@ -39,7 +74,8 @@ class FleetServerSettings(BaseSettings):
 
     #: Host names the admin listener answers to, comma-separated; any other
     #: ``Host`` is refused (:mod:`silvasonic.fleet.hosts`).  Loopback by
-    #: default; add the proxy's name or the tailnet name people use.
+    #: default; add the proxy's name or the tailnet name people use.  Checked
+    #: at start: a security setting read wrongly would fail silently.
     ADMIN_HOSTNAMES: str = "localhost,127.0.0.1,[::1]"
 
     #: Addresses of the proxy whose ``X-Forwarded-For`` names the client in
@@ -76,11 +112,22 @@ class FleetServerSettings(BaseSettings):
     #: Language of the messages.
     LANGUAGE: Literal["en", "de"] = "en"
 
+    @field_validator("ADMIN_HOSTNAMES")
+    @classmethod
+    def _host_names(cls, value: str) -> str:
+        names = [admin_host_name(entry) for entry in value.split(",")]
+        return ",".join(names)
+
     @model_validator(mode="after")
     def _two_ports(self) -> FleetServerSettings:
         if self.PORT == self.ADMIN_PORT != 0:
             raise ValueError("PORT and ADMIN_PORT must differ: they are two listeners")
         return self
+
+    @property
+    def admin_hostnames(self) -> frozenset[str]:
+        """The checked entries of ``ADMIN_HOSTNAMES``."""
+        return frozenset(self.ADMIN_HOSTNAMES.split(","))
 
     @property
     def admin_on_every_address(self) -> bool:
