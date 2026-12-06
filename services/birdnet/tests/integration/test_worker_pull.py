@@ -407,6 +407,70 @@ async def test_a_released_claim_is_taken_again_at_the_same_attempt(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_only_the_first_release_is_uncounted(station_db: Path, seeded_db: None) -> None:
+    """Two releases of one recording give the attempt back once."""
+    from silvasonic.core.database.pull import claim_attempt, release
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    first = await svc._claim_next_recording()
+    assert first is not None
+    await release("birdnet", first.id)
+    again = await svc._claim_next_recording()
+    assert again is not None and again.id == first.id
+    assert again.analysis_state["birdnet"]["released"] is True, "the claim keeps the mark"
+    await release("birdnet", again.id)
+    third = await svc._claim_next_recording()
+
+    assert third is not None and third.id == first.id, "released at once, all the same"
+    assert claim_attempt(third.analysis_state, "birdnet") == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_recording_that_freezes_the_worker_is_given_up(
+    station_db: Path, seeded_db: None
+) -> None:
+    """Stopped on it again and again, the worker gives it up after the third counted attempt.
+
+    Each cycle is what a recording whose inference never returns does: the
+    worker claims it, the Controller stops the stuck worker, and the
+    cancelled analysis releases the claim (``_release_claim``).
+    """
+    from silvasonic.core.database.pull import MAX_ATTEMPTS, claim_attempt
+    from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
+
+    with patch.dict(
+        "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
+    ):
+        svc = BirdNETService()
+    await svc.load_config()
+
+    attempts: list[int] = []
+    for _ in range(MAX_ATTEMPTS + 1):
+        claimed = await svc._claim_next_recording()
+        assert claimed is not None
+        attempts.append(claim_attempt(claimed.analysis_state, "birdnet"))
+        frozen = claimed.id
+        await svc._release_claim(claimed.id)
+    claimed = await svc._claim_next_recording()
+    assert claimed is not None and claimed.id == frozen
+
+    assert attempts == [1, 1, 2, 3], "only the first stop is uncounted"
+    assert await svc._give_up_if_exhausted(claimed)
+    async with get_session() as session:
+        rec = await session.get(Recording, frozen)
+    assert rec is not None
+    assert rec.analysis_state["birdnet"]["state"] == "failed"
+    assert rec.analysis_state["birdnet"]["reason"] == REASON_ATTEMPTS_EXHAUSTED
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_release_leaves_a_stored_result(station_db: Path, seeded_db: None) -> None:
     """Only a claim is given back: a result stored before the release stays."""
     from silvasonic.core.database.pull import release

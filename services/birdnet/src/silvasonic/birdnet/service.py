@@ -569,8 +569,30 @@ class BirdNETService(SilvaService):
         """
         await finish(ANALYZER_KEY, recording_id, state, detections or ())
 
+    async def _give_up_if_exhausted(self, recording: Recording) -> bool:
+        """Store ``attempts_exhausted`` for a claim past ``MAX_ATTEMPTS``.
+
+        Such a recording never finished: not-finite scores each time, a
+        worker that died on it, or one stuck on it and stopped.  It is given
+        up instead of tried again.
+
+        Returns:
+            Whether the recording was given up; if not, it is to be analysed.
+        """
+        attempt = claim_attempt(recording.analysis_state, ANALYZER_KEY)
+        if attempt > MAX_ATTEMPTS:
+            log.error("birdnet.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
+            await self._finish_recording(
+                recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED)
+            )
+            self.stats.record_gave_up()
+            return True
+        if attempt > 1:
+            log.warning("birdnet.claim_taken_over", recording_id=recording.id, attempt=attempt)
+        return False
+
     async def _release_claim(self, recording_id: uuid.UUID) -> None:
-        """Give the claim back without counting it (``silvasonic.core.database.pull.release``).
+        """Give the claim back, uncounted the first time (``pull.release``).
 
         Shielded, so that the stop that cancelled the analysis does not
         cancel this short transaction too.  When it fails, the claim stays,
@@ -810,24 +832,8 @@ class BirdNETService(SilvaService):
                     await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
                     continue
 
-                attempt = claim_attempt(recording.analysis_state, ANALYZER_KEY)
-                if attempt > MAX_ATTEMPTS:
-                    # It never finished: not-finite scores each time, or a
-                    # worker that died on it.  Give up instead of trying again.
-                    log.error(
-                        "birdnet.attempts_exhausted",
-                        recording_id=recording.id,
-                        attempts=attempt - 1,
-                    )
-                    await self._finish_recording(
-                        recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED)
-                    )
-                    self.stats.record_gave_up()
+                if await self._give_up_if_exhausted(recording):
                     continue
-                if attempt > 1:
-                    log.warning(
-                        "birdnet.claim_taken_over", recording_id=recording.id, attempt=attempt
-                    )
 
                 # Check file existence — DB stores relative paths, prefix with recordings_dir
                 rel_path = recording.processed_path or recording.raw_path
