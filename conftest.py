@@ -16,6 +16,31 @@ from silvasonic.test_utils.containers import (  # noqa: F401
     station_db,
 )
 
+# Fails the integration test that leaves an aiosqlite connection open.
+pytest_plugins = ["silvasonic.test_utils.connection_leaks"]
+
+
+def pytest_report_header() -> str:
+    """The host's FFmpeg, which tests that need some FFmpeg run with.
+
+    It differs between a developer machine and the GitHub runner; a statement
+    about FFmpeg's behaviour is tested with the image's (testing.md §4).
+    """
+    import shutil
+    import subprocess
+
+    binary = shutil.which("ffmpeg")
+    if binary is None:
+        return "ffmpeg: none on this host"
+    try:
+        shown = subprocess.run(
+            [binary, "-version"], capture_output=True, text=True, timeout=10, check=False
+        )
+        version = shown.stdout.splitlines()[0]
+    except OSError, subprocess.SubprocessError, IndexError:
+        version = "its version could not be read"
+    return f"ffmpeg: {version} ({binary})"
+
 
 @pytest.fixture(autouse=True)
 async def _close_default_database_engine(request: pytest.FixtureRequest) -> AsyncIterator[None]:

@@ -5,6 +5,7 @@ Verifies upsert_microphone behavior without needing deep SQLAlchemy mocks.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -27,9 +28,11 @@ _MOCK_PID = "0b40"
 
 
 @pytest.fixture
-def session_factory(station_db: Path) -> async_sessionmaker[AsyncSession]:
+async def session_factory(station_db: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Sessions on the shared station database; the engine closes its connections after."""
     engine = create_station_engine(station_db)
-    return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await engine.dispose()
 
 
 @pytest.fixture

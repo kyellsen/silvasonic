@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import uuid
 import wave
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from silvasonic.core.database.session import (
     _get_engine,
     _get_session_factory,
     create_station_engine,
+    dispose_default_engine,
 )
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import StorageSettings
@@ -1184,16 +1185,19 @@ class TestNoDeletableRowsFallback:
     """
 
     @pytest.fixture
-    def own_db(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
-        """An empty station database for this test alone, behind ``get_session``."""
+    async def own_db(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIterator[Path]:
+        """An empty station database for this test alone, behind ``get_session``.
+
+        The engine ``get_session`` built on it closes its connections before
+        this test's event loop does.
+        """
         db_path = tmp_path / "database" / "silvasonic.db"
         db_path.parent.mkdir()
         _get_engine.cache_clear()
         _get_session_factory.cache_clear()
         monkeypatch.setenv("SILVASONIC_DB_PATH", str(db_path))
         yield db_path
-        _get_engine.cache_clear()
-        _get_session_factory.cache_clear()
+        await dispose_default_engine()
 
     @staticmethod
     def _unindexed(recordings_dir: Path, count: int, workspace: str = "mic-a") -> list[Path]:
