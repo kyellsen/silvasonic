@@ -79,7 +79,8 @@ export type Request<T> = (signal: AbortSignal) => Promise<ApiResult<T>>;
  *
  * A read of a live view passes `within`: a request without an answer by then
  * is called off and counts as no answer, so that a hanging request never
- * keeps an old state on screen as the present.
+ * keeps an old state on screen as the present. A function gives the limit
+ * when each request starts, for a view that asks more often for a while.
  */
 export class Query<T> {
   state = $state<QueryState<T>>({ kind: "loading" });
@@ -88,9 +89,9 @@ export class Query<T> {
   /** The time of the last good answer of the current read, for the mark of data kept after it. */
   #okAt: Date | null = null;
   /** How long a request may go without an answer, in milliseconds; none if null. */
-  readonly #within: number | null;
+  readonly #within: number | (() => number) | null;
 
-  constructor({ within = null }: { within?: number | null } = {}) {
+  constructor({ within = null }: { within?: number | (() => number) | null } = {}) {
     this.#within = within;
   }
 
@@ -138,7 +139,8 @@ export class Query<T> {
     this.#controller = controller;
     // Called off for want of an answer, not by a later run: the request then
     // ends as no answer (`call` sorts the abort so), and the run goes on.
-    const limit = this.#within === null ? null : setTimeout(() => controller.abort(), this.#within);
+    const within = typeof this.#within === "function" ? this.#within() : this.#within;
+    const limit = within === null ? null : setTimeout(() => controller.abort(), within);
     let result: ApiResult<T>;
     try {
       result = await request(controller.signal);

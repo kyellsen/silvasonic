@@ -155,13 +155,25 @@ The frame around every page — header, menu, inspector, player bar, time range,
 | **Save Target** Button | Save Remote configuration |
 
 ### Tab: Network
+
+**AS-IS:** A page of its own, `/settings/network`, linked from Settings ([ADR-0048](../adr/0048-network-setup-wifi.md)); how it is built: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md). No station serves `/network` until its network helper is installed; until then the page says the feature is not on this station yet.
+
 | Feature | Description |
 | --------- | ------------- |
-| WLAN Hotspot Toggle | Turn on/off, status display (SSID, Password, Channel, IP) |
-| WLAN Edit Configuration | Edit hotspot settings |
-| Tailscale VPN Toggle | Turn on/off, status (Tailnet IP, Hostname, HTTPS Proxy, Auth Status) |
-| Tailscale View Logs | Display Tailscale log output |
-| Tailscale Edit Settings | Edit VPN configuration |
+| Connection | The uplink (Ethernet or Wi-Fi, since when, IPv4 address, metered) and the Wi-Fi connection with signal, band and link rate, also while a cable carries the uplink |
+| Last Trial | The outcome of the last switch to a network: running, connected, or rolled back with its reason |
+| Wi-Fi Radio | On or off; switching off the station's last uplink asks first |
+| Wi-Fi Country | Choice of country; the country of the station's time zone is proposed when the two differ; never set by itself |
+| Known Networks | In the order the station tries them: move up or down, Connect now (a trial that rolls back by itself, asked first), change password or hidden flag, remove |
+| Search Nearby | A scan on request only; networks the station cannot join (Enterprise) are shown as not supported |
+| Plain HTTP Warning | While the page is served over HTTP, the password form says what can be read and when it matters |
+
+**TO-BE:**
+
+| Feature | Description |
+| --------- | ------------- |
+| Setup Access Point | Its state and switching it off (ADR-0048 §2.5, v0.13.0); replaces the hotspot of the old sketch |
+| Tailscale VPN | State of remote access (`GET /system/network`): tailnet name, HTTPS, sign-in state |
 
 ### Tab: User
 | Feature | Description |

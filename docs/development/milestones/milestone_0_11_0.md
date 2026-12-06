@@ -110,8 +110,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, `DELETE_NEW_CONNECTIONS`), its outcome kept for `GET /network`; tested on the Raspberry Pi against a real NetworkManager
 - [ ] Network helper: the Wi-Fi country through the operating system's mechanism, read off the station first
 - [ ] The prototype playbook installs the helper
-- [ ] Settings page "Network": known networks in priority order, add, change, remove and connect now, radio on and off, country with the time zone's proposal, scan, last trial; a warning while the page is served over plain HTTP (ADR-0048 §2.3)
-- [ ] Docs: frontend features and web interface §4.7 (the Network tab), glossary (network helper, known network, setup access point)
+- [x] Settings page "Network": known networks in priority order, add, change, remove and connect now, radio on and off, country with the time zone's proposal, scan, last trial; a warning while the page is served over plain HTTP (ADR-0048 §2.3) — `/settings/network`, `e2e/network.spec.ts` against played answers; on a station only once the helper serves `/network`
+- [ ] Docs: frontend features and web interface §4.7 (the Network tab), glossary (network helper, known network, setup access point) — the feature catalog and §4.7 describe the page; the glossary entries are still missing
 
 ---
 

@@ -117,7 +117,7 @@ ECharts time-series for temperature, precipitation, humidity, pressure, wind. Co
 
 - **Modules:** Toggle per module with system reload. Module state drives sidebar visibility.
 - **Remotes:** Single-target upload configuration (Nextcloud, S3). Test Connection + Save.
-- **Network:** WLAN Hotspot + Tailscale VPN status and config.
+- **Network:** **AS-IS:** a page of its own, `/settings/network` ([ADR-0048](../adr/0048-network-setup-wifi.md)): the connection and the Wi-Fi signal, the last trial of a network, the radio and its country, the known networks in priority order with Connect now, and a scan; the password form warns while the page is served over plain HTTP. What it shows: [Feature Catalog](../arch/frontend_features.md#tab-network). **TO-BE:** the setup access point (v0.13.0) and Tailscale's state (`GET /system/network`).
 - **User:** Password management for local admin.
 
 ### 4.8 Observability (TO-BE)
