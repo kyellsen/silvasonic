@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 from fastapi import Request
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas.fleet import STATION_TOKEN_PREFIX
 from silvasonic.fleet.routes.reports import bearer_secret, parse_report
 from silvasonic.fleet.settings import FleetServerSettings
