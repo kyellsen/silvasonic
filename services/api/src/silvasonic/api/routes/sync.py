@@ -50,6 +50,7 @@ from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
+from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.core.archive import archived_bytes, budget_state, period_bounds
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
@@ -67,12 +68,6 @@ router = APIRouter(tags=["Sync"])
 
 #: The module that switches the upload on and off (ADR-0029).
 SYNC_MODULE = "cloud_sync"
-
-#: Prefix of a value Fernet-encrypted at rest (``silvasonic.core.crypto``).
-ENCRYPTED_PREFIX = "enc:"
-
-#: Keys of ``remote_config`` that hold a secret.
-SECRET_KEYS = ("pass", "secret_access_key", "token", "client_secret", "key_file")
 
 #: Keys of ``remote_config`` that may be shown as ``options``.
 OPTION_KEYS = ("vendor", "region", "acl", "provider")
@@ -119,7 +114,7 @@ NEWEST_FIRST = SortOrder(
 
 def _plain(value: object) -> str | None:
     """A configuration value that may be shown: a text that is not encrypted."""
-    if isinstance(value, str) and value and not value.startswith(ENCRYPTED_PREFIX):
+    if isinstance(value, str) and value and not is_encrypted(value):
         return value
     return None
 
@@ -155,7 +150,7 @@ def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
         url=url,
         path=None,
         username=_plain(config.get("user")),
-        has_secret=any(config.get(key) for key in SECRET_KEYS),
+        has_secret=any(value for key, value in config.items() if is_secret_key(str(key))),
         options=options,
     )
 

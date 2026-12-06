@@ -38,6 +38,7 @@ export const recorded = {
   station: read<Schemas["Station"]>("recorded/station"),
   microphones: read<Schemas["MicrophonePage"]>("recorded/microphones"),
   storage: read<Schemas["Storage"]>("recorded/storage"),
+  settings: read<Schemas["Settings"]>("recorded/settings"),
   summary: ranged<Schemas["StatsSummary"]>("summary"),
   detections: ranged<Schemas["DetectionPage"]>("detections"),
   species: ranged<Schemas["SpeciesPage"]>("species"),
@@ -57,6 +58,7 @@ const FIXED: Record<string, unknown> = {
   "/station": recorded.station,
   "/microphones": recorded.microphones,
   "/storage": recorded.storage,
+  "/settings": recorded.settings,
   [`/species/${recorded.portrait.id}`]: recorded.portrait,
 };
 
@@ -129,9 +131,21 @@ export function categoryOf(speciesId: string): string | null {
 function narrowed(path: string, url: URL, body: unknown): unknown {
   if (path === "/species") {
     const categories = listOf(url, "category");
-    if (!categories) return body;
-    const { items } = body as Schemas["SpeciesPage"];
-    return { items: items.filter((item) => categories.includes(item.category)), next_cursor: null };
+    const search = url.searchParams.get("q")?.toLowerCase() ?? null;
+    const sort = url.searchParams.get("sort");
+    if (!categories && search === null && !url.searchParams.has("cursor")) return body;
+    if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
+    const count = (item: Schemas["Species"]) => item.stats?.detection_count ?? 0;
+    const items = (body as Schemas["SpeciesPage"]).items.filter(
+      (item) =>
+        (!categories || categories.includes(item.category)) &&
+        (search === null ||
+          item.common_name.toLowerCase().includes(search) ||
+          item.scientific_name.toLowerCase().includes(search)),
+    );
+    if (sort === "name") items.sort((a, b) => a.common_name.localeCompare(b.common_name, "en"));
+    if (sort === "detection_count") items.sort((a, b) => count(a) - count(b));
+    return { items, next_cursor: null };
   }
   if (path === "/recordings") {
     if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };

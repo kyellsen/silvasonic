@@ -2236,7 +2236,7 @@ source = { editable = "services/bats" }
 dependencies = [
     { name = "numpy" },
     { name = "onnxruntime" },
-    { name = "silvasonic-core" },
+    { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
 ]
 
@@ -2244,7 +2244,7 @@ dependencies = [
 requires-dist = [
     { name = "numpy" },
     { name = "onnxruntime" },
-    { name = "silvasonic-core", editable = "packages/core" },
+    { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile" },
 ]
 
@@ -2253,10 +2253,9 @@ name = "silvasonic-birdnet"
 source = { editable = "services/birdnet" }
 dependencies = [
     { name = "ai-edge-litert" },
-    { name = "httpx" },
     { name = "numpy" },
     { name = "onnxruntime" },
-    { name = "silvasonic-core" },
+    { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
     { name = "soxr" },
 ]
@@ -2264,10 +2263,9 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "ai-edge-litert" },
-    { name = "httpx" },
     { name = "numpy" },
     { name = "onnxruntime", specifier = ">=1.32.0" },
-    { name = "silvasonic-core", editable = "packages/core" },
+    { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile" },
     { name = "soxr", specifier = ">=1.2.0" },
 ]
@@ -2306,6 +2304,11 @@ dependencies = [
     { name = "structlog" },
 ]
 
+[package.optional-dependencies]
+enrichment = [
+    { name = "httpx" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "tenacity" },
@@ -2315,6 +2318,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.21.0" },
     { name = "cryptography", specifier = ">=43.0" },
+    { name = "httpx", marker = "extra == 'enrichment'" },
     { name = "psutil", specifier = ">=5.9.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
@@ -2322,6 +2326,7 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
     { name = "structlog", specifier = ">=24.0.0" },
 ]
+provides-extras = ["enrichment"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "tenacity", specifier = ">=9.1.4" }]

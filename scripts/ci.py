@@ -1,13 +1,14 @@
 """Full CI pipeline.
 
-Lock → Audit → Containerfile → Lint → Type → Unit → Int → Clear → Build → System → Smoke → E2E.
+Lock → Audit → Containerfile → Lint → Type → Web → Unit → Int → Clear → Build → System
+→ Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 13 stages in order and prints a unified final summary
+Orchestrates 14 stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
@@ -18,19 +19,28 @@ Ruff Lint, Type-ignore Syntax and ty always all run so the developer
 gets full lint+type feedback in a single pass.  If any fails the
 pipeline aborts before moving on to the test stages.
 
+The Web Gate runs the Station app's own gate (``pnpm run gate`` in web/).
+Without pnpm or node it fails; SILVASONIC_WEB_GATE=skip skips it on purpose,
+which the summary shows as WARN. On GitHub the job ``ci`` sets that, because
+the job ``web`` runs the same gate; there the summary says so instead. A
+missing hadolint shows WARN with its name, never PASS.
+
 Smoke tests are self-contained via testcontainers — no need to
 start/stop the real compose stack.
 """
 
+import os
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
 from check import check_type_ignores
 from common import Colors, ensure_initialized
 from memory_cap import run_capped
+from pipeline import StageNote, StageReturn
 from test import cmd_e2e, cmd_integration, cmd_smoke, cmd_system, cmd_unit
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -135,14 +145,20 @@ def _stage_system_tests() -> int:
     return _run_pytest_stage(cmd_system, "System Tests")
 
 
-def _stage_containerfile_lint() -> None:
-    """Stage 3: Lint Containerfiles with hadolint + validate Compose YAML."""
+def _stage_containerfile_lint() -> StageNote | None:
+    """Stage 3: Lint Containerfiles with hadolint + validate Compose YAML.
+
+    Without hadolint the Containerfiles go unchecked: the stage says so (WARN)
+    instead of passing.
+    """
     failed = False
+    missing: list[str] = []
 
     # ── Hadolint ──────────────────────────────────────────────────────────
     if not shutil.which("hadolint"):
         print("  ⚠️  hadolint not found — skipping Containerfile lint.")
         print("  Install: https://github.com/hadolint/hadolint#install")
+        missing.append("hadolint")
     else:
         containerfiles = sorted(PROJECT_ROOT.glob("services/*/Containerfile"))
         if not containerfiles:
@@ -157,6 +173,7 @@ def _stage_containerfile_lint() -> None:
     # ── Compose Validation ────────────────────────────────────────────────
     if not shutil.which("podman-compose"):
         print("  ⚠️  podman-compose not found — skipping Compose validation.")
+        missing.append("podman-compose")
     else:
         print("  Validating compose.yml ...")
         result = subprocess.run(
@@ -168,6 +185,79 @@ def _stage_containerfile_lint() -> None:
 
     if failed:
         sys.exit(1)
+    return StageNote(f"{' and '.join(missing)} not found") if missing else None
+
+
+WEB_DIR = PROJECT_ROOT / "web"
+WEB_GATE_VAR = "SILVASONIC_WEB_GATE"
+
+
+# The tracked files of web/ that `pnpm install` may write. The gate's own
+# commands only read tracked files (lint, svelte-check, the --check scripts);
+# Paraglide's output and .svelte-kit are ignored. Only these are compared: in
+# a shared checkout another session may edit the rest of web/ meanwhile. The
+# GitHub job `web` starts from a fresh checkout and checks all of web/.
+WEB_MANIFESTS = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+
+
+def _tracked_state(paths: list[Path]) -> str:
+    """Git's view of these tracked files: changes and their content."""
+    names = [str(path) for path in paths]
+    status = subprocess.run(
+        ["git", "status", "--porcelain=v1", "--untracked-files=no", "--", *names],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    diff = subprocess.run(
+        ["git", "diff", "--", *names],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    return status + diff
+
+
+def _stage_web_gate() -> StageNote | None:
+    """Stage 7: The Station app's gate (ADR-0036): ``pnpm run gate`` in web/.
+
+    Lint, design-token copy, generated API types against docs/api/openapi.yaml,
+    svelte-check and the unit tests. Dependencies come from the lock file and,
+    once in pnpm's store, without the network. Fails without pnpm or node, on
+    a failing install or gate, and when the install changes web/'s manifests.
+    ``SILVASONIC_WEB_GATE=skip`` skips it: WARN here, "runs in the web job"
+    on GitHub.
+    """
+    if os.environ.get(WEB_GATE_VAR, "").strip().lower() == "skip":
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"  ↪️  {WEB_GATE_VAR}=skip: the web job runs this gate.")
+            return StageNote("runs in the web job", elsewhere=True)
+        print(f"  ⚠️  {WEB_GATE_VAR}=skip: the web gate did not run.")
+        return StageNote(f"skipped by {WEB_GATE_VAR}=skip")
+
+    missing = [tool for tool in ("pnpm", "node") if not shutil.which(tool)]
+    if missing:
+        print(
+            f"  ❌ {' and '.join(missing)} not found: the web gate cannot run. "
+            f"Put it on PATH, or set {WEB_GATE_VAR}=skip to skip it on purpose."
+        )
+        sys.exit(1)
+
+    manifests = [WEB_DIR / name for name in WEB_MANIFESTS]
+    before = _tracked_state(manifests)
+    for cmd in (
+        ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"],
+        ["pnpm", "run", "gate"],
+    ):
+        result = run_capped(cmd, stage="Web Gate", cwd=WEB_DIR)
+        if result.returncode != 0:
+            sys.exit(result.returncode)
+    if _tracked_state(manifests) != before:
+        print("  ❌ The web gate changed web/'s manifests (see git status -- web).")
+        sys.exit(1)
+    return None
 
 
 def _stage_clear() -> None:
@@ -178,9 +268,14 @@ def _stage_clear() -> None:
 
 
 def _stage_build() -> None:
-    """Stage 9: Build container images."""
+    """Stage 9: Build container images, each labelled with this run's build ID.
+
+    The system and smoke stages check the label, so that they never test an
+    older build that happens to carry the same name.
+    """
     import build
 
+    os.environ[build.BUILD_ID_VAR] = uuid.uuid4().hex
     build.main()
 
 
@@ -218,13 +313,14 @@ def main() -> None:
     """Run the full CI pipeline with unified summary."""
     ensure_initialized()
 
-    all_stages: list[tuple[str, Callable[[], int | None]]] = [
+    all_stages: list[tuple[str, Callable[[], StageReturn]]] = [
         ("Lock-File Check", _stage_lock_check),
         ("Dep Audit", _stage_dep_audit),
         ("Containerfile Lint", _stage_containerfile_lint),
         ("Ruff Lint", _stage_ruff),
         ("Type-ignore Syntax", check_type_ignores),
         ("ty", _stage_ty),
+        ("Web Gate", _stage_web_gate),
         ("Unit Tests", _stage_unit_tests),
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),

@@ -29,7 +29,7 @@
 
 *   **Audio files:** Raw recordings at 384 kHz from the Recorder workspace, mounted **read-only** (Consumer Principle, ADR-0009). The worker never reads the 48 kHz Processed stream and never resamples.
 *   **Database queue:** Recordings without a `bats` entry in `analysis_state`, by Worker Pull (ADR-0018).
-*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults.
+*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults. A stored value the model rejects costs only its own field, which keeps its value in use; the worker logs `bats.settings_invalid` with every field at fault, and leaves the row as it is.
 
 ### Processing
 
@@ -44,6 +44,7 @@
 
 *   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
 *   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
+*   **Species pictures and descriptions:** for each bat species it detected, an English and a German description and a picture from Wikipedia, with source, author and licence in its `species` row and the picture in the workspace under `wiki/img/` ([Species Enrichment](#species-enrichment)).
 *   **Redis heartbeats:** With the backlog, the counters of the analysis and the model (its `analysis_models` id, name, version, SHA-256 of the weights, licence) in the metadata (ADR-0019).
 
 ---
@@ -103,6 +104,7 @@
 *   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045).
 *   **Audio I/O:** `soundfile` (read recordings, cut clips).
 *   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database).
+*   **HTTP:** `httpx`, through `silvasonic-core`'s extra `enrichment` (Wikipedia lookups of the species enrichment).
 *   **Model:** BSG-BAT v0.21, checkpoint `r1`, in the ONNX conversion [`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT) — see [Model](#model).
 *   **Base image:** `python:3.14-slim-trixie` (Containerfile).
 
@@ -142,7 +144,7 @@ The weights are not in the repository. The image fetches the file at build time 
 
 The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any analyzer key:
 
-1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever.
+1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever. The bat worker runs one model, so what it gave up stays given up; the BirdNET worker, which can change its model, lets the new one try again (`release_exhausted`), and a second bat model would do the same.
 2. **Analyse:** no transaction is open while spectrogram, trigger and model run.
 3. **Finish:** the detections, their hourly counts and the recording's state are written in one transaction (`store_detections`): `done` with the number of detections and the trigger's result, `failed` with `file_missing` or `error`, or `skipped` with `sample_rate_unsupported`.
 
@@ -219,12 +221,23 @@ A detection stores `analyzer = "bats"`, `model_id` (the model's row in `analysis
 
 What ADR-0046 asks for with every result (model, version, SHA-256 of the weights, licence) is in the model's row, not repeated in `details`. A species the worker meets for the first time gets a `species` row of the label set `bsg-bat-0-21`, category `bat`; an existing row is never touched.
 
+### Species Enrichment
+
+Bat species get what bird species get, from the same code (`silvasonic.core.enrichment`, described with BirdNET: [Species Enrichment](../birdnet/README.md#processing) and [Species Enrichment Task](../birdnet/README.md#species-enrichment-task)). The worker runs the enrichment task for its own species (`species.analyzer = "bats"`): started with the analysis loop, seeded from the `species` table, handed the labels of each recording once its result is stored, stopped in teardown. The article is the one of the scientific name the model reports (*Pipistrellus pipistrellus*), in English and German; the picture comes from Wikimedia Commons only, with the author, licence and file page Commons names, and lands in `wiki/img/{species_id}.jpg` of this workspace, where the Station API reads it by the row's analyzer (`GET /species/{id}/image`).
+
+*   **Never in the analysis loop.** Handing over is a set insert; the lookups run in their own asyncio task. A lookup that hangs, fails or finds Wikipedia unreachable holds up no recording: offline, the species stays queued and the task asks again after a pause of one minute, doubling up to one hour.
+*   **`Background` is never looked up.** It forms no pass, so it gets neither a detection nor a `species` row, and the enricher asks Wikipedia only about a row of this analyzer.
+*   **Network.** The worker reaches Wikipedia and Wikimedia Commons from the station network, as BirdNET does; only the scientific name leaves the station. Without internet the analysis runs as before and a species simply has no description or picture yet.
+*   **Limits.** The queue is in memory and rebuilt from the table at the next start. With both analyzers switched on, each runs its own task, so Wikipedia sees at most two lookups at a time from one station. A species reported by both analyzers has one row, filled by the analyzer that registered it first.
+
 ### Workspace & Path Structure
 
 ```
 /data/bats/                          # own workspace, read-write
-└── clips/
-    └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+├── clips/
+│   └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+└── wiki/img/
+    └── {species_id}.jpg             # picture from Wikipedia, one per species
 
 /data/recorder/                      # read-only mount
 └── {workspace_dir}/data/raw/*.wav   # input: 384 kHz

@@ -14,11 +14,12 @@ and answers with the remaining models.
 from __future__ import annotations
 
 import uuid
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import AwareDatetime, BaseModel, Field
 
 from . import api as v1
+from .alerts import Severity
 
 #: ``info.version`` of the contract these shapes implement.
 FLEET_API_VERSION = "1.0.0-draft.1"
@@ -32,10 +33,6 @@ LOCATION_DECIMALS = 2
 
 #: Days of ``detection_timeline`` in a report: today and the seven before.
 TIMELINE_DAYS = 8
-
-Severity = Literal["info", "warning", "critical"]
-AlertState = Literal["active", "acknowledged", "resolved"]
-
 
 # --- What a station sends ------------------------------------------------------
 
@@ -55,6 +52,28 @@ class StationReport(BaseModel):
     storage: v1.Storage | None
     detection_timeline: v1.DetectionTimeline | None
     dropped_count: int = Field(ge=0)
+
+
+# The bounds of a report, which the fleet server holds every station to
+# (review of 2026-12-06).  A station within them is always taken.
+
+#: Largest body of a report, in bytes.
+MAX_REPORT_BYTES = 256 * 1024
+
+#: Years a time in a report may lie in: from the first, up to and not
+#: including the second.  Near year 1 or 9999 a time leaves the calendar
+#: when it is moved to another zone; a station whose clock was never set
+#: reports 1970.
+REPORT_YEARS = (1970, 2200)
+
+#: Levels a report may be nested; a report has about six.  SQLite refuses a
+#: JSON document deeper than 1000 levels.
+MAX_REPORT_DEPTH = 64
+
+#: Microphones the server judges of one report: the first that should
+#: record.  A station lists every microphone it has seen, so a report may
+#: hold more; it is taken, and the rest are not judged.
+JUDGED_MICROPHONES = 32
 
 
 # --- What the fleet server makes of it -----------------------------------------
@@ -116,13 +135,6 @@ class ReportSample(BaseModel):
 # --- Alerts --------------------------------------------------------------------
 
 
-class ResourceRef(BaseModel):
-    """What an alert is about (the station contract's ``ResourceRef``)."""
-
-    type: str
-    id: str
-
-
 class FleetAlert(BaseModel):
     """A condition the fleet server found (``FleetAlert``).
 
@@ -135,8 +147,8 @@ class FleetAlert(BaseModel):
     #: Open enum.
     code: str
     severity: Severity
-    state: AlertState
-    subject: ResourceRef | None = None
+    state: v1.AlertState
+    subject: v1.ResourceRef | None = None
     params: dict[str, Any]
     raised_at: AwareDatetime
     acknowledged_at: AwareDatetime | None = None

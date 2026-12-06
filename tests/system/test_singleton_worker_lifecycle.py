@@ -12,7 +12,6 @@ Skip conditions:
 from __future__ import annotations
 
 import contextlib
-import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +25,7 @@ from silvasonic.controller.seeder import ConfigSeeder
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.system import Module
+from silvasonic.test_utils.built_images import require_image
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -38,16 +38,6 @@ from .conftest import (
 pytestmark = [
     pytest.mark.system,
 ]
-
-
-def require_image(image: str) -> None:
-    """Skip the test if the worker's image is not built."""
-    result = subprocess.run(
-        ["podman", "image", "exists", image],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip(f"{image} not built (run 'just build' first)")
 
 
 class MockMicrophoneStateEvaluator(MicrophoneStateEvaluator):

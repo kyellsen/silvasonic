@@ -1,6 +1,6 @@
 """Which operations of the contract the service implements, pinned.
 
-``docs/api/openapi.yaml`` defines 85 operations.  The service serves a slice
+``docs/api/openapi.yaml`` defines 86 operations.  The service serves a slice
 of them.  These tests fail when an operation is added to or removed from the
 service, or the contract changes under it, until the lists below say so:
 the gap to the contract stays visible and changes only on purpose.
@@ -34,11 +34,13 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PATCH", "/modules/{module_id}"),
         ("GET", "/microphones"),
         ("GET", "/microphones/{microphone_id}"),
+        ("GET", "/microphone-profiles"),
         ("GET", "/recordings"),
         ("GET", "/recordings/{recording_id}"),
         ("GET", "/recordings/{recording_id}/audio"),
         ("GET", "/recordings/{recording_id}/spectrogram"),
         ("GET", "/detections"),
+        ("GET", "/detections/export"),
         ("GET", "/detections/{detection_id}"),
         ("GET", "/detections/{detection_id}/clip"),
         ("GET", "/species"),
@@ -47,11 +49,16 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/stats/summary"),
         ("GET", "/stats/detections/timeline"),
         ("GET", "/stats/detections/heatmap"),
+        ("GET", "/stats/detections/confidence"),
         ("GET", "/stats/recordings/coverage"),
         ("GET", "/storage"),
         ("GET", "/sync"),
         ("GET", "/sync/uploads"),
         ("GET", "/alerts"),
+        ("GET", "/logs"),
+        ("GET", "/logs/stream"),
+        ("GET", "/settings"),
+        ("GET", "/settings/{section}"),
     }
 )
 
@@ -78,27 +85,22 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/events/stream"),
         ("GET", "/audit-log"),
         ("PATCH", "/microphones/{microphone_id}"),
-        ("GET", "/microphone-profiles"),
         ("POST", "/microphone-profiles"),
         ("GET", "/microphone-profiles/{profile_slug}"),
         ("PUT", "/microphone-profiles/{profile_slug}"),
         ("DELETE", "/microphone-profiles/{profile_slug}"),
         ("DELETE", "/recordings/{recording_id}"),
-        ("GET", "/detections/export"),
         ("PATCH", "/detections/{detection_id}"),
         ("GET", "/sync/target"),
         ("PUT", "/sync/target"),
         ("DELETE", "/sync/target"),
         ("POST", "/sync/target/test"),
-        ("GET", "/settings"),
-        ("GET", "/settings/{section}"),
         ("PATCH", "/settings/{section}"),
-        ("GET", "/logs/stream"),
     }
 )
 
 #: ``x-maturity: planned`` operations: none is implemented.
-PLANNED_COUNT = 22
+PLANNED_COUNT = 21
 
 
 @cache

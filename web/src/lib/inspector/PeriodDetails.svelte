@@ -10,13 +10,20 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
-import { selection } from "#lib/shell/selection.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 
 let {
   window,
   detectionCount,
   speciesCount,
-}: { window: TimeWindow; detectionCount: number; speciesCount: number | null } = $props();
+  scope,
+}: {
+  window: TimeWindow;
+  detectionCount: number;
+  speciesCount: number | null;
+  /** What the counts cover, where the page narrows them. */
+  scope?: PeriodScope;
+} = $props();
 </script>
 
 <div class="space-y-4" data-testid="period-details">
@@ -28,6 +35,7 @@ let {
   </div>
   <Facts
     rows={[
+      ...(scope ? [scope] : []),
       { term: m.overview_detections(), value: formatNumber(detectionCount, i18n.locale) },
       {
         term: m.overview_species(),

@@ -14,13 +14,37 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from silvasonic.core.schemas.bats import BatsSettings
 
 #: Wall-clock time ``HH:MM`` (24 h).
 LOCAL_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class StationOnly:
+    """Marks a settings field whose value never leaves the station.
+
+    ``Annotated[<type>, STATION_ONLY]`` on a field keeps it out of every
+    representation of the section the Station API serves (``GET /settings``):
+    credentials, and whatever has a resource of its own, such as the upload
+    target (``GET /sync`` shows it without its secret).  The field is stored,
+    validated and dumped as any other.
+    """
+
+
+#: The one marker instance; see :class:`StationOnly`.
+STATION_ONLY = StationOnly()
+
+
+def station_only_fields(model: type[BaseModel]) -> frozenset[str]:
+    """The fields of ``model`` marked :data:`STATION_ONLY`."""
+    return frozenset(
+        name
+        for name, field in model.model_fields.items()
+        if any(isinstance(meta, StationOnly) for meta in field.metadata)
+    )
 
 
 class TimeWindow(BaseModel):
@@ -174,19 +198,22 @@ class SyncSettings(BaseModel):
     poll_interval_s: int = Field(30, ge=1)
     #: Upload bandwidth limit; ``None`` is unlimited.
     bandwidth_limit_bytes_per_s: int | None = 1_048_576
-    #: Upload only within this daily window (UTC); ``None`` is always.
+    #: Upload only within this daily window, ``HH:MM`` on the wall clock of
+    #: ``station.timezone`` (UTC while none is set); ``None`` is always.
     window: TimeWindow | None = None
     #: What goes to the target, and within which budget (ADR-0040).
     archive: ArchiveSettings = ArchiveSettings()
 
     # --- Remote target (single-target KISS, v0.6.0) ---
-    remote_type: str | None = None
+    # Station-only: the target is its own resource (``GET /sync`` shows it
+    # without its secret), and ``remote_config`` holds the credentials.
+    remote_type: Annotated[str | None, STATION_ONLY] = None
     """Rclone backend type: ``"webdav"``, ``"s3"``, ``"sftp"``, ``"drive"``."""
 
-    remote_name: str = "silvasonic-remote"
+    remote_name: Annotated[str, STATION_ONLY] = "silvasonic-remote"
     """Rclone remote name used in the generated ``rclone.conf``."""
 
-    remote_config: dict[str, Any] = {}
+    remote_config: Annotated[dict[str, Any], STATION_ONLY] = {}
     """Type-specific config passed to the rclone backend (url, user, pass, etc.)."""
 
     # --- Future implementation details (post-v1.0.0) ---
@@ -212,10 +239,13 @@ class BirdnetSettings(BaseModel):
     model: BirdnetModelKey = "birdnet-2.4"
     #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
     min_confidence: float = Field(0.65, ge=0.01, le=1.0)
-    clip_padding_s: float = 3.0
+    #: Audio kept before and after a detection's window in its clip; at most
+    #: 10 s, so a clip stays under half a minute.
+    clip_padding_s: float = Field(3.0, ge=0.0, le=10.0)
     #: Below the 3 s analysis window, or the window step would be 0 or less.
     overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
-    sensitivity: float = 1.0
+    #: Slope on the model's logit; BirdNET-Analyzer's own range, 0.5 to 1.5.
+    sensitivity: float = Field(1.0, ge=0.5, le=1.5)
     #: Inference threads of the model, read when a model loads. At most the
     #: reference station's four cores; above the worker's CPU limit
     #: (ADR-0020) more threads are only throttled.
@@ -234,3 +264,58 @@ SETTINGS_SECTIONS: dict[str, type[BaseModel]] = {
     "birdnet": BirdnetSettings,
     "bats": BatsSettings,
 }
+
+
+class RejectedField(NamedTuple):
+    """A stored value the section's model rejects, with the model's reason."""
+
+    #: Dotted path of the field; empty where the section as a whole is
+    #: rejected (a rule across fields, or a row that is no mapping).
+    field: str
+    error: str
+
+
+def valid_section[T: BaseModel](
+    model: type[T], stored: Any, in_use: T | None
+) -> tuple[T, list[RejectedField]]:
+    """The stored section as its model, with every rejected field replaced.
+
+    A stored value the model rejects must not stop a service, nor take the
+    other stored values with it: a bound tightened by a release (say
+    ``thread_count`` above the new maximum) costs that one field.  Each
+    rejected field takes its value in use, or its default when there is
+    none yet; the other stored values apply, and a field the row lacks
+    takes its default.  Where the remaining
+    values still do not form a valid section (a rule across fields), the
+    whole section falls back the same way, and the rejected fields end
+    with one whose ``field`` is empty.  The stored row is not touched; the
+    caller logs the rejected fields, since only it knows its service.
+
+    Args:
+        model: The section's model.
+        stored: The row's value as read from the ``settings`` table.
+        in_use: The section the caller runs on now, ``None`` before the first load.
+
+    Returns:
+        The section to run on, and the rejected fields (empty when the row is valid).
+    """
+    try:
+        return model.model_validate(stored), []
+    except ValidationError as exc:
+        errors = exc.errors()
+    rejected = [
+        RejectedField(".".join(str(part) for part in error["loc"]), error["msg"])
+        for error in errors
+    ]
+    fallback = in_use if in_use is not None else model()
+    fields = {str(error["loc"][0]) for error in errors if error["loc"]}
+    if isinstance(stored, dict) and fields and all(error["loc"] for error in errors):
+        in_use_values = fallback.model_dump()
+        replaced = {key: in_use_values[key] for key in fields if key in in_use_values}
+        kept = {key: value for key, value in stored.items() if key not in fields}
+        try:
+            return model.model_validate({**kept, **replaced}), rejected
+        except ValidationError as exc:
+            rule = "; ".join(error["msg"] for error in exc.errors())
+            return fallback, [*rejected, RejectedField("", rule)]
+    return fallback, rejected

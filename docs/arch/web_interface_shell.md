@@ -85,6 +85,7 @@ The dot is a state colour and is always paired with words in the station menu an
 |---|---|---|
 | Overview | detection, open warning, recording gap | spectrogram with player, confidence, microphone, review; cause and link for a warning or gap |
 | Discover › Detections | detection | the same, plus review by keyboard (`Y` correct, `N` wrong, `A` another species) that moves on to the next unreviewed row |
+| Discover › Species | nothing | a card leads to the species page; the inspector says so |
 | Discover › Statistics | hour of the heat map, day bar | detections and species of that hour or day; *set as range* |
 | Discover › Dawn chorus, Migration | dot of a species | photo, counts in the range, first and last record; link to the species page |
 | Species page | detection of that species | as for a detection |

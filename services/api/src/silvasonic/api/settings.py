@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: The contract in a checkout of the repository; the image sets its own path.
@@ -20,7 +21,7 @@ class ApiSettings(BaseSettings):
     #: Listen port inside the container; compose pins it (port_allocation.md).
     API_PORT: int = 8000
 
-    #: Redis for the heartbeat (ADR-0019).
+    #: Redis for the heartbeat (ADR-0019) and the live log lines (ADR-0022).
     REDIS_URL: str = "redis://redis:6379/0"
 
     #: Seconds between heartbeats.
@@ -45,6 +46,19 @@ class ApiSettings(BaseSettings):
     #: ``analysis.pending_count``) is reused before the database is read again.
     API_ANALYSIS_REFRESH_S: float = 60.0
 
+    #: The most detections ``GET /detections/export`` writes into one file;
+    #: an export that matches more is refused before it starts.  It bounds
+    #: how long one download keeps the API reading: 250 000 rows stream in
+    #: about 10 s on a workstation and an estimated minute in the API
+    #: container on the station (half a core of a Raspberry Pi 5).
+    API_EXPORT_MAX_ROWS: int = Field(default=250_000, ge=1)
+
+    #: Seconds one export may stream before it is aborted: a paused or
+    #: stalled download would otherwise hold the station's only export slot
+    #: as long as its connection lives.  Ten times the estimated minute of a
+    #: full file on the station.
+    API_EXPORT_DEADLINE_S: float = Field(default=600.0, gt=0)
+
     #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
     #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
     #: Gateway's single per-installation login (``silvasonic.api.writes``).
@@ -53,3 +67,14 @@ class ApiSettings(BaseSettings):
     #: The Station API contract: its ``planned`` operations answer
     #: ``module_unavailable``.
     API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT
+
+    #: Live log lines kept in memory for ``GET /logs`` (the newest; ADR-0022).
+    #: A line can hold several KB, so at most 2000 in the API's 256 MB.
+    API_LOG_BUFFER_LINES: int = Field(default=1000, ge=1, le=2_000)
+
+    #: Live log streams (``GET /logs/stream``) open at once; one more is ``429``.
+    API_LOG_STREAMS_MAX: int = Field(default=4, ge=1, le=32)
+
+    #: Seconds between the comment lines that keep an idle log stream open
+    #: through proxies.
+    API_LOG_HEARTBEAT_S: float = Field(default=15.0, gt=0, le=60)

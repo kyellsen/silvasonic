@@ -33,8 +33,13 @@ let shown = $derived(oneOf(SHOWN, page.url.searchParams.get("uploads"), "all"));
 
 function load(): void {
   const success = shown === "all" ? undefined : shown === "succeeded";
-  void listing.load((cursor) =>
-    call(api.GET("/sync/uploads", { params: { query: { success, limit: PAGE_SIZE, cursor } } })),
+  void listing.load((cursor, signal) =>
+    call(
+      api.GET("/sync/uploads", {
+        params: { query: { success, limit: PAGE_SIZE, cursor } },
+        signal,
+      }),
+    ),
   );
 }
 
@@ -42,6 +47,9 @@ $effect(() => {
   void shown;
   untrack(load);
 });
+
+// Leaving the page calls off the list's request still under way.
+$effect(() => () => listing.abort());
 
 function show(value: string): void {
   const params = new URLSearchParams(page.url.searchParams.toString());
