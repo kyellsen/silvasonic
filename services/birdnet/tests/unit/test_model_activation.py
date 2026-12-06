@@ -76,6 +76,82 @@ def _inline_loop() -> MagicMock:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+class TestLivenessDuringAnalysis:
+    """The watchdog holds while windows return, and lapses when one never does."""
+
+    @staticmethod
+    def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        """The health monitor's monotonic clock, advanced by the test."""
+        now = [1000.0]
+        monkeypatch.setattr(
+            "silvasonic.core.health.time", SimpleNamespace(monotonic=lambda: now[0])
+        )
+        return now
+
+    async def test_an_analysis_longer_than_the_limit_stays_live(
+        self, service: BirdNETService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Four windows of 40 s each: 160 s in all, never 60 s without a touch."""
+        now = self._clock(monkeypatch)
+        path = tmp_path / "quiet.wav"
+        sf.write(str(path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
+        live: list[bool] = []
+
+        def scores(window: np.ndarray, sensitivity: float) -> np.ndarray:
+            now[0] += 40.0
+            live.append(service.health.is_live())
+            return np.zeros(1, dtype=np.float32)
+
+        engine = RecordingEngine(INPUT_SR)
+        engine.scores = scores
+        recording = MagicMock()
+        recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+
+        with patch(
+            "silvasonic.birdnet.service.asyncio.get_running_loop", return_value=_inline_loop()
+        ):
+            await service._process_recording(
+                recording, path, engine, ["A_a"], np.array([True]), False
+            )
+
+        assert live == [True] * 4
+        assert service.health.is_live()
+
+    async def test_an_inference_that_does_not_return_lapses_the_watchdog(
+        self, service: BirdNETService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No touch comes from the executor thread: the Controller sees the stuck worker."""
+        now = self._clock(monkeypatch)
+        path = tmp_path / "quiet.wav"
+        sf.write(str(path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
+        seen: dict[str, Any] = {}
+
+        def scores(window: np.ndarray, sensitivity: float) -> np.ndarray:
+            now[0] += 61.0  # still inside the first window
+            seen["status"] = service.health.get_status()
+            raise RuntimeError("stands for an inference that never returns")
+
+        engine = RecordingEngine(INPUT_SR)
+        engine.scores = scores
+        recording = MagicMock()
+        recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+
+        with (
+            patch(
+                "silvasonic.birdnet.service.asyncio.get_running_loop",
+                return_value=_inline_loop(),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            await service._process_recording(
+                recording, path, engine, ["A_a"], np.array([True]), False
+            )
+
+        assert (seen["status"]["live"], seen["status"]["status"]) == (False, "error")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 class TestResampledWindows:
     """A 32 kHz model gets the same three seconds the 48 kHz windows cover."""
 

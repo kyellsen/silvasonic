@@ -388,6 +388,15 @@ class BirdNETService(SilvaService):
                     log.debug("birdnet.lead_in_unreadable", path=str(lead_in_path), error=str(e))
             return audio, lead if lead is not None else np.zeros(0, dtype=np.float32)
 
+        # The liveness watchdog is touched from this coroutine, on the event
+        # loop, before each step handed to the executor, never from the
+        # executor thread: a step that never returns must let it lapse, so
+        # that the Controller replaces the stuck worker
+        # (``silvasonic.controller.reconciler``).  One step stays far below
+        # the 60 s limit: a 3 s window of V2.4 takes about 0.2 s on one core
+        # of a Raspberry Pi 4 (third-party figures, research/prior_art_2026_11.md;
+        # Silvasonic's own measurement on the Pi 5 is milestone 0.9.0).
+        self.health.touch()
         audio, lead = await loop.run_in_executor(None, _load)
 
         # Slice segments
@@ -407,6 +416,7 @@ class BirdNETService(SilvaService):
         # The model's view of the same buffer: resampled once, not per window,
         # so no window starts with the resampler's warm-up
         rate = engine.sample_rate_hz
+        self.health.touch()
         heard = await loop.run_in_executor(None, resample, audio, INPUT_SR, rate)
         model_window = engine.window_samples
 
@@ -424,6 +434,7 @@ class BirdNETService(SilvaService):
             def _infer(c: np.ndarray = chunk) -> np.ndarray:
                 return engine.scores(c, sensitivity)
 
+            self.health.touch()
             scores = await loop.run_in_executor(None, _infer)
             if not np.isfinite(scores).all():
                 raise NonFiniteScoresError(
@@ -478,6 +489,7 @@ class BirdNETService(SilvaService):
                 ) -> bool:
                     return write_clip(dest, aud[s_start:s_end], INPUT_SR)
 
+                self.health.touch()
                 written = await loop.run_in_executor(None, _write_clip)
                 det_clip_path = f"clips/{clip_filename}" if written else None
 
