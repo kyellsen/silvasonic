@@ -33,6 +33,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -159,11 +160,73 @@ def _find_tool(name: str) -> str | None:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_TOOL_DIRS))
 
 
+# The Compose files the stage validates, with the profiles that switch on all their services.
+COMPOSE_FILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("compose.yml", ()),
+    ("deploy/fleet/compose.yml", ("proxy",)),
+)
+
+# The image the Caddyfiles are validated with: the gateway's base and the fleet's
+# proxy, which the gate builds from and CI pulls. The stage never pulls it.
+CADDY_IMAGE = "docker.io/library/caddy:2-alpine"
+# A bcrypt hash that stands in for the logins: the files are validated, never served.
+_VALIDATION_HASH = "$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa"
+# The Caddyfiles, each with the text that stands in for a line its operator fills in.
+CADDYFILES: dict[str, dict[str, str]] = {
+    # The gateway reads its login from the environment (_validate_caddyfile).
+    "services/gateway/Caddyfile": {},
+    # The fleet's template has a marked line for the hash.
+    "deploy/fleet/Caddyfile": {"<bcrypt hash from caddy hash-password>": _VALIDATION_HASH},
+}
+
+
+def _validate_caddyfile(relative: str, stand_ins: dict[str, str]) -> bool:
+    """``caddy validate`` on a copy of the file, in the local Caddy image, without a network."""
+    text = (PROJECT_ROOT / relative).read_text(encoding="utf-8")
+    for placeholder, value in stand_ins.items():
+        if placeholder not in text:
+            print(f"  ❌ {relative}: the placeholder {placeholder!r} is gone; update CADDYFILES")
+            return False
+        text = text.replace(placeholder, value)
+    with tempfile.TemporaryDirectory(prefix="silvasonic-caddy-") as directory:
+        (Path(directory) / "Caddyfile").write_text(text, encoding="utf-8")
+        result = subprocess.run(
+            [
+                "podman",
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                "--security-opt=label=disable",
+                f"--volume={directory}:/etc/caddy:ro",
+                f"--env=SILVASONIC_GATEWAY_PASSWORD_HASH={_VALIDATION_HASH}",
+                CADDY_IMAGE,
+                "caddy",
+                "validate",
+                "--config",
+                "/etc/caddy/Caddyfile",
+                "--adapter",
+                "caddyfile",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode != 0:
+        output = f"{result.stdout or ''}{result.stderr or ''}"
+        errors = [line for line in output.splitlines() if '"error"' in line] or [output]
+        print(f"  ❌ {relative}:")
+        for line in errors[-3:]:
+            print(f"     {line}")
+        return False
+    return True
+
+
 def _stage_containerfile_lint() -> StageNote | None:
-    """Stage 3: hadolint on the Containerfiles, ansible-lint on the deploy playbook, Compose YAML.
+    """Stage 3: hadolint, ansible-lint on the deploy playbook, Compose files, Caddyfiles.
 
     Without hadolint the Containerfiles go unchecked, without ansible-lint the
-    playbook: the stage says so (WARN) instead of passing.
+    playbook, without Podman or the local Caddy image the Caddyfiles: the
+    stage says so (WARN) instead of passing.
     """
     failed = False
     missing: list[str] = []
@@ -203,13 +266,29 @@ def _stage_containerfile_lint() -> StageNote | None:
         print("  ⚠️  podman-compose not found — skipping Compose validation.")
         missing.append("podman-compose")
     else:
-        print("  Validating compose.yml ...")
-        result = subprocess.run(
-            ["podman-compose", "-f", "compose.yml", "config", "--quiet"],
-            cwd=PROJECT_ROOT,
-        )
-        if result.returncode != 0:
-            failed = True
+        for compose_file, profiles in COMPOSE_FILES:
+            print(f"  Validating {compose_file} ...")
+            switched_on = [arg for profile in profiles for arg in ("--profile", profile)]
+            result = subprocess.run(
+                ["podman-compose", "-f", compose_file, *switched_on, "config", "--quiet"],
+                cwd=PROJECT_ROOT,
+            )
+            if result.returncode != 0:
+                failed = True
+
+    # ── Caddyfiles ────────────────────────────────────────────────────────
+    if not shutil.which("podman"):
+        print("  ⚠️  podman not found — skipping the Caddyfile validation.")
+        missing.append("podman")
+    elif subprocess.run(["podman", "image", "exists", CADDY_IMAGE]).returncode != 0:
+        print(f"  ⚠️  {CADDY_IMAGE} is not in the image store — skipping the Caddyfiles.")
+        print(f"  Pull: podman pull {CADDY_IMAGE}")
+        missing.append(CADDY_IMAGE.rsplit("/", 1)[-1])
+    else:
+        for caddyfile, stand_ins in CADDYFILES.items():
+            print(f"  Validating {caddyfile} ...")
+            if not _validate_caddyfile(caddyfile, stand_ins):
+                failed = True
 
     if failed:
         sys.exit(1)
