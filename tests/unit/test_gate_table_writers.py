@@ -90,20 +90,25 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "users": frozenset({"controller.seeder"}),
 }
 
-#: Writers the architecture does not want, each with the reason and the
-#: work that removes it (architecture review 2026-12-06, R11).
+#: Writers the architecture does not want, each with the reason and when it
+#: falls (architecture review 2026-12-06, R11).  An entry whose writes are
+#: gone fails test_every_listed_writer_still_writes: the work that removes
+#: a writer strikes its line here, and nothing else.
 DEVIATIONS: dict[tuple[str, str], str] = {
     ("settings", "web_mock.__main__"): (
-        "the development mock saves settings of its own; it is retired with v0.11.0 (R11)"
+        "the development mock saves settings of its own. Falls when web-mock is retired (R11)."
     ),
     (ANY_TABLE, "db_viewer.__main__"): (
-        "the development viewer runs SQL from a form on a writing session; R11 opens it "
-        "read-only with create_station_engine(read_only=True)"
+        "the development viewer passes SQL typed into a form to its session; R11 "
+        "opens that session read-only, so SQLite refuses a write, but the scan "
+        "still sees free SQL. Falls when the form is gone."
     ),
 }
 
-#: Raw SQL data statements (SELECT, INSERT, UPDATE, DELETE, WITH) in
-#: production code.  It may only fall: lower it when it does.
+#: Raw SQL data statements (texts that begin with SELECT, INSERT, UPDATE,
+#: DELETE, WITH or REPLACE) in production code, today.  More fails; fewer
+#: passes, so that the work that removes one never waits for this line:
+#: lower it with that work if you can.
 RAW_DATA_STATEMENTS = 20
 
 _MODEL_TABLES: dict[str, str] = {
@@ -459,9 +464,6 @@ class TestTableWriters:
         assert len(raw_data) <= RAW_DATA_STATEMENTS, (
             f"{len(raw_data)} raw SQL data statements, {RAW_DATA_STATEMENTS} allowed: "
             f"write the new query with the models:\n{sites}"
-        )
-        assert len(raw_data) == RAW_DATA_STATEMENTS, (
-            f"only {len(raw_data)} raw SQL data statements left: lower RAW_DATA_STATEMENTS to it"
         )
 
 
