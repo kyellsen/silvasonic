@@ -24,8 +24,10 @@ follow only the imports that run at load time: a lazy import is a decision
 the code takes at the call, not a dependency of the process.
 
 A known violation is listed in :data:`EXCEPTIONS`, edge by edge, with the
-work that removes it: a new edge is an edit to that list, visible in review,
-and an edge that is gone is struck from it.
+reason and when it falls.  A new edge is an edit to that list, visible in
+review.  Fewer edges always pass, so the work that removes them never waits
+for this test; once none of a group's edges is left, the group fails until
+it is struck.
 """
 
 from __future__ import annotations
@@ -41,7 +43,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: The services; each is a package below ``silvasonic.``.
+#: The packages below ``silvasonic.`` that are no service: shared code, the
+#: planned analysis package (R2) and HTTP kit (R3) included.
+LIBRARIES = frozenset({"analysis", "apikit", "core"})
+
+#: The services; each is a package below ``silvasonic.``.  A service that is
+#: retired strikes its line here.
 SERVICES = frozenset(
     {
         "api",
@@ -61,11 +68,11 @@ SERVICES = frozenset(
 DATABASE = ("silvasonic.core.database", "sqlalchemy", "aiosqlite", "sqlite3")
 
 #: Edges that break a rule today, ``(importing module, imported module)``,
-#: each group with the work that removes it.
+#: by group; each group's name says why it is there and when it falls.
 EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {
-    # The fleet server is built on the Station API's HTTP pieces until they
-    # move into silvasonic.apikit (architecture review R3).
-    "R3: silvasonic.apikit": frozenset(
+    "The fleet server is built on the Station API's HTTP pieces. Falls when they "
+    "have moved into silvasonic.apikit (R3) and the fleet server imports no "
+    "silvasonic.api module.": frozenset(
         {
             ("silvasonic.fleet.app", "silvasonic.api.problems"),
             ("silvasonic.fleet.app", "silvasonic.api.request_id"),
@@ -334,18 +341,16 @@ class TestImportRules:
         )
 
     def test_every_exception_still_breaks_a_rule(self, graph: Graph) -> None:
-        """An excepted edge that is gone is struck from the list."""
+        """A group none of whose edges is left is struck; fewer edges pass."""
         broken = set().union(*(violations(graph, rule) for rule in RULES))
-        stale = sorted(_excepted() - broken)
-        assert not stale, "exceptions no longer needed; strike them:\n" + "\n".join(
-            f"{importer} -> {imported}" for importer, imported in stale
-        )
+        stale = sorted(name for name, edges in EXCEPTIONS.items() if not edges & broken)
+        assert not stale, "exceptions no longer needed; strike them:\n" + "\n".join(stale)
 
     def test_every_service_has_modules(self, graph: Graph) -> None:
-        """The service list names the packages there are (a renamed one would escape)."""
+        """The lists name the packages there are: a renamed one would escape the rules."""
         packages = {_package(module) for module in graph.modules if module.count(".") >= 1}
-        assert packages >= SERVICES
-        assert packages - SERVICES == {"core"}
+        assert not SERVICES - packages, "services without modules; strike them from SERVICES"
+        assert not packages - SERVICES - LIBRARIES, "a new package: add it to SERVICES or LIBRARIES"
 
 
 def _graph_of(files: dict[str, str]) -> Graph:
