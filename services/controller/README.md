@@ -198,6 +198,7 @@ A background hardware scanning routine runs inside the reconciliation loop (inte
 *   Correlates each card with its USB parent via `sysfs` to extract stable identifiers (VID, PID, Serial).
 *   Detects new devices → `microphones` row (new rows: `name` = model, `first_seen_at` = now) + profile matching + recorder spawning.
 *   Detects removed devices → debounces transient drops (grace period) → sets `connection_state=disconnected` + safely stops recorder.
+*   **A read error is never an unplugged microphone.** A card list that cannot be read (`/proc/asound/cards` missing, permission, I/O error) aborts the cycle (`reconciler.device_scan_failed`), as a failed container listing does: nothing is marked disconnected, started or stopped. A USB-Audio card whose sysfs data cannot be read whole (vendor or product id unreadable, the device gone while being read, no USB parent) is unknown for that cycle and skipped, instead of getting a port-bound or `alsa-cardN` id that would make it a new microphone and the old one look unplugged. While any card is unknown, no microphone is marked disconnected (`reconciler.cards_unknown`, logged once; `reconciler.cards_known_again` when it clears); the rest of the cycle runs. A missing `serial` file is no error: many devices have none. A host without ALSA therefore runs no cycle past the scan; the station's Controller runs `privileged`, so `/proc/asound` is not masked.
 *   Checks the heartbeat of every Tier 2 container with a device label. A heartbeat that stopped changing (`stale_timeout_s`, 45 s) removes the container, and the next cycle creates it again. A heartbeat that is missing or unreadable does the same after 45 s for any container, and so does one that reports an error for a **Recorder**. An **analysis worker** (`birdnet`, `bats`) whose heartbeat reports an error is kept as long as it also reports `live`: its service loop runs and says why it cannot work (a model that does not load, a refused database version), and a new container would fix nothing but hash the model files again beside the Recorder (`reconciler.WORKER_SERVICES`, logged once as `reconciler.worker_error_kept`). A worker whose liveness watchdog has lapsed, because a step of its work never returned, is removed after 45 s (`reconciler.heartbeat_not_live`).
 
 **Timing:** USB plug → kernel detects (~50 ms) → next poll cycle (≤ 1 s) → DB write + reconcile → **microphone connected ≤ 1 second**. Disconnects are delayed by a configurable grace period (e.g. 3s) to prevent USB flapping.
@@ -224,7 +225,7 @@ while current != current.parent:
     current = current.parent
 ```
 
-Devices **without** a USB parent (e.g., the Raspberry Pi's built-in `bcm2835` audio) are registered as `pending` but will never match a profile — the user can set them to `ignored` via the Web-Interface.
+Only cards with the `USB-Audio` driver are scanned: built-in audio such as the Raspberry Pi's `bcm2835` is never registered. A USB-Audio card without a USB parent in `sysfs` is unknown for that cycle (see above).
 
 ---
 

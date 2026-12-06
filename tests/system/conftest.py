@@ -531,12 +531,15 @@ def usb_devices() -> list[Any]:
     """Cached USB device scan result (module-scoped).
 
     Calls ``DeviceScanner.scan_all()`` once per test module and caches
-    the result.  Do NOT use in hot-plug tests where device state changes
-    between tests.
+    the result; a host whose card list cannot be read has none.  Do NOT
+    use in hot-plug tests where device state changes between tests.
     """
-    from silvasonic.controller.device_scanner import DeviceScanner
+    from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 
-    return DeviceScanner().scan_all()
+    try:
+        return DeviceScanner().scan_all()
+    except DeviceScanError:
+        return []
 
 
 @pytest.fixture()

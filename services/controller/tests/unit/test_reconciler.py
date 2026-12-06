@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
+from silvasonic.controller.device_scanner import ScanResult
 from silvasonic.controller.reconciler import (
     UNHEALTHY_AFTER_FAILED_CYCLES,
     CycleAbortedError,
@@ -291,7 +292,7 @@ class TestReconciliationLoop:
             usb_product_id="0b40",
             usb_serial="ABC",
         )
-        scanner.scan_all.return_value = [device_info]
+        scanner.scan.return_value = ScanResult(devices=[device_info])
 
         match_result = MatchResult(
             profile_slug="ultramic_384",
@@ -365,7 +366,7 @@ class TestReconciliationLoop:
             usb_product_id="0389",
             usb_serial="00000000034F",
         )
-        scanner.scan_all.return_value = [device_info]
+        scanner.scan.return_value = ScanResult(devices=[device_info])
 
         match_result = MatchResult(
             profile_slug="ultramic_384_evo",
@@ -445,7 +446,7 @@ class TestReconciliationLoop:
             usb_product_id="0389",
             usb_serial="00000000034F",
         )
-        scanner.scan_all.return_value = [device_info]
+        scanner.scan.return_value = ScanResult(devices=[device_info])
 
         # auto_enroll is FALSE here (manual UI assignment scenario)
         match_result = MatchResult(
@@ -516,7 +517,7 @@ class TestReconciliationLoop:
             alsa_name="Generic USB",
             alsa_device="hw:0,0",
         )
-        scanner.scan_all.return_value = [device_info]
+        scanner.scan.return_value = ScanResult(devices=[device_info])
 
         loop = ReconciliationLoop(
             mgr,
@@ -561,7 +562,7 @@ class TestReconciliationLoop:
         """_rescan_hardware does not mark microphones disconnected if within grace period."""
         mgr = MagicMock()
         scanner = MagicMock()
-        scanner.scan_all.return_value = []  # No devices found
+        scanner.scan.return_value = ScanResult(devices=[])  # No devices found
 
         loop = ReconciliationLoop(
             mgr,
@@ -609,7 +610,7 @@ class TestReconciliationLoop:
         """_rescan_hardware marks microphones disconnected after grace period expires."""
         mgr = MagicMock()
         scanner = MagicMock()
-        scanner.scan_all.return_value = []
+        scanner.scan.return_value = ScanResult(devices=[])
 
         loop = ReconciliationLoop(
             mgr,
@@ -661,7 +662,7 @@ class TestReconciliationLoop:
         mock_device = MagicMock()
         mock_device.stable_device_id = "old-device-001"
 
-        scanner.scan_all.return_value = [mock_device]
+        scanner.scan.return_value = ScanResult(devices=[mock_device])
         mock_session = AsyncMock()
 
         mock_result = MagicMock()
