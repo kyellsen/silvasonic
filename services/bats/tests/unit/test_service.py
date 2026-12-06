@@ -24,7 +24,7 @@ from silvasonic.bats.selftest import SelfTestError, SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
-from silvasonic.core.database.pull import MAX_ATTEMPTS
+from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
 from silvasonic.core.schemas.analysis import CLAIM_LEASE
 from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
 from sqlalchemy.exc import OperationalError
@@ -1028,7 +1028,9 @@ class TestRunHandlesRecordings:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        release.assert_awaited_once_with("bats", uuid.UUID(int=42))
+        release.assert_awaited_once_with(
+            "bats", uuid.UUID(int=42), claimed_at="2027-04-12T20:40:00Z"
+        )
         pull.finish.assert_not_called()
 
     async def test_a_failed_release_leaves_the_claim_to_run_out(
@@ -1054,6 +1056,68 @@ class TestRunHandlesRecordings:
             with pytest.raises(asyncio.CancelledError):
                 await task
         release.assert_awaited_once()
+
+    async def test_a_claim_lost_by_the_stop_is_left_to_its_holder(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """Another worker holds the recording by now: its claim stays, the stop goes on."""
+        service = _service(tmp_path, model=fake_classifier())
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        lost = ClaimLostError("bats", uuid.UUID(int=42))
+        with (
+            patch.object(service, "_handle", side_effect=hang),
+            patch.object(service_module, "release", new=AsyncMock(side_effect=lost)) as release,
+            patch.object(service_module, "log") as log,
+        ):
+            task = asyncio.create_task(service.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.assert_awaited_once()
+        assert [call.args for call in log.warning.call_args_list] == [("bats.claim_lost",)]
+
+    async def test_a_lost_claim_drops_the_result_and_keeps_the_clips(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """Taken over meanwhile: nothing counted or handed on, the clips stay, the loop goes on.
+
+        The clips may be the files the other worker's rows name: both write
+        the same names for the same recording.
+        """
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        pull.finish.side_effect = ClaimLostError("bats", uuid.UUID(int=42))
+        healthy: list[bool] = []
+
+        def claim(attempt: int) -> Any:
+            if attempt == 1:
+                return _recording()
+            healthy.append(service.health.get_status()["components"]["bats"]["healthy"])
+            return None
+
+        _stop_after(service, pull.claim, 2, result=claim)
+        with patch.object(service_module, "log") as log:
+            await service.run()
+
+        assert pull.finish.await_count == 1
+        assert healthy == [True], "a lost claim is no database failure"
+        assert [call.args for call in log.warning.call_args_list] == [("bats.claim_lost",)]
+        stats = service.stats
+        assert (stats.total_analyzed, stats.total_hits, stats.total_errors) == (0, 0, 0)
+        assert service.enrichment.pending == ()
+        (detection,) = pull.finish.await_args.args[3]
+        assert detection.clip_path is not None
+        assert (tmp_path / "bats" / detection.clip_path).is_file()
 
     async def test_a_database_error_on_the_result_is_retried_soft(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

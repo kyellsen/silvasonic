@@ -1,6 +1,7 @@
 """Unit tests for BirdNET worker loops."""
 
 import asyncio
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 from silvasonic.birdnet.models import ModelFileError
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
-from silvasonic.core.database.pull import MAX_ATTEMPTS
+from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
 from silvasonic.core.schemas.settings import BirdnetSettings
 from silvasonic.test_utils.loops import budgeted
@@ -453,7 +454,7 @@ class TestOrderlyStop:
         ):
             await service.run()
 
-        release.assert_awaited_once_with("birdnet", "rec")
+        release.assert_awaited_once_with("birdnet", "rec", claimed_at="2026-06-15T06:00:11.000000Z")
         finish.assert_not_awaited()
 
     async def test_a_failed_release_still_stops(self, service: BirdNETService) -> None:
@@ -465,3 +466,66 @@ class TestOrderlyStop:
             await service._release_claim(MagicMock())
 
         assert log.warning.call_args.args[0] == "birdnet.claim_release_failed"
+
+    async def test_a_claim_lost_by_the_stop_is_left_to_its_holder(
+        self, service: BirdNETService
+    ) -> None:
+        """Another worker holds the recording by now: its claim stays, the stop goes on."""
+        lost = ClaimLostError("birdnet", uuid.UUID(int=1))
+        with (
+            patch("silvasonic.birdnet.service.release", new=AsyncMock(side_effect=lost)),
+            patch("silvasonic.birdnet.service.log") as log,
+        ):
+            await service._release_claim(_claimed(1))
+
+        assert log.warning.call_args.args[0] == "birdnet.claim_lost"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestLostClaim:
+    """A claim taken over meanwhile: the result is dropped and the loop goes on."""
+
+    @pytest.fixture
+    def service(self, tmp_path: Path) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {"SILVASONIC_INSTANCE_ID": "test-bnet", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def test_the_result_is_dropped_and_the_next_claim_follows(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """Not counted, no error, nothing handed on, no wait for the database."""
+        detection = SimpleNamespace(label="Turdus merula_Eurasian Blackbird")
+        claim = AsyncMock(side_effect=budgeted([_claimed(1), None]))
+        finish = AsyncMock(side_effect=ClaimLostError("birdnet", uuid.UUID(int=1)))
+        enrich = AsyncMock()
+        with (
+            patch.object(service, "_claim_next_recording", new=claim),
+            patch.object(service, "_process_recording", new=AsyncMock(return_value=[detection])),
+            patch.object(service, "_finish_recording", new=finish),
+            patch.object(service, "_enrich_species", new=enrich),
+            patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
+            patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
+            patch("silvasonic.birdnet.service.register_species", new=AsyncMock()),
+            patch("silvasonic.birdnet.service.Path.exists", return_value=True),
+            patch("silvasonic.birdnet.service.log") as log,
+        ):
+            sleep = loop_sleep(service)
+            await service.run()
+
+        finish.assert_awaited_once()
+        assert claim.await_count == 2
+        enrich.assert_not_awaited()
+        assert (service.stats.total_analyzed, service.stats.total_errors) == (0, 0)
+        warnings = [call.args[0] for call in log.warning.call_args_list]
+        assert "birdnet.claim_lost" in warnings
+        assert "birdnet.db_cycle_failed" not in warnings
+        polling = service.env_settings.POLLING_INTERVAL_S
+        assert [call.args[0] for call in sleep.await_args_list] == [polling]

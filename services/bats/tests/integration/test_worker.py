@@ -435,10 +435,12 @@ class TestWorker:
         refused: list[object] = []
         real_finish = service_module.finish
 
-        async def locked(analyzer: str, recording_id: Any, state: Any, *rest: Any) -> None:
+        async def locked(
+            analyzer: str, recording_id: Any, state: Any, *rest: Any, **claim: Any
+        ) -> None:
             """The result's transaction is refused; a short write would still pass."""
             if state.state != "done":
-                return await real_finish(analyzer, recording_id, state, *rest)
+                return await real_finish(analyzer, recording_id, state, *rest, **claim)
             refused.append(recording_id)
             raise OperationalError("INSERT INTO detections", {}, Exception("database is locked"))
 

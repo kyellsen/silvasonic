@@ -20,9 +20,13 @@ from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_V2_4
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
-from silvasonic.core.database.pull import release_exhausted
+from silvasonic.core.database.pull import MAX_ATTEMPTS, release_exhausted
 from silvasonic.core.database.session import get_session, get_session_factory
-from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED, AnalysisState
+from silvasonic.core.schemas.analysis import (
+    REASON_ATTEMPTS_EXHAUSTED,
+    AnalysisClaim,
+    AnalysisState,
+)
 from sqlalchemy import Engine, event
 
 V24 = BIRDNET_V2_4.key
@@ -217,8 +221,14 @@ class TestWorkerAcrossModelChanges:
             return BirdNETService()
 
     async def _give_up(self, svc: BirdNETService, rid: uuid.UUID) -> None:
-        """What the worker stores for a claim past MAX_ATTEMPTS, with its model."""
-        recording = Recording(id=rid, analysis_state={"birdnet": {"attempt": 4}})
+        """What the worker stores for its claim past MAX_ATTEMPTS, with its model."""
+        claim = {**AnalysisClaim.at(datetime.now(UTC)).to_json(), "attempt": MAX_ATTEMPTS + 1}
+        async with get_session() as session:
+            row = await session.get(Recording, rid)
+            assert row is not None
+            row.analysis_state = {**row.analysis_state, "birdnet": claim}
+            await session.commit()
+        recording = Recording(id=rid, analysis_state={"birdnet": claim})
         assert await svc._give_up_if_exhausted(recording)
 
     async def test_a_change_there_and_back(self, station_db: Path) -> None:

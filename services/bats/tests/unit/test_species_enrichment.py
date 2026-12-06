@@ -110,7 +110,9 @@ class TestHandOver:
         model = fake_classifier({PIPISTRELLE: 0.9})
         service = _service(tmp_path, model=model)
         queued_at_finish: list[tuple[str, ...]] = []
-        pull.finish.side_effect = lambda *_args: queued_at_finish.append(service.enrichment.pending)
+        pull.finish.side_effect = lambda *_args, **_claim: queued_at_finish.append(
+            service.enrichment.pending
+        )
 
         await service._handle(_recording(), model)
 
