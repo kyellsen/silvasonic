@@ -954,6 +954,15 @@ class BirdNETService(SilvaService):
                         recording, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
                     )
 
+                except SQLAlchemyError:
+                    # The database's error, not the recording's (reading the
+                    # lead-in, registering species, storing the result): it
+                    # goes to the soft fail below, as in the bat worker.  The
+                    # claim stays ``running`` and is taken over after
+                    # CLAIM_LEASE; storing ``failed`` would give up a recording
+                    # that has nothing wrong with it.
+                    raise
+
                 except Exception as e:
                     self.stats.record_error(recording.id, e)
                     # Store the failure in state; the error text is in the log
