@@ -5,8 +5,9 @@
 -- It stands for the databases that exist in the field at that version. The
 -- upgrade test loads it into a database built from the files up to 0002,
 -- runs the migration step and compares what arrives at the newest version
--- (packages/core/tests/integration/test_schema_upgrade.py). 0002 adds
--- indexes only, so the rows are those of v0001.sql.
+-- (packages/core/tests/integration/test_schema_upgrade.py). 0002 adds two
+-- indexes, drops one and bounds a stored thread_count above 4; the
+-- fixture's values are within the bound, so its rows are those of v0001.sql.
 --
 -- FROZEN: never edited. A release that adds a migration adds v<NNNN>.sql for
 -- its own version beside this file.
