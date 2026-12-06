@@ -48,6 +48,7 @@ import asyncio
 import contextlib
 import json
 import re
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -112,6 +113,16 @@ CONNECT_TIMEOUT_S = 2.0
 #: Seconds of silence after which the subscription pings Redis.
 HEALTH_CHECK_S = 30.0
 
+#: Seconds since Redis last answered after which the lines count as not live:
+#: a silent interval, then a ping and the wait for its answer.
+LIVENESS_S = HEALTH_CHECK_S + 3 * CONNECT_TIMEOUT_S
+
+#: The text of the hub's own ping, so its answer is told from redis-py's.
+PING_MESSAGE = "silvasonic-api-logs"
+
+#: Seconds between two warnings about rejected messages; never one per line.
+REJECT_LOG_INTERVAL_S = 60.0
+
 # Terminal escape sequences (CSI) and C0 control characters but tab and newline.
 _CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -151,11 +162,12 @@ def _time_of(value: object, received: datetime) -> datetime:
         return received
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        # An offset that moves the time past year 1 or 9999 overflows.
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return received
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def component_id_of(service: str, instance_id: str) -> str:
@@ -175,7 +187,12 @@ def to_log_line(payload: LogPayload, received: datetime) -> v1.LogLine:
         fields["container_name"] = container
 
     raw_message = payload.message
-    level = contract_level(payload.level)
+    if isinstance(payload.level, str):
+        level = contract_level(payload.level)
+    else:
+        # A level of another scheme (pino's ``30``): kept, but not ranked.
+        level = None
+        fields["level"] = clean_text(payload.level, MAX_FIELD_CHARS)[0]
     if payload.level == RAW_LEVEL:
         fields["raw"] = True
         if isinstance(raw_message, str) and (prefix := _CONSOLE_PREFIX.match(raw_message)):
@@ -348,6 +365,10 @@ class PubSubLike(Protocol):
         """The next message, or ``None`` after ``timeout`` seconds."""
         ...
 
+    async def ping(self, message: str | None = None) -> Any:
+        """Send a PING; its answer arrives as a ``pong`` message."""
+        ...
+
     async def aclose(self) -> None:
         """Close the subscription's connection."""
         ...
@@ -367,11 +388,13 @@ class RedisLike(Protocol):
 
 def redis_client(url: str) -> RedisLike:
     """A client for the subscription: no retries of its own (the hub retries)."""
+    # No ``health_check_interval``: redis-py would only send its ping and never
+    # wait for the answer.  The hub pings after a silent interval itself and
+    # waits for the answer (:meth:`LogHub._confirm`).
     return Redis.from_url(
         url,
         socket_connect_timeout=CONNECT_TIMEOUT_S,
         socket_keepalive=True,
-        health_check_interval=HEALTH_CHECK_S,
         retry=Retry(NoBackoff(), 0),
     )
 
@@ -390,6 +413,7 @@ class LogHub:
         retry_delays_s: Iterable[float] = RETRY_DELAYS_S,
         client_factory: Callable[[str], RedisLike] = redis_client,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         """Prepare the hub; nothing connects before :meth:`start`."""
         self._url = url
@@ -402,8 +426,13 @@ class LogHub:
         self._retry_delays_s = tuple(retry_delays_s) or (1.0,)
         self._client_factory = client_factory
         self._clock = clock
+        self._monotonic = monotonic
         # ``None`` until the first attempt, so a first failure is logged too.
         self._available: bool | None = None
+        # When Redis last answered: a message, the subscription or a pong.
+        self._live_at = monotonic()
+        self._reject_logged_at: float | None = None
+        self._rejected_reported = 0
         self._closing = False
         self._up = asyncio.Event()
         self._down = asyncio.Event()
@@ -416,8 +445,17 @@ class LogHub:
 
     @property
     def available(self) -> bool:
-        """Whether the subscription is up and the API is not stopping."""
-        return self._available is True and not self._closing
+        """Whether the subscription is up, Redis answered lately, and the API is not stopping.
+
+        A connection that went half-open (no FIN, no RST) reads like a quiet
+        channel; the ping after a silent interval finds it out, and until
+        then lines older than :data:`LIVENESS_S` are not served as live.
+        """
+        return (
+            self._available is True
+            and not self._closing
+            and self._monotonic() - self._live_at <= LIVENESS_S
+        )
 
     @property
     def stream_count(self) -> int:
@@ -459,8 +497,7 @@ class LogHub:
         """Keep one published message and hand it to the streams that want it."""
         line = parse_payload(data, self._clock())
         if line is None:
-            self.rejected += 1
-            logger.debug("api.log_line_rejected", size=len(data), rejected=self.rejected)
+            self._reject(len(data))
             return None
         self._seq += 1
         entry = LogEntry(self._seq, line)
@@ -469,6 +506,42 @@ class LogHub:
             if stream.filter.matches(line):
                 stream.offer(line)
         return entry
+
+    def receive(self, message: object) -> None:
+        """Take one message of the subscription; a bad one costs that message only.
+
+        Whatever a published message holds, it never ends the subscription:
+        an error while turning it into a line is counted like a payload of
+        another shape, apart from the errors of the connection.
+        """
+        self._live_at = self._monotonic()
+        if not isinstance(message, Mapping) or message.get("type") != "message":
+            return
+        data = message.get("data")
+        if not isinstance(data, str | bytes):
+            return
+        try:
+            self.accept(data)
+        except Exception as exc:
+            self._reject(len(data), exc)
+
+    def _reject(self, size: int, error: Exception | None = None) -> None:
+        """Count a message that gave no line; warn at most every few seconds."""
+        self.rejected += 1
+        now = self._monotonic()
+        if self._reject_logged_at is not None and (
+            now - self._reject_logged_at < REJECT_LOG_INTERVAL_S
+        ):
+            return
+        logger.warning(
+            "api.log_lines_rejected",
+            rejected=self.rejected,
+            since_last_warning=self.rejected - self._rejected_reported,
+            size=size,
+            error=repr(error) if error is not None else None,
+        )
+        self._reject_logged_at = now
+        self._rejected_reported = self.rejected
 
     def beat(self) -> None:
         """Put a heartbeat into every stream."""
@@ -530,35 +603,59 @@ class LogHub:
         """Read the channel until :meth:`stop`; reconnect with backoff when Redis goes."""
         attempt = 0
         while not self._stopping.is_set():
-            client = self._client_factory(self._url)
-            pubsub: PubSubLike = client.pubsub()
+            client: RedisLike | None = None
+            pubsub: PubSubLike | None = None
             try:
+                # Inside the ``try``: a URL redis-py refuses is an outage the
+                # routes report and the log names, not a task that dies quietly.
+                client = self._client_factory(self._url)
+                pubsub = client.pubsub()
                 await pubsub.subscribe(LOGS_CHANNEL)
+                self._live_at = self._monotonic()
                 self._set_available(True)
                 attempt = 0
                 while not self._stopping.is_set():
                     message = await pubsub.get_message(
                         ignore_subscribe_messages=True, timeout=HEALTH_CHECK_S
                     )
-                    if isinstance(message, Mapping) and message.get("type") == "message":
-                        data = message.get("data")
-                        if isinstance(data, str | bytes):
-                            self.accept(data)
+                    if message is None:
+                        message = await self._confirm(pubsub)
+                    self.receive(message)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                # Redis away, restarting or refusing: the routes say so (503),
-                # open streams end, and the next attempt follows the backoff.
+                # Redis away, restarting, refusing or silent: the routes say so
+                # (503), open streams end, and the next attempt follows the backoff.
                 self._set_available(False, exc)
             finally:
-                with contextlib.suppress(Exception):
-                    await pubsub.aclose()
-                with contextlib.suppress(Exception):
-                    await client.aclose()
+                if pubsub is not None:
+                    with contextlib.suppress(Exception):
+                        await pubsub.aclose()
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        await client.aclose()
             delay = self._retry_delays_s[min(attempt, len(self._retry_delays_s) - 1)]
             attempt += 1
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), delay)
+
+    async def _confirm(self, pubsub: PubSubLike) -> object:
+        """Ask a silent connection whether Redis is still there.
+
+        Returns:
+            The next message: the answer to the ping, or a line that came first.
+
+        Raises:
+            TimeoutError: Redis did not answer within ``CONNECT_TIMEOUT_S``.
+        """
+        await asyncio.wait_for(pubsub.ping(PING_MESSAGE), CONNECT_TIMEOUT_S)
+        message = await asyncio.wait_for(
+            pubsub.get_message(ignore_subscribe_messages=True, timeout=CONNECT_TIMEOUT_S),
+            CONNECT_TIMEOUT_S + 1.0,
+        )
+        if message is None:
+            raise TimeoutError("Redis did not answer the ping of the log subscription")
+        return message
 
     async def _tick(self) -> None:
         """Put a heartbeat into every stream each ``heartbeat_s`` until :meth:`stop`."""
