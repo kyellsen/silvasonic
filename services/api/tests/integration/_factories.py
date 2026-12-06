@@ -88,14 +88,22 @@ def microphone(**values: Any) -> Microphone:
 
 
 def profile(slug: str = "ultramic_384_evo", **audio: Any) -> MicrophoneProfile:
-    """A built-in microphone profile row."""
+    """A built-in microphone profile row, stored as the Controller's seeder stores it.
+
+    ``slug``, ``name`` and ``description`` are columns; ``config`` holds only
+    the sections.
+    """
     config = {
-        "slug": slug,
-        "name": "UltraMic 384K EVO",
         "audio": {"sample_rate_hz": 384000, "channels": 1, "sample_format": "S16LE", **audio},
         "stream": {"segment_duration_s": 10},
     }
-    return MicrophoneProfile(slug=slug, name=config["name"], config=config, built_in=True)
+    return MicrophoneProfile(
+        slug=slug,
+        name="UltraMic 384K EVO",
+        description="A built-in profile",
+        config=config,
+        built_in=True,
+    )
 
 
 def recording(mic: Microphone, started_at: datetime = T0, **values: Any) -> Recording:
