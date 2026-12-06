@@ -105,10 +105,12 @@ All paths end in the same NetworkManager profile, so the station behaves the sam
 
 `GET /network` answers what [ADR-0038](0038-connection-classes-and-upload-path.md) needs and what a person needs on the settings page:
 
-*   **The uplink:** type (`ethernet` | `wifi`), state, connected since, IPv4 address, metered flag.
-*   **For Wi-Fi:** SSID, signal in percent, band, link rate.
+*   **The uplink:** the connection that carries the default route: type (`ethernet` | `wifi`), connected since, IPv4 address, metered flag. While there is none, the uplink is `null`.
 *   **The radio:** on or off, the country, whether the setup access point is open.
-*   **The last trial** (§2.4), and the known networks with name, priority, hidden flag and `has_password`.
+*   **The Wi-Fi connection:** SSID, the known network it uses, signal in percent, band, link rate, connected since. It is shown whether or not it carries the uplink: with Ethernet plugged in, the signal can be read before the cable is pulled. Its details stand here only, not in the uplink.
+*   **The last trial** (§2.4).
+
+The known networks, with name, priority, hidden flag and `has_password`, are a list of their own (`GET /network/wifi/networks`, §2.8), not part of this state.
 
 ADR-0038 decides what the connection type means for uploads (its classes). This ADR decides how the connection comes about and what the station shows about it.
 

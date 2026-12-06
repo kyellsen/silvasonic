@@ -2972,24 +2972,35 @@ components:
           description: The latest trial of a network; kept across the switch it caused
     NetworkUplink:
       type: object
+      description: 'The connection that carries the default route. On `wifi` the network, its signal and its rate are in `WifiRadio.link`'
       required: [type, connected_at, ipv4_address, metered]
       properties:
         type: {type: string, enum: [ethernet, wifi], description: Open enum}
         connected_at: {$ref: '#/components/schemas/NullableTimestamp'}
         ipv4_address: {type: [string, 'null'], format: ipv4}
         metered: {type: boolean, description: 'NetworkManager''s `connection.metered`, `yes` or `guess-yes`; ADR-0038 chooses the connection class from it'}
-        ssid: {type: [string, 'null'], description: 'Name of the Wi-Fi network; `null` on Ethernet', examples: [example-network]}
-        signal_percent: {type: [integer, 'null'], minimum: 0, maximum: 100, description: 'Wi-Fi signal strength; `null` on Ethernet'}
-        band:
-          oneOf: [{$ref: '#/components/schemas/WifiBand'}, {type: 'null'}]
-        link_rate_bits_per_s: {type: [integer, 'null'], format: int64, description: Negotiated link rate}
     WifiRadio:
       type: object
-      required: [enabled, country, access_point_open]
+      required: [enabled, country, access_point_open, link]
       properties:
         enabled: {type: boolean, default: true, description: 'Whether the Wi-Fi radio is on; on by default'}
         country: {type: [string, 'null'], pattern: '^[A-Z]{2}$', description: 'ISO 3166-1 alpha-2 code of the Wi-Fi regulatory country; `null` until set, and the radio does not transmit before it is', examples: [DE]}
         access_point_open: {type: boolean, description: Whether the station's own setup access point is open (ADR-0048 §2.5)}
+        link:
+          oneOf: [{$ref: '#/components/schemas/WifiLink'}, {type: 'null'}]
+          description: 'The Wi-Fi network the station is in, whether or not it carries the uplink; `null` while the station is in none'
+    WifiLink:
+      type: object
+      description: 'The station''s connection to a Wi-Fi network. It is shown whether or not Wi-Fi carries the default route, so that the signal can be read while Ethernet is still plugged in'
+      required: [network_id, ssid, connected_at, signal_percent, band, link_rate_bits_per_s]
+      properties:
+        network_id: {type: string, description: The known network (`KnownWifiNetwork.id`) the station is in}
+        ssid: {type: string, examples: [example-network]}
+        connected_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        signal_percent: {type: [integer, 'null'], minimum: 0, maximum: 100, description: Signal strength; `null` while the driver does not report it}
+        band:
+          oneOf: [{$ref: '#/components/schemas/WifiBand'}, {type: 'null'}]
+        link_rate_bits_per_s: {type: [integer, 'null'], format: int64, description: Negotiated link rate}
     WifiUpdate:
       type: object
       minProperties: 1
@@ -3000,7 +3011,7 @@ components:
       type: object
       required: [network_id, ssid, outcome, started_at, finished_at]
       properties:
-        network_id: {type: string, description: 'The profile being tried. After a new password for the network carrying the uplink it is the new profile, which keeps this id once the trial succeeds; the old id then no longer exists'}
+        network_id: {type: string, description: 'The id of the profile being tried. After a new password for the network carrying the uplink it is the id of the new profile, which the network keeps once the trial succeeds; the old id then no longer exists'}
         replaces_network_id: {type: [string, 'null'], description: 'The profile the trial replaces when it succeeds: the old profile of a network whose password changed; `null` for a plain switch'}
         ssid: {type: string, examples: [example-network]}
         outcome:
