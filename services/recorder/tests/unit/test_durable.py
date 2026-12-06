@@ -293,6 +293,7 @@ class TestOneWaitPerMove:
         assert slow.synced == [(buffer_dir / "a1b2c3d4_00000001.wav", False), (data_dir, True)]
         late = [c for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
         assert len(late) == 1
+        assert late[0].kwargs["cause"] == "slow"
 
     def test_a_shorter_budget_waits_less(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
@@ -386,6 +387,23 @@ class TestCatchUp:
         assert synced[-1] == ("raw", True)  # the directory after the debt's files
         late = [c.kwargs for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
         assert sum(k["files"] for k in late) == 4
+        assert {k["cause"] for k in late} == {"slow"}
+
+    def test_a_move_told_not_to_wait_is_caught_up_as_deferred(self, tmp_path: Path) -> None:
+        """The final pass of a stop and the rescue: their catch-up is no slow disk."""
+        buffer_dir, data_dir = _dirs(tmp_path)
+        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: None)
+
+        with patch.object(durable, "log") as mock_log:
+            for n in range(1, 3):
+                mover.move(
+                    _segment(buffer_dir, f"s_{n:08d}.wav"), data_dir / f"{n}.wav", wait_s=0.0
+                )
+            assert mover.wait_idle(5)
+
+        late = [c.kwargs for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
+        assert sum(k["files"] for k in late) == sum(k["deferred"] for k in late) == 2
+        assert {k["cause"] for k in late} == {"deferred"}
 
     def test_debt_is_bounded(self, tmp_path: Path, blocking: _Blocking) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
@@ -557,6 +575,8 @@ class TestHelperThread:
         assert second.reason == SYNC_UNAVAILABLE
         assert sorted(p.name for p in data_dir.iterdir()) == ["1.wav", "2.wav"]
         assert [c.args[0] for c in log.error.call_args_list].count("segment.sync_thread_failed")
+        # Not idle: two files still wait for a thread to sync them.
+        assert not mover.wait_idle(0.05)
 
         # Not latched: once a thread starts again, the next move is durable and
         # the moves before it are synced as debt.
