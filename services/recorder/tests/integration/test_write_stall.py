@@ -307,7 +307,12 @@ class TestWriteStall:
 
 class TestNoFalseShortSegments:
     def test_a_steady_run_reports_no_short_segment(self, tmp_path: Path) -> None:
-        """FFmpeg's own segments, cut at their boundaries, are never reported as short."""
+        """FFmpeg's own segments, cut at their boundaries, are never reported as short.
+
+        Proven against the mock source only: lavfi's timestamps count samples.
+        ALSA's come from the wall clock, and the first segment on a device is
+        not covered here.
+        """
         from silvasonic.recorder.ffmpeg_pipeline import FFmpegPipeline
         from silvasonic.recorder.recording_stats import RecordingStats
         from silvasonic.recorder.workspace import ensure_workspace
