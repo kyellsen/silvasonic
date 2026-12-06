@@ -3,7 +3,9 @@
 // weight: its state as the server judges it and the last contact, out of
 // contact prominently; then whether each microphone records, from the last
 // report; then its open alerts. Quieter facts follow. Times of day are told
-// in the station's zone, durations against `now`.
+// in the station's zone and name it, durations against `now`. Of a station
+// out of contact, nothing is coloured as the present: its microphones show
+// what it last reported, with hollow dots.
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
@@ -29,6 +31,17 @@ let forecast = $derived.by(() => {
     : cleanupForecast(days, storage.thresholds.warning_percent, i18n.locale);
 });
 let pending = $derived(report.status?.sync?.pending_count ?? null);
+let zone = $derived(zoneOf(station));
+
+/** What the last report said, as such while the station is out of contact. */
+function reported(text: string): string {
+  return silent ? m.fleet_reported_state({ state: text }) : text;
+}
+
+function silentSince(since: string): string {
+  const time = formatDateTime(new Date(since), i18n.locale, zone ?? "UTC");
+  return zone === null ? m.fleet_silent_since_utc({ time }) : m.fleet_silent_since({ time, zone });
+}
 </script>
 
 <article
@@ -69,9 +82,7 @@ let pending = $derived(report.status?.sync?.pending_count ?? null);
       class="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger-text"
       data-testid="fleet-station-silent"
     >
-      {m.fleet_silent_since({
-        time: formatDateTime(new Date(station.silent_since), i18n.locale, zoneOf(station)),
-      })}
+      {silentSince(station.silent_since)}
     </p>
   {/if}
 
@@ -80,10 +91,12 @@ let pending = $derived(report.status?.sync?.pending_count ?? null);
       <span class="font-medium">{m.status_microphones()}</span>
       {#if recording}
         <span class="num ml-auto text-muted-foreground" data-testid="fleet-station-recording">
-          {m.status_recording_count({
-            recording: recording.recording_count,
-            expected: recording.expected_count,
-          })}
+          {reported(
+            m.status_recording_count({
+              recording: recording.recording_count,
+              expected: recording.expected_count,
+            }),
+          )}
         </span>
       {/if}
     </p>
@@ -92,10 +105,12 @@ let pending = $derived(report.status?.sync?.pending_count ?? null);
         {#each report.microphones as microphone (microphone.id)}
           {@const activity = microphone.recording}
           <li class="flex items-center gap-2 py-1.5">
-            <StateDot tone={activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
+            <StateDot
+              tone={silent || activity.state === "unknown" ? "unknown" : recordingTone(activity)}
+            />
             <span class="min-w-0 truncate">{microphone.name}</span>
             <span class="ml-auto shrink-0 text-muted-foreground">
-              {recordingStateLabel(activity.state)}{#if activity.last_segment_at}{" · "}{formatRelative(
+              {reported(recordingStateLabel(activity.state))}{#if activity.last_segment_at}{" · "}{formatRelative(
                   new Date(activity.last_segment_at),
                   now,
                   i18n.locale,
@@ -104,7 +119,8 @@ let pending = $derived(report.status?.sync?.pending_count ?? null);
           </li>
         {/each}
       </ul>
-      {#if silent}<p class="mt-1 text-xs text-muted-foreground">{m.fleet_as_reported()}</p>{/if}
+    {:else if report.microphones === null}
+      <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
     {:else}
       <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
     {/if}

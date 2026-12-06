@@ -37,13 +37,21 @@ describe("the Console's stations", () => {
     expect(stateTone("rebooting")).toBe("unknown");
   });
 
-  it("tell times in the timeline's zone, then the station's, else UTC", () => {
+  it("tell times in the timeline's zone, then the station's, else in none", () => {
     const timeline = { bucket: "day", timezone: "Europe/Vienna", items: [] };
     expect(zoneOf(station("A", "ok", { detection_timeline: timeline } as never))).toBe(
       "Europe/Vienna",
     );
     expect(zoneOf(station("B", "ok"))).toBe("Europe/Berlin");
-    expect(zoneOf(station("C", "ok", { station: { timezone: null } } as never))).toBe("UTC");
+    expect(zoneOf(station("C", "ok", { station: { timezone: null } } as never))).toBeNull();
+  });
+
+  it("pass over a zone the browser does not know instead of failing on it", () => {
+    const timeline = { bucket: "day", timezone: "Not/AZone", items: [] };
+    expect(zoneOf(station("A", "ok", { detection_timeline: timeline } as never))).toBe(
+      "Europe/Berlin",
+    );
+    expect(zoneOf(station("B", "ok", { station: { timezone: "Not/AZone" } } as never))).toBeNull();
   });
 
   it("find a microphone's name in any station's last report", () => {

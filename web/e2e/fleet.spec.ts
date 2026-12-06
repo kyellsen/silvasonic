@@ -4,7 +4,7 @@
 // lead to the home of the one the server serves.
 import { expect, test } from "@playwright/test";
 import { playBack, recorded } from "./api.ts";
-import { fleet, healthy } from "./fleet.ts";
+import { fleet, healthy, silent as silentStation } from "./fleet.ts";
 
 /** The station's reads that a fleet server does not serve. */
 const STATION_READS = ["/api/v1/station", "/api/v1/microphones", "/api/v1/station/status"];
@@ -26,13 +26,20 @@ test("the stations open with the silent one first and the alerts of all of them"
   await expect(silent).toHaveAttribute("data-state", "silent");
   await expect(silent.getByRole("heading")).toHaveText("Teich Süd");
   await expect(silent).toContainText("No contact · Last contact: 3 hr. ago");
-  // Told in the station's zone: 15:50 UTC is 16:50 in Berlin.
+  // Told in the station's zone, named: 15:50 UTC is 16:50 in Berlin.
   await expect(silent.getByTestId("fleet-station-silent")).toHaveText(
-    /^No contact since Dec 5, 04:50\sPM$/,
+    /^No contact since Dec 5, 04:50\sPM \(Europe\/Berlin\)$/,
   );
   await expect(silent.getByTestId("fleet-station-alerts")).toHaveText("Critical: 1");
-  await expect(silent.getByTestId("fleet-station-microphones")).toContainText("AudioMoth USB");
-  await expect(silent).toContainText("As of its last report");
+  // What it last reported, as such, and with a hollow dot: nobody vouches for the present.
+  await expect(silent.getByTestId("fleet-station-recording")).toHaveText(
+    "Last reported: 1 of 1 microphones",
+  );
+  const silentMicrophone = silent.getByTestId("fleet-station-microphones").getByRole("listitem");
+  await expect(silentMicrophone).toHaveText(
+    /AudioMoth USB\s*Last reported: Recording · 3 hr\. ago/,
+  );
+  await expect(silentMicrophone.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
 
   const ok = cards.last();
   await expect(ok).toHaveAttribute("data-state", "ok");
@@ -42,12 +49,12 @@ test("the stations open with the silent one first and the alerts of all of them"
   const microphones = ok.getByTestId("fleet-station-microphones").getByRole("listitem");
   await expect(microphones).toHaveCount(recorded.microphones.items.length);
   for (const microphone of recorded.microphones.items) {
-    await expect(microphones.filter({ hasText: microphone.name })).toContainText(
-      "Recording · 1 min. ago",
-    );
+    const row = microphones.filter({ hasText: microphone.name });
+    await expect(row).toContainText("Recording · 1 min. ago");
+    await expect(row.locator("[data-tone]")).toHaveAttribute("data-tone", "success");
   }
   await expect(ok.getByTestId("fleet-station-alerts")).toHaveCount(0);
-  await expect(ok).not.toContainText("As of its last report");
+  await expect(ok).not.toContainText("Last reported");
 
   const alerts = page.getByTestId("alerts").getByRole("listitem");
   await expect(alerts).toHaveCount(1);
@@ -83,6 +90,80 @@ test("a fleet without a station says that none has reported yet", async ({ page 
   await expect(page.getByText("No station has reported yet")).toBeVisible();
 });
 
+test("a fleet server that does not answer is never taken for a station", async ({ page }) => {
+  await playBack(page, fleet);
+  await page.route(
+    (url) => url.pathname === "/api/v1/stations",
+    (route) => route.abort(),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/v1/alerts",
+    (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Internal Server Error",
+          status: 500,
+          code: "internal_error",
+        }),
+      }),
+  );
+  await page.goto("/stations");
+  await expect(page.getByText("The fleet server does not answer.")).toBeVisible();
+  await expect(page.getByText("The fleet server ran into an internal error.")).toBeVisible();
+  await expect(page.getByText(/The station/)).toHaveCount(0);
+});
+
+test("a station without a known zone, or without a list of microphones, says so", async ({
+  page,
+}) => {
+  const vague = {
+    ...silentStation,
+    report: {
+      ...silentStation.report,
+      station: { ...silentStation.report.station, timezone: "Not/AZone" },
+      microphones: null,
+    },
+  };
+  await playBack(page, { ...fleet, "/stations": { items: [vague], next_cursor: null } });
+  await page.goto("/stations");
+  const card = page.getByTestId("fleet-station");
+  await expect(card.getByTestId("fleet-station-silent")).toHaveText(
+    /^No contact since Dec 5, 03:50\sPM UTC; the station names no time zone this browser knows$/,
+  );
+  await expect(card).toContainText("Its last report has no list of microphones.");
+});
+
+test("a fleet larger than one page says that the list is cut", async ({ page }) => {
+  await playBack(page, {
+    ...fleet,
+    "/stations": { items: [healthy, silentStation], next_cursor: "next" },
+    "/alerts": { ...fleet["/alerts"], next_cursor: "next" },
+  });
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-stations-cut")).toHaveText(
+    "The server has more stations than the 2 shown here.",
+  );
+  await expect(page.getByTestId("fleet-alerts-cut")).toHaveText(
+    "The server has more alerts than the 1 shown here.",
+  );
+});
+
+test("the stations are read again at once when the tab is shown again", async ({ page }) => {
+  await playBack(page, fleet);
+  let reads = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/stations") reads += 1;
+  });
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+  expect(reads).toBe(1);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => reads).toBe(2);
+});
+
 test.describe("in German", () => {
   test.use({ locale: "de-DE" });
 
@@ -93,9 +174,9 @@ test.describe("in German", () => {
     const silent = page.getByTestId("fleet-station").first();
     await expect(silent).toContainText("Ohne Kontakt · Letzter Kontakt: vor 3 Std.");
     await expect(silent.getByTestId("fleet-station-silent")).toHaveText(
-      /^Kein Kontakt seit 5\. Dez\., 16:50$/,
+      /^Kein Kontakt seit 5\. Dez\., 16:50 \(Europe\/Berlin\)$/,
     );
-    await expect(silent).toContainText("Stand ihres letzten Berichts");
+    await expect(silent).toContainText("Zuletzt gemeldet: Nimmt auf");
     await expect(page.getByTestId("alerts")).toContainText("Eine Station meldet sich nicht mehr");
   });
 });
