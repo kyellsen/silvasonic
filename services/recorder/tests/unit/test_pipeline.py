@@ -954,7 +954,7 @@ class TestWriteStallBuffer:
     def test_both_outputs_carry_the_queue_and_ffmpeg_tags_levels(self, tmp_path: Path) -> None:
         cmd = FFmpegConfig().build_ffmpeg_args("hw:1,0", tmp_path, "1a2b3c4d")
 
-        assert cmd[cmd.index("-loglevel") + 1] == "level+warning"
+        assert cmd[cmd.index("-loglevel") + 1] == "repeat+level+warning"
         queues = [i for i, arg in enumerate(cmd) if arg == "-thread_queue_size"]
         assert len(queues) == 2
         assert all(cmd[i + 1] == str(MUX_QUEUE_PACKETS) for i in queues)

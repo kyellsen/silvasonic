@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.recorder import ffmpeg_log
-from silvasonic.recorder.ffmpeg_log import LOG_BURST, LOG_WINDOW_S, FFmpegLog, with_level_flag
+from silvasonic.recorder.ffmpeg_log import LOG_BURST, LOG_WINDOW_S, FFmpegLog, with_log_flags
 
 _AT = datetime.datetime(2026, 12, 6, 13, 22, 19, tzinfo=datetime.UTC)
 
@@ -22,10 +22,40 @@ class _Clock:
 
 @pytest.mark.unit
 class TestLevelFlag:
-    def test_the_flag_is_added_once(self) -> None:
-        assert with_level_flag("warning") == "level+warning"
-        assert with_level_flag("level+warning") == "level+warning"
-        assert with_level_flag("repeat+level+info") == "repeat+level+info"
+    def test_the_flags_are_added_once(self) -> None:
+        assert with_log_flags("warning") == "repeat+level+warning"
+        assert with_log_flags("level+warning") == "repeat+level+warning"
+        assert with_log_flags("repeat+level+info") == "repeat+level+info"
+
+
+@pytest.mark.unit
+class TestRepeats:
+    """A collapsed repeat still counts (rc.1: every xrun after the first went unseen)."""
+
+    def test_a_summary_line_counts_its_repeats(self) -> None:
+        stats = MagicMock()
+        seen = FFmpegLog(stats, now=lambda: _AT)
+
+        with patch.object(ffmpeg_log, "log") as log:
+            seen.feed("[alsa @ 0x55d0] [warning] ALSA buffer xrun.")
+            seen.feed("    Last message repeated 2 times")
+
+        snapshot = seen.snapshot()
+        assert (snapshot["warnings"], snapshot["overruns"]) == (3, 3)
+        assert stats.record_overrun.call_count == 3
+        assert log.warning.call_args.kwargs["repeated"] == 2
+        assert snapshot["last_line"] == "[alsa @ 0x55d0] ALSA buffer xrun."
+
+    def test_a_summary_line_counts_an_error_as_error(self) -> None:
+        seen = FFmpegLog()
+        seen.feed("[out#0 @ 0x1] [error] Error writing trailer")
+        seen.feed("Last message repeated 1 times")
+        assert (seen.snapshot()["errors"], seen.snapshot()["overruns"]) == (2, 0)
+
+    def test_a_summary_line_without_a_line_before_counts_nothing(self) -> None:
+        seen = FFmpegLog()
+        seen.feed("    Last message repeated 4 times")
+        assert seen.snapshot()["warnings"] == seen.snapshot()["errors"] == 0
 
 
 @pytest.mark.unit
