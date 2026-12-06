@@ -23,7 +23,7 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import Wifi from "@lucide/svelte/icons/wifi";
 import { Switch } from "bits-ui";
 import { onMount } from "svelte";
-import { type ApiResult, api, call, type Schemas } from "#lib/api/client.ts";
+import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
@@ -51,7 +51,11 @@ import {
   securityLabel,
   uplinkLabel,
 } from "#lib/network/labels.ts";
-import NetworkForm, { type Target, type Values } from "#lib/network/NetworkForm.svelte";
+import NetworkForm, {
+  type Refusal,
+  type Target,
+  type Values,
+} from "#lib/network/NetworkForm.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
@@ -152,6 +156,19 @@ function refusal(result: Exclude<ApiResult<unknown>, { kind: "ok" }>): string {
   return problemText(problem);
 }
 
+/**
+ * A refused change of the form: calm where it passes or is no fault of the
+ * values (a trial running, which also refuses adding; no answer; no changes
+ * taken), else a refusal of the values.
+ */
+function formRefusal(result: Exclude<ApiResult<unknown>, { kind: "ok" }>): Refusal {
+  const calm =
+    result.kind === "unreachable" ||
+    ["conflict", "writes_disabled"].includes(result.problem.code) ||
+    isTransient(result.problem);
+  return { text: refusal(result), calm };
+}
+
 function cutsUplink(result: ApiResult<unknown>): boolean {
   return result.kind === "problem" && result.problem.code === "last_uplink";
 }
@@ -183,7 +200,7 @@ async function setRadio(body: Schemas["WifiUpdate"], confirm = false): Promise<v
   }
 }
 
-async function save(target: Target, values: Values): Promise<string | null> {
+async function save(target: Target, values: Values): Promise<Refusal | null> {
   if (target.kind === "add") {
     const result = await call(
       api.POST("/network/wifi/networks", {
@@ -196,7 +213,7 @@ async function save(target: Target, values: Values): Promise<string | null> {
         },
       }),
     );
-    if (result.kind !== "ok") return refusal(result);
+    if (result.kind !== "ok") return formRefusal(result);
     readKnown();
     return null;
   }
@@ -210,7 +227,7 @@ async function save(target: Target, values: Values): Promise<string | null> {
       headers: { "Content-Type": "application/merge-patch+json" },
     }),
   );
-  if (result.kind !== "ok") return refusal(result);
+  if (result.kind !== "ok") return formRefusal(result);
   // `202`: a new password for the network the station is in, being tried.
   readStatus();
   readKnown();

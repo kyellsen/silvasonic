@@ -20,6 +20,16 @@ export type Target =
   | { kind: "add"; ssid: string }
   | { kind: "change"; network: Schemas["KnownWifiNetwork"] };
 
+/**
+ * Why the station did not take the values: `calm` for a state that passes
+ * (a trial running, no answer, no changes taken), told as a notice; else a
+ * refusal of the values themselves.
+ */
+export interface Refusal {
+  text: string;
+  calm: boolean;
+}
+
 /** What the form sends; `password` undefined keeps the stored one, null makes the network open. */
 export interface Values {
   ssid: string;
@@ -32,8 +42,8 @@ let {
   onsubmit,
 }: {
   target: Target | null;
-  /** Sends the values; resolves to a text for a person when the station refused, else null. */
-  onsubmit: (target: Target, values: Values) => Promise<string | null>;
+  /** Sends the values; resolves to why the station did not take them, else null. */
+  onsubmit: (target: Target, values: Values) => Promise<Refusal | null>;
 } = $props();
 
 let open = $derived(target !== null);
@@ -45,7 +55,7 @@ let openNetwork = $state(false);
 /** Whether the switch to the network has been explained and is to be confirmed. */
 let confirming = $state(false);
 let sending = $state(false);
-let error = $state<string | null>(null);
+let error = $state<Refusal | null>(null);
 
 $effect(() => {
   if (target === null) return;
@@ -203,8 +213,10 @@ async function submit(event: SubmitEvent): Promise<void> {
               <p class="mt-1">{m.network_switch_outcome()}</p>
             </div>
           {/if}
-          {#if error}
-            <p class="text-sm text-danger-text" role="alert" data-testid="network-form-error">{error}</p>
+          {#if error?.calm}
+            <p class="text-sm text-muted-foreground" role="status" data-testid="network-form-notice">{error.text}</p>
+          {:else if error}
+            <p class="text-sm text-danger-text" role="alert" data-testid="network-form-error">{error.text}</p>
           {/if}
 
           <div class="flex flex-wrap justify-end gap-2">
