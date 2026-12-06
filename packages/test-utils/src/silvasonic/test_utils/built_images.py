@@ -53,9 +53,9 @@ def require_image(image: str) -> None:
     """Skip the test unless ``image`` exists and, inside ``just ci``, is this run's build.
 
     The session check covers the images the build made. A test can also start
-    one the build skipped (fleet-agent without a fleet URL, the fleet server,
-    db-viewer when off) or one an override names (``SILVASONIC_RECORDER_IMAGE``):
-    inside ``just ci`` such an image counts as not built, and the skip says so.
+    one the build skipped (db-viewer when it is off) or one an override names
+    (``SILVASONIC_RECORDER_IMAGE``): inside ``just ci`` such an image counts as
+    not built, and the skip says so.
     """
     label = build_label(image)
     if label is None:
