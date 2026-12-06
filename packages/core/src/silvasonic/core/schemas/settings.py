@@ -76,7 +76,8 @@ class RecordingSettings(BaseModel):
     """Recording behaviour (section: ``recording``)."""
 
     auto_enrollment: bool = True
-    max_microphones: int = 5
+    #: At least 1, as in the Station API contract (``RecordingSettings``).
+    max_microphones: int = Field(default=5, ge=1)
 
 
 class AuthDefaults(BaseModel):
