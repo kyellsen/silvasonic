@@ -118,7 +118,7 @@ The fleet ([ADR-0047](0047-fleet-stage-1-status-reports.md)) gets type, signal, 
 
 ### 2.8 Operations for the contract ([ADR-0032](0032-api-first-station-contract.md))
 
-Not yet in `docs/api/openapi.yaml`. They go in with v0.10.0, as a contract change of their own.
+They are in `docs/api/openapi.yaml` under the tag `Network`, added with v0.10.0.
 
 | Operation | Role | Purpose |
 | --- | --- | --- |
