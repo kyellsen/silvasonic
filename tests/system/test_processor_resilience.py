@@ -229,7 +229,7 @@ class TestProcessorResilience:
         finally:
             podman_stop_rm(processor_name)
 
-    @pytest.mark.timeout(90)
+    @pytest.mark.timeout(120)
     def test_janitor_respects_uploaded_flag(
         self,
         system_db: tuple[str, str],
@@ -351,7 +351,7 @@ class TestProcessorResilience:
             podman_stop_rm(processor_name)
             podman_stop_rm(recorder_name)
 
-    @pytest.mark.timeout(90)
+    @pytest.mark.timeout(120)
     def test_db_outage_housekeeping_skips(
         self,
         system_db: tuple[str, str],
@@ -450,7 +450,7 @@ class TestProcessorResilience:
             podman_stop_rm(processor_name)
             podman_stop_rm(recorder_name)
 
-    @pytest.mark.timeout(90)
+    @pytest.mark.timeout(120)
     def test_db_outage_panic_filesystem_fallback(
         self,
         system_db: tuple[str, str],

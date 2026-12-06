@@ -115,7 +115,8 @@ def require_bats_image() -> None:
 # run 11), and the 5 s and 10 s budgets of that time failed 22 tests.  The
 # budget is the net for a run that has company after all, not what a call takes.
 # A test's pytest timeout leaves room for one such wait beside its own work:
-# 60 s where the test only needs its network, 90 s where it starts a container.
+# 60 s where the test only needs its network, 90 s where it starts a
+# container, 120 s where it starts two or three.
 PODMAN_CLI_TIMEOUT_S = 30
 
 # ``podman run``: the same wait, then creating and starting the container.
