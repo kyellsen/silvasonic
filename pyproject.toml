@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14, <3.15"
 dependencies = [
     "silvasonic-core",
+    "silvasonic-apikit",
     "silvasonic-controller",
     "silvasonic-processor",
     "silvasonic-recorder",
@@ -35,6 +36,7 @@ exclude = [
 [tool.uv.sources]
 # Workspace dependencies must be explicitly declared here
 silvasonic-core = { workspace = true }
+silvasonic-apikit = { workspace = true }
 silvasonic-controller = { workspace = true }
 silvasonic-processor = { workspace = true }
 silvasonic-recorder = { workspace = true }

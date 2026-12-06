@@ -2,8 +2,8 @@
 
 The server runs on a machine of its own, not on a station: it has no Redis,
 no heartbeat and no Controller.  Logging comes from ``silvasonic.core``; the
-HTTP plumbing (problem documents, request ids, paging) from the ``api``
-service, whose conventions the Fleet API shares.
+HTTP pieces (problem documents, request ids, paging) from
+``silvasonic.apikit``, which it shares with the Station API.
 
 It serves two applications over one :class:`FleetServer`, each on a
 listener of its own (:mod:`silvasonic.fleet.listeners`):
@@ -35,8 +35,8 @@ from datetime import UTC, datetime
 import structlog
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
-from silvasonic.api.problems import ApiError, problem_response, register_problem_handlers
-from silvasonic.api.request_id import RequestIdMiddleware
+from silvasonic.apikit.problems import ApiError, problem_response, register_problem_handlers
+from silvasonic.apikit.request_id import RequestIdMiddleware
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
 from silvasonic.fleet.console import Console, has_build
 from silvasonic.fleet.csrf import CsrfMiddleware
