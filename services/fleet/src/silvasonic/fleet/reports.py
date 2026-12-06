@@ -12,7 +12,7 @@ from typing import Any
 from silvasonic.api.problems import ApiError
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
-from silvasonic.fleet.judgement import report_state, status_value
+from silvasonic.fleet.judgement import report_state
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,18 +22,6 @@ MAX_REPORT_BYTES = 256 * 1024
 
 #: Shortest time between two reports of one token.
 MIN_REPORT_INTERVAL = timedelta(seconds=10)
-
-
-def _as_int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _as_str(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _as_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
 
 
 def timezone_of(document: dict[str, Any]) -> str:
@@ -49,7 +37,7 @@ def sample_of(
     report: StationReport, *, received_at: datetime, state: str, clock_offset_s: float
 ) -> models.Sample:
     """The row of numbers the server keeps of ``report``."""
-    storage = report.storage
+    storage, status = report.storage, report.status
     return models.Sample(
         station_id=report.station.id,
         id=report.id,
@@ -58,14 +46,14 @@ def sample_of(
         state=state,
         clock_offset_s=clock_offset_s,
         dropped_count=report.dropped_count,
-        recording_count=_as_int(status_value(report, "recording", "recording_count")),
-        expected_count=_as_int(status_value(report, "recording", "expected_count")),
-        clock_synced=_as_bool(status_value(report, "clock", "synced")),
-        uptime_s=_as_int(status_value(report, "uptime_s")),
+        recording_count=status.recording.recording_count if status is not None else None,
+        expected_count=status.recording.expected_count if status is not None else None,
+        clock_synced=status.clock.synced if status is not None else None,
+        uptime_s=status.uptime_s if status is not None else None,
         used_percent=storage.used_percent if storage is not None else None,
         days_until_cleanup=storage.days_until_cleanup if storage is not None else None,
-        upload_state=_as_str(status_value(report, "sync", "state")),
-        upload_pending_count=_as_int(status_value(report, "sync", "pending_count")),
+        upload_state=status.sync.state if status is not None else None,
+        upload_pending_count=status.sync.pending_count if status is not None else None,
         software_version=report.station.software.version,
     )
 
@@ -122,7 +110,8 @@ async def accept_report(
 
     Raises:
         ApiError: 409 ``station_mismatch`` if the token belongs to another
-            station; 429 ``rate_limited`` if the token reported less than
+            station, or is unbound and the station is known; 429
+            ``rate_limited`` if the token reported less than
             ``MIN_REPORT_INTERVAL`` ago.
     """
     station_id = report.station.id
@@ -132,6 +121,15 @@ async def accept_report(
             "station_mismatch",
             "This token is bound to another station; a station needs a token of its own.",
         )
+    station = await session.get(models.Station, station_id)
+    if token.station_id is None and station is not None:
+        # An unbound token that leaked before its use must not take over a
+        # station that reports with a token of its own (review finding 6).
+        raise ApiError(
+            409,
+            "station_mismatch",
+            "This station is known to the server; a token for it is created with its id.",
+        )
     replay = await session.execute(
         select(models.Sample.id).where(
             models.Sample.station_id == station_id, models.Sample.id == report.id
@@ -139,7 +137,13 @@ async def accept_report(
     )
     if replay.first() is not None:
         return False
-    if token.last_used_at is not None and now - token.last_used_at < MIN_REPORT_INTERVAL:
+    # A negative age is a wall clock stepped back since the last report, not a
+    # station that reports too fast: refusing it would refuse every report
+    # for as long as the step.
+    if (
+        token.last_used_at is not None
+        and timedelta(0) <= now - token.last_used_at < MIN_REPORT_INTERVAL
+    ):
         wait_s = (MIN_REPORT_INTERVAL - (now - token.last_used_at)).total_seconds()
         raise ApiError(
             429,
@@ -150,7 +154,6 @@ async def accept_report(
 
     clock_offset_s = (now - report.sent_at).total_seconds()
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)
-    station = await session.get(models.Station, station_id)
     if station is None:
         station = models.Station(id=station_id, first_report_at=now)
         session.add(station)

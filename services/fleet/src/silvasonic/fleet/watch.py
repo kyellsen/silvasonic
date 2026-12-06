@@ -1,18 +1,19 @@
 """The watch: the one background task of the fleet server.
 
-Every pass does three things in this order:
+Every pass judges every station and raises or resolves alerts
+(:mod:`silvasonic.fleet.alerting`), and once a day deletes the history rows
+that are older than the history; daily counts and alerts are kept.  A pass
+runs every :data:`INTERVAL_S` seconds, and at once when a report arrives,
+so the end of a silence is told within seconds.
 
-1.  It judges every station and raises or resolves alerts
-    (:mod:`silvasonic.fleet.alerting`).
-2.  It sends the messages that are due: one for each alert that was raised
-    and one for each that ended.  An alert remembers when its message left,
-    so a message is sent once, and one that no channel took is tried again
-    with the next pass.
-3.  Once a day it deletes the history rows that are older than the history.
-    Daily counts and alerts are kept.
-
-A pass runs every :data:`INTERVAL_S` seconds, and at once when a report
-arrives, so the end of a silence is told within seconds.
+After the pass, a round of sending starts in a task of its own: one message
+for each alert that was raised and one for each that ended.  An alert
+remembers when its message left, so a message is sent once, and one that no
+channel took is tried again with a later round.  The pass never waits for
+the round, and a round that still runs is not started twice; it goes once
+more when it ends, so a message raised meanwhile does not wait for the
+next interval.  A channel that hangs delays the messages, never the
+judging of a station.
 
 A message that no channel takes, because the server has no network or the
 channel is down, waits and does not stop the watch.  Once one has waited
@@ -36,6 +37,7 @@ from silvasonic.fleet import models
 from silvasonic.fleet.alerting import judge
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
+from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import Notifier, NotifyError
 from silvasonic.fleet.reports import timezone_of
@@ -131,7 +133,7 @@ class Watch:
         notifier: Notifier,
         settings: FleetServerSettings,
         clock: Clock,
-        started_at: datetime,
+        listening: Listening,
     ) -> None:
         """Prepare the watch; :meth:`start` begins the passes."""
         self._write_sessions = write_sessions
@@ -139,19 +141,30 @@ class Watch:
         self._notifier = notifier
         self._settings = settings
         self._clock = clock
-        self._started_at = started_at
+        self._listening = listening
         self._pruned_at: datetime | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._sending: asyncio.Task[None] | None = None
+        #: Whether a pass ended while a round ran: then the round goes once more.
+        self._send_again = False
         self._last_pass = time.monotonic()
         #: Server time at which the first message no channel took was due.
         self._undelivered_since: datetime | None = None
 
     async def run_once(self) -> None:
-        """One pass: judge, send what is due, delete what is too old."""
+        """One pass and its round of messages, one after the other.
+
+        The task runs the two apart (:meth:`run`); a test runs them in turn.
+        """
+        await self.judge_once()
+        await self.send_due()
+
+    async def judge_once(self) -> None:
+        """One pass: judge every station, then delete what is too old."""
         now = self._clock()
         rule = SilenceRule.at(
-            now, started_at=self._started_at, silent_after=self._settings.silent_after
+            now, listening_since=self._listening.since(), silent_after=self._settings.silent_after
         )
         async with self._write_sessions() as session:
             changes = await judge(
@@ -160,13 +173,16 @@ class Watch:
             await session.commit()
         if changes:
             logger.info("fleet.alerts_changed", raised=changes.raised, resolved=changes.resolved)
-        await self._send_due(now)
         if self._pruned_at is None or now - self._pruned_at >= PRUNE_EVERY:
             history = timedelta(days=self._settings.HISTORY_DAYS)
             async with self._write_sessions() as session:
                 await prune_history(session, now=now, history=history)
                 await session.commit()
             self._pruned_at = now
+
+    async def send_due(self) -> None:
+        """One round: send the messages that are due, oldest alert first."""
+        await self._send_due(self._clock())
 
     async def _send_due(self, now: datetime) -> None:
         async with self._read_sessions() as session:
@@ -196,16 +212,42 @@ class Watch:
         """Pass after pass until cancelled; a pass that fails does not end the watch."""
         while True:
             try:
-                await self.run_once()
+                await self.judge_once()
             except Exception:
                 # Whatever went wrong, the next pass must happen: a watch
                 # that has stopped raises no alarm, and nobody would know.
                 logger.exception("fleet.watch_pass_failed")
             else:
                 self._last_pass = time.monotonic()
+            # Messages already due leave even after a pass that failed.
+            self._start_sending()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=INTERVAL_S)
             self._wake.clear()
+
+    def _start_sending(self) -> None:
+        """Start a round of sending; while one runs, ask it to go once more."""
+        if self._sending is None or self._sending.done():
+            self._sending = asyncio.create_task(self._send_rounds(), name="fleet-send")
+        else:
+            self._send_again = True
+
+    async def _send_rounds(self) -> None:
+        """Send, and again while passes ended meanwhile: their messages leave at once."""
+        while True:
+            self._send_again = False
+            try:
+                await self.send_due()
+            except Exception:
+                # The next pass starts another round; the messages are still due.
+                # Until a round gets through they count as undelivered, so health
+                # tells the outside monitor once they have waited long enough.
+                logger.exception("fleet.sending_failed")
+                if self._undelivered_since is None:
+                    self._undelivered_since = self._clock()
+                return
+            if not self._send_again:
+                return
 
     def start(self) -> None:
         """Begin the passes as a task of the running event loop."""
@@ -213,13 +255,13 @@ class Watch:
         self._task = asyncio.create_task(self.run(), name="fleet-watch")
 
     async def stop(self) -> None:
-        """End the passes."""
-        if self._task is None:
-            return
-        self._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
-        self._task = None
+        """End the passes and the round of sending that runs."""
+        for task in (self._task, self._sending):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._task = self._sending = None
 
     def wake(self) -> None:
         """Ask for a pass now: a report has arrived."""
