@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Reads the Station API once a minute, wraps what it read into one status report and posts it to a fleet server with the station token ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). Built and tested against the contract, and in the system tests with the Station API's image in front of a fleet server container (`tests/system/test_fleet_reporting.py`).
+**AS-IS:** Reads the Station API once a minute, wraps what it read into one status report and posts it to a fleet server with the station token ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md)). Built and tested against the contract, and in the system tests with the Station API's image in front of a fleet server container (`tests/system/test_fleet_reporting.py`).
 **Target:** The report carries the station's own alerts (`GET /alerts`) once that route is on `dev`. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 ---

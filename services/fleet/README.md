@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a container from [`deploy/fleet/`](../../deploy/fleet/compose.yml) on a VM or on a home machine such as `brain`, and the [Fleet-Agent](../fleet-agent/README.md) reports to it.
+**AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md)). It runs as a container from [`deploy/fleet/`](../../deploy/fleet/compose.yml) on a VM or on a home machine such as `brain`, and the [Fleet-Agent](../fleet-agent/README.md) reports to it.
 **AS-IS, the Console:** the image carries the static build of `web/` and the listener for reading and administration serves it (§8). The app reads `GET /info` at its start, knows the fleet server by the capability `fleet` and opens with the list of stations, the one most in need first; a station's own view and the station tokens are not built yet.
 **Target:** The rest of the Console's views in that fleet mode. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
