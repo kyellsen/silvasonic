@@ -23,9 +23,12 @@ class BatsSettings(BaseModel):
     #: Probability a species must reach in a window to be reported. The
     #: model's own default is 0.5 (a logit above 0).
     min_confidence: float = Field(0.5, ge=0.01, le=0.99)
-    #: Audio kept before and after a detection in its clip.
+    #: Audio kept before and after a detection's strongest window in its clip.
     clip_padding_s: float = Field(0.25, ge=0.0, le=5.0)
-    thread_count: int = Field(1, ge=1)
+    #: Inference threads of the model's session, read when the worker starts.
+    #: At most the reference station's four cores; above the worker's CPU
+    #: limit (one CPU, ADR-0020) more threads are only throttled.
+    thread_count: int = Field(1, ge=1, le=4)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
     #: Activity trigger: a window is active when it rises above the
     #: recording's own noise floor by at least this many decibels. Lower
@@ -104,8 +107,18 @@ class BatsAnalysisState(AnalysisState):
 class BatsDetectionDetails(BaseModel):
     """Data contract for the ``details`` field of a bat detection.
 
-    What the pass was found with.  The model itself is not repeated here:
-    ``detections.model_id`` names it (ADR-0046).
+    What the pass was found with, and where its clip lies.  The model itself
+    is not repeated here: ``detections.model_id`` names it (ADR-0046).
+
+    The detection's ``started_at`` and ``ended_at`` span the whole pass. Its
+    clip is an excerpt of that span: the window the model scored highest,
+    with ``clip_padding_s`` on either side, within the recording.
+
+    Rows written before the clip span existed (worker before 2026-12-06,
+    406 of them on the first station) have neither ``clip_start_s`` nor
+    ``clip_end_s``; both read as ``None``. With a ``clip_path`` such a row's
+    clip is the whole pass with the ``clip_padding_s`` of that time on either
+    side, which the row does not store; the clip file's length tells it.
     """
 
     min_confidence: float
@@ -113,3 +126,22 @@ class BatsDetectionDetails(BaseModel):
     window_count: int = Field(..., ge=1)
     #: Mean of those windows' probabilities; ``confidence`` is their maximum.
     mean_confidence: float
+    #: Start of the clip in seconds from the recording's start; ``None`` when
+    #: no clip was written (``clip_path`` is empty) or the row is older than
+    #: the clip span (``clip_path`` is set, see above).
+    clip_start_s: float | None = Field(None, ge=0.0)
+    #: End of the clip in seconds from the recording's start; ``None`` with
+    #: ``clip_start_s``.
+    clip_end_s: float | None = Field(None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _clip_span(self) -> Self:
+        """A clip has both ends, the end after the start, or neither."""
+        start, end = self.clip_start_s, self.clip_end_s
+        if (start is None) != (end is None):
+            msg = "clip_start_s and clip_end_s are both set or both None"
+            raise ValueError(msg)
+        if start is not None and end is not None and not start < end:
+            msg = "a clip ends after it starts"
+            raise ValueError(msg)
+        return self

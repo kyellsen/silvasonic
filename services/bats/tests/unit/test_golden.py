@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import json
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 from silvasonic.bats.analysis import read_mono
+from silvasonic.bats.selftest import GOLDEN_DIR, load_golden
 from silvasonic.bats.spectrogram import mel_power, segment, window_starts
 from silvasonic.bats.trigger import frame_levels, window_levels
 from silvasonic.core.schemas.bats import BatsSettings
 
-FIXTURES = Path(__file__).parent.parent / "fixtures"
-GOLDEN: dict[str, Any] = json.loads((FIXTURES / "golden_bsgbat_r1.json").read_text())
-AUDIO = FIXTURES / GOLDEN["audio"]["file"]
+GOLDEN: dict[str, Any] = load_golden()
+AUDIO = GOLDEN_DIR / GOLDEN["audio"]["file"]
 #: Largest difference to the original's segment found on 19 recordings: 3.6e-6.
 SEGMENT_ATOL = 1e-5
 
