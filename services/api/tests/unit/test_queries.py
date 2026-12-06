@@ -208,6 +208,15 @@ class TestSpeciesQueries:
         assert count == f"coalesce(window_stats.detection_count, {species.NEVER_DETECTED}) ASC"
         assert ident == "species.id ASC"
 
+    def test_first_ever_reads_the_page_species_only(self) -> None:
+        """The first detection ever is asked for the given species, never for the whole table."""
+        sql = _sql(species.first_ever(["turdus-merula", "erithacus-rubecula"], 0.5))
+        assert "detections.species_id IN ('turdus-merula', 'erithacus-rubecula')" in sql
+        assert "detections.review_state != 'rejected'" in sql
+        assert "detections.confidence >= 0.5" in sql
+        window_only = _sql(species.statement(species.window_stats(None, None, None)))
+        assert window_only.count("FROM detections") == 1
+
 
 @pytest.mark.unit
 class TestStatistics:
