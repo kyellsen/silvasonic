@@ -7,6 +7,9 @@
 #   Caddyfile     only with the profile "proxy"
 #   data/         the database: station tokens, stations, alerts, history
 #   caddy/        only with the profile "proxy": Caddy's certificates
+# silvasonic-fleet.container is the same server as a Quadlet unit, for a
+# machine that runs its containers that way.
+#
 # Copy the stopped directory to another machine and the stations report
 # there with the tokens they have (services/fleet/README.md, "Moving").
 #
