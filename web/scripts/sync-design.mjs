@@ -9,7 +9,9 @@
 // image is built on the station, where no credential for it exists. The copy
 // is never edited: a colour changes in `arbo_design`, a new tag is released,
 // TAG below is raised and this script run again. `--check` needs no network:
-// it compares the files with the checksums RELEASE.json recorded.
+// it compares the files with the checksums RELEASE.json recorded. The
+// copy's README.md belongs to this repository, not to the release: the
+// check leaves it out and a sync keeps it.
 //
 // The source is the repository on GitHub; the variable ARBO_DESIGN_SOURCE
 // names another one, such as a local checkout.
@@ -36,13 +38,14 @@ const PUBLISHED = ["package.json", "css"];
 const web = resolve(import.meta.dirname, "..");
 const vendor = join(web, "vendor/arbo-design");
 const record = join(vendor, "RELEASE.json");
+const note = join(vendor, "README.md");
 
 function filesUnder(dir) {
   const found = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) found.push(...filesUnder(path));
-    else if (path !== record) found.push(path);
+    else if (path !== record && path !== note) found.push(path);
   }
   return found.sort();
 }
@@ -79,8 +82,10 @@ if (process.argv.includes("--check")) {
     const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
     git("clone", "--quiet", "--depth", "1", "--branch", TAG, SOURCE, dir);
     const commit = git("-C", dir, "rev-parse", "HEAD");
+    const kept = existsSync(note) ? readFileSync(note) : null;
     rmSync(vendor, { recursive: true, force: true });
     mkdirSync(vendor, { recursive: true });
+    if (kept !== null) writeFileSync(note, kept);
     for (const name of PUBLISHED) cpSync(join(dir, name), join(vendor, name), { recursive: true });
     const release = { package: "arbo-design", tag: TAG, commit, files: checksums() };
     writeFileSync(record, `${JSON.stringify(release, null, 2)}\n`);
