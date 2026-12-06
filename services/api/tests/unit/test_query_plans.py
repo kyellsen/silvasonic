@@ -10,6 +10,7 @@ walk of the wrong index or a temporary B-tree.
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,7 +53,8 @@ class Planner:
                 await read(session)
         finally:
             await engine.dispose()
-        with sqlite3.connect(self.path) as connection:
+        # closing(): sqlite3's own context manager commits but leaves the connection open.
+        with closing(sqlite3.connect(self.path)) as connection:
             return [
                 "\n".join(
                     step[3]
