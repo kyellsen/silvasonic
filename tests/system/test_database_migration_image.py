@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.core.database.snapshot import SNAPSHOT_PATH, WRITE_COMMAND
-from silvasonic.test_utils.built_images import require_image
+from silvasonic.test_utils.built_images import image_of, require_image
 from silvasonic.test_utils.schema import REBUILD_MODULES, schema_version
 
 from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
@@ -176,3 +177,145 @@ class TestMigrationsOnImageSqlite:
             assert found["birdnet"]["volume"] == 7, version
             assert found["birdnet"]["min_confidence"] == 0.5, version
             assert "new_modules" not in found["tables"], version
+
+
+# --- The step as the playbook runs it on a station that has a database --------
+
+PLAYBOOK = Path(__file__).resolve().parents[2] / "deploy/prototype/station.yml"
+PLAYBOOK_STEP = "Migrate the database with the new images while the old stack runs"
+MIGRATE_IMAGE = image_of("database-migrate")
+
+#: The schema version each release left on its stations: what the step meets
+#: when the next release rolls out. Its fixture is that version's.
+RELEASED_SCHEMA_VERSIONS = {"v0.9.0-rc.1": 2}
+
+# Runs inside the image: a database at one version, built from the shipped
+# files up to it, with that version's fixture rows, as a station of that
+# version holds it.
+BUILD_SCRIPT = """
+import sqlite3, sys
+from pathlib import Path
+from silvasonic.core.database.schema import migrate, migrations
+
+fixtures, version, database = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
+connection = sqlite3.connect(database, isolation_level=None)
+migrate(connection, migrations()[:version])
+connection.execute("PRAGMA foreign_keys = ON")
+connection.executescript((fixtures / f"v{version:04d}.sql").read_text())
+connection.close()
+"""
+
+
+def _task(node: Any, name: str) -> dict[str, Any] | None:
+    """The playbook task of that name, wherever a block nests it."""
+    if isinstance(node, dict):
+        if node.get("name") == name:
+            return node
+        node = list(node.values())
+    if isinstance(node, list):
+        for child in node:
+            found = _task(child, name)
+            if found is not None:
+                return found
+    return None
+
+
+def _playbook_step(directory: Path) -> list[str]:
+    """The playbook's ``podman run`` of the step, on this directory and this run's image."""
+    task = _task(yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8")), PLAYBOOK_STEP)
+    assert task is not None, f"{PLAYBOOK.name} has no task '{PLAYBOOK_STEP}'"
+    argv = [
+        argument.replace("{{ silvasonic_database | dirname }}", str(directory))
+        for argument in task["ansible.builtin.command"]["argv"]
+    ]
+    argv = [MIGRATE_IMAGE if argument.startswith("localhost/") else argument for argument in argv]
+    assert not [argument for argument in argv if "{{" in argument], argv
+    assert argv[-2:] == [MIGRATE_IMAGE, "silvasonic.core.database.migrate"], argv
+    return argv
+
+
+def _station_database(tmp_path: Path, version: int) -> Path:
+    """A database directory as a station of that schema version has it."""
+    assert (FIXTURES / f"v{version:04d}.sql").is_file(), f"no fixture for version {version}"
+    directory = _shared_directory(tmp_path, "database")
+    built = subprocess.run(
+        [
+            "podman", "run", "--rm", "--network", "none", "--entrypoint", "python",
+            "-v", f"{FIXTURES}:/fixtures:ro,z", "-v", f"{directory}:/data/database:z",
+            MIGRATE_IMAGE, "-c", BUILD_SCRIPT, "/fixtures", str(version),
+            "/data/database/silvasonic.db",
+        ],
+        capture_output=True, text=True, timeout=180, check=False,
+    )  # fmt: skip
+    assert built.returncode == 0, built.stdout + built.stderr
+    assert schema_version(directory / "silvasonic.db") == version
+    return directory
+
+
+def _step(directory: Path) -> tuple[int, dict[str, Any]]:
+    """Run the step as the playbook does: its exit code and its last line."""
+    result = subprocess.run(
+        _playbook_step(directory), capture_output=True, text=True, timeout=180, check=False
+    )
+    lines = result.stdout.splitlines()
+    assert lines, result.stderr
+    return result.returncode, json.loads(lines[-1])
+
+
+def _integrity(database: Path) -> list[Any]:
+    connection = sqlite3.connect(database)
+    try:
+        return connection.execute("PRAGMA integrity_check").fetchall()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("version", range(1, SCHEMA_VERSION))
+def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
+    tmp_path: Path, version: int
+) -> None:
+    """Exit 0, the newest version, a backup at the old one; a second run does nothing."""
+    require_image(MIGRATE_IMAGE)
+    directory = _station_database(tmp_path, version)
+    database = directory / "silvasonic.db"
+    backup = directory / "silvasonic.db.pre-migration"
+
+    code, line = _step(directory)
+    assert code == 0, line
+    assert line["event"] == "migrate.migrated", line
+    assert (line["before"], line["version"]) == (version, SCHEMA_VERSION), line
+    assert schema_version(database) == SCHEMA_VERSION
+    assert schema_version(backup) == version
+    assert _integrity(database) == [("ok",)]
+    assert _integrity(backup) == [("ok",)]
+
+    code, line = _step(directory)
+    assert code == 0, line
+    assert line["event"] == "migrate.nothing_pending", line
+    assert schema_version(database) == SCHEMA_VERSION
+    assert schema_version(backup) == version, "a run with nothing to do replaced the backup"
+
+
+@pytest.mark.parametrize("release", sorted(RELEASED_SCHEMA_VERSIONS))
+def test_step_on_the_database_a_release_left(tmp_path: Path, release: str) -> None:
+    """The rollout over a station of that release: migrated with a backup, or left alone."""
+    require_image(MIGRATE_IMAGE)
+    version = RELEASED_SCHEMA_VERSIONS[release]
+    directory = _station_database(tmp_path, version)
+    database = directory / "silvasonic.db"
+    backup = directory / "silvasonic.db.pre-migration"
+
+    code, line = _step(directory)
+    assert code == 0, line
+    assert schema_version(database) == SCHEMA_VERSION
+    if version < SCHEMA_VERSION:
+        assert line["event"] == "migrate.migrated", line
+        assert schema_version(backup) == version
+    else:
+        assert line["event"] == "migrate.nothing_pending", line
+        assert not backup.exists(), "nothing to migrate, yet a backup was written"
+    assert _integrity(database) == [("ok",)]
+
+    code, line = _step(directory)
+    assert code == 0, line
+    assert line["event"] == "migrate.nothing_pending", line
