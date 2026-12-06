@@ -1,8 +1,10 @@
 """Worker Pull for one analyzer (ADR-0018, ADR-0037): claim, finish, skip, count.
 
 The statements every analysis worker runs, written for any analyzer key and
-any extra condition on the recording. Every function is one short
-transaction; none is open while a model runs.
+any extra condition on the recording. Every transaction is short, and none
+is open while a model runs. A function that looks before it writes reads in
+a snapshot without the write lock first, then writes in a transaction of its
+own, by id and under the condition it found the rows by.
 """
 
 from __future__ import annotations
@@ -99,8 +101,9 @@ async def claim_next(
     The candidate is found in a snapshot, without the write lock
     (:func:`get_read_session`), so that an idle poll writes nothing. The
     claim is then written by its id, under the same condition: a recording
-    claimed or changed since the snapshot is left, and the next candidate
-    is looked for.
+    no longer claimable since the snapshot (claimed, finished, deleted) is
+    left, and the next candidate is looked for; one changed but still
+    claimable (released, or written by another analyzer) is claimed.
 
     Args:
         analyzer: Key of the analyzer in ``analysis_state``.
