@@ -211,6 +211,8 @@ class ReconciliationLoop:
         self._cycle_stuck_reported = False
         # Cycles in a row whose backoff step raised
         self._backoff_failures = 0
+        # Unhealthy workers found by ``_filter_healthy``, removed after the sync
+        self._worker_removals: list[str] = []
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
@@ -401,6 +403,8 @@ class ReconciliationLoop:
                     actual = await self._filter_healthy(actual, redis)
                 finally:
                     await redis.aclose()
+        # Removed after the sync: a worker's stop never delays a Recorder's start
+        worker_removals, self._worker_removals = self._worker_removals, []
 
         # Step 3.6: A microphone whose spec failed to build has no desired
         # spec, so `sync_state` would stop its Recorder as orphaned. Hide that
@@ -445,20 +449,28 @@ class ReconciliationLoop:
                     self._stats.record_container_stop(name)
 
         # Step 5: Reconcile desired vs. actual
-        await asyncio.to_thread(
+        deferred = await asyncio.to_thread(
             self._manager.sync_state,
             desired,
             actual,
         )
+        # A start that could not be tried is no short run in the next cycle
+        if deferred:
+            self._backoff.defer(deferred)
+
+        # Step 6: The unhealthy workers, now that the Recorders are started.
+        # Each is gone in the next cycle's listing and started again then.
+        for name in worker_removals:
+            await asyncio.to_thread(self._manager.stop_and_remove, name)
 
     def _admit(
         self, desired: list[Tier2ServiceSpec], actual: list[dict[str, object]]
     ) -> list[Tier2ServiceSpec]:
         """Leave out the specs whose start waits; log and report the short runs.
 
-        A container that ``_filter_healthy`` removed in this cycle is not in
-        ``actual``, so a watchdog that lapses soon after the start counts as
-        a short run too.
+        A worker that ``_filter_healthy`` found unhealthy is removed after
+        the sync and missing from the next cycle's listing, so a watchdog
+        that lapses soon after the start counts as a short run too.
         """
         running = {str(c.get("name", "")) for c in actual}
         admission = self._backoff.admit(desired, running, time.monotonic())
@@ -571,6 +583,12 @@ class ReconciliationLoop:
         analysis worker (``WORKER_SERVICES``) whose heartbeat reports an
         error while it is live is kept, and logged once; one whose watchdog
         has lapsed is removed like any other.
+
+        A Recorder is removed here, so that the sync starts it again in the
+        same cycle.  A worker is only noted (``_worker_removals``) and kept
+        in the list: the reconciler removes it after the sync, so that its
+        stop, up to about 100 s while Podman stalls, never delays a
+        Recorder's start.
         """
         healthy: list[dict[str, object]] = []
         mono_now = time.monotonic()
@@ -615,7 +633,11 @@ class ReconciliationLoop:
                     reason=problem,
                     unhealthy_for_s=round(unhealthy_for, 1),
                 )
-                await asyncio.to_thread(self._manager.stop_and_remove, name)
+                if service in WORKER_SERVICES:
+                    self._worker_removals.append(name)
+                    healthy.append(c)
+                else:
+                    await asyncio.to_thread(self._manager.stop_and_remove, name)
                 self._unhealthy_since.pop(name, None)
                 # Its successor starts with a fresh clock, even while Redis
                 # still holds the old heartbeat

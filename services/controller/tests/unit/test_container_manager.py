@@ -19,6 +19,7 @@ from silvasonic.controller.container_spec import (
     generate_recorder_container_name,
     generate_workspace_name,
 )
+from silvasonic.controller.podman_client import PodmanUnavailableError
 
 
 # ---------------------------------------------------------------------------
@@ -548,23 +549,24 @@ class TestContainerManager:
         result = mgr.get("nonexistent")
         assert result is None
 
-    def test_get_other_exception_returns_none(self) -> None:
-        """get() returns None and logs warning on unexpected errors."""
+    def test_get_raises_on_unexpected_errors(self) -> None:
+        """get() raises when the inspect fails: unknown is not "none"."""
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = ConnectionError("socket gone")
         mgr = ContainerManager(client)
 
-        result = mgr.get("broken")
-        assert result is None
+        with pytest.raises(PodmanUnavailableError):
+            mgr.get("broken")
 
-    def test_get_not_connected_returns_none(self) -> None:
-        """get() returns None when Podman is not connected."""
+    def test_get_not_connected_raises(self) -> None:
+        """get() raises when Podman is not connected."""
         client = MagicMock()
         client.is_connected = False
         mgr = ContainerManager(client)
 
-        assert mgr.get("test") is None
+        with pytest.raises(PodmanUnavailableError):
+            mgr.get("test")
 
     def test_list_managed_delegates(self) -> None:
         """list_managed() uses the strict listing, filtered to its owner label."""

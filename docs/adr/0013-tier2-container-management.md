@@ -20,7 +20,7 @@ The Controller (Tier 1) must dynamically manage **Tier 2 services** (Recorder, B
 
 *   **Single Engine, Single API:** Silvasonic is an embedded edge device (Raspberry Pi 5) where the operating system is provisioned by us (Ansible). Docker support provides zero production value while adding complexity. By committing to Podman-only, we pin exactly one engine and one API surface.
 *   **Native REST API (libpod):** `podman-py` communicates directly with the Podman socket via HTTP — no CLI binary needed inside the Controller container, no subprocess overhead, no CLI output parsing, no version skew between CLI and host engine.
-*   **No Compose at Runtime:** The Controller speaks directly to the Podman API for `containers.run()`, `containers.list()`, `containers.stop()`, etc. This avoids the well-documented incompatibilities between `podman-compose` and Docker Compose V2 semantics. Compose remains for Tier 1 (static infrastructure) only.
+*   **No Compose at Runtime:** The Controller speaks directly to the Podman API for `containers.create()` and `start()`, `containers.list()`, `containers.stop()`, etc. This avoids the well-documented incompatibilities between `podman-compose` and Docker Compose V2 semantics. Compose remains for Tier 1 (static infrastructure) only.
 *   **systemd Integration:** Podman's tight integration with systemd (socket activation, Quadlet) ensures Tier 2 containers survive Controller restarts, and the Controller can reconcile desired vs. actual state on startup.
 
 > [!NOTE]
@@ -31,10 +31,10 @@ The Controller (Tier 1) must dynamically manage **Tier 2 services** (Recorder, B
 ```
 Controller (podman-py → Podman REST API)
     │
-    ├─ Standard launch: podman.containers.run("silvasonic-recorder:latest", ...)
+    ├─ Standard launch: podman.containers.create("silvasonic-recorder:latest", ...), then .start()
     │   └─ Config from Tier 2 service spec (env vars, devices, mounts)
     │
-    └─ Multi-instance: podman.containers.run(..., name="silvasonic-recorder-<device>")
+    └─ Multi-instance: podman.containers.create(..., name="silvasonic-recorder-<device>")
         └─ Dynamic name, per-device env vars, same network
     │
     ▼
@@ -43,6 +43,9 @@ Host Podman Socket (/var/run/container.sock — mounted into Controller)
     ▼
 Podman Engine → Tier 2 Containers (sibling containers on host)
 ```
+
+> [!NOTE]
+> **Amended 2026-12-06 (AS-IS):** the Controller creates a container and then starts it, never with podman-py's `containers.run()`, which pulls an image it does not find: a station must never pull. A missing image fails the start at once. See the [Controller README](../../services/controller/README.md), *When Podman does not answer*.
 
 ### 2.2. Ownership & Reconciliation via Labels
 
@@ -54,7 +57,7 @@ Tier 2 containers join the **same custom network** as Tier 1 services (`SILVASON
 
 ### 2.4. Restart Policy & Crash Recovery
 
-*   **Podman handles immediate crash recovery** — restart policy `on-failure` (max 5 retries) is set on every `containers.run()` call.
+*   **Podman handles immediate crash recovery** — restart policy `on-failure` (max 5 retries) is set on every `containers.create()` call.
 *   **The Controller runs a periodic reconciliation loop** as a safety net — detecting orphaned, stuck, or missing containers and correcting the state.
 *   **Controller crash or restart:** Tier 2 containers **keep running** independently. On restart, the Controller reconciles via label query, adopts existing containers without restarting them.
 *   **Priority:** Data Capture Integrity > Clean Shutdown. A Recorder must never be interrupted by a Controller restart.
@@ -64,7 +67,7 @@ Tier 2 containers join the **same custom network** as Tier 1 services (`SILVASON
 
 ### 2.5. Resource Limits & QoS
 
-Every `containers.run()` call **MUST** include resource limit parameters (`memory_limit`, `cpu_quota`, `oom_score_adj`). See [ADR-0020](0020-resource-limits-qos.md) for the full resource budget and OOM priority hierarchy.
+Every `containers.create()` call **MUST** include resource limit parameters (`memory_limit`, `cpu_quota`, `oom_score_adj`). See [ADR-0020](0020-resource-limits-qos.md) for the full resource budget and OOM priority hierarchy.
 
 ### 2.6. Logging
 

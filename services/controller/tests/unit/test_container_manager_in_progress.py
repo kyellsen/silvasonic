@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from podman.errors import NotFound
 from silvasonic.controller.container_manager import IN_PROGRESS_S, ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
@@ -125,9 +126,10 @@ class TestUnknownAnswers:
         assert mgr.start(RECORDER) is not None
         client.create_and_start.assert_called_once()
 
-    def test_get_returns_none_when_the_inspect_fails(self) -> None:
+    def test_get_raises_when_the_inspect_fails(self) -> None:
         mgr, _ = _manager(OSError("timed out"))
-        assert mgr.get(RECORDER.name) is None
+        with pytest.raises(PodmanUnavailableError):
+            mgr.get(RECORDER.name)
 
     def test_a_listing_that_fails_raises(self) -> None:
         client = MagicMock()
@@ -193,3 +195,121 @@ class TestSyncOrder:
         assert recorder_started.is_set()
         assert started_at[RECORDER.name] - began < 0.1
         assert started_at[WORKER.name] - began >= 0.5
+
+
+def _left_behind(spec: Tier2ServiceSpec, *, current: bool = True) -> MagicMock:
+    """A container a timed-out create left in ``created``, 10 s ago."""
+    container = _existing("created", age_s=10)
+    container.name = spec.name
+    container.labels = {
+        **spec.labels,
+        "io.silvasonic.config_hash": spec.config_hash if current else "older",
+    }
+    return container
+
+
+@pytest.mark.unit
+class TestCreatedLeftBehind:
+    """L1: a container left in ``created`` gets its start instead of waiting 120 s."""
+
+    def test_it_is_started_at_once(self) -> None:
+        existing = _left_behind(RECORDER)
+        mgr, client = _manager(existing)
+        client.is_starting.return_value = False
+        started = MagicMock(id="abc", labels=existing.labels, attrs={"State": "running"})
+        started.name = RECORDER.name
+        client.start_existing.return_value = started
+
+        with patch.object(mgr, "stop_and_remove") as stop, capture_logs() as logs:
+            info = mgr.start(RECORDER)
+
+        assert info is not None and info["status"] == "running"
+        client.start_existing.assert_called_once_with(RECORDER.name)
+        client.create_and_start.assert_not_called()
+        stop.assert_not_called()
+        assert "container_manager.start.starting_created" in [e["event"] for e in logs]
+
+    def test_one_whose_start_is_in_flight_here_is_left_alone(self) -> None:
+        mgr, client = _manager(_left_behind(RECORDER))
+        client.is_starting.return_value = True
+        assert mgr.start(RECORDER) is None
+        client.start_existing.assert_not_called()
+        client.create_and_start.assert_not_called()
+
+    def test_one_of_an_older_config_waits_as_before(self) -> None:
+        """Not started with a spec that is no longer wanted; replaced once stuck."""
+        mgr, client = _manager(_left_behind(RECORDER, current=False))
+        client.is_starting.return_value = False
+        assert mgr.start(RECORDER) is None
+        client.start_existing.assert_not_called()
+
+    def test_a_start_that_times_out_again_is_deferred(self) -> None:
+        mgr, client = _manager(_left_behind(RECORDER))
+        client.is_starting.return_value = False
+        client.start_existing.side_effect = requests.exceptions.ReadTimeout("slow")
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_a_start_that_podman_refuses_is_not_deferred(self) -> None:
+        """A definite failure counts for the backoff, as a failed create does."""
+        mgr, client = _manager(_left_behind(RECORDER))
+        client.is_starting.return_value = False
+        client.start_existing.side_effect = RuntimeError("OCI runtime error")
+        assert mgr.sync_state([RECORDER], []) == set()
+
+
+@pytest.mark.unit
+class TestDeferredStarts:
+    """``sync_state`` names the starts that could not be tried."""
+
+    def test_not_connected_is_deferred(self) -> None:
+        mgr, client = _manager(NotFound("no such container"))
+        client.is_connected = False
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+        client.create_and_start.assert_not_called()
+
+    def test_an_unwrapped_connection_error_is_deferred(self) -> None:
+        mgr, client = _manager(NotFound("no such container"))
+        client.create_and_start.side_effect = requests.exceptions.ConnectionError("refused")
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_an_inspect_that_fails_is_deferred(self) -> None:
+        mgr, _ = _manager(OSError("timed out"))
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_a_start_in_progress_is_deferred(self) -> None:
+        mgr, _ = _manager(_existing("initialized", age_s=10))
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_a_create_that_times_out_is_deferred(self) -> None:
+        mgr, client = _manager(NotFound("no such container"))
+        client.create_and_start.side_effect = requests.exceptions.ReadTimeout("slow")
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_a_refused_connection_wrapped_by_podman_py_is_deferred(self) -> None:
+        """podman-py wraps a connection error in an APIError; nothing was created."""
+        from podman.errors import APIError
+
+        mgr, client = _manager(NotFound("no such container"))
+        try:
+            try:
+                raise requests.exceptions.ConnectionError("refused")
+            except requests.exceptions.ConnectionError as cause:
+                raise APIError("wrapped") from cause
+        except APIError as wrapped:
+            client.create_and_start.side_effect = wrapped
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+
+    def test_a_missing_image_is_not_deferred(self) -> None:
+        """The backoff still holds a worker whose image is missing."""
+        from podman.errors import ImageNotFound
+
+        mgr, client = _manager(NotFound("no such container"))
+        client.create_and_start.side_effect = ImageNotFound("no image")
+        assert mgr.sync_state([WORKER], []) == set()
+
+    def test_a_start_that_works_is_not_deferred_and_the_set_starts_empty(self) -> None:
+        mgr, _ = _manager(OSError("timed out"))
+        assert mgr.sync_state([RECORDER], []) == {RECORDER.name}
+        mgr2, _ = _manager(NotFound("no such container"))
+        assert mgr2.sync_state([RECORDER], []) == set()
+        assert mgr.sync_state([], []) == set(), "each sync reports its own"
