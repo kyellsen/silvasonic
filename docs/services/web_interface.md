@@ -124,7 +124,7 @@ ECharts time-series for temperature, precipitation, humidity, pressure, wind. Co
 
 `[ Metrics ] [ Events ]`
 
-Per-service CPU/RAM/NVMe I/O charts (ECharts). Human-readable audit trail. Logs exclusively in Footer Console.
+Per-service CPU/RAM/disk I/O charts (ECharts). Human-readable audit trail. Logs exclusively in Footer Console.
 
 ### 4.9 Maintenance (TO-BE)
 
