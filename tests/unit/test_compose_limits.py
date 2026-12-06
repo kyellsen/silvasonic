@@ -3,33 +3,44 @@
 Tier 2 containers run with the limits of the Controller (``SYSTEM_WORKERS``,
 ``RecorderEnvConfig``); their ``managed`` blocks in ``compose.yml`` are
 templates and must say the same.  Tier 1 containers run with the limits in
-``compose.yml``.  Together the limits of a default station fit the default
-board, a Raspberry Pi 5 with 4 GB (Kyell, 2026-12-06), with room left for the
+``compose.yml``; the station play's migrate step repeats the migrate
+service's.  Together the limits of a default station fit the default board,
+a Raspberry Pi 5 with 4 GB (Kyell, 2026-12-06), with room left for the
 kernel, Podman and the page cache.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
 from silvasonic.controller.container_spec import (
     _RECORDER_OOM_SCORE_ADJ,
     RecorderEnvConfig,
-    build_recorder_spec,
 )
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
-_COMPOSE_FILE = Path(__file__).resolve().parents[2] / "compose.yml"
+_ROOT = Path(__file__).resolve().parents[2]
+_COMPOSE_FILE = _ROOT / "compose.yml"
+_STATION_PLAY = _ROOT / "deploy" / "prototype" / "station.yml"
+_ADR = _ROOT / "docs" / "adr" / "0020-resource-limits-qos.md"
 
-#: Development tools, not part of a station's budget; they need limits all the
-#: same while they run in the default profile (R11 retires them).
-_DEV_TOOLS = {"web-mock", "db-viewer"}
-#: A one-shot that ends before every service it precedes starts.
+#: The profiles a station turns on: the play starts every service without a
+#: profile and every one whose profile is here (``station.yml``,
+#: ``silvasonic_profiles``; ``fleet`` with a fleet server's address).  The
+#: developer database viewer's profile is not among them.
+_STATION_PROFILES = {"managed", "fleet"}
+#: A one-shot.  On a fresh start it ends before the services it precedes; on
+#: an update or a rollout it runs beside the old stack (``just update``, the
+#: play's migrate step), so for that moment the sum of the limits is higher
+#: by its limit (ADR-0020 §2.1).
 _ONE_SHOTS = {"database-migrate"}
+#: The one exception to the budget, with its limit: web-mock runs on every
+#: station until R11 retires it (the Gateway depends on it).
+_UNTIL_R11 = ("web-mock", 128)
 #: Microphones of a default station: one at 48 kHz, one ultrasonic.
 _RECORDERS_ON_A_DEFAULT_STATION = 2
 #: What the limits of a default station may add up to on a 4 GB board.  The
@@ -60,6 +71,18 @@ def _managed(service: dict[str, Any]) -> bool:
     return "managed" in service.get("profiles", [])
 
 
+def _on_a_station(service: dict[str, Any]) -> bool:
+    profiles = set(service.get("profiles", []))
+    return not profiles or bool(profiles & _STATION_PROFILES)
+
+
+def _as_shipped_today_mib() -> int:
+    """The sum the ADR names for the station as shipped, web-mock included."""
+    found = re.search(r"(\d+) MiB as shipped today", _ADR.read_text(encoding="utf-8"))
+    assert found, f"{_ADR.name} names no sum 'as shipped today'"
+    return int(found[1])
+
+
 @pytest.mark.unit
 class TestEveryServiceHasLimits:
     """AGENTS.md §1 and ADR-0020: memory and CPU for every container."""
@@ -67,8 +90,6 @@ class TestEveryServiceHasLimits:
     @pytest.mark.parametrize("name", sorted(_services()))
     def test_service_sets_memory_and_cpu(self, name: str) -> None:
         service = _services()[name]
-        if name == "db-viewer":
-            pytest.skip("a development tool in its own profile, retired with R11")
         assert service.get("mem_limit"), f"{name} has no mem_limit"
         assert service.get("cpus"), f"{name} has no cpus"
 
@@ -92,6 +113,15 @@ class TestTemplatesSayWhatTheControllerRuns:
         assert float(template["cpus"]) == _recorder_default("RECORDER_CPU_LIMIT")
         assert template["oom_score_adj"] == _RECORDER_OOM_SCORE_ADJ
 
+    def test_a_station_override_leaves_the_template_at_the_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A station's way back to 512m is its own; the template says the default."""
+        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
+        assert RecorderEnvConfig().RECORDER_MEMORY_LIMIT == "512m"
+
+        self.test_recorder_template_equals_recorder_defaults()
+
     def test_every_managed_block_has_a_controller_source(self) -> None:
         managed = {name for name, service in _services().items() if _managed(service)}
         assert managed == {"recorder"} | {worker.name for worker in SYSTEM_WORKERS}
@@ -106,41 +136,44 @@ class TestDefaultStationFitsFourGigabytes:
         tier1 = {
             name: _mib(service["mem_limit"])
             for name, service in services.items()
-            if not _managed(service) and name not in _DEV_TOOLS | _ONE_SHOTS
+            if _on_a_station(service) and not _managed(service) and name not in _ONE_SHOTS
         }
         recorders = _RECORDERS_ON_A_DEFAULT_STATION * _mib(
             _recorder_default("RECORDER_MEMORY_LIMIT")
         )
         workers = sum(_mib(worker.memory_limit) for worker in SYSTEM_WORKERS)
+        name, limit = _UNTIL_R11
+        assert tier1.get(name) == limit, (
+            f"{name}: {tier1.get(name)} MiB, the exception says {limit}"
+        )
 
-        total = sum(tier1.values()) + recorders + workers
+        shipped = sum(tier1.values()) + recorders + workers
+        after_r11 = shipped - limit
+        parts = (
+            f"Tier 1 {tier1}, {_RECORDERS_ON_A_DEFAULT_STATION} Recorders {recorders}, "
+            f"workers {workers}"
+        )
 
-        assert total <= _DEFAULT_STATION_BUDGET_MIB, (
-            f"{total} MiB of limits on a default station: Tier 1 {tier1}, "
-            f"{_RECORDERS_ON_A_DEFAULT_STATION} Recorders {recorders}, workers {workers}"
+        assert after_r11 <= _DEFAULT_STATION_BUDGET_MIB, (
+            f"{after_r11} MiB of limits on a default station without {name}: {parts}"
+        )
+        assert shipped == _as_shipped_today_mib(), (
+            f"{shipped} MiB as shipped today, the ADR names {_as_shipped_today_mib()}: {parts}"
         )
 
 
 @pytest.mark.unit
-class TestAStationOverride:
-    """``SILVASONIC_RECORDER_MEMORY_LIMIT`` takes a station back to 512m in one line."""
+class TestTheStationPlaysMigrateStep:
+    """The play runs the migrate step itself, beside the old stack, with compose.yml's limits."""
 
-    def test_the_override_reaches_the_recorder_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
-        microphone = MagicMock()
-        microphone.hardware_id = "0869-0389-00000000034F"
-        microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
-        profile = MagicMock()
-        profile.slug = "ultramic_384_evo"
-        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
+    def test_its_limits_are_the_migrate_services(self) -> None:
+        (play,) = yaml.safe_load(_STATION_PLAY.read_text(encoding="utf-8"))
+        tasks = [
+            task for task in play["tasks"] if "podman" in str(task.get("ansible.builtin.command"))
+        ]
+        (step,) = [task for task in tasks if "silvasonic-database-migrate-preflight" in str(task)]
+        argv = step["ansible.builtin.command"]["argv"]
+        service = _services()["database-migrate"]
 
-        spec = build_recorder_spec(microphone, profile)
-
-        assert spec.memory_limit == "512m"
-
-    def test_the_budget_judges_the_default_not_the_override(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
-
-        assert _recorder_default("RECORDER_MEMORY_LIMIT") == "256m"
+        assert _mib(argv[argv.index("--memory") + 1]) == _mib(service["mem_limit"])
+        assert float(argv[argv.index("--cpus") + 1]) == float(service["cpus"])
