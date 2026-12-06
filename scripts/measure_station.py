@@ -16,8 +16,12 @@ What it reports:
     * the storage device under the workspace: megabytes written, and the count
       and duration of write and flush requests (a database's fsync calls reach
       an SD card as flush requests);
-    * the Recorder's segments written during the run: count, gaps and the
-      volume extrapolated to a day.
+    * the Recorder's segments written during the run: count, gaps, the audio
+      that is missing inside a run, and the volume extrapolated to a day.
+
+With ``--audio-loss-since`` it measures nothing and only reads the segments
+written since that moment, which is how a rollout counts what it cost:
+    python3 scripts/measure_station.py --audio-loss-since 1796509399
 """
 
 import argparse
@@ -28,6 +32,7 @@ import platform
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -44,6 +49,8 @@ GB = 1000**3
 # A segment's start may differ from its nominal start by this many seconds
 # before it counts as irregular.
 SEGMENT_TOLERANCE_S = 1.5
+# Bytes of a WAV file read to find its format and where its samples begin.
+WAV_HEADER_BYTES = 4096
 
 # {start}_{duration}s_{run_id}_{sequence}[_unsynced].wav, written by the Recorder.
 SEGMENT_RE = re.compile(
@@ -291,6 +298,8 @@ class Segment:
     run: str
     seq: int
     size: int
+    # Seconds of audio the file holds; None where its header was not read.
+    audio_s: float | None = None
 
 
 @dataclass
@@ -301,6 +310,14 @@ class StreamReport:
     missing: int = 0
     restarts: int = 0
     irregular: int = 0
+    # Segments inside a run that hold less audio than their nominal duration,
+    # and the seconds without audio between consecutive segments of a run.
+    # The Recorder cuts segments by the clock: after samples it could not
+    # take in time, the next segment starts late and ends on the grid.
+    short: int = 0
+    lost_s: float = 0.0
+    # Seconds without audio where one run ends and the next begins.
+    restart_gap_s: float = 0.0
     max_gap_s: float = 0.0
     bytes_written: int = 0
     gb_per_day: float = 0.0
@@ -321,6 +338,27 @@ def parse_segment(name: str, size: int) -> Segment | None:
     )
 
 
+def wav_audio_seconds(path: Path, size: int) -> float | None:
+    """Return the seconds of audio in a WAV file, from its header and its size.
+
+    The length comes from the file's size, not from the header's own length
+    field, which a file still being written does not carry yet. ``None`` for a
+    file that is no PCM WAV or cannot be read.
+    """
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(WAV_HEADER_BYTES)
+    except OSError:
+        return None
+    fmt, data = head.find(b"fmt "), head.find(b"data")
+    if head[:4] != b"RIFF" or fmt < 0 or data < 0 or fmt + 24 > len(head):
+        return None
+    _channels, rate, _byte_rate, frame_bytes = struct.unpack_from("<HIIH", head, fmt + 10)
+    if rate == 0 or frame_bytes == 0:
+        return None
+    return max(size - (data + 8), 0) / frame_bytes / rate
+
+
 def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
     """Count gaps between consecutive segments of one stream."""
     report = StreamReport(segments=len(segments))
@@ -328,12 +366,24 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
     for previous, current in itertools.pairwise(ordered):
         gap = current.start - previous.start - previous.duration_s
         report.max_gap_s = max(report.max_gap_s, gap)
+        held = previous.duration_s if previous.audio_s is None else previous.audio_s
+        silent = current.start - previous.start - held
         if current.run != previous.run:
             report.restarts += 1
-        elif current.seq != previous.seq + 1:
+            report.restart_gap_s += max(silent, 0.0)
+            continue
+        # The last segment of a run is cut short by the stop itself, so only
+        # a segment with a successor in its own run counts as short.
+        if held < previous.duration_s - SEGMENT_TOLERANCE_S:
+            report.short += 1
+        if silent > SEGMENT_TOLERANCE_S:
+            report.lost_s += silent
+        if current.seq != previous.seq + 1:
             report.missing += current.seq - previous.seq - 1
         elif abs(gap) > SEGMENT_TOLERANCE_S:
             report.irregular += 1
+    report.lost_s = round(report.lost_s, 1)
+    report.restart_gap_s = round(report.restart_gap_s, 1)
     report.bytes_written = sum(s.size for s in ordered)
     if elapsed_s > 0:
         report.gb_per_day = report.bytes_written / elapsed_s * 86400 / GB
@@ -351,6 +401,7 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
         segment = parse_segment(path.name, stat.st_size)
         # A segment belongs to the run if it started after the run did.
         if segment is not None and segment.start >= since:
+            segment.audio_s = wav_audio_seconds(path, stat.st_size)
             key = f"{path.parents[2].name}/{path.parent.name}"
             streams.setdefault(key, []).append(segment)
     return {key: analyse_stream(found, elapsed_s) for key, found in sorted(streams.items())}
@@ -515,7 +566,20 @@ def print_summary(result: dict[str, Any]) -> None:
         print(
             f"Stream {key}: {s['segments']} segments · {s['missing']} missing"
             f" · {s['restarts']} restarts · {s['irregular']} irregular"
+            f" · {s['lost_s']:.1f} s of audio lost in {s['short']} short segments"
             f" · largest gap {s['max_gap_s']:.1f} s · {s['gb_per_day']:.1f} GB/day"
+        )
+
+
+def print_audio_loss(streams: dict[str, StreamReport]) -> None:
+    """Print for each stream the audio missing since a given moment."""
+    if not streams:
+        print("No segment was written since then.")
+    for key, s in streams.items():
+        print(
+            f"Stream {key}: {s.lost_s:.1f} s of audio lost in {s.short} short segments"
+            f" · {s.restart_gap_s:.1f} s without audio across {s.restarts} restarts"
+            f" · {s.missing} missing · {s.segments} segments"
         )
 
 
@@ -544,6 +608,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="workspace root (default: SILVASONIC_WORKSPACE_PATH from ./.env)",
     )
     parser.add_argument("--out", type=Path, default=None, help="JSON file to write")
+    parser.add_argument(
+        "--audio-loss-since",
+        type=float,
+        default=None,
+        metavar="EPOCH",
+        help="measure nothing; report the audio missing in segments started since this Unix time",
+    )
     return parser.parse_args(argv)
 
 
@@ -551,6 +622,12 @@ def main(argv: list[str] | None = None) -> int:
     """Measure for the requested duration, then print and save the result."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
     workspace: Path | None = args.workspace or workspace_from_env_file(Path(".env"))
+    if args.audio_loss_since is not None:
+        if workspace is None:
+            print("No workspace: pass --workspace or run beside .env.", file=sys.stderr)
+            return 2
+        print_audio_loss(scan_streams(workspace, args.audio_loss_since, 0.0))
+        return 0
     disk = find_disk(workspace if workspace and workspace.exists() else Path.cwd())
 
     stop = False
