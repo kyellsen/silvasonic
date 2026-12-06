@@ -11,7 +11,6 @@ import asyncio
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
 
 import structlog
 from fastapi import APIRouter
@@ -20,25 +19,13 @@ from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.sync import target_state
 from silvasonic.core.database.models import Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
+from silvasonic.core.disk import DiskUsage, used_percent, writable_bytes
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.settings import StorageSettings, valid_section
 from sqlalchemy import Integer, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
-
-
-class DiskUsage(Protocol):
-    """What ``shutil.disk_usage`` returns, in bytes."""
-
-    @property
-    def total(self) -> int: ...  # noqa: D102
-
-    @property
-    def used(self) -> int: ...  # noqa: D102
-
-    @property
-    def free(self) -> int: ...  # noqa: D102
 
 
 router = APIRouter(tags=["Storage"])
@@ -74,15 +61,17 @@ def growth_per_day(written_bytes: int, first: datetime | None, now: datetime) ->
 
 
 def days_until_cleanup(
-    level: str, total: int, used: int, warning_percent: float, growth: float | None
+    level: str, writable: int, used: int, warning_percent: float, growth: float | None
 ) -> float | None:
     """Days until disk use reaches the warning threshold at the current growth.
 
-    ``None`` when the Janitor already cleans up or the growth is unknown or zero.
+    ``writable`` is the space the services can fill (:func:`writable_bytes`),
+    the base the Janitor's thresholds are shares of.  ``None`` when the
+    Janitor already cleans up or the growth is unknown or zero.
     """
     if level != "normal" or growth is None or growth <= 0:
         return None
-    return max(total * warning_percent / 100 - used, 0) / growth
+    return max(writable * warning_percent / 100 - used, 0) / growth
 
 
 async def disk_usage(path: Path) -> DiskUsage:
@@ -120,14 +109,18 @@ async def thresholds_of(session: AsyncSession) -> StorageSettings:
 
 
 def usage_of(usage: DiskUsage, thresholds: StorageSettings) -> v1.StorageUsage:
-    """Disk use and the retention level it puts the Janitor at."""
-    used_percent = usage.used / usage.total * 100 if usage.total else 0.0
+    """Disk use and the retention level it puts the Janitor at.
+
+    ``used_percent`` is a share of the writable space, root's reserve left out
+    (:func:`silvasonic.core.disk.used_percent`), the Janitor's own measure.
+    """
+    percent = used_percent(usage)
     return v1.StorageUsage(
         total_bytes=usage.total,
         used_bytes=usage.used,
         free_bytes=usage.free,
-        used_percent=round(used_percent, 2),
-        retention_level=retention_level(used_percent, thresholds),
+        used_percent=round(percent, 2),
+        retention_level=retention_level(percent, thresholds),
     )
 
 
@@ -196,7 +189,7 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
         growth_bytes_per_day=growth,
         days_until_cleanup=days_until_cleanup(
             current.retention_level,
-            usage.total,
+            writable_bytes(usage),
             usage.used,
             thresholds.warning_percent,
             growth,

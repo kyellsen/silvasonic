@@ -80,6 +80,8 @@ To prevent storage exhaustion on the edge device (typical: 256 GB NVMe), the `pr
 
 We have decided to enforce **Data Capture Integrity** via an escalating retention policy based on local disk utilization. As storage fills up, the policy progressively sacrifices first local analysis completeness, and eventually remote backup guarantees, to ensure the Recorder never faces a "Disk Full" scenario and never stops recording.
 
+*Amended 2026-12-06:* Disk utilization is a share of the space the station's services can write: `used / (used + free)`, as `df` computes `Use%`. ext4 reserves blocks for root (5 % by default), which no rootless service can write, so the disk is full for the Recorder at `used + free`, not at its total size. `GET /storage` reports the same share, from one core function (`silvasonic.core.disk`). Measured against the total, as before, every threshold engaged later than its number says: on a 5 % reserve the emergency threshold of 90 % of the total was 94.7 % of the writable space.
+
 ### Batch Size Limit
 
 Deletions are limited to `cleanup_batch_files` (default: **50**) files per cleanup cycle to prevent I/O storms and excessive database load. At 10-second segments, this corresponds to ~8 minutes of audio per batch.

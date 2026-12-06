@@ -485,6 +485,8 @@ class TestStorage:
         assert body["oldest_recording_at"] is None
         assert body["held_for_archive_bytes"] == 0
         assert body["used_bytes"] + body["free_bytes"] <= body["total_bytes"]
+        writable = body["used_bytes"] + body["free_bytes"]
+        assert body["used_percent"] == round(body["used_bytes"] * 100 / writable, 2)
         assert body["retention_level"] in {"normal", "warning", "critical", "emergency"}
 
     async def test_breakdown_and_forecast(
