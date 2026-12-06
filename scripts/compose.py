@@ -28,6 +28,14 @@ TIER1_OOM_SCORE_ADJ = 300
 # Development Mode's hot-reloading mounts, layered over compose.yml.
 OVERRIDE_FILE = "compose.override.yml"
 
+# The runtime directory of ADR-0041 §5, in memory: each service's status file
+# in a subdirectory of its own. These are the Tier 1 services compose.yml
+# mounts a subdirectory into; Podman refuses a mount whose source is missing,
+# and a tmpfs is empty after every boot. The Controller mounts the whole
+# directory and makes its own and the Tier 2 subdirectories itself.
+RUNTIME_VAR = "SILVASONIC_RUNTIME_PATH"
+RUNTIME_SUBDIRS = ("processor", "web-mock", "api", "fleet-agent")
+
 
 def fleet_agent_runs() -> bool:
     """Whether this station reports to a fleet server (ADR-0047).
@@ -36,6 +44,37 @@ def fleet_agent_runs() -> bool:
     environment or in ``.env``; a station without a fleet does not run it.
     """
     return bool(os.environ.get("SILVASONIC_FLEET_URL") or load_env_value("SILVASONIC_FLEET_URL"))
+
+
+def runtime_path() -> Path:
+    """The station's runtime directory on this host.
+
+    ``SILVASONIC_RUNTIME_PATH`` from the environment or ``.env``, otherwise
+    ``silvasonic`` in the user's runtime directory, which rootless Podman
+    needs anyway (``$XDG_RUNTIME_DIR``, ``/run/user/<uid>`` without it).
+    """
+    configured = os.environ.get(RUNTIME_VAR) or load_env_value(RUNTIME_VAR)
+    if configured:
+        return Path(configured).expanduser()
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(base) / "silvasonic"
+
+
+def prepare_runtime_dir() -> Path:
+    """Create the runtime directory and its Tier 1 subdirectories; export its path.
+
+    compose.yml reads the path from the environment. A directory that cannot
+    be made is reported here and left to Podman to refuse, so that a command
+    that mounts nothing (``down``, ``logs``) still runs.
+    """
+    path = runtime_path()
+    try:
+        for name in RUNTIME_SUBDIRS:
+            (path / name).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print_error(f"Runtime directory {path} cannot be made: {exc}")
+    os.environ[RUNTIME_VAR] = str(path)
+    return path
 
 
 def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
@@ -83,6 +122,8 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     env_file_db_viewer = load_env_value("SILVASONIC_DB_VIEWER_RUN")
     # Default to True unless explicitly set to false
     db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in ("true", "1", "yes")
+
+    prepare_runtime_dir()
 
     profiles = []
     if db_viewer_run:

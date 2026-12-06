@@ -159,7 +159,7 @@ class ContainerManager:
             self.stop_and_remove(spec.name)
 
         try:
-            self._ensure_mount_dirs(spec)
+            spec = self._ensure_mount_dirs(spec)
             # Ensure the owner label matches this manager's identity (test isolation).
             spec.labels["io.silvasonic.owner"] = self._owner_profile
             run_kwargs = self._build_run_kwargs(spec)
@@ -207,17 +207,42 @@ class ContainerManager:
         return container_info(container), False
 
     @staticmethod
-    def _ensure_mount_dirs(spec: Tier2ServiceSpec) -> None:
-        """Create bind-mount source directories on the host if needed."""
+    def _ensure_mount_dirs(spec: Tier2ServiceSpec) -> Tier2ServiceSpec:
+        """Create bind-mount source directories on the host if needed.
+
+        Returns the spec to start: without an optional mount whose directory
+        cannot be made.  Its parent is never created: a missing runtime
+        directory means the Controller does not share it with the host, and
+        a directory made here would be the Controller's alone.
+
+        Raises:
+            OSError: a required mount's directory cannot be made.
+        """
+        kept = []
         for mount_spec in spec.mounts:
             mkdir_path = Path(mount_spec.controller_source or mount_spec.source)
             if not mount_spec.read_only and not mkdir_path.exists():
-                mkdir_path.mkdir(parents=True, exist_ok=True)
+                try:
+                    mkdir_path.mkdir(parents=not mount_spec.optional, exist_ok=True)
+                except OSError as exc:
+                    if not mount_spec.optional:
+                        raise
+                    log.warning(
+                        "container_manager.optional_mount_skipped",
+                        path=str(mkdir_path),
+                        name=spec.name,
+                        error=str(exc),
+                    )
+                    continue
                 log.info(
                     "container_manager.mkdir",
                     path=str(mkdir_path),
                     name=spec.name,
                 )
+            kept.append(mount_spec)
+        if len(kept) == len(spec.mounts):
+            return spec
+        return spec.model_copy(update={"mounts": kept})
 
     @staticmethod
     def _build_run_kwargs(spec: Tier2ServiceSpec) -> dict[str, object]:
