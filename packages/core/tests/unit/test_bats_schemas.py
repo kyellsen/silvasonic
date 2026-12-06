@@ -166,9 +166,9 @@ class TestBatsAnalysisState:
                 BatsAnalysisState.model_validate({**entry, field: -1})
 
     def test_a_new_entry_names_the_current_trigger_rule(self) -> None:
-        """The averaged floor is rule 2; its levels compare with none of rule 1."""
-        assert TRIGGER_RULE == 2
-        assert _analysed().to_json()["trigger_rule"] == 2
+        """The bounded floors are rule 3; its levels compare with none of rules 1 and 2."""
+        assert TRIGGER_RULE == 3
+        assert _analysed().to_json()["trigger_rule"] == 3
 
     def test_an_entry_without_a_trigger_rule_is_rule_1(self) -> None:
         """Entries written before the key existed hold levels of the plain floor alone."""

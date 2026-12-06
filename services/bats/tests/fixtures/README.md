@@ -10,7 +10,7 @@ filtered (below).
 | --- | --- | --- |
 | `quiet_room_pulse_train_2000ms.flac` | `2026-12-05T18-35-50Z_10s_8cc5ead9_00000183.wav`, first 2 s, high-pass filtered. Recorded by the first station (UltraMic 384 EVO) in a quiet room | Pulses of 2 to 6 ms at 37 kHz, 100 per second, from electronics near the microphone. The model called them *Pipistrellus kuhlii*. Over the plain noise floor its windows reach 22.5 to 24.8 dB, all above the threshold of 16 dB in force then. Now the strongest reaches 19.3 dB |
 | `quiet_room_idle_1500ms.flac` | `2026-12-05T23-00-08Z_10s_64af0226_00000189.wav`, first 1.5 s, high-pass filtered. Same station and room, later that evening | The room with a weaker train at 36 kHz. Over the plain floor its windows reach 16.8 and 17.3 dB, also above 16 dB. Now they reach 13.8 and 15.0 dB |
-| `rhinolophus_ferrumequinum_xc1195934_1100ms.flac` | xeno-canto XC1195934, Philippe Grange, CC0-1.0, first 1.1 s; catalogue entry `XENOCANTO/BAT_REFERENCES` | Constant-frequency calls of a greater horseshoe bat at 81 kHz, present most of the time. The trigger must keep them active (34.5 dB) |
+| `rhinolophus_ferrumequinum_xc1195934_1100ms.flac` | xeno-canto XC1195934, Philippe Grange, CC0-1.0, first 1.1 s; catalogue entry `XENOCANTO/BAT_REFERENCES` | Constant-frequency calls of a greater horseshoe bat at 81 kHz, present most of the time. The trigger must keep them active (34.7 dB) |
 
 ## The room excerpts hold ultrasound only
 

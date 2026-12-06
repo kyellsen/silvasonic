@@ -31,8 +31,12 @@ class BatsSettings(BaseModel):
     thread_count: int = Field(1, ge=1, le=4)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
     #: Activity trigger: a window is active when it rises above the
-    #: recording's own noise floor by at least this many decibels. Lower
-    #: sends more windows to the model, higher fewer.
+    #: background of each mel bin by at least this many decibels. On real
+    #: recordings that background is mostly the model's log offset, so the
+    #: level is then the power over it and follows the microphone's gain.
+    #: Lower sends more windows to the model, higher fewer. 23 dB is
+    #: provisional: measured on reference recordings and one quiet room, not
+    #: yet on a station's nights.
     trigger_threshold_db: float = Field(23.0, ge=3.0, le=60.0)
     #: Activity trigger: lower edge of the band it listens in. The default is
     #: the lower edge of the model's band; sound below this frequency neither
@@ -41,11 +45,13 @@ class BatsSettings(BaseModel):
 
 
 #: The rule of the activity trigger the worker computes ``activity_db`` with
-#: (``silvasonic.bats.trigger``): each cell over the bin's averaged floor, or
-#: over its plain floor where it stays above that, since 2026-12-06. Rule 1
-#: took the plain floor alone. A worker that changes how the level is computed
-#: raises it.
-TRIGGER_RULE = 2
+#: (``silvasonic.bats.trigger``). Rule 3, since 2026-12-06: each cell over the
+#: bin's averaged floor, bounded to 8 dB above the plain floor unless the bin
+#: repeats like a pulse train, or over its plain floor where it stays above
+#: that; the plain floor is bounded to 12 dB above the bin's gaps. Rule 2
+#: (2026-12-06) had neither bound, rule 1 took the plain floor alone. A worker
+#: that changes how the level is computed raises it.
+TRIGGER_RULE = 3
 
 
 class BatsAnalysisState(AnalysisState):

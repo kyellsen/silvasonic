@@ -35,7 +35,7 @@
 
 *   **Sample rate first.** The model's spectrogram is defined for 384 kHz. A recording whose microphone records at another rate is not analysed: it gets the state `skipped` with the reason `sample_rate_unsupported`, in batches, without opening the file. Should a file be at another rate than its database row says, it is skipped the same way when it is read.
 *   **Spectrogram.** A log-mel spectrogram, 9–150 kHz in 128 mel bins, one frame every 2 ms, computed with NumPy alone to the numbers of the model's own `data384.py` ([`spectrogram.py`](src/silvasonic/bats/spectrogram.py)). The recording is read about a second at a time and never held whole, so memory grows with the spectrogram (0.26 MB per second of audio), not with the samples (1.5 MB per second as float32).
-*   **Activity trigger.** The first stage, in the worker and never in the Recorder. Every window gets a level: by how many decibels it rises above the recording's own noise floor. A window is active from `trigger_threshold_db` on, and only active windows reach the model; a recording without one is `done` with no detection and no inference. What the trigger found is stored with the recording, apart from what the model made of it ([Activity trigger](#activity-trigger), [`trigger.py`](src/silvasonic/bats/trigger.py)).
+*   **Activity trigger.** The first stage, in the worker and never in the Recorder. Every window gets a level: by how many decibels it rises above the background of each mel bin. A window is active from `trigger_threshold_db` on, and only active windows reach the model; a recording without one is `done` with no detection and no inference. What the trigger found is stored with the recording, apart from what the model made of it ([Activity trigger](#activity-trigger), [`trigger.py`](src/silvasonic/bats/trigger.py)).
 *   **Model.** Windows of 1.024 s that advance by 0.5 s, plus one aligned to the recording's end so that every frame is analysed. The model answers each window with a probability per species; a species is reported in a window from `min_confidence` on.
 *   **Passes.** Windows of one species that overlap or touch are merged into one detection, a *pass*: from the first window's start to the last window's end, with the highest probability among them. A bat that calls for three seconds is one detection, not six. A pass never crosses a recording.
 *   **Clips.** The clip of a pass is its strongest window (1.024 s) with `clip_padding_s` before and after it, cut out of the raw recording: same sample rate, same sample format, no sample changed. Not the whole pass: a bat hunting through a 10 s segment would make every clip as long as the recording, once per species. The detection keeps the span of the whole pass (`started_at`, `ended_at`); its clip is an excerpt of that span, and `details` names where the clip lies in the recording (`clip_start_s`, `clip_end_s`, seconds from the recording's start; both `null` when no clip was written). A row written before 2026-12-06 has neither key; its clip, if it has one, is the whole pass with the padding of that time.
@@ -93,7 +93,7 @@
 | `clip_padding_s`   | `0.25`         | Audio kept before and after the pass's strongest window in its clip  |
 | `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
-| `trigger_threshold_db` | `23.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
+| `trigger_threshold_db` | `23.0`     | Level in dB above the background from which a window is active (3 to 60). Lower sends more windows to the model. Provisional: not yet measured on a station's nights |
 | `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
 
 ---
@@ -174,15 +174,26 @@ A recording whose audio the Janitor has deleted is never claimed, so a deletion 
 
 The trigger works on the mel power the model's spectrogram is built from, in three steps:
 
-1. **Noise floor.** Each mel bin has two floors. The plain floor is the lower quartile of the bin's power over the recording. The averaged floor is the lower quartile after the power is averaged over 40 ms. A cell's excess is its power over the averaged floor. Where the cell stays above the plain floor for 16 ms, its excess over the plain floor counts, if that is larger.
-2. **Frame level.** The excess over the noise floor, in decibels, that at least two cells of the frame reach. One loud cell does not count. The mel filters overlap, so a pure tone lights two bins.
+1. **Background.** Each mel bin has a floor, the background its cells are measured against (below). A cell's excess is its power over that floor or, where the cell stays above the bin's plain floor for 16 ms, its power over the plain floor, whichever is larger.
+2. **Frame level.** The excess, in decibels, that at least two cells of the frame reach. One loud cell does not count. The mel filters overlap, so a pure tone lights two bins.
 3. **Window level.** The level that at least two frames of the window reach.
 
-What the floors take as background:
+Only two kinds of sound that are there all the time may become a bin's background, because only they are demonstrably no bat:
 
-- **A steady tone** is its own floor in both.
-- **Electronics.** Switching power supplies, LED drivers and displays emit pulses of 2 to 6 ms, 60 to 240 times a second, 100 times from the mains. A train like that leaves the plain floor in its gaps, but averaged over 40 ms it is as steady as a tone. In a quiet room beside the first station, such a train at 37 kHz made every window active under the plain floor alone. The model named it *Pipistrellus kuhlii* (2026-12-05).
-- **Bats.** A bat calling up to about 15 times a second leaves more than a quarter of the 40 ms blocks without a call, so its calls stay above the averaged floor. A horseshoe bat's constant-frequency call lasts 20 to 60 ms and fills half of the time. Averaged, it would be its own floor; it counts against the plain floor because it lasts longer than 16 ms. No electronic pulse seen does. That holds up to about 70 % of the recording's time. A bat that calls for longer than that with constant-frequency calls is its own floor, and its windows stay about 12 dB above it.
+- **A steady tone** is its own floor.
+- **Electronics.** Switching power supplies, LED drivers and displays emit pulses of 2 to 6 ms, 60 to 240 times a second, 100 times from the mains. In a quiet room beside the first station, such a train at 37 kHz made every window active, and the model named it *Pipistrellus kuhlii* (2026-12-05).
+
+Two floors and two bounds keep everything else, bats above all, from becoming background:
+
+- **Plain floor.** The lower quartile of the bin's power over the recording, at most 12 dB above its quietest 2 % (the gaps between calls). Calls are short, so the quartile lies between them, and a steady tone, which leaves no gaps, stays its own floor. The bound keeps a horseshoe bat's constant-frequency call, which can fill nine tenths of the time, from becoming its own floor.
+- **Averaged floor.** The lower quartile after the power is averaged over 40 ms: at that scale a pulse train is as steady as a tone. It lies at most 8 dB above the plain floor, unless the bin's power repeats with a period of 4 to 20 ms like a pulse train. Noise lies about 5 dB above the plain floor, the room's electronics at most 7.3 dB; a crowd of bats calling 60 to 90 times a second raises the averaged floor by its own level, 15 dB and more, and so stays activity.
+
+What it cannot see:
+
+- **Gaps shorter than about 4 ms.** The frames, 2 ms apart, do not resolve them. A constant-frequency call filling more than about 92 % of the time is its own floor.
+- **Calls at a fixed rate of 50 to 250 a second** through most of a recording are a pulse train to it. A bat does that only in a feeding buzz, which lasts less than a second; with a jitter of ±20 %, 60 calls a second stay active.
+
+**The level is often an absolute one.** A floor below the model's log offset (a power of 10⁻⁶, which the model adds before the logarithm) is raised to it. In the 40 recordings of the quiet room, every bin above about 52 kHz lies there; the bins between 15 and 52 kHz lie above it. Where a bin lies there, the level is the power over 10⁻⁶: it follows the microphone's gain, and a threshold raised by some decibels costs as many decibels of sensitivity. Where it lies above, a call filling most of the time loses up to 12 dB to the plain floor's bound. The European bats that call like that, horseshoe bats, call at 80 to 115 kHz.
 
 A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
 
@@ -193,7 +204,7 @@ A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic
           "detection_count": 0,
           "ultrasonic_activity": true, "activity_db": 27.3,
           "windows": 19, "windows_active": 4,
-          "trigger_min_frequency_hz": 9000.0, "trigger_rule": 2}}
+          "trigger_min_frequency_hz": 9000.0, "trigger_rule": 3}}
 ```
 
 | Key | Meaning |
@@ -202,7 +213,7 @@ A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic
 | `activity_db` | Level of the recording's strongest window: the highest threshold at which the trigger would still have fired. It does not depend on the threshold in force |
 | `windows`, `windows_active` | Analysis windows of the recording, and how many of them were active |
 | `trigger_min_frequency_hz` | The band edge in force when the recording was analysed. `activity_db` is a level in that band |
-| `trigger_rule` | The rule the trigger computed `activity_db` with (`TRIGGER_RULE` in the schema). 2 is the averaged floor with the sustained excess, since 2026-12-06. An entry without the key is rule 1, the plain floor alone |
+| `trigger_rule` | The rule the trigger computed `activity_db` with (`TRIGGER_RULE` in the schema). 3 is the bounded floors above, since 2026-12-06. 2 was the averaged floor without the bounds (2026-12-06). An entry without the key is rule 1, the plain floor alone |
 
 The model sees active windows only, so a recording with a detection always has `ultrasonic_activity = true`. A `failed` or `skipped` entry has none of the six keys.
 
@@ -216,16 +227,17 @@ SELECT date(started_at, '-12 hours') AS night,
        sum(json_extract(analysis_state, '$.bats.windows_active')) AS windows_active
 FROM recordings
 WHERE json_extract(analysis_state, '$.bats.state') = 'done'
-  AND coalesce(json_extract(analysis_state, '$.bats.trigger_rule'), 1) = 2
+  AND coalesce(json_extract(analysis_state, '$.bats.trigger_rule'), 1) = 3
 GROUP BY night;
 ```
 
-`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels of rule 1 (before 2026-12-06, plain floor alone) are on another scale and compare with none of rule 2, so the query keeps one rule.
+`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels of one rule compare with none of another (rule 1 before 2026-12-06, plain floor alone; rule 2 without the bounds), so the query keeps one rule.
 
 > [!NOTE]
-> The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-quiet-room-2026-12-06)).
+> The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-dense-calling-2026-12-06)).
 >
-> - **23 dB.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. White noise reaches 11 dB. Against the plain floor at 16 dB, a sparse pass of a few short calls needs about 10 dB more to trigger; the weakest window of a real pass lost 0 to 4 dB.
+> - **23 dB, provisional.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. White noise reaches 11 dB. The margins are 2 to 3 dB, measured on references and one room, not on a station's nights outdoors. Until it is measured there, no microphone opts into `sync.archive.release_silent`.
+> - **What 23 dB costs.** Where the level is absolute, a call needs 7 dB more power than under the plain floor at 16 dB: the pipistrelle pass of the golden fixtures still triggers attenuated by 20 dB, with 1.6 dB to spare; under the plain floor at 16 dB it did down to 28 dB. The weakest window of a real reference pass lost 0 to 4 dB of level.
 > - **9 kHz.** It is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold.
 > - **What gets through.** The trigger is no classifier: clicks, steps and typing in the room trigger, as do a grasshopper and, from July to October, bush-crickets between 10 and 40 kHz. The model is left to reject them.
 
