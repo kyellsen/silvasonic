@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import structlog
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
 from silvasonic.birdnet.engine import (
     AcousticEngine,
@@ -41,7 +41,7 @@ from silvasonic.core.schemas.analysis import (
     AnalysisState,
 )
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
-from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings, valid_section
 from silvasonic.core.service import SilvaService
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -188,42 +188,21 @@ def _analysis_field(name: str) -> Any:
 
 
 def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_use: T | None) -> T:
-    """The stored section as its model, with every rejected field replaced.
+    """The stored section as its model; a rejected field costs only itself.
 
-    A stored value the model rejects must not stop the analysis, nor take
-    the other stored values with it: a bound tightened by a release (say
-    ``thread_count`` above the new maximum) costs that one field.  Each
-    rejected field takes its value in use, or its default when there is none
-    yet; the error is logged with every field at fault, and the stored row
-    is left as it is.  Where the remaining values still do not form a valid
-    section (a rule across fields), the whole section falls back the same way.
+    The rule is core's :func:`~silvasonic.core.schemas.settings.valid_section`;
+    the worker logs every field at fault, and the stored row is left as it is.
     """
-    try:
-        return model.model_validate(stored)
-    except ValidationError as exc:
-        errors = exc.errors()
-    fallback = in_use if in_use is not None else model()
-    rejected = {str(error["loc"][0]) for error in errors if error["loc"]}
-    result = fallback
-    replaced = "section"
-    if isinstance(stored, dict) and rejected:
-        kept = {key: value for key, value in stored.items() if key not in rejected}
-        try:
-            result = model.model_validate({**fallback.model_dump(), **kept})
-            replaced = "fields"
-        except ValidationError:
-            result = fallback
-    log.error(
-        "birdnet.settings_invalid",
-        section=section,
-        errors=[
-            {"field": ".".join(str(part) for part in error["loc"]), "error": error["msg"]}
-            for error in errors
-        ],
-        replaced=replaced,
-        running_on="values in use" if in_use is not None else "defaults",
-    )
-    return result
+    value, rejected = valid_section(model, stored, in_use)
+    if rejected:
+        log.error(
+            "birdnet.settings_invalid",
+            section=section,
+            errors=[{"field": item.field, "error": item.error} for item in rejected],
+            replaced="section" if any(not item.field for item in rejected) else "fields",
+            running_on="values in use" if in_use is not None else "defaults",
+        )
+    return value
 
 
 class BirdNETService(SilvaService):

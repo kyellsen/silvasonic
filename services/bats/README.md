@@ -29,7 +29,7 @@
 
 *   **Audio files:** Raw recordings at 384 kHz from the Recorder workspace, mounted **read-only** (Consumer Principle, ADR-0009). The worker never reads the 48 kHz Processed stream and never resamples.
 *   **Database queue:** Recordings without a `bats` entry in `analysis_state`, by Worker Pull (ADR-0018).
-*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults.
+*   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults. A stored value the model rejects costs only its own field, which keeps its value in use; the worker logs `bats.settings_invalid` with every field at fault, and leaves the row as it is.
 
 ### Processing
 

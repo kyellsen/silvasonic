@@ -107,6 +107,8 @@ All configuration blobs are parsed and validated via Pydantic `BaseModel` classe
 *   Defaults are defined in one place (the schema), mirrored in the YAML seed.
 *   Invalid configuration is caught at startup, not at runtime.
 
+A service reads a stored section through `valid_section()` in the same module: a value the model rejects costs only its own field, which keeps the value in use (its default before the first load), and only a rule across fields lets the whole section fall back. The service logs the rejected fields; the stored row is left for the operator to correct.
+
 A field that is added, renamed, removed or given a new default reaches an existing station through a migration file, not through the model's default alone. [ADR-0039](0039-schema-migrations.md) §2 ("Settings rows are migrated in the same files") owns the rules.
 
 ### 2.6. What Does NOT Go in `settings`
