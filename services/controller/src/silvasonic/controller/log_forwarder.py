@@ -80,6 +80,7 @@ from typing import Any, NoReturn
 import structlog
 from podman import api as podman_api
 from silvasonic.core.constants import RECONNECT_DELAY_S
+from silvasonic.core.schemas.logs import RAW_LEVEL
 
 log = structlog.get_logger()
 
@@ -104,6 +105,32 @@ _QUEUE_MAX_LINES: int = 1000
 # (connect, response headers) bound of a logs request, in seconds.
 _REQUEST_TIMEOUT_S: tuple[float, float] = (5.0, 10.0)
 
+# Longest JSON text of one value of a payload's ``fields`` (and of its
+# message): a longer value is replaced by its JSON text, cut, and named in
+# ``fields.truncated_fields``.
+MAX_FIELD_BYTES: int = 8 * 1024
+
+# Longest published payload: the largest entries of ``fields`` are dropped
+# until it fits, and named in ``fields.dropped_fields``.  The Station API
+# drops a payload above 64 KiB unread.
+MAX_PAYLOAD_BYTES: int = 32 * 1024
+
+# Keys of a structlog JSON line that the payload carries as fields of its
+# own; every other key goes into ``fields``.  ``service`` comes from the
+# container's label instead.
+_PAYLOAD_KEYS = frozenset(
+    {"event", "level", "timestamp", "service", "logger", "exc_info", "stack_info"}
+)
+
+# The texts of the payload itself that are cut like a value of ``fields``.
+_PAYLOAD_TEXTS = ("message", "exc_info", "stack_info")
+
+# ``truncated_fields`` and ``dropped_fields`` name at most this many keys,
+# each cut to this length, and the room kept for them in a payload.
+_MAX_NOTED_NAMES: int = 20
+_MAX_NOTED_NAME_CHARS: int = 100
+_NOTES_RESERVE_BYTES: int = 2 * (_MAX_NOTED_NAMES + 1) * (_MAX_NOTED_NAME_CHARS + 4) + 64
+
 # ``2026-12-05T22:26:17.026658000+01:00 <line>`` (libpod ``timestamps=true``)
 _TIMESTAMP_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2}) ?(.*)$",
@@ -122,7 +149,10 @@ def _parse_log_line(
 
     Attempts to parse as JSON (structlog output).  If parsing fails
     (e.g. Python traceback, startup banner), wraps the line in a
-    fallback structure with ``level: "raw"``.
+    fallback structure with ``level: "raw"``.  The keys of a structlog
+    line beside event, level, timestamp, service, logger, exc_info and
+    stack_info go into ``fields`` (``exception`` among them), unbounded
+    here: :func:`encode_payload` applies the limits.
 
     Returns:
         Dict matching the ADR-0022 log payload schema.
@@ -137,14 +167,22 @@ def _parse_log_line(
         parsed = json.loads(raw_line)
         if isinstance(parsed, dict):
             base["level"] = parsed.get("level", "info")
-            base["message"] = parsed.get("event", parsed.get("message", raw_line))
+            message_key = "event" if "event" in parsed else "message"
+            base["message"] = parsed.get(message_key, raw_line)
             base["timestamp"] = parsed.get("timestamp", _iso_now())
-            # Preserve any extra structlog fields
             for key in ("logger", "exc_info", "stack_info"):
                 if key in parsed:
                     base[key] = parsed[key]
+            fields = {
+                key: value
+                for key, value in parsed.items()
+                if key not in _PAYLOAD_KEYS and key != message_key
+            }
+            if fields:
+                base["fields"] = fields
             return base
-    except json.JSONDecodeError, TypeError, ValueError:
+    except ValueError, TypeError, RecursionError:
+        # Not JSON, or nested deeper than the parser goes
         pass
 
     # Fallback: non-JSON line → wrap as raw
@@ -152,6 +190,155 @@ def _parse_log_line(
     base["message"] = raw_line
     base["timestamp"] = _iso_now()
     return base
+
+
+def encode_line(raw_line: str, *, service: str, instance_id: str, container_name: str) -> str:
+    """One log line as the JSON text to publish; never raises.
+
+    A line that cannot be parsed or encoded at all goes out raw, cut.
+    """
+    try:
+        payload = _parse_log_line(
+            raw_line, service=service, instance_id=instance_id, container_name=container_name
+        )
+    except Exception:
+        payload = {
+            "service": service,
+            "instance_id": instance_id,
+            "container_name": container_name,
+            "level": RAW_LEVEL,
+            "message": raw_line,
+            "timestamp": _iso_now(),
+        }
+    return encode_payload(payload)
+
+
+# One encoder for every line: ``json.dumps`` with any non-default argument
+# builds a new encoder per call.
+_STRICT_JSON = json.JSONEncoder(allow_nan=False)
+
+
+def _json(value: Any) -> str | None:
+    """Strict JSON of ``value``, or ``None`` where it has none (NaN, too deep)."""
+    try:
+        return _STRICT_JSON.encode(value)
+    except ValueError, TypeError, RecursionError:
+        return None
+
+
+def _as_text(value: Any) -> str:
+    """``value`` as text for a reader, whatever it is; never raises."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str)
+    except Exception:
+        return f"<{type(value).__name__} that cannot be shown>"
+
+
+def _cut(text: str, limit: int) -> str:
+    """``text`` cut so that its JSON is at most ``limit`` bytes, ``…`` marking the cut."""
+    if len(text) <= limit // 6:  # JSON escapes a character into at most 6
+        return text
+    keep = min(len(text), limit)
+    while keep > 0:
+        candidate = text[:keep] + "…" if keep < len(text) else text
+        size = len(json.dumps(candidate))
+        if size <= limit:
+            return candidate
+        keep = keep * limit // size - 1
+    return "…"
+
+
+def _bounded(value: Any) -> tuple[Any, int, bool]:
+    """``value``, or its text cut to ``MAX_FIELD_BYTES``; its JSON size; whether it changed."""
+    encoded = _json(value)
+    if encoded is not None and len(encoded) <= MAX_FIELD_BYTES:
+        return value, len(encoded), False
+    text = _cut(encoded if encoded is not None else _as_text(value), MAX_FIELD_BYTES)
+    return text, len(json.dumps(text)), True
+
+
+def encode_payload(payload: dict[str, Any]) -> str:
+    """The payload as the JSON text to publish, within the limits; never raises.
+
+    A payload of at most ``MAX_FIELD_BYTES`` holds no value over a limit
+    and is published as it is, serialised once, as before.  A larger one:
+    every value of ``fields`` and every text of the payload above
+    ``MAX_FIELD_BYTES`` becomes its JSON text, cut; values without JSON
+    (NaN) become text; then the largest entries of ``fields`` are dropped
+    until the payload fits ``MAX_PAYLOAD_BYTES``.  What was cut or dropped
+    is named in ``fields.truncated_fields`` and ``fields.dropped_fields``.
+    """
+    encoded = _json(payload)
+    if encoded is not None and len(encoded) <= MAX_FIELD_BYTES:
+        return encoded
+    try:
+        return _encode_bounded(payload)
+    except Exception:
+        # Nothing a line holds may stop the forwarder: its routing and a cut text
+        message = _cut(_as_text(payload.get("message", "")), MAX_FIELD_BYTES)
+        fallback = {key: payload.get(key) for key in ("service", "instance_id", "container_name")}
+        fallback.update(level=RAW_LEVEL, message=message, timestamp=_iso_now())
+        return json.dumps(fallback, default=str)
+
+
+def _names(keys: list[str]) -> list[str]:
+    """At most ``_MAX_NOTED_NAMES`` key names, each cut, the rest counted."""
+    names = [key[:_MAX_NOTED_NAME_CHARS] for key in keys[:_MAX_NOTED_NAMES]]
+    if len(keys) > _MAX_NOTED_NAMES:
+        names.append(f"… {len(keys) - _MAX_NOTED_NAMES} more")
+    return names
+
+
+def _encode_bounded(payload: dict[str, Any]) -> str:
+    """The slow path of :func:`encode_payload`."""
+    bounded = {key: value for key, value in payload.items() if key != "fields"}
+    truncated: list[str] = []
+    for key in _PAYLOAD_TEXTS:
+        if key in bounded:
+            bounded[key], _, cut = _bounded(bounded[key])
+            if cut:
+                truncated.append(key)
+    for key in ("level", "timestamp", "logger"):
+        if key in bounded and _json(bounded[key]) is None:
+            bounded[key] = _cut(_as_text(bounded[key]), MAX_FIELD_BYTES)
+    fields: dict[str, Any] = {}
+    sizes: dict[str, int] = {}
+    raw_fields = payload.get("fields")
+    for key, value in raw_fields.items() if isinstance(raw_fields, dict) else ():
+        fields[key], size, cut = _bounded(value)
+        # ``"key": value, `` in the payload's JSON
+        sizes[key] = len(json.dumps(key)) + size + 4
+        if cut:
+            truncated.append(key)
+    # Drop the largest entries until the payload, with room for the notes, fits
+    budget = MAX_PAYLOAD_BYTES - len(json.dumps(bounded)) - _NOTES_RESERVE_BYTES
+    total = sum(sizes.values())
+    dropped: list[str] = []
+    for key in sorted(fields, key=lambda name: sizes[name], reverse=True):
+        if total <= budget:
+            break
+        total -= sizes[key]
+        del fields[key]
+        dropped.append(key)
+    notes: dict[str, Any] = {}
+    if truncated:
+        notes["truncated_fields"] = _names(truncated)
+    if dropped:
+        notes["dropped_fields"] = _names(dropped)
+    if fields or notes:
+        bounded["fields"] = {**fields, **notes}
+    encoded = json.dumps(bounded)
+    if len(encoded) <= MAX_PAYLOAD_BYTES:
+        return encoded
+    # The payload's own texts are each within MAX_FIELD_BYTES; without the
+    # fields and with the message cut to a quarter of that it fits
+    bounded["message"] = _cut(_as_text(bounded.get("message", "")), MAX_FIELD_BYTES // 4)
+    bounded.pop("exc_info", None)
+    bounded.pop("stack_info", None)
+    bounded["fields"] = {"dropped_fields": _names(list(sizes)), "truncated_fields": ["message"]}
+    return json.dumps(bounded)
 
 
 def _iso_now() -> str:
@@ -618,17 +805,14 @@ class LogForwarder:
                     if not raw_line:
                         continue
 
-                    payload = _parse_log_line(
+                    message = encode_line(
                         raw_line,
                         service=service,
                         instance_id=instance_id,
                         container_name=name,
                     )
                     try:
-                        await redis.publish(
-                            LOGS_CHANNEL,
-                            json.dumps(payload),
-                        )
+                        await redis.publish(LOGS_CHANNEL, message)
                     except Exception:
                         log.debug(
                             "log_forwarder.publish_failed",
