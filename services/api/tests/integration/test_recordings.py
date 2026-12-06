@@ -58,6 +58,7 @@ class TestRecordings:
                 "finished_at": "2026-11-09T06:01:00Z",
                 "detection_count": 1,
                 "activity": None,
+                "model": None,
             }
         }
         assert body["detection_count"] == 1
