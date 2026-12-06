@@ -2344,6 +2344,17 @@ export interface components {
             /** @default 3 */
             clip_padding_s: number;
             /**
+             * @description Which model analyses; a change takes effect at the worker's next cycle
+             * @default birdnet-2.4
+             * @enum {string}
+             */
+            model: "birdnet-2.4" | "birdnet-plus-3.0-10k-bnl";
+            /**
+             * @description Inference threads of the model, read when a model loads; at most the reference station's four cores
+             * @default 1
+             */
+            thread_count: number;
+            /**
              * @default oldest_first
              * @enum {string}
              */

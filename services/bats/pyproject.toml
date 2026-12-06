@@ -9,7 +9,7 @@ description = "Bat species classification worker for Silvasonic"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "silvasonic-core",
+    "silvasonic-core[enrichment]",
     "numpy",
     "onnxruntime",
     "soundfile",
