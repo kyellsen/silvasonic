@@ -54,20 +54,22 @@ storage:
   warning_percent: 70.0
   critical_percent: 80.0
   emergency_percent: 90.0
-  # How often (seconds) the Janitor checks disk usage, on its own clock.  Range: 10-600.
+  # How often (seconds) the Janitor checks disk usage, on its own clock.  At least 1.
   cleanup_interval_s: 60
   # Recordings deleted per batch, one short transaction.  Housekeeping deletes
   # one batch per cycle; Defensive and Panic go on until the disk is below
-  # critical_percent or 30 s have passed.  Range: 10-500.
+  # critical_percent or 30 s have passed.  At least 1.
   cleanup_batch_files: 50
-  # How often (seconds) the Indexer scans for new WAV files.  Range: 1-30.
+  # How often (seconds) the Indexer scans for new WAV files.  Greater than 0.
   index_interval_s: 2.0
   # Detections older than this many days are deleted in batches; the rollups
-  # are kept (ADR-0037).  null keeps every detection.
+  # are kept (ADR-0037).  0 means never delete: every detection is kept, as
+  # with null.  A negative number of days is refused.
   detection_max_age_days: null
-  # Detections deleted per transaction of that retention.  Range: 1-1000.
+  # Detections deleted per transaction of that retention.  1 to 1000.
   detection_cleanup_batch_rows: 500
-  # How often (seconds) the Janitor checkpoints the WAL.  0 never.  Range: 60-3600.
+  # How often (seconds) the Janitor checkpoints the WAL.  0 means never: the
+  # Janitor does not checkpoint.  A negative interval is refused.
   wal_checkpoint_interval_s: 300
 
 # --- Cloud Sync (section: "sync", v0.6.0) ---

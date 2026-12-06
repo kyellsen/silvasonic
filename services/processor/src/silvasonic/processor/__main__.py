@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from silvasonic.core.database.session import get_session
-from silvasonic.core.schemas.settings import StorageSettings
+from silvasonic.core.schemas.settings import StorageSettings, valid_section
 from silvasonic.core.service import SilvaService
 from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
 from silvasonic.processor.indexer import IndexerState
@@ -89,14 +89,28 @@ class ProcessorService(SilvaService):
 
         Called by ``SilvaService._setup()`` before ``run()``.  Best-effort:
         if the DB is unreachable the base class logs a warning and the
-        service starts with Pydantic defaults.
+        service starts with Pydantic defaults.  A stored value the model
+        refuses costs only its own field, which keeps its value in use, the
+        default at the first load (core's ``valid_section``); the Processor
+        logs ``processor.settings_invalid`` with the field names and the
+        model's messages.
         """
         from silvasonic.core.database.models.system import SettingsSection
 
         async with get_session() as session:
             row = await session.get(SettingsSection, "storage")
             if row is not None and isinstance(row.value, dict):
-                self._settings = StorageSettings(**row.value)
+                settings, rejected = valid_section(StorageSettings, row.value, self._settings)
+                if rejected:
+                    log.error(
+                        "processor.settings_invalid",
+                        section="storage",
+                        errors=[{"field": item.field, "error": item.error} for item in rejected],
+                        replaced="section"
+                        if any(not item.field for item in rejected)
+                        else "fields",
+                    )
+                self._settings = settings
                 log.info(
                     "processor.config_loaded",
                     warning_percent=self._settings.warning_percent,
