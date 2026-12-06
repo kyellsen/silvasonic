@@ -58,7 +58,7 @@ function load(): void {
   const to = range.window.to.toISOString();
   const category = speciesCategories(group);
   const { order, search } = choice;
-  void listing.load((cursor) =>
+  void listing.load((cursor, signal) =>
     call(
       api.GET("/species", {
         params: {
@@ -72,6 +72,7 @@ function load(): void {
             cursor,
           },
         },
+        signal,
       }),
     ),
   );
@@ -84,6 +85,9 @@ $effect(() => {
   void key;
   untrack(load);
 });
+
+// Leaving the page calls off the list's request still under way.
+$effect(() => () => listing.abort());
 
 function hrefOf(chosen: Group): string {
   return addressOf(withGroup(page.url.searchParams, chosen));
