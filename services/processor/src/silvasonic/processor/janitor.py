@@ -21,7 +21,7 @@ empty), the ``uploaded_at IS NOT NULL`` condition is
 skipped in Housekeeping and Defensive modes.  This prevents the Janitor from
 remaining idle until Panic threshold is reached when the Cloud Sync feature is
 disabled.
-The fallback is clearly logged at WARNING level.
+The fallback is logged at WARNING level once per change, not every cycle.
 
 **Analysis-Fallback:** When no analyzer module (``ANALYZER_MODULES``) is
 switched on, new recordings never get an ``analysis_state`` entry, so the
@@ -84,7 +84,8 @@ BATCH_PAUSE_S = 0.05
 #: space comes first.
 FINAL_ANALYSIS_STATES: tuple[str, ...] = ("done", "skipped")
 
-#: The Analysis-Fallback state last logged, so it is logged once per change.
+#: The fallback states last logged (``analysis``, ``cloud_sync``), so each is
+#: logged once per change.
 _logged_fallback: dict[str, bool] = {}
 
 #: Why the Panic filesystem fallback ran: the database could not be used.
@@ -223,6 +224,26 @@ def _fully_analysed(analyzers: Sequence[str]) -> tuple[str, dict[str, object]]:
         params[name] = f'$."{analyzer}".state'
         conditions.append(f"json_extract(analysis_state, :{name}) IN ({final})")
     return " AND ".join(conditions), params
+
+
+def _log_cloud_sync_fallback(active: bool, mode: RetentionMode) -> None:
+    """Log the Cloud-Sync-Fallback when its state changes, not every cycle."""
+    if _logged_fallback.get("cloud_sync", False) == active:
+        return
+    _logged_fallback["cloud_sync"] = active
+    if active:
+        log.warning(
+            "janitor.cloud_sync_fallback_active",
+            mode=mode.value,
+            reason="upload_disabled",
+            detail=(
+                "Cloud sync off or without a target — skipping 'uploaded_at' condition. "
+                "Files will be deleted based on analysis state only "
+                "(Housekeeping) or age only (Defensive)."
+            ),
+        )
+    else:
+        log.info("janitor.cloud_sync_fallback_cleared", mode=mode.value)
 
 
 def _log_analysis_fallback(active: bool) -> None:
@@ -794,21 +815,9 @@ async def run_cleanup(
     try:
         # Check Cloud Sync availability (for Housekeeping/Defensive fallback)
         cloud_sync_active = await is_cloud_sync_enabled(session)
-        if not cloud_sync_active and mode in (
-            RetentionMode.HOUSEKEEPING,
-            RetentionMode.DEFENSIVE,
-        ):
-            result.cloud_sync_fallback = True
-            log.warning(
-                "janitor.cloud_sync_fallback_active",
-                mode=mode.value,
-                reason="upload_disabled",
-                detail=(
-                    "Cloud sync off or without a target — skipping 'uploaded_at' condition. "
-                    "Files will be deleted based on analysis state only "
-                    "(Housekeeping) or age only (Defensive)."
-                ),
-            )
+        if mode in (RetentionMode.HOUSEKEEPING, RetentionMode.DEFENSIVE):
+            result.cloud_sync_fallback = not cloud_sync_active
+            _log_cloud_sync_fallback(result.cloud_sync_fallback, mode)
 
         # Check analyzer availability (for the Housekeeping Analysis-Fallback)
         analyzers: list[str] = []

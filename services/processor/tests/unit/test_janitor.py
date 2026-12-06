@@ -881,3 +881,49 @@ class TestAnalysisFallback:
         assert result.analysis_fallback is False
         assert session.execute.await_count == 2
 
+
+class TestCloudSyncFallbackLog:
+    """The Cloud-Sync-Fallback warning comes once per change, like the Analysis-Fallback."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_logged_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import silvasonic.processor.janitor as janitor
+
+        monkeypatch.setattr(janitor, "_logged_fallback", {})
+
+    @staticmethod
+    def _defensive_session(cloud_sync_active: bool) -> AsyncMock:
+        cloud_sync_result = MagicMock()
+        cloud_sync_result.fetchone.return_value = (cloud_sync_active,)
+        find_result = MagicMock()
+        find_result.fetchall.return_value = []
+        session = AsyncMock()
+        session.execute.side_effect = [cloud_sync_result, find_result]
+        return session
+
+    async def test_logged_once_per_change(self) -> None:
+        """Off, off, on: one warning, one cleared line; the result field every cycle."""
+        from silvasonic.processor.janitor import run_cleanup
+
+        sessions = [self._defensive_session(active) for active in (False, False, True)]
+        with patch("silvasonic.processor.janitor.log") as mock_log:
+            results = [
+                await run_cleanup(
+                    session,
+                    Path("/data/recorder"),
+                    StorageSettings(),
+                    mode=RetentionMode.DEFENSIVE,
+                    disk_pct=85.0,
+                )
+                for session in sessions
+            ]
+
+        assert [r.cloud_sync_fallback for r in results] == [True, True, False]
+        warnings = [c.args[0] for c in mock_log.warning.call_args_list]
+        assert warnings.count("janitor.cloud_sync_fallback_active") == 1
+        infos = [c.args[0] for c in mock_log.info.call_args_list]
+        assert infos.count("janitor.cloud_sync_fallback_cleared") == 1
+        completes = [
+            c for c in mock_log.info.call_args_list if c.args[0] == "janitor.cycle_complete"
+        ]
+        assert [c.kwargs["cloud_sync_fallback"] for c in completes] == [True, True, False]
