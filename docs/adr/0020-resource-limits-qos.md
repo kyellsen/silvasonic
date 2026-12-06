@@ -23,6 +23,8 @@ Every container sets `memory_limit` and `cpu_limit` (Tier 2) or `mem_limit` and 
 *   **The `managed` blocks** of `compose.yml` are templates. `tests/unit/test_compose_limits.py` holds them equal to the Controller's values and fails for a service without both limits.
 *   **How a value is chosen:** the largest private memory measured on the Raspberry Pi 5 with `scripts/measure_station.py`, times about 1.5, rounded up. A container's page cache counts against its limit too and is reclaimed inside it, so a limit near the private peak costs cache, not data. Where a load was not part of the measurement, the source line says so and what it adds.
 
+**Budget of the default station (amended 2026-12-06).** Kyell set the default board on 2026-12-06: a Raspberry Pi 5 with 4 GB and a 256 GB card; a Pi 5 with 8 GB and an NVMe serves testing and the prototype. The limits of a default station, two Recorders and every analysis worker, add up to at most 2560 MiB. That leaves about 1.4 GiB of the board's roughly 4030 MiB for the kernel, systemd, the Podman service and the page cache. `tests/unit/test_compose_limits.py` adds them up and fails above that, and its message names the parts. Limits are ceilings, not reservations: the stack measured on 2026-12-05 used about 700 MiB of private memory. A third microphone adds one Recorder limit; a model that needs more than its worker's limit does not fit until a measurement makes room.
+
 ### 2.2. OOM Priority Hierarchy
 
 The `oom_score_adj` parameter tells the Linux kernel which processes to kill first when memory is exhausted. Range: -1000 (never kill) to +1000 (kill first).

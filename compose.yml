@@ -241,7 +241,7 @@ services:
     # Resource Limits & QoS (ADR-0020) — template only. The Controller's
     # RecorderEnv holds the values a station runs with; a unit test keeps these
     # equal to them (tests/unit/test_compose_limits.py).
-    mem_limit: 512m
+    mem_limit: 256m
     cpus: 1.0
     oom_score_adj: -999 # Protected: OOM Killer kills this LAST
 

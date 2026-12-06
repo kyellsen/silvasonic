@@ -295,7 +295,9 @@ class RecorderEnvConfig(BaseSettings):
 
     NETWORK: str = "silvasonic-net"
     WORKSPACE_PATH: str = "/mnt/data/workspace"
-    RECORDER_MEMORY_LIMIT: str = "512m"
+    # At most 63 MiB private on the Pi 5 (2026-12-05); the rest of the limit is
+    # its page cache, reclaimed inside it. Fits the 4 GB budget (ADR-0020 §2.1).
+    RECORDER_MEMORY_LIMIT: str = "256m"
     RECORDER_CPU_LIMIT: float = 1.0
     RECORDER_WORKSPACE_LOCAL: str | None = None
     REDIS_URL: str = "redis://localhost:6379/0"
