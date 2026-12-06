@@ -1,7 +1,8 @@
 // What is sounding (web_interface_shell.md §7): one clip at a time, played by
 // one audio element, shown in the player bar while it plays. The media come
-// from the URL fields of the API (`clip_url`); a station that does not serve
-// them yet answers with an error, which the bar and the inspector say.
+// from the URL fields of the API (`clip_url`, `audio_url`). A file the station
+// does not deliver (`410 media_unavailable`, no answer) fails that track
+// alone, which the bar and the inspector say; the next one is tried as usual.
 import type { Schemas } from "#lib/api/client.ts";
 
 export interface Track {
@@ -21,10 +22,8 @@ class Player {
   playing = $state(false);
   /** 0 to 1. */
   progress = $state(0);
-  /** The station did not deliver the clip. */
+  /** The station did not deliver what plays now. */
   failed = $state(false);
-  /** Set once a clip failed to load: the station serves no media (yet). */
-  mediaUnavailable = $state(false);
   #audio: HTMLAudioElement | null = null;
 
   #element(): HTMLAudioElement {
@@ -46,7 +45,6 @@ class Player {
     audio.addEventListener("error", () => {
       this.playing = false;
       this.failed = true;
-      this.mediaUnavailable = true;
     });
     this.#audio = audio;
     return audio;
@@ -76,6 +74,11 @@ class Player {
     const audio = this.#audio;
     if (!audio || this.failed || !(audio.duration > 0)) return;
     audio.currentTime = Math.min(1, Math.max(0, share)) * audio.duration;
+  }
+
+  /** Whether this file was asked for last and the station did not deliver it. */
+  failedOn(src: string): boolean {
+    return this.failed && this.track?.src === src;
   }
 
   /** Stops the clip; the bar disappears. */

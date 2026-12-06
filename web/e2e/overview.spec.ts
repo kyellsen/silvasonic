@@ -240,14 +240,23 @@ test("a detection opens in the details and closes again", async ({ page }, testI
   }
 });
 
-test("a clip that the API does not serve yet is named as missing", async ({ page }, testInfo) => {
+test("a clip the station does not deliver is named as missing, and only that clip", async ({
+  page,
+}, testInfo) => {
   const phone = onPhone(testInfo.project.name);
   await playBack(page);
   await page.goto("/?range=season");
-  await page.getByTestId("latest-detections").getByRole("button").first().click();
+  const latest = page.getByTestId("latest-detections").getByRole("button");
+  await latest.first().click();
   const shown = details(page, phone).getByTestId("detection-details");
   await shown.getByRole("button", { name: "Play clip" }).click();
   await expect(shown.locator('[data-state="unavailable"]')).toBeVisible();
+  await expect(shown).toContainText("Clip not available");
+  // Another detection's clip is offered as usual.
+  if (phone)
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  await latest.nth(1).click();
+  await expect(shown.getByRole("button", { name: "Play clip" })).toBeVisible();
 });
 
 test("a new language renames the open detection and the clip in the bar", async ({
