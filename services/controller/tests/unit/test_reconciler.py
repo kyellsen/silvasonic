@@ -175,11 +175,94 @@ class TestMicrophoneStateEvaluator:
         # K-01: the reconciler keeps this microphone's running Recorder
         assert evaluator.failed_hardware_ids == {"broken-mic"}
 
+    async def test_only_a_missing_name_is_held(self) -> None:
+        """No spec before the scan stored a name; a stored name of another profile is used."""
+        profile = MagicMock()
+        profile.slug = "p"
+        evaluator = MicrophoneStateEvaluator()
+
+        for stored, held in ((None, True), ("old-profile-tea", False)):
+            device = MagicMock()
+            device.hardware_id = "mic-01"
+            device.profile_slug = "p"
+            device.workspace_name = stored
+            session = FakeSession(microphones=[device], profile=profile)
+            with patch(
+                "silvasonic.controller.reconciler.build_recorder_spec",
+                return_value=_make_spec(),
+            ):
+                specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+            assert (specs == []) is held
+            assert evaluator.failed_hardware_ids == ({"mic-01"} if held else set())
+
+    async def test_each_hold_warns_once_it_outlasts_a_scan(self) -> None:
+        """Info on entry, a warning after a few cycles, and again after a release (M2, L5)."""
+        from silvasonic.controller.reconciler import HELD_WARN_CYCLES
+
+        profile = MagicMock()
+        profile.slug = "p"
+        device = MagicMock()
+        device.hardware_id = "mic-01"
+        device.profile_slug = "p"
+        evaluator = MicrophoneStateEvaluator()
+
+        async def cycle(stored: str | None) -> None:
+            device.workspace_name = stored
+            session = FakeSession(microphones=[device], profile=profile)
+            with patch(
+                "silvasonic.controller.reconciler.build_recorder_spec",
+                return_value=_make_spec(),
+            ):
+                await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        with patch("silvasonic.controller.reconciler.log") as log:
+            for stored in [None] * (HELD_WARN_CYCLES + 2) + ["p-tea"] + [None] * HELD_WARN_CYCLES:
+                await cycle(stored)
+
+        def calls(level: MagicMock, event: str) -> list[int]:
+            return [c.kwargs["cycles"] for c in level.call_args_list if c.args[0] == event]
+
+        unclaimed = "reconciler.workspace_name_unclaimed"
+        assert calls(log.warning, unclaimed) == [HELD_WARN_CYCLES, HELD_WARN_CYCLES]
+        assert calls(log.info, unclaimed) == [1, 1]
+        released = [
+            c for c in log.info.call_args_list if c.args[0] == "reconciler.microphone_released"
+        ]
+        assert len(released) == 1
+
+    async def test_two_specs_of_one_name_are_never_merged(self) -> None:
+        """A name claimed twice holds both microphones; neither replaces the other."""
+        first, second = MagicMock(), MagicMock()
+        first.hardware_id, second.hardware_id = "mic-a", "mic-b"
+        for mic in (first, second):
+            mic.profile_slug = "p"
+            mic.workspace_name = "test"
+        profile = MagicMock()
+        profile.slug = "p"
+        session = FakeSession(microphones=[first, second], profile=profile)
+        evaluator = MicrophoneStateEvaluator()
+
+        with (
+            patch(
+                "silvasonic.controller.reconciler.build_recorder_spec",
+                side_effect=[_make_spec(), _make_spec()],
+            ),
+            patch("silvasonic.controller.reconciler.log") as log,
+        ):
+            specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        assert specs == []
+        assert evaluator.failed_hardware_ids == {"mic-a", "mic-b"}
+        events = [c.args[0] for c in log.warning.call_args_list]
+        assert events == ["reconciler.workspace_name_claimed_twice"] * 2
+
     async def test_spec_build_failure_is_forgotten_once_the_spec_builds(self) -> None:
         """failed_hardware_ids holds only the failures of the latest evaluate()."""
         device = MagicMock()
         device.hardware_id = "mic-01"
         device.profile_slug = "fixed_profile"
+        device.workspace_name = "test"  # the name the scan stored
         profile = MagicMock()
         profile.slug = "fixed_profile"
         session = FakeSession(microphones=[device], profile=profile)
@@ -338,172 +421,6 @@ class TestReconciliationLoop:
         call_kwargs = mock_upsert.call_args
         assert call_kwargs.kwargs["profile_slug"] == "ultramic_384"
         assert call_kwargs.kwargs["enrollment_state"] == "enrolled"
-
-    async def test_rescan_hardware_sets_workspace_name(self) -> None:
-        """_rescan_hardware persists workspace_name on enrolled microphones.
-
-        Regression test for Bug #1: The Controller must compute and store
-        ``microphones.workspace_name`` during enrollment. The Processor Indexer
-        uses this column to resolve filesystem paths to the device's identity.
-
-        If this test fails, the cross-service contract is broken and the
-        Indexer will silently skip all recordings (``device_not_registered``).
-
-        See: Log Analysis Report 2026-03-30 — Bug #1 (Name-Mismatch).
-        """
-        from silvasonic.controller.device_scanner import DeviceInfo
-        from silvasonic.controller.profile_matcher import MatchResult
-
-        mgr = MagicMock()
-        scanner = MagicMock()
-        matcher = MagicMock()
-
-        device_info = DeviceInfo(
-            alsa_card_index=2,
-            alsa_name="UltraMic 384K EVO",
-            alsa_device="hw:2,0",
-            usb_vendor_id="0869",
-            usb_product_id="0389",
-            usb_serial="00000000034F",
-        )
-        scanner.scan.return_value = ScanResult(devices=[device_info])
-
-        match_result = MatchResult(
-            profile_slug="ultramic_384_evo",
-            score=100,
-            auto_enroll=True,
-        )
-        matcher.match = AsyncMock(return_value=match_result)
-
-        loop = ReconciliationLoop(
-            mgr,
-            device_scanner=scanner,
-            profile_matcher=matcher,
-            interval=1.0,
-        )
-
-        mock_session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = []
-        mock_session.execute = AsyncMock(return_value=mock_result)
-
-        # Mock device returned by upsert — starts without workspace_name
-        mock_device = MagicMock()
-        mock_device.hardware_id = "0869-0389-00000000034F"
-        mock_device.hardware = {
-            "usb_serial": "00000000034F",
-            "usb_vendor_id": "0869",
-            "usb_product_id": "0389",
-        }
-        mock_device.workspace_name = None
-        mock_device.profile_slug = "ultramic_384_evo"
-
-        with (
-            patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.upsert_microphone",
-                new_callable=AsyncMock,
-                return_value=mock_device,
-            ),
-            patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
-                new_callable=AsyncMock,
-                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
-            ),
-        ):
-            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_get_session.return_value.__aexit__ = AsyncMock()
-            await loop._rescan_hardware()
-
-        # Critical assertion: workspace_name must be set
-        assert mock_device.workspace_name == "ultramic-384-evo-034f", (
-            f"Contract violation: Reconciler did not set workspace_name. "
-            f"Microphone '{mock_device.hardware_id}' has workspace_name="
-            f"{mock_device.workspace_name!r} instead of 'ultramic-384-evo-034f'."
-        )
-
-    async def test_rescan_hardware_respects_manual_enrollment_workspace_name(self) -> None:
-        """_rescan_hardware persists workspace_name on manually enrolled microphones.
-
-        Regression test: When auto_enroll is False, but the device object loaded
-        from DB already contains a profile_slug, generate_workspace_name must still
-        run to ensure cross-service processor contract is fulfilled.
-        """
-        from silvasonic.controller.device_scanner import DeviceInfo
-        from silvasonic.controller.profile_matcher import MatchResult
-
-        mgr = MagicMock()
-        scanner = MagicMock()
-        matcher = MagicMock()
-
-        device_info = DeviceInfo(
-            alsa_card_index=2,
-            alsa_name="UltraMic 384K EVO",
-            alsa_device="hw:2,0",
-            usb_vendor_id="0869",
-            usb_product_id="0389",
-            usb_serial="00000000034F",
-        )
-        scanner.scan.return_value = ScanResult(devices=[device_info])
-
-        # auto_enroll is FALSE here (manual UI assignment scenario)
-        match_result = MatchResult(
-            profile_slug=None,
-            score=0,
-            auto_enroll=False,
-        )
-        matcher.match = AsyncMock(return_value=match_result)
-
-        loop = ReconciliationLoop(
-            mgr,
-            device_scanner=scanner,
-            profile_matcher=matcher,
-            interval=1.0,
-        )
-
-        mock_session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = []
-        mock_session.execute = AsyncMock(return_value=mock_result)
-
-        # Mock device returned by upsert — starts without workspace_name, but HAS a profile_slug!
-        mock_device = MagicMock()
-        mock_device.hardware_id = "0869-0389-00000000034F"
-        mock_device.hardware = {
-            "usb_serial": "00000000034F",
-            "usb_vendor_id": "0869",
-            "usb_product_id": "0389",
-        }
-        mock_device.workspace_name = None
-        mock_device.profile_slug = "ultramic_384_evo"  # Simulates persistent manual assignment
-
-        with (
-            patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.upsert_microphone",
-                new_callable=AsyncMock,
-                return_value=mock_device,
-            ),
-            patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
-                new_callable=AsyncMock,
-                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
-            ),
-        ):
-            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_get_session.return_value.__aexit__ = AsyncMock()
-            await loop._rescan_hardware()
-
-        # Critical assertion: workspace_name must be set, because mock_device.profile_slug is truthy
-        assert mock_device.workspace_name == "ultramic-384-evo-034f", (
-            f"Contract violation: Reconciler did not set workspace_name for manually "
-            f"enrolled device. Microphone '{mock_device.hardware_id}' has workspace_name="
-            f"{mock_device.workspace_name!r} instead of 'ultramic-384-evo-034f'."
-        )
 
     async def test_rescan_hardware_without_matcher(self) -> None:
         """_rescan_hardware upserts microphones with pending state when no matcher."""

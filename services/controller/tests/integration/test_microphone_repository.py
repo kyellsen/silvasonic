@@ -146,3 +146,41 @@ class TestUpsertMicrophone:
 
         # Should NOT overwrite existing profile
         assert microphone.profile_slug == "custom_profile"
+
+
+class TestWorkspaceName:
+    """The scan's upsert stores the name the Processor's Indexer resolves (Bug #1)."""
+
+    async def test_an_auto_enrolled_microphone_gets_its_name(
+        self, session_factory: async_sessionmaker[AsyncSession], device_info: DeviceInfo
+    ) -> None:
+        async with session_factory() as session:
+            session.add(MicrophoneProfile(slug="ultramic_384_evo", name="Test Profile", config={}))
+            microphone = await upsert_microphone(
+                device_info, session, profile_slug="ultramic_384_evo", enrollment_state="enrolled"
+            )
+            await session.commit()
+
+        assert microphone.workspace_name == "ultramic-384-evo-c123"
+
+    async def test_a_profile_assigned_by_hand_gets_its_name_at_the_next_scan(
+        self, session_factory: async_sessionmaker[AsyncSession], device_info: DeviceInfo
+    ) -> None:
+        async with session_factory() as session:
+            session.add(MicrophoneProfile(slug="ultramic_384_evo", name="Test Profile", config={}))
+            microphone = await upsert_microphone(device_info, session)
+            await session.commit()
+        assert microphone.workspace_name is None
+
+        # The Station API sets the profile; the scan matches nothing.
+        async with session_factory() as session:
+            row = await session.get(Microphone, microphone.id)
+            assert row is not None
+            row.profile_slug = "ultramic_384_evo"
+            row.enrollment_state = "enrolled"
+            await session.commit()
+        async with session_factory() as session:
+            rescanned = await upsert_microphone(device_info, session)
+            await session.commit()
+
+        assert rescanned.workspace_name == "ultramic-384-evo-c123"

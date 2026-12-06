@@ -165,6 +165,15 @@ The Controller starts a Recorder for a Microphone **only** when all of the follo
 
 If any condition is not met, the Controller will not start (or will stop) the Recorder for that Microphone.
 
+Two further rules keep a Recorder out of another microphone's container and workspace directory:
+
+*   **The workspace name is claimed, once.** A Recorder starts only under the name the hardware scan stored in `workspace_name`: derived from the first profile's slug and a hardware suffix, numbered when another microphone holds it (K-02). A first profile assigned through the Station API waits for the next scan, about a second (`reconciler.workspace_name_unclaimed`, info at once, a warning after three cycles). Once stored, the name is the microphone's identity: a changed or removed profile never moves or frees it, and the Recorder is built under it with the new profile's config, so the slug in the name may be an earlier profile's. The Indexer finds every segment under the name it was recorded under, and no other microphone can inherit them.
+*   **One microphone per name.** Two specs of one container name are never merged into one. With the rule above and the UNIQUE column this cannot happen; if it does, both microphones are held (`reconciler.workspace_name_claimed_twice`, a warning at once).
+
+A microphone held by either rule, or whose spec fails to build, gets no Recorder. A Recorder already running for it is hidden from the sync and keeps recording, with two exceptions: a Recorder whose heartbeat is stale is stopped as always (step 3.5) and is not started again while the hold lasts, and a container under a name another microphone's spec wants is stopped so that name goes back to its owner (step 3.6). Each time a microphone enters a hold it is logged again, and `reconciler.microphone_released` marks its end.
+
+The scan matches a profile only onto a microphone still `pending`. An `ignored` set through the Station API stays ignored when a new profile would match. A microphone set back to `pending` is matched again at the next scan. Unplugging and replugging keeps the row, and with it `ignored`; a microphone without a USB serial moved to another port has a new `hardware_id`, so it gets a new row and may be enrolled.
+
 ### Enrollment State Machine
 
 | Transition           | Payload Effect                                       | Controller Action                                            |
@@ -240,13 +249,14 @@ Re-plugging a microphone must re-activate the same Recorder with the same worksp
 | USB device **with** serial number    | `{vendor_id}-{product_id}-{serial}`       | ✅ Globally unique, survives port changes   |
 | USB device **without** serial number | `{vendor_id}-{product_id}-port{bus_path}` | ⚠️ Stable as long as same physical USB port |
 
-The stable device ID is stored as `microphones.hardware_id` (unique; the primary key `microphones.id` is a UUIDv7 that other tables reference) and determines:
+The stable device ID is stored as `microphones.hardware_id` (unique; the primary key `microphones.id` is a UUIDv7 that other tables reference). It is the **Redis instance ID** (`silvasonic:status:{device_id}`), and the scan finds the microphone's row by it.
 
-*   **Recorder container name:** `silvasonic-recorder-{slug}-{suffix}` (e.g. `silvasonic-recorder-ultramic-384-evo-034f`)
-*   **Workspace directory:** `workspace/recorder/{slug}-{suffix}/`
-*   **Redis instance ID:** `silvasonic:status:{device_id}`
+The Recorder's name and directory come from the microphone's **workspace name**, stored in `microphones.workspace_name`:
 
-The **suffix** is derived from the device's hardware identity (last 4 chars of USB serial, USB bus path, or ALSA card index). The **slug** comes from the assigned Microphone Profile.
+*   **Recorder container name:** `silvasonic-recorder-{workspace_name}` (e.g. `silvasonic-recorder-ultramic-384-evo-034f`)
+*   **Workspace directory:** `workspace/recorder/{workspace_name}/`
+
+The scan claims the workspace name once, as `{slug}-{suffix}`. The **slug** is that of the profile the microphone had when the name was claimed; the **suffix** is derived from the device's hardware identity (last 4 chars of USB serial, USB bus path, or ALSA card index). A later profile change never renames it, so the slug in the name may be an earlier profile's (see [Microphone State Evaluation](#microphone-state-evaluation)).
 
 This ensures that **re-plugging a microphone re-activates the same Recorder** with the same workspace, storage, and identity — no duplicate Recorders are created.
 

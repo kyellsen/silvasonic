@@ -1136,8 +1136,8 @@ class TestContainerNameSuffixUniqueness:
     """Verify container names are collision-free when devices share a profile.
 
     Two devices with the SAME profile slug but different USB serials must
-    produce container names that differ only by the _short_suffix() (last 4
-    hex chars of the serial).  This test validates the complete naming
+    produce container names that differ only by the device suffix (the
+    serial's hex characters).  This test validates the complete naming
     pipeline from device upsert → evaluate → spec generation.
     """
 
@@ -1240,7 +1240,7 @@ class TestContainerNameSuffixUniqueness:
     ) -> None:
         """Device without USB serial uses bus_path as suffix fallback.
 
-        Verifies _short_suffix() fallback chain:
+        Verifies the device suffix fallback chain:
         serial → bus_path → alsa_card_index.
         """
         engine = create_station_engine(station_db)
