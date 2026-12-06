@@ -24,7 +24,8 @@ import UploadsCard from "#lib/station/UploadsCard.svelte";
 const storage = new Query<Schemas["Storage"]>();
 
 function load(): void {
-  void storage.load(() => call(api.GET("/storage")));
+  // Skipped while the last read is still on its way.
+  void storage.refresh((signal) => call(api.GET("/storage", { signal })));
 }
 
 onMount(() => {
@@ -32,7 +33,10 @@ onMount(() => {
   const timer = setInterval(() => {
     if (document.visibilityState === "visible") load();
   }, REFRESH_MS);
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    storage.abort();
+  };
 });
 
 const BAR: Record<string, string> = {

@@ -260,3 +260,104 @@ test("an upload that is switched off shows its state, not a queue", async ({ pag
   await expect(page.getByTestId("tile-upload")).toContainText("Switched off");
   await expect(page.getByTestId("tile-upload")).not.toContainText("In the queue");
 });
+
+/** Counts the requests of an API path a page makes. */
+function counting(page: Page, path: string): () => number {
+  let count = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === `/api/v1${path}`) count += 1;
+  });
+  return () => count;
+}
+
+/** Holds every coverage read without an answer until the test ends. */
+async function hangCoverage(page: Page): Promise<() => void> {
+  let release = () => {};
+  const held = new Promise<void>((done) => {
+    release = done;
+  });
+  await page.route("**/api/v1/stats/recordings/coverage?*", async (route) => {
+    await held;
+    await route.fallback().catch(() => {});
+  });
+  return release;
+}
+
+/** Counts the coverage reads the page called off. */
+function calledOff(page: Page): () => number {
+  let count = 0;
+  page.on("requestfailed", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/stats/recordings/coverage") count += 1;
+  });
+  return () => count;
+}
+
+test("a hanging coverage read is not asked again as the clock ticks", async ({ page }) => {
+  await playBack(page, {}, { ticking: true });
+  const release = await hangCoverage(page);
+  const coverage = counting(page, "/stats/recordings/coverage");
+  const summary = counting(page, "/stats/summary");
+  await page.goto("/");
+  await expect.poll(coverage).toBe(1);
+  await expect.poll(summary).toBe(1);
+  // Two ticks: the cards whose answer came are read again, coverage is not.
+  await page.clock.runFor(60_000);
+  await expect.poll(summary).toBe(2);
+  await page.clock.runFor(60_000);
+  await expect.poll(summary).toBe(3);
+  expect(coverage()).toBe(1);
+  release();
+});
+
+test("another range calls off the coverage read still on its way", async ({ page }, testInfo) => {
+  await playBack(page, {}, { ticking: true });
+  const release = await hangCoverage(page);
+  const coverage = counting(page, "/stats/recordings/coverage");
+  const off = calledOff(page);
+  await page.goto("/");
+  await expect.poll(coverage).toBe(1);
+  if (onPhone(testInfo.project.name)) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await expect(page).toHaveURL(/[?&]range=7d\b/);
+  await expect.poll(off).toBe(1);
+  await expect.poll(coverage).toBe(2);
+  release();
+});
+
+test("leaving the Overview calls off its coverage read", async ({ page }, testInfo) => {
+  await playBack(page, {}, { ticking: true });
+  const release = await hangCoverage(page);
+  const coverage = counting(page, "/stats/recordings/coverage");
+  const off = calledOff(page);
+  await page.goto("/");
+  await expect.poll(coverage).toBe(1);
+  const nav = onPhone(testInfo.project.name)
+    ? page.getByTestId("tab-bar")
+    : page.getByTestId("menu");
+  await nav.getByRole("link", { name: "Station" }).click();
+  await expect(page).toHaveURL(/\/station\b/);
+  await expect.poll(off).toBe(1);
+  release();
+});
+
+test("a season is read again every quarter of an hour, not every minute", async ({ page }) => {
+  await playBack(page, {}, { ticking: true });
+  // The recorded station serves no coverage for a season; the summary and the
+  // timeline stand for every card of the page.
+  const summary = counting(page, "/stats/summary");
+  const timeline = counting(page, "/stats/detections/timeline");
+  await page.goto("/?range=season");
+  await expect.poll(summary).toBe(1);
+  await page.clock.runFor(5 * 60_000);
+  // Give a read the ticks might have started the time to show up.
+  await page.waitForTimeout(300);
+  expect(summary()).toBe(1);
+  expect(timeline()).toBe(1);
+  await page.clock.runFor(10 * 60_000);
+  await expect.poll(summary).toBe(2);
+  await expect.poll(timeline).toBe(2);
+});
