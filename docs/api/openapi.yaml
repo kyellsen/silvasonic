@@ -590,8 +590,9 @@ paths:
         station does not have is `422` (`unknown_profile`), and one whose settings do not
         validate is `422` (`invalid_profile`). A profile changes only before the
         microphone's first recording: once it has one, it keeps its profile, `409`
-        (`profile_assigned`), because the Recorder's workspace directory is named after
-        the profile and the recordings are filed under it. Before that, a profile assigned
+        (`profile_assigned`), because its recordings were made with that profile's
+        settings. The microphone's workspace name is assigned by the station with its
+        first profile and stays, whatever profile follows. Before that, a profile assigned
         by mistake is changed or removed while the microphone, as stored, records nothing:
         switch it off (`enabled: false`) or set it to `pending` first, in a change of its
         own; else `409` (`microphone_active`). The new profile takes effect with the

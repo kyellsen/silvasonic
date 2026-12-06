@@ -388,7 +388,7 @@ class TestRefused:
         contract: dict[str, Any],
         new: str | None,
     ) -> None:
-        """409 ``profile_assigned``: recordings are filed under it, even switched off."""
+        """409 ``profile_assigned``: its recordings were made with it, even switched off."""
         mic = await _added(station, profile_slug=SLUG, enabled=False, enrollment_state="pending")
         await station.add(recording(mic))
         before = await _row(station, mic.id)

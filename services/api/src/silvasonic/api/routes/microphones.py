@@ -14,14 +14,14 @@ owns the connection, the hardware facts and the workspace name.
 *   **A profile changes only before the first recording.**  A microphone
     takes any profile the station has whose settings validate
     (``422 unknown_profile``, ``422 invalid_profile``).  Once it has a
-    recording, it keeps its profile (``409 profile_assigned``): the
-    Recorder's workspace directory is named after the profile
-    (``generate_workspace_name``), and the Indexer files a directory under
-    the microphone whose ``workspace_name`` it is.  Before that, a profile
-    is changed or removed only while the stored state records nothing —
-    switched off or not enrolled (``409 microphone_active``); the Controller's
-    scan then lets the workspace name follow, and keeps the old one while
-    its directory still holds a segment.  The state the Recorders report is
+    recording, it keeps its profile (``409 profile_assigned``): its
+    recordings were made with that profile's settings, and one microphone's
+    recordings stay one series.  Before that, a profile is changed or
+    removed only while the stored state records nothing — switched off or
+    not enrolled (``409 microphone_active``).  The workspace name is no
+    concern of the API: the Controller's scan assigns it with the first
+    profile, and it stays the microphone's identity whatever profile
+    follows (``generate_workspace_name``).  The state the Recorders report is
     no condition: it is a moment's reading, and a Recorder before its first
     heartbeat would read as idle.
 *   **Enrolled needs a profile.**  Enrolling a microphone that has no
@@ -186,8 +186,7 @@ def profile_assigned() -> ApiError:
     return ApiError(
         409,
         "profile_assigned",
-        "This microphone has recordings, filed under the workspace its profile names; "
-        "it keeps that profile.",
+        "This microphone has recordings made with its profile's settings; it keeps that profile.",
     )
 
 
