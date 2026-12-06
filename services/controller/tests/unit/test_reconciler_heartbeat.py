@@ -299,6 +299,58 @@ class TestReconcilerHeartbeatHealth:
         assert len(actual) == 0
         mgr.stop_and_remove.assert_called_once_with(name)
 
+    async def test_a_recorder_reporting_an_error_is_removed_after_grace(self) -> None:
+        """The Recorder path is unchanged: its error heartbeat still removes it."""
+        name = "silvasonic-recorder-mic6"
+        container = {
+            "name": name,
+            "labels": {"io.silvasonic.service": "recorder", "io.silvasonic.device_id": "mic6"},
+        }
+        loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
+        loop._unhealthy_since[name] = time.monotonic() - 46.0
+        redis_data = {"silvasonic:status:mic6": _make_heartbeat(health_status="error")}
+
+        mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
+
+        assert actual == []
+        mgr.stop_and_remove.assert_called_once_with(name)
+
+    @pytest.mark.parametrize("worker", ["birdnet", "bats"])
+    async def test_a_worker_reporting_an_error_is_kept(self, worker: str) -> None:
+        """A held analysis worker is alive and says why: a new container fixes nothing."""
+        name = f"silvasonic-{worker}"
+        container = {
+            "name": name,
+            "labels": {"io.silvasonic.service": worker, "io.silvasonic.device_id": worker},
+        }
+        loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
+        redis_data = {f"silvasonic:status:{worker}": _make_heartbeat(health_status="error")}
+
+        # As long in error as a Recorder that is removed
+        loop._unhealthy_since[name] = time.monotonic() - 46.0
+        mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
+
+        assert [c["name"] for c in actual] == [name]
+        mgr.stop_and_remove.assert_not_called()
+        assert name not in loop._unhealthy_since
+
+    async def test_a_worker_with_a_stale_heartbeat_is_still_removed(self) -> None:
+        """A worker that stopped publishing is hung, error or not: it is replaced."""
+        name = "silvasonic-birdnet"
+        container = {
+            "name": name,
+            "labels": {"io.silvasonic.service": "birdnet", "io.silvasonic.device_id": "birdnet"},
+        }
+        loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
+        heartbeat = _make_heartbeat(timestamp=1000.0, health_status="error")
+        redis_data = {"silvasonic:status:birdnet": heartbeat}
+        loop._heartbeat_seen[name] = (1000.0, time.monotonic() - 46.0)
+
+        mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
+
+        assert actual == []
+        mgr.stop_and_remove.assert_called_once_with(name)
+
     async def test_invalid_heartbeat_json_removes_container_after_grace(self) -> None:
         """Unparseable JSON → treated as unhealthy once it persists."""
         name = "silvasonic-recorder-mic5"

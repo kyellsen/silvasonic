@@ -27,11 +27,19 @@ from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import get_session
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: ``io.silvasonic.service`` of the analysis workers. A worker whose
+#: heartbeat reports an error is alive and says why (a model that does not
+#: load, a refused database version): a new container fixes none of it, and
+#: every start hashes the model files beside the Recorder. Only a stale or
+#: missing heartbeat removes one.
+WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -380,7 +388,9 @@ class ReconciliationLoop:
     ) -> list[dict[str, object]]:
         """Stop unhealthy device containers and return the ones kept.
 
-        Containers without a device label are not heartbeat-checked.
+        Containers without a device label are not heartbeat-checked. An
+        analysis worker (``WORKER_SERVICES``) is removed only for a stale,
+        missing or unreadable heartbeat, never for one that reports an error.
         """
         healthy: list[dict[str, object]] = []
         mono_now = time.monotonic()
@@ -397,6 +407,9 @@ class ReconciliationLoop:
             seen.add(name)
             raw = await redis.get(f"silvasonic:status:{device_id}")
             problem, immediate = self._heartbeat_problem(name, raw, mono_now)
+            service = labels.get("io.silvasonic.service") if isinstance(labels, dict) else None
+            if problem == "reconciler.heartbeat_reports_error" and service in WORKER_SERVICES:
+                problem = None
 
             if problem is None:
                 self._unhealthy_since.pop(name, None)

@@ -147,12 +147,14 @@ class SilvaService:
 
         For a worker that cannot do its work at all, such as one whose model
         file is not the pinned one. Returning from :meth:`run` instead would
-        end the process, and the Controller, which sees only running
-        containers, would create the container again within seconds, without
-        end. The service stays up like one that refuses the database's schema
-        version (ADR-0039): its health endpoint answers ``503`` with
-        *details*, its heartbeats go on, and the next start of the container,
-        after an update for example, tries again.
+        end the process, and the Controller, which creates every worker
+        container that is not running, would start it again within seconds,
+        without end. The service stays up like one that refuses the
+        database's schema version (ADR-0039): its health endpoint answers
+        ``503`` with *details*, its heartbeats go on and report the error,
+        which does not make the Controller replace an analysis worker
+        (``silvasonic.controller.reconciler.WORKER_SERVICES``), and the next
+        start of the container, after an update for example, tries again.
 
         Args:
             component: Health component to report.
