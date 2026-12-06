@@ -81,12 +81,16 @@ STRICT_TYPES: tuple[tuple[type[TypeEngine[Any]], str], ...] = (
 )
 
 #: Unique indexes the models do not declare, by database and index name,
-#: each with the reason.  Listed by name, so that a new one is a decision.
+#: each with the reason and when it falls.  Listed by name, so that a new
+#: one is a decision.  An entry fails the test once it no longer holds: when
+#: its index is gone (test_every_exception_still_exists), or when a model
+#: declares it after all (its key then shows on the model's side only).
 NOT_IN_THE_MODELS: dict[tuple[str, str], str] = {
     ("fleet", "alerts_active"): (
         "partial unique index on an expression (at most one unresolved alert per "
         "station, code and subject, fleet 0001_baseline.sql); SQLite enforces it, "
-        "and the alert logic reads it as a rule, not as a key of the model"
+        "and the alert logic reads it as a rule, not as a key of the model. "
+        "Falls when a migration drops the index or the Alert model declares it."
     ),
 }
 
