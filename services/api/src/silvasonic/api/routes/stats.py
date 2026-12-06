@@ -1,4 +1,4 @@
-"""Statistics: summary, detection timeline and heatmap, recording coverage.
+"""Statistics: summary, detection timeline, heatmap and confidence, recording coverage.
 
 Recording coverage is computed from the recordings themselves
 (``silvasonic.api.coverage``), in any time zone; the rest of this module is
@@ -258,6 +258,25 @@ def heatmap(rows: Sequence[tuple[int, int]], zone: ZoneInfo) -> list[v1.HeatmapC
     ]
 
 
+def confidence_bands(rows: Sequence[tuple[int, int]]) -> list[v1.ConfidenceBand]:
+    """Sum ``(confidence_band, count)`` rows into all ten bands, lowest first.
+
+    A band without detections is there with a count of 0, so a histogram
+    keeps its axis.
+    """
+    counts: dict[int, int] = defaultdict(int)
+    for band, count in rows:
+        counts[band] += count
+    return [
+        v1.ConfidenceBand(
+            confidence_from=band / CONFIDENCE_BANDS,
+            confidence_to=(band + 1) / CONFIDENCE_BANDS,
+            detection_count=counts[band],
+        )
+        for band in range(CONFIDENCE_BANDS)
+    ]
+
+
 @router.get("/stats/summary", response_model=v1.StatsSummary)
 async def get_stats_summary(
     session: Session,
@@ -334,6 +353,7 @@ async def get_detection_timeline(
     to: To = None,
     timezone: Annotated[str | None, Query()] = None,
     species_id: ListParam = None,
+    category: ListParam = None,
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     min_confidence: MinConfidence = None,
@@ -350,6 +370,7 @@ async def get_detection_timeline(
             split_list(species_id),
             split_list(analyzer),
             parse_uuids("microphone_id", microphone_id),
+            categories=split_list(category),
             models=split_list(model_id),
         ),
         *floor,
@@ -379,6 +400,7 @@ async def get_detection_heatmap(
     to: To = None,
     timezone: Annotated[str | None, Query()] = None,
     species_id: ListParam = None,
+    category: ListParam = None,
     analyzer: ListParam = None,
     microphone_id: ListParam = None,
     min_confidence: MinConfidence = None,
@@ -395,6 +417,7 @@ async def get_detection_heatmap(
             split_list(species_id),
             split_list(analyzer),
             parse_uuids("microphone_id", microphone_id),
+            categories=split_list(category),
             models=split_list(model_id),
         ),
         *floor,
@@ -408,6 +431,47 @@ async def get_detection_heatmap(
     await refuse_mixed_models(session, {row[2] for row in selected})
     rows: list[Any] = [row[:2] for row in selected]
     return v1.DetectionHeatmap(timezone=zone.key, items=heatmap(rows, zone))
+
+
+@router.get("/stats/detections/confidence", response_model=v1.DetectionConfidence)
+async def get_detection_confidence(
+    session: Session,
+    from_: From = None,
+    to: To = None,
+    species_id: ListParam = None,
+    category: ListParam = None,
+    analyzer: ListParam = None,
+    microphone_id: ListParam = None,
+    model_id: ListParam = None,
+) -> v1.DetectionConfidence:
+    """Detections per tenth of confidence: the rollups' ``confidence_band`` summed up.
+
+    The rows of the window are read in key order (the primary key starts with
+    the hour) and grouped by band and model, like the heatmap groups by hour.
+    """
+    check_range(from_, to)
+    conditions = rollup_conditions(
+        hour_aligned("from", from_),
+        hour_aligned("to", to),
+        split_list(species_id),
+        split_list(analyzer),
+        parse_uuids("microphone_id", microphone_id),
+        categories=split_list(category),
+        models=split_list(model_id),
+    )
+    result = await session.execute(
+        select(
+            DetectionRollup.confidence_band,
+            func.sum(DetectionRollup.detection_count),
+            DetectionRollup.model_id,
+        )
+        .where(*conditions)
+        .group_by(DetectionRollup.confidence_band, DetectionRollup.model_id)
+    )
+    selected = list(result)
+    await refuse_mixed_models(session, {row[2] for row in selected})
+    rows: list[Any] = [row[:2] for row in selected]
+    return v1.DetectionConfidence(items=confidence_bands(rows))
 
 
 @router.get("/stats/recordings/coverage", response_model=v1.RecordingCoverage)

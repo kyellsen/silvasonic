@@ -14,13 +14,37 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from silvasonic.core.schemas.bats import BatsSettings
 
 #: Wall-clock time ``HH:MM`` (24 h).
 LOCAL_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class StationOnly:
+    """Marks a settings field whose value never leaves the station.
+
+    ``Annotated[<type>, STATION_ONLY]`` on a field keeps it out of every
+    representation of the section the Station API serves (``GET /settings``):
+    credentials, and whatever has a resource of its own, such as the upload
+    target (``GET /sync`` shows it without its secret).  The field is stored,
+    validated and dumped as any other.
+    """
+
+
+#: The one marker instance; see :class:`StationOnly`.
+STATION_ONLY = StationOnly()
+
+
+def station_only_fields(model: type[BaseModel]) -> frozenset[str]:
+    """The fields of ``model`` marked :data:`STATION_ONLY`."""
+    return frozenset(
+        name
+        for name, field in model.model_fields.items()
+        if any(isinstance(meta, StationOnly) for meta in field.metadata)
+    )
 
 
 class TimeWindow(BaseModel):
@@ -174,19 +198,22 @@ class SyncSettings(BaseModel):
     poll_interval_s: int = Field(30, ge=1)
     #: Upload bandwidth limit; ``None`` is unlimited.
     bandwidth_limit_bytes_per_s: int | None = 1_048_576
-    #: Upload only within this daily window (UTC); ``None`` is always.
+    #: Upload only within this daily window, ``HH:MM`` on the wall clock of
+    #: ``station.timezone`` (UTC while none is set); ``None`` is always.
     window: TimeWindow | None = None
     #: What goes to the target, and within which budget (ADR-0040).
     archive: ArchiveSettings = ArchiveSettings()
 
     # --- Remote target (single-target KISS, v0.6.0) ---
-    remote_type: str | None = None
+    # Station-only: the target is its own resource (``GET /sync`` shows it
+    # without its secret), and ``remote_config`` holds the credentials.
+    remote_type: Annotated[str | None, STATION_ONLY] = None
     """Rclone backend type: ``"webdav"``, ``"s3"``, ``"sftp"``, ``"drive"``."""
 
-    remote_name: str = "silvasonic-remote"
+    remote_name: Annotated[str, STATION_ONLY] = "silvasonic-remote"
     """Rclone remote name used in the generated ``rclone.conf``."""
 
-    remote_config: dict[str, Any] = {}
+    remote_config: Annotated[dict[str, Any], STATION_ONLY] = {}
     """Type-specific config passed to the rclone backend (url, user, pass, etc.)."""
 
     # --- Future implementation details (post-v1.0.0) ---
@@ -212,10 +239,13 @@ class BirdnetSettings(BaseModel):
     model: BirdnetModelKey = "birdnet-2.4"
     #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
     min_confidence: float = Field(0.65, ge=0.01, le=1.0)
-    clip_padding_s: float = 3.0
+    #: Audio kept before and after a detection's window in its clip; at most
+    #: 10 s, so a clip stays under half a minute.
+    clip_padding_s: float = Field(3.0, ge=0.0, le=10.0)
     #: Below the 3 s analysis window, or the window step would be 0 or less.
     overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
-    sensitivity: float = 1.0
+    #: Slope on the model's logit; BirdNET-Analyzer's own range, 0.5 to 1.5.
+    sensitivity: float = Field(1.0, ge=0.5, le=1.5)
     #: Inference threads of the model, read when a model loads. At most the
     #: reference station's four cores; above the worker's CPU limit
     #: (ADR-0020) more threads are only throttled.

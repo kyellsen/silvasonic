@@ -59,6 +59,7 @@ await save("info", await get("/info"));
 await save("station", await get("/station"));
 await save("microphones", await get("/microphones"));
 await save("storage", await get("/storage"));
+await save("settings", await get("/settings"));
 
 for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
   const timezone = clock.timezone;

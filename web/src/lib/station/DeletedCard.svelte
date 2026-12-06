@@ -16,13 +16,15 @@ const PAGE_SIZE = 20;
 const listing = new Listing<Schemas["Recording"]>();
 
 onMount(() => {
-  void listing.load((cursor) =>
+  void listing.load((cursor, signal) =>
     call(
       api.GET("/recordings", {
         params: { query: { deleted: "only", sort: "-deleted_at", limit: PAGE_SIZE, cursor } },
+        signal,
       }),
     ),
   );
+  return () => listing.abort();
 });
 </script>
 

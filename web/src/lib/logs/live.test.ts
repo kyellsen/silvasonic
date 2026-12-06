@@ -1,0 +1,309 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ApiResult } from "#lib/api/client.ts";
+import type { Problem } from "#lib/api/problem.ts";
+import { LiveLogs, type LogLine, type LogQuery, type LogSource, STEADY_MS } from "./live.svelte.ts";
+
+function line(n: number, component_id = "birdnet"): LogLine {
+  return {
+    time: "2026-12-06T08:00:00Z",
+    component_id,
+    level: "info",
+    message: `line ${n}`,
+    fields: {},
+  };
+}
+
+function sse(...lines: LogLine[]): string {
+  return lines.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
+}
+
+function problem(code: string, status: number, retry?: string): ApiResult<never> {
+  const body: Problem = { code, title: code, status, detail: null, request_id: null, extra: {} };
+  const headers = retry === undefined ? undefined : { "Retry-After": retry };
+  return { kind: "problem", problem: body, response: new Response(null, { status, headers }) };
+}
+
+/** One opened stream the test writes into; calling the request off errors it, as fetch does. */
+class Pipe {
+  readonly body: ReadableStream<Uint8Array>;
+  aborted = false;
+  #controller!: ReadableStreamDefaultController<Uint8Array>;
+  #encoder = new TextEncoder();
+
+  constructor(signal: AbortSignal) {
+    this.body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        this.#controller = controller;
+      },
+    });
+    signal.addEventListener("abort", () => {
+      this.aborted = true;
+      this.#controller.error(new DOMException("aborted", "AbortError"));
+    });
+  }
+
+  send(text: string): void {
+    this.#controller.enqueue(this.#encoder.encode(text));
+  }
+
+  end(): void {
+    this.#controller.close();
+  }
+}
+
+type Answer<T> = ApiResult<T> | "open";
+
+/** Answers the two reads from queues; with an empty queue: no recent lines, a stream that stays open. */
+class FakeSource implements LogSource {
+  recentAnswers: ApiResult<{ items: LogLine[] }>[] = [];
+  streamAnswers: Answer<ReadableStream<Uint8Array> | null>[] = [];
+  recentCalls: LogQuery[] = [];
+  streamCalls: LogQuery[] = [];
+  pipes: Pipe[] = [];
+
+  async recent(query: LogQuery): Promise<ApiResult<{ items: LogLine[] }>> {
+    this.recentCalls.push(query);
+    return (
+      this.recentAnswers.shift() ?? {
+        kind: "ok",
+        data: { items: [] },
+        response: new Response(null),
+      }
+    );
+  }
+
+  async stream(
+    query: LogQuery,
+    signal: AbortSignal,
+  ): Promise<ApiResult<ReadableStream<Uint8Array> | null>> {
+    this.streamCalls.push(query);
+    const answer = this.streamAnswers.shift() ?? "open";
+    if (answer !== "open") return answer;
+    const pipe = new Pipe(signal);
+    this.pipes.push(pipe);
+    return { kind: "ok", data: pipe.body, response: new Response(null) };
+  }
+
+  get pipe(): Pipe {
+    const pipe = this.pipes.at(-1);
+    if (pipe === undefined) throw new Error("no stream was opened");
+    return pipe;
+  }
+}
+
+/** Lets the promises and stream reads that are ready run; the timers stay fake. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+const messages = (logs: LiveLogs) => logs.lines.map((item) => item.line.message);
+
+/** Shows at once: the tests below are about what is shown, not when. */
+const atOnce = (show: () => void) => show();
+
+describe("LiveLogs", () => {
+  let source: FakeSource;
+  let logs: LiveLogs;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    source = new FakeSource();
+    logs = new LiveLogs(source, { capacity: 5, schedule: atOnce });
+  });
+
+  afterEach(() => {
+    logs.stop();
+    vi.useRealTimers();
+  });
+
+  it("shows what arrives within one frame in one update, each line with an id of its own", async () => {
+    const frames: (() => void)[] = [];
+    logs = new LiveLogs(source, { capacity: 5, schedule: (show) => frames.push(show) });
+    logs.start({});
+    await settle();
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    source.pipe.send(sse(line(1)));
+    source.pipe.send(sse(line(2)));
+    source.pipe.send(sse(line(3, "recorder:0869-0389-1")));
+    await settle();
+    expect(frames).toHaveLength(1);
+    expect(messages(logs)).toEqual([]);
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(logs)).toEqual(["line 1", "line 2", "line 3"]);
+    const before = logs.lines;
+    source.pipe.send(sse(line(4), line(5), line(6)));
+    await settle();
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    // The rows that stay keep their objects and ids; the oldest one is dropped.
+    expect(logs.lines.slice(0, 2)).toEqual(before.slice(1, 3));
+    expect(logs.lines[0]).toBe(before[1]);
+    expect(new Set(logs.lines.map((item) => item.id)).size).toBe(5);
+    expect(logs.services).toEqual(["birdnet", "recorder"]);
+  });
+
+  it("shows the recent lines oldest first, then each new line of the stream", async () => {
+    source.recentAnswers.push({
+      kind: "ok",
+      data: { items: [line(2), line(1)] },
+      response: new Response(null),
+    });
+    logs.start({ component_id: ["birdnet"], min_level: "warning" });
+    await settle();
+    expect(logs.state).toEqual({ kind: "live" });
+    expect(source.recentCalls).toEqual([{ component_id: ["birdnet"], min_level: "warning" }]);
+    expect(source.streamCalls).toEqual([{ component_id: ["birdnet"], min_level: "warning" }]);
+    source.pipe.send(`: stream open\n\n${sse(line(3))}`);
+    await settle();
+    expect(messages(logs)).toEqual(["line 1", "line 2", "line 3"]);
+  });
+
+  it("keeps no more lines than its buffer holds", async () => {
+    logs.start({});
+    await settle();
+    for (let i = 0; i < 12; i += 1) source.pipe.send(sse(line(i)));
+    await settle();
+    expect(messages(logs)).toEqual(["line 7", "line 8", "line 9", "line 10", "line 11"]);
+  });
+
+  it("skips a message that is not a log line", async () => {
+    logs.start({});
+    await settle();
+    source.pipe.send('data: not json\n\ndata: {"time":1}\n\n');
+    source.pipe.send(sse(line(1)));
+    await settle();
+    expect(messages(logs)).toEqual(["line 1"]);
+  });
+
+  it("freezes the lines while paused, counts what arrives, and shows it on resume", async () => {
+    logs.start({});
+    await settle();
+    source.pipe.send(sse(line(1)));
+    await settle();
+    logs.pause();
+    source.pipe.send(sse(line(2), line(3)));
+    await settle();
+    expect(messages(logs)).toEqual(["line 1"]);
+    expect(logs.missed).toBe(2);
+    // More than the buffer holds counts as a full buffer.
+    source.pipe.send(sse(line(4), line(5), line(6), line(7), line(8)));
+    await settle();
+    expect(logs.missed).toBe(5);
+    logs.resume();
+    expect(logs.paused).toBe(false);
+    expect(logs.missed).toBe(0);
+    expect(messages(logs)).toEqual(["line 4", "line 5", "line 6", "line 7", "line 8"]);
+  });
+
+  it("connects again with a growing wait while the station cannot be reached", async () => {
+    source.recentAnswers.push(
+      { kind: "unreachable" },
+      { kind: "unreachable" },
+      { kind: "unreachable" },
+    );
+    logs.start({});
+    await settle();
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(source.recentCalls).toHaveLength(2);
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 2, problem: null });
+    await vi.advanceTimersByTimeAsync(1999);
+    await settle();
+    expect(source.recentCalls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(source.recentCalls).toHaveLength(3);
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 5, problem: null });
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    expect(logs.state).toEqual({ kind: "live" });
+  });
+
+  it("connects again when the station ends the stream, and starts the backoff anew after a steady stream", async () => {
+    logs.start({});
+    await settle();
+    source.pipe.end();
+    await settle();
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(logs.state).toEqual({ kind: "live" });
+    source.pipe.end();
+    await settle();
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 2, problem: null });
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle();
+    await vi.advanceTimersByTimeAsync(STEADY_MS);
+    source.pipe.end();
+    await settle();
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
+  });
+
+  it("waits as long as the station asks when its log source is away", async () => {
+    source.streamAnswers.push(problem("log_source_unavailable", 503, "5"));
+    logs.start({});
+    await settle();
+    expect(logs.state).toMatchObject({ kind: "waiting", seconds: 5 });
+    if (logs.state.kind === "waiting")
+      expect(logs.state.problem?.code).toBe("log_source_unavailable");
+    await vi.advanceTimersByTimeAsync(4999);
+    await settle();
+    expect(source.streamCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(source.streamCalls).toHaveLength(2);
+    expect(logs.state).toEqual({ kind: "live" });
+  });
+
+  it("tells once that a station does not offer the logs, and does not ask again", async () => {
+    source.recentAnswers.push(problem("not_found", 404));
+    logs.start({});
+    await settle();
+    expect(logs.state).toEqual({ kind: "unavailable" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(source.recentCalls).toHaveLength(1);
+  });
+
+  it("closes the stream when stopped", async () => {
+    logs.start({});
+    await settle();
+    const pipe = source.pipe;
+    logs.stop();
+    await settle();
+    expect(pipe.aborted).toBe(true);
+    expect(logs.state).toEqual({ kind: "stopped" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(source.streamCalls).toHaveLength(1);
+  });
+
+  it("calls off the wait for the next attempt when stopped", async () => {
+    source.recentAnswers.push({ kind: "unreachable" });
+    logs.start({});
+    await settle();
+    logs.stop();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(source.recentCalls).toHaveLength(1);
+    expect(logs.state).toEqual({ kind: "stopped" });
+  });
+
+  it("closes the old stream when the filter changes", async () => {
+    logs.start({});
+    await settle();
+    const first = source.pipe;
+    logs.start({ min_level: "error" });
+    await settle();
+    expect(first.aborted).toBe(true);
+    expect(source.streamCalls.at(-1)).toEqual({ min_level: "error" });
+    expect(source.pipes).toHaveLength(2);
+    expect(logs.state).toEqual({ kind: "live" });
+  });
+});

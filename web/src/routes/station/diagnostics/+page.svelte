@@ -19,6 +19,7 @@ import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import AlertsCard from "#lib/station/AlertsCard.svelte";
 import { componentName, componentTone } from "#lib/station/components.ts";
+import LogsCard from "#lib/station/LogsCard.svelte";
 
 const STATUS_UNAVAILABLE = {
   get title() {
@@ -174,4 +175,6 @@ const STATUS_UNAVAILABLE = {
       {/snippet}
     </QueryView>
   </Panel>
+
+  <LogsCard />
 </div>

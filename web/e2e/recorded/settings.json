@@ -1,0 +1,47 @@
+{
+  "recording": {
+    "auto_enrollment": true,
+    "max_microphones": 5
+  },
+  "storage": {
+    "warning_percent": 70.0,
+    "critical_percent": 80.0,
+    "emergency_percent": 90.0,
+    "cleanup_interval_s": 60,
+    "cleanup_batch_files": 50,
+    "index_interval_s": 2.0,
+    "detection_max_age_days": null,
+    "detection_cleanup_batch_rows": 500,
+    "wal_checkpoint_interval_s": 300
+  },
+  "sync": {
+    "poll_interval_s": 30,
+    "bandwidth_limit_bytes_per_s": 1048576,
+    "window": null,
+    "archive": {
+      "release_silent": [],
+      "analysis_wait_h": 24.0,
+      "budget_bytes": null,
+      "budget_start": null,
+      "budget_end": null
+    }
+  },
+  "birdnet": {
+    "model": "birdnet-2.4",
+    "min_confidence": 0.65,
+    "clip_padding_s": 3.0,
+    "overlap_s": 0.0,
+    "sensitivity": 1.0,
+    "thread_count": 1,
+    "processing_order": "oldest_first"
+  },
+  "bats": {
+    "min_confidence": 0.5,
+    "clip_padding_s": 0.25,
+    "thread_count": 1,
+    "processing_order": "oldest_first",
+    "trigger_threshold_db": 16.0,
+    "trigger_min_frequency_hz": 9000.0
+  },
+  "invalid_sections": {}
+}

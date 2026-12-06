@@ -15,10 +15,14 @@ is UTC, and a time that lies outside the calendar in that zone is an
 unknown time.  Should building a message fail all the same, the alert
 leaves with the plain sentence every code has, its times in UTC: an alarm
 with fewer words is better than one that never leaves.
+
+The names of a station and a microphone are the station's own words; a
+message shows them as :func:`~silvasonic.fleet.names.short_name` makes
+them.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -26,6 +30,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet.alerting import NOT_EXPECTED, RECORDING
+from silvasonic.fleet.names import short_name
 
 logger = structlog.get_logger()
 
@@ -248,6 +253,10 @@ def message_for(notice: Notice, *, language: Language, public_url: str | None = 
         language: The catalogue to take the sentences from.
         public_url: The address of the Console; it closes the message when given.
     """
+    params = dict(notice.params)
+    if isinstance(params.get("microphone_name"), str):
+        params["microphone_name"] = short_name(params["microphone_name"])
+    notice = replace(notice, station_name=short_name(notice.station_name), params=params)
     build = {_SILENT: _silent, _STALLED: _stalled}.get(notice.code, _other)
     try:
         title, body = build(notice, _Words(language, notice.timezone))
