@@ -1,9 +1,12 @@
 """A read error of the hardware scan never stops a Recorder (reconciler.py, device_scanner.py).
 
-A card list that cannot be read aborts the cycle: no microphone is marked
-disconnected.  A card whose identity cannot be read may be any connected
-microphone: while one is unknown, no microphone is marked disconnected and
-no new one is created, and the cycle goes on for everything else.
+A card list that cannot be read freezes the Recorders for the cycle: no
+microphone is marked disconnected, no Recorder is started, stopped or
+removed, and the workers are reconciled as always.  A card whose identity
+cannot be read may be any connected microphone: while one is unknown, no
+microphone is marked disconnected and no new one is created, and the cycle
+goes on for everything else.  Each state is logged when it changes and
+shown in the optional ``device_scan`` health component.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanError, ScanResult
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.core.health import HealthMonitor
 from structlog.testing import capture_logs
 
 MIC_ID = "0869-0389-00000000034F"
@@ -35,6 +39,21 @@ RECORDER = Tier2ServiceSpec(
     memory_limit="512m",
     cpu_limit=1.0,
     oom_score_adj=-999,
+)
+
+
+WORKER = Tier2ServiceSpec(
+    image="localhost/silvasonic_birdnet:latest",
+    name="silvasonic-birdnet",
+    network="silvasonic-net",
+    labels={
+        "io.silvasonic.owner": "controller",
+        "io.silvasonic.service": "birdnet",
+        "io.silvasonic.device_id": "birdnet",
+    },
+    memory_limit="1g",
+    cpu_limit=1.0,
+    oom_score_adj=500,
 )
 
 
@@ -65,7 +84,9 @@ def _database(microphone: MagicMock) -> Generator[AsyncMock]:
         yield session
 
 
-def _setup(scanner: MagicMock) -> tuple[ReconciliationLoop, ContainerManager, MagicMock]:
+def _setup(
+    scanner: MagicMock, workers: list[Tier2ServiceSpec] | None = None
+) -> tuple[ReconciliationLoop, ContainerManager, MagicMock]:
     podman = MagicMock()
     podman.is_connected = True
     podman.list_containers_or_raise.return_value = [_running(RECORDER)]
@@ -75,7 +96,7 @@ def _setup(scanner: MagicMock) -> tuple[ReconciliationLoop, ContainerManager, Ma
         mgr,
         device_scanner=scanner,
         hardware_evaluator=_Evaluator([RECORDER]),
-        sys_evaluator=_Evaluator([]),
+        sys_evaluator=_Evaluator(workers or []),
         interval=1.0,
         grace_period_s=0.0,
     )
@@ -88,32 +109,110 @@ def _setup(scanner: MagicMock) -> tuple[ReconciliationLoop, ContainerManager, Ma
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestScanErrors:
-    async def test_an_unreadable_card_list_aborts_and_leaves_the_recorder(self) -> None:
+    async def test_an_unreadable_card_list_freezes_the_recorder_and_starts_the_worker(
+        self,
+    ) -> None:
+        """The scan fails every cycle: the worker starts, the Recorder is left alone."""
         scanner = MagicMock()
         scanner.scan.side_effect = DeviceScanError("/proc/asound/cards: permission denied")
-        loop, mgr, microphone = _setup(scanner)
+        loop, mgr, microphone = _setup(scanner, workers=[WORKER])
         loop._missing_microphones[MIC_ID] = 0.0  # missing long past the grace period
+        health = HealthMonitor()
+        loop.set_health(health)
 
         with (
             _database(microphone),
-            patch.object(mgr, "sync_state") as sync,
+            patch.object(mgr, "start") as start,
             patch.object(mgr, "stop_and_remove") as stop,
+            patch.object(mgr, "sync_state", wraps=mgr.sync_state) as sync,
             capture_logs() as logs,
         ):
             for _ in range(3):
                 await loop._run_cycle_once()
 
         assert microphone.connection_state == "connected"
-        sync.assert_not_called()
+        assert [call.args[0].name for call in start.call_args_list] == [WORKER.name] * 3
         stop.assert_not_called()
-        assert loop._failed_cycles == 3
-        assert [e["event"] for e in logs].count("reconciler.device_scan_failed") == 3
+        for call in sync.call_args_list:
+            desired, actual = call.args
+            assert [spec.name for spec in desired] == [WORKER.name]
+            assert RECORDER.name not in [c["name"] for c in actual], "out of the sync"
+        assert loop._failed_cycles == 0, "the cycle ran for the workers"
+        events = [e["event"] for e in logs]
+        assert events.count("reconciler.device_scan_failed") == 1, "logged once, not per cycle"
+        component = health.get_status()["components"]["device_scan"]
+        assert component["healthy"] is False
+        assert "Recorders frozen" in component["details"]
+        assert component["required"] is False
+
+    async def test_a_running_recorder_with_a_stale_heartbeat_is_not_removed_while_frozen(
+        self,
+    ) -> None:
+        """The heartbeat check does not see a frozen Recorder either."""
+        scanner = MagicMock()
+        scanner.scan.side_effect = DeviceScanError("/proc/asound/cards: I/O error")
+        loop, mgr, microphone = _setup(scanner)
+
+        checked: list[str] = []
+
+        async def drop_all(actual: list[dict[str, object]], _redis: Any) -> list[Any]:
+            checked.extend(str(c["name"]) for c in actual)
+            return []
+
+        loop._redis_url = "redis://test"
+        with (
+            _database(microphone),
+            patch(
+                "silvasonic.core.redis.get_redis_connection",
+                new=AsyncMock(return_value=AsyncMock()),
+            ),
+            patch.object(loop, "_filter_healthy", side_effect=drop_all) as filtered,
+            patch.object(mgr, "stop_and_remove") as stop,
+        ):
+            await loop._run_cycle_once()
+
+        filtered.assert_awaited_once()
+        assert RECORDER.name not in checked
+        stop.assert_not_called()
+        assert loop._failed_cycles == 0
+
+    async def test_the_card_list_readable_again_is_logged_once_and_clears_the_health(
+        self,
+    ) -> None:
+        scanner = MagicMock()
+        scanner.scan.side_effect = [
+            DeviceScanError("/proc/asound/cards: permission denied"),
+            DeviceScanError("/proc/asound/cards: permission denied"),
+            ScanResult(devices=[]),
+            ScanResult(devices=[]),
+        ]
+        loop, mgr, microphone = _setup(scanner)
+        loop._grace_period_s = 3600.0  # the empty scans start a grace period, no more
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        with _database(microphone), patch.object(mgr, "stop_and_remove"), capture_logs() as logs:
+            for _ in range(4):
+                await loop._run_cycle_once()
+
+        events = [e["event"] for e in logs]
+        assert events.count("reconciler.device_scan_failed") == 1
+        assert events.count("reconciler.device_scan_recovered") == 1
+        assert health.get_status()["components"]["device_scan"] == {
+            "healthy": True,
+            "details": "ok",
+            "required": False,
+        }
 
     async def test_an_unknown_card_marks_no_microphone_disconnected(self) -> None:
         """The cycle goes on; the running Recorder stays desired and is not touched."""
         scanner = MagicMock()
-        scanner.scan.return_value = ScanResult(devices=[], unknown_cards=[2])
+        scanner.scan.return_value = ScanResult(
+            devices=[], unknown_cards=[2], errors={2: "card2: USB device went away"}
+        )
         loop, mgr, microphone = _setup(scanner)
+        health = HealthMonitor()
+        loop.set_health(health)
 
         with (
             _database(microphone),
@@ -136,6 +235,10 @@ class TestScanErrors:
         unknown = [e for e in logs if e["event"] == "reconciler.cards_unknown"]
         assert len(unknown) == 1, "logged once, not every cycle"
         assert unknown[0]["unknown_cards"] == [2]
+        assert unknown[0]["errors"] == {2: "card2: USB device went away"}
+        component = health.get_status()["components"]["device_scan"]
+        assert component["healthy"] is False
+        assert component["details"] == "cards not identified: [2]"
 
     async def test_the_card_known_again_is_the_same_microphone(self) -> None:
         """Once readable, its stable id is the one it had: nothing new, nothing gone."""

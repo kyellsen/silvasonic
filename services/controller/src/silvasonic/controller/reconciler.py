@@ -66,8 +66,18 @@ CYCLE_STUCK_S = 180.0
 CYCLE_WATCH_INTERVAL_S = 5.0
 
 
+#: ``io.silvasonic.service`` of a Recorder container (``build_recorder_spec``).
+RECORDER_SERVICE = "recorder"
+
+
 class CycleAbortedError(Exception):
     """A reconcile cycle ended before ``sync_state``; the cause is already logged."""
+
+
+def _is_recorder(container: dict[str, object]) -> bool:
+    """Whether a container is a Recorder, by its ``io.silvasonic.service`` label."""
+    labels = container.get("labels", {})
+    return isinstance(labels, dict) and labels.get("io.silvasonic.service") == RECORDER_SERVICE
 
 
 def _device_id(container: dict[str, object]) -> object:
@@ -192,6 +202,9 @@ class ReconciliationLoop:
         self._missing_microphones: dict[str, float] = {}
         # USB-Audio cards the last scan could not identify (logged on change)
         self._unknown_cards: list[int] = []
+        # Why the card list could not be read in the last cycle, or None
+        # (logged on change; the Recorders are frozen while it is set)
+        self._scan_error: str | None = None
         # Container name → monotonic time it was first seen unhealthy
         self._unhealthy_since: dict[str, float] = {}
         # Analysis workers kept although their heartbeat reports an error,
@@ -231,6 +244,35 @@ class ReconciliationLoop:
         self._health = health
         health.update_status("reconciler", True, "running", required=False)
         health.update_status("start_backoff", True, "no short runs", required=False)
+        self._report_scan()
+
+    def _report_scan(self) -> None:
+        """Show the hardware scan in the optional ``device_scan`` health component.
+
+        Unhealthy while the card list cannot be read (the Recorders are
+        frozen) or a USB-Audio card cannot be identified (no microphone is
+        marked disconnected).  Optional: the Recorders keep recording.
+        """
+        if self._health is None:
+            return
+        if self._scan_error is not None:
+            healthy, details = False, f"card list unreadable, Recorders frozen: {self._scan_error}"
+        elif self._unknown_cards:
+            healthy, details = False, f"cards not identified: {self._unknown_cards}"
+        else:
+            healthy, details = True, "ok"
+        self._health.update_status("device_scan", healthy, details, required=False)
+
+    def _set_scan_error(self, error: str | None) -> None:
+        """Record whether the card list could be read; log only a change."""
+        if error == self._scan_error:
+            return
+        if error is not None and self._scan_error is None:
+            log.warning("reconciler.device_scan_failed", error=error)
+        elif error is None:
+            log.info("reconciler.device_scan_recovered")
+        self._scan_error = error
+        self._report_scan()
 
     def _report_cycle(self, *, ok: bool) -> None:
         """Count the cycle in stats and health."""
@@ -354,19 +396,26 @@ class ReconciliationLoop:
         # Step 1: Rescan hardware → persist to DB.  A card list that cannot
         # be read is unknown, not empty: taking it for "nothing plugged in"
         # would mark every microphone disconnected and stop its Recorder.
+        # Instead the Recorders are frozen for this cycle: no Recorder is
+        # started, stopped or recreated, and the workers are reconciled as
+        # always, so a host whose card list stays unreadable still analyses.
+        recorders_frozen = False
         if self._scanner is not None:
             try:
                 await self._rescan_hardware()
             except DeviceScanError as e:
-                log.warning("reconciler.device_scan_failed", error=str(e)[:200])
-                raise CycleAbortedError from None
+                recorders_frozen = True
+                self._set_scan_error(str(e)[:200])
+            else:
+                self._set_scan_error(None)
 
         # Step 2: Evaluate desired state from DB
         desired: list[Tier2ServiceSpec] = []
         async with get_session() as session:
             try:
-                hardware_specs = await self._evaluator.evaluate(session)
-                desired.extend(hardware_specs)
+                if not recorders_frozen:
+                    hardware_specs = await self._evaluator.evaluate(session)
+                    desired.extend(hardware_specs)
             except Exception:
                 # The desired state is unknown, not empty: reconciling against
                 # an empty list would stop every running Recorder as orphaned
@@ -394,6 +443,11 @@ class ReconciliationLoop:
         except PodmanUnavailableError as e:
             log.warning("reconciler.listing_failed", error=str(e)[:200])
             raise CycleAbortedError from None
+
+        # Step 3.1: Frozen Recorders are out of this cycle altogether: no
+        # heartbeat check removes one, and no sync stops one as orphaned.
+        if recorders_frozen:
+            actual = [c for c in actual if not _is_recorder(c)]
 
         # Step 3.5: Health Evaluation (Issue 006)
         # Verify heartbeat freshness via Redis. A container whose heartbeat has
@@ -683,9 +737,14 @@ class ReconciliationLoop:
         if scan.unknown_cards != self._unknown_cards:
             self._unknown_cards = list(scan.unknown_cards)
             if scan.unknown_cards:
-                log.warning("reconciler.cards_unknown", unknown_cards=scan.unknown_cards)
+                log.warning(
+                    "reconciler.cards_unknown",
+                    unknown_cards=scan.unknown_cards,
+                    errors=scan.errors,
+                )
             else:
                 log.info("reconciler.cards_known_again")
+            self._report_scan()
 
         async with get_session() as session:
             await self._upsert_detected_devices(devices, session)
