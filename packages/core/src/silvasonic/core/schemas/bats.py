@@ -113,6 +113,12 @@ class BatsDetectionDetails(BaseModel):
     The detection's ``started_at`` and ``ended_at`` span the whole pass. Its
     clip is an excerpt of that span: the window the model scored highest,
     with ``clip_padding_s`` on either side, within the recording.
+
+    Rows written before the clip span existed (worker before 2026-12-06,
+    406 of them on the first station) have neither ``clip_start_s`` nor
+    ``clip_end_s``; both read as ``None``. With a ``clip_path`` such a row's
+    clip is the whole pass with the ``clip_padding_s`` of that time on either
+    side, which the row does not store; the clip file's length tells it.
     """
 
     min_confidence: float
@@ -121,11 +127,12 @@ class BatsDetectionDetails(BaseModel):
     #: Mean of those windows' probabilities; ``confidence`` is their maximum.
     mean_confidence: float
     #: Start of the clip in seconds from the recording's start; ``None`` when
-    #: no clip was written (``clip_path`` is empty).
-    clip_start_s: float | None = Field(..., ge=0.0)
+    #: no clip was written (``clip_path`` is empty) or the row is older than
+    #: the clip span (``clip_path`` is set, see above).
+    clip_start_s: float | None = Field(None, ge=0.0)
     #: End of the clip in seconds from the recording's start; ``None`` with
     #: ``clip_start_s``.
-    clip_end_s: float | None = Field(..., ge=0.0)
+    clip_end_s: float | None = Field(None, ge=0.0)
 
     @model_validator(mode="after")
     def _clip_span(self) -> Self:

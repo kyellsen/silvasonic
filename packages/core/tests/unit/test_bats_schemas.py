@@ -209,12 +209,12 @@ class TestBatsDetectionDetails:
         details = BatsDetectionDetails.model_validate(_details(clip_start_s=None, clip_end_s=None))
         assert (details.clip_start_s, details.clip_end_s) == (None, None)
 
-    def test_the_clip_span_is_required(self) -> None:
-        """A writer names it, ``None`` included; a missing key is no answer."""
+    def test_a_row_older_than_the_clip_span_is_read(self) -> None:
+        """Rows of the worker before 2026-12-06 have no span; both ends read as ``None``."""
         values = _details()
         del values["clip_start_s"], values["clip_end_s"]
-        with pytest.raises(ValidationError):
-            BatsDetectionDetails.model_validate(values)
+        details = BatsDetectionDetails.model_validate(values)
+        assert (details.clip_start_s, details.clip_end_s) == (None, None)
 
     @pytest.mark.parametrize(
         "span",
