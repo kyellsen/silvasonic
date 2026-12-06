@@ -1,8 +1,8 @@
 """Shared fixtures for cross-cutting integration tests.
 
 Re-exports session-scoped container fixtures from ``silvasonic-test-utils``
-and provides an autouse DB cleanup fixture for parallel-safe execution
-with ``pytest-xdist``.
+and provides an autouse DB cleanup fixture, run around each test, for
+parallel-safe execution with ``pytest-xdist``.
 """
 
 from __future__ import annotations
@@ -20,12 +20,14 @@ from silvasonic.test_utils.helpers import clean_database
 
 @pytest.fixture(autouse=True)
 def _clean_db_tables(station_db: Path) -> Iterator[None]:
-    """Reset application tables after each test for parallel safety.
+    """Reset application tables around each test for parallel safety.
 
-    Runs **after** every integration test in this directory.  Truncates
-    all user application tables dynamically so that tests running on the
-    same xdist worker with a shared session-scoped database cannot
-    interfere with each other.
+    Runs **before and after** every integration test in this directory.
+    Truncates all user application tables dynamically so that tests running
+    on the same xdist worker with a shared session-scoped database cannot
+    interfere with each other: after a test for the next one, before it for
+    what a test of another directory left behind.
     """
+    asyncio.get_event_loop().run_until_complete(clean_database(station_db))
     yield
     asyncio.get_event_loop().run_until_complete(clean_database(station_db))
