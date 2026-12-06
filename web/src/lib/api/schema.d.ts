@@ -1113,7 +1113,7 @@ export interface paths {
         };
         /**
          * Recent log lines, newest first
-         * @description The lines the station keeps in memory: what `/logs/stream` carried since the API started, up to a fixed number of the newest. They do not survive a restart of the API. While the station's log lines cannot be read it answers `503` (`log_source_unavailable`) with `Retry-After`.
+         * @description The lines the station keeps in memory: what `/logs/stream` carried since the API started, up to a fixed number of the newest. They do not survive a restart of the API. While the station's log lines cannot be read, or it cannot confirm that their source is live, it answers `503` (`log_source_unavailable`) with `Retry-After` rather than lines that may be stale.
          */
         get: operations["listLogs"];
         put?: never;
@@ -1426,6 +1426,7 @@ export interface components {
              * @example database_busy
              * @example database_unavailable
              * @example database_schema_mismatch
+             * @example log_source_unavailable
              * @example internal_error
              */
             code: string;
@@ -2396,7 +2397,7 @@ export interface components {
             /** @description The service, and after a colon the instance where it runs more than once, e.g. `birdnet`, `recorder:<hardware id>` */
             component_id: string;
             level: components["schemas"]["LogLevel"];
-            /** @description Without control characters */
+            /** @description Without control characters, cut to a fixed length */
             message: string;
             /** @description Context, e.g. `service`, `instance_id`, `container_name`; `raw` for a line that was not structured, `truncated` for a message that was cut */
             fields?: {
@@ -2595,6 +2596,16 @@ export interface components {
         };
         /** @description Too many requests or too many failed sign-ins (`rate_limited`) */
         RateLimited: {
+            headers: {
+                "Retry-After": components["headers"]["RetryAfter"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The station cannot read its log lines now, or cannot confirm that its source is live (`log_source_unavailable`); retry after `Retry-After` seconds */
+        LogSourceUnavailable: {
             headers: {
                 "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
@@ -4553,7 +4564,7 @@ export interface operations {
     streamLogs: {
         parameters: {
             query?: {
-                /** @description Components to receive; a value also matches every id that starts with it and a colon (`recorder` matches `recorder:<hardware id>`). All when absent. */
+                /** @description Components to receive; a value also matches every id that starts with it and a colon (`recorder` matches `recorder:<hardware id>`). All when absent. At most 20 values of at most 200 characters each. */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
             };
@@ -4572,6 +4583,9 @@ export interface operations {
                     "text/event-stream": components["schemas"]["LogLine"];
                 };
             };
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["LogSourceUnavailable"];
             default: components["responses"]["Problem"];
         };
     };
@@ -4581,7 +4595,7 @@ export interface operations {
                 /** @description As for `/logs/stream` */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
-                /** @description Text the message contains */
+                /** @description Text the message contains, ignoring case */
                 q?: string;
                 /** @description Start of the time range, inclusive */
                 from?: components["parameters"]["From"];
@@ -4606,6 +4620,8 @@ export interface operations {
                     "application/json": components["schemas"]["LogLinePage"];
                 };
             };
+            422: components["responses"]["ValidationFailed"];
+            503: components["responses"]["LogSourceUnavailable"];
             default: components["responses"]["Problem"];
         };
     };

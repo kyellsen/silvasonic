@@ -24,7 +24,7 @@ from silvasonic.api.params import (
     parse_choices,
     split_list,
 )
-from silvasonic.api.problems import ApiError
+from silvasonic.api.problems import ApiError, invalid_parameter
 from silvasonic.core.schemas import api as v1
 from starlette.background import BackgroundTask
 
@@ -41,6 +41,13 @@ STREAMS_RETRY_S = 30
 
 #: Longest ``q`` accepted.
 MAX_QUERY_CHARS = 200
+
+#: Most ``component_id`` values one request may name: each line is matched
+#: against every value of every stream.
+MAX_COMPONENTS = 20
+
+#: Longest ``component_id`` value accepted.
+MAX_COMPONENT_CHARS = 200
 
 MinLevel = Annotated[str | None, Query()]
 
@@ -69,12 +76,21 @@ def log_filter(component_id: list[str] | None, min_level: str | None) -> LogFilt
     """The filter of the shared parameters ``component_id`` and ``min_level``.
 
     Raises:
-        ApiError: 422 for a level outside the contract's ``LogLevel``.
+        ApiError: 422 for a level outside the contract's ``LogLevel``, more
+            than ``MAX_COMPONENTS`` components or one longer than
+            ``MAX_COMPONENT_CHARS``.
     """
     levels = parse_choices("min_level", [min_level] if min_level else None, get_args(v1.LogLevel))
-    return LogFilter(
-        components=tuple(split_list(component_id)), min_level=levels[0] if levels else None
-    )
+    components = split_list(component_id)
+    if len(components) > MAX_COMPONENTS:
+        raise invalid_parameter(
+            "component_id", "too_many", f"At most {MAX_COMPONENTS} values are accepted."
+        )
+    if any(len(value) > MAX_COMPONENT_CHARS for value in components):
+        raise invalid_parameter(
+            "component_id", "too_long", f"A value has at most {MAX_COMPONENT_CHARS} characters."
+        )
+    return LogFilter(components=tuple(components), min_level=levels[0] if levels else None)
 
 
 @router.get("/logs", response_model=v1.Page[v1.LogLine])
