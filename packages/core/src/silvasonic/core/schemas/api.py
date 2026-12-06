@@ -22,9 +22,20 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Annotated, Any, Literal
+from functools import cache
+from typing import Annotated, Any, ClassVar, Literal
+from zoneinfo import available_timezones
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
 
@@ -134,6 +145,51 @@ class StationHardware(BaseModel):
     model: str | None = None
     architecture: str | None = None
     serial_number: str | None = None
+
+
+@cache
+def _timezones() -> frozenset[str]:
+    return frozenset(available_timezones())
+
+
+class StationUpdate(BaseModel):
+    """Rename the station or change its location, time zone or language.
+
+    ``StationUpdate``, a merge patch: at least one field; ``location: null``
+    removes the location, and no other field may be ``null``.  Whether the
+    language is one the station speaks is the API's to judge.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    _nullable: ClassVar[frozenset[str]] = frozenset({"location"})
+
+    name: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"\S")
+    location: Location | None = None
+    timezone: str | None = None
+    language: str | None = None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _no_stray_null(cls, value: object, info: ValidationInfo) -> object:
+        if value is None and info.field_name not in cls._nullable:
+            raise PydanticCustomError("null_not_allowed", "This field cannot be null")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str | None) -> str | None:
+        if value is not None and value not in _timezones():
+            raise PydanticCustomError(
+                "unknown_timezone", "Not an IANA time zone this station knows"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _one_field(self) -> StationUpdate:
+        if not self.model_fields_set:
+            raise PydanticCustomError("missing", "Name at least one field to change")
+        return self
 
 
 class Station(BaseModel):
