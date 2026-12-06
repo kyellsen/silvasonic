@@ -456,7 +456,7 @@ Specific technical rules the Controller must obey:
 
 Every Tier 2 spec carries `memory_limit`, `cpu_limit` and `oom_score_adj`, passed to Podman as `mem_limit`, the CPU quota and `oom_score_adj`. The values are `SYSTEM_WORKERS` (`worker_registry.py`) for the workers and `RecorderEnvConfig` (`container_spec.py`) for the Recorder; how they are chosen and the OOM order (Recorder `-999`, Tier 1 `300`, workers `500`) are [ADR-0020](../../docs/adr/0020-resource-limits-qos.md) §2.1 and §2.2. A change of a limit changes the spec's `config_hash`, so the reconciler recreates the running containers of that kind once.
 
-*   **Rolling out the Recorder's 256m (2026-12-06):** the limit is part of the `config_hash`, so after the update the reconciler recreates each running Recorder once, one after another, with the short loss of recording described above for `SILVASONIC_DEVELOPMENT_MODE`. Bundle it with the next Recorder spec change where one is due.
+*   **Rolling out the Recorder's 256m (2026-12-06):** the limit is part of the `config_hash`, so after the update the reconciler recreates each running Recorder once, one after another, with the short loss of recording described above for `SILVASONIC_DEVELOPMENT_MODE`. Bundle it with the CPU period, weight and no-swap change (`claude/recorder-cpu-priority`), which changes the `config_hash` again, so that each Recorder is recreated once, not twice. The station's proof of 256m and the way back to 512m: ADR-0020 §2.1.
 
 ---
 
