@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from fastapi import APIRouter, Response
@@ -40,6 +39,7 @@ from silvasonic.api.routes.sync import (
     sync_status,
 )
 from silvasonic.api.settings import ApiSettings
+from silvasonic.api.station_settings import settings_of
 from silvasonic.api.station_status import (
     LOCATION_ANALYZERS,
     MicrophoneRow,
@@ -54,15 +54,12 @@ from silvasonic.core.database.models import Microphone, Module, Recording, Setti
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
-from silvasonic.core.schemas.settings import StationSettings, valid_section
+from silvasonic.core.schemas.settings import StationSettings
 from sqlalchemy import ColumnElement, Integer, String, and_, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Station"])
 logger = structlog.get_logger()
-
-#: The time zone of local days and hours while the station has none set.
-FALLBACK_TIMEZONE = "UTC"
 
 _DEVICE_TREE = Path("/proc/device-tree")
 
@@ -108,47 +105,6 @@ def _not_set_up() -> ApiError:
         "The station has no identity yet; the Controller creates it on its first start.",
         headers={"Retry-After": "5"},
     )
-
-
-def settings_of(value: Any) -> StationSettings:
-    """The stored ``station`` section, each field the model refuses at its default.
-
-    Core's rule for every service (:func:`valid_section`): a stored value the
-    model refuses — a latitude beyond ±90°, say — costs that field alone, so
-    the station's routes answer instead of failing, and an unusable location
-    shows as a missing one.  The API runs on no earlier value, so a refused
-    field takes the default, as a service does at its first start.
-    """
-    settings, rejected = valid_section(StationSettings, value, None)
-    if rejected:
-        # Field names only: a refused value may be anything the row holds.
-        logger.warning(
-            "api.station_settings_invalid", fields=sorted({field.field for field in rejected})
-        )
-    return settings
-
-
-async def station_settings(session: AsyncSession) -> StationSettings:
-    """The station's settings; the defaults before the Controller seeds them."""
-    row = await session.get(SettingsSection, "station")
-    return settings_of(row.value) if row is not None else StationSettings()
-
-
-async def station_timezone(session: AsyncSession) -> str:
-    """The IANA time zone of local days and hours: the station's, else UTC.
-
-    A stored name the time zone database does not know is logged and
-    replaced by UTC, so a request that names no time zone never fails on it.
-    """
-    name = (await station_settings(session)).timezone
-    if name is None:
-        return FALLBACK_TIMEZONE
-    try:
-        ZoneInfo(name)
-    except ZoneInfoNotFoundError, ValueError:
-        logger.warning("api.station_timezone_unknown", timezone=name)
-        return FALLBACK_TIMEZONE
-    return name
 
 
 @router.get("/station", response_model=v1.Station)

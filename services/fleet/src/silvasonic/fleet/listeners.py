@@ -21,6 +21,7 @@ the clock and the watch.  When one ends, the other is asked to end too.
 import asyncio
 import contextlib
 from collections.abc import Generator
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -44,6 +45,13 @@ class _Server(uvicorn.Server):
 #: A station reports once a minute; the limit bounds what slow clients hold.
 PUBLIC_CONCURRENCY = 64
 
+#: Bytes of a request line and headers the public listener takes; more get
+#: ``400`` and a closed connection.  The public listener parses with h11,
+#: which bounds them: httptools, Uvicorn's default, does not, and one client
+#: without a token filled the memory with a single endless header (review
+#: of 2026-12-06, S1).  A station's request has well under 1 KiB.
+PUBLIC_MAX_HEADER_BYTES = 16 * 1024
+
 
 def _server(
     app: FastAPI,
@@ -51,14 +59,23 @@ def _server(
     port: int,
     forwarded_allow_ips: str,
     *,
-    limit_concurrency: int | None = None,
+    public: bool = False,
 ) -> _Server:
+    bounded: dict[str, Any] = (
+        {
+            "limit_concurrency": PUBLIC_CONCURRENCY,
+            "http": "h11",
+            "h11_max_incomplete_event_size": PUBLIC_MAX_HEADER_BYTES,
+        }
+        if public
+        else {}
+    )
     return _Server(
         uvicorn.Config(
             app,
             host=host,
             port=port,
-            limit_concurrency=limit_concurrency,
+            **bounded,
             # The FleetServer's watch runs once for both, in Listeners.serve().
             lifespan="off",
             # The Fleet API has no WebSocket route.
@@ -86,7 +103,7 @@ class Listeners:
             settings.HOST,
             settings.PORT,
             trusted,
-            limit_concurrency=PUBLIC_CONCURRENCY,
+            public=True,
         )
         self.admin = _server(admin_app(server), settings.ADMIN_HOST, settings.ADMIN_PORT, trusted)
 

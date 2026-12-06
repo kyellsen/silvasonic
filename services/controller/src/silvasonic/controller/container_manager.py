@@ -15,7 +15,11 @@ import structlog
 from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
 from silvasonic.controller.container_spec import KEEP_HOST_GROUPS, Tier2ServiceSpec
-from silvasonic.controller.podman_client import SilvasonicPodmanClient, container_info
+from silvasonic.controller.podman_client import (
+    SilvasonicPodmanClient,
+    container_info,
+    exit_reason,
+)
 
 log = structlog.get_logger()
 
@@ -52,7 +56,7 @@ class ContainerManager:
             return None
 
         # Check if container already exists
-        existing = self.get(spec.name)
+        existing, ended = self._inspect(spec.name)
         if existing is not None:
             status = existing.get("status", "")
             if status == "running":
@@ -69,6 +73,7 @@ class ContainerManager:
                 "container_manager.start.replacing_exited",
                 name=spec.name,
                 status=status,
+                **ended,
             )
             self.stop_and_remove(spec.name)
 
@@ -228,17 +233,24 @@ class ContainerManager:
 
     def get(self, name: str) -> dict[str, object] | None:
         """Get container info by name, or None if not found."""
+        return self._inspect(name)[0]
+
+    def _inspect(self, name: str) -> tuple[dict[str, object] | None, dict[str, object]]:
+        """Container info by name, and why it ended (:func:`exit_reason`).
+
+        One inspect call serves both; ``(None, {})`` if not found.
+        """
         if not self._podman.is_connected:
-            return None
+            return None, {}
 
         try:
             container = self._podman.containers.get(name)
-            return container_info(container)
+            return container_info(container), exit_reason(container)
         except _NotFound:
-            return None
+            return None, {}
         except Exception as e:
             log.warning("container_manager.get.failed", name=name, error_type=type(e).__name__)
-            return None
+            return None, {}
 
     def list_managed(self) -> list[dict[str, object]]:
         """List all containers owned by this Controller."""
