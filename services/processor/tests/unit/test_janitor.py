@@ -496,10 +496,14 @@ class TestNoDeletableRowsFallback:
         data.mkdir(parents=True)
         (data / "old.wav").write_bytes(b"\x00" * 10)
         no_rows = JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True)
+        # The booking runs for real against a session whose query finds no row
+        ctx = _cleanup_ctx()
+        session = ctx.__aenter__.return_value
+        session.execute.return_value = MagicMock(fetchall=MagicMock(return_value=[]))
         with (
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
             patch("shutil.disk_usage", return_value=_usage(1000, 905)),
-            patch("silvasonic.core.database.session.get_session", return_value=_cleanup_ctx()),
+            patch("silvasonic.core.database.session.get_session", return_value=ctx),
             patch("silvasonic.processor.janitor.run_cleanup", return_value=no_rows),
             patch("silvasonic.processor.janitor.log") as mock_log,
         ):
@@ -520,6 +524,11 @@ class TestNoDeletableRowsFallback:
         assert [c.kwargs["reason"] for c in complete] == ["no_deletable_rows"]
         assert complete[0].kwargs["oldest_file"] == "mic/data/raw/old.wav"
         assert "janitor.db_unavailable_skipped" not in str(mock_log.warning.call_args_list)
+        # The booking looked up the deleted file's row, found none and booked nothing
+        [booking] = session.execute.await_args_list
+        assert booking.args[1] == {"paths": ["mic/data/raw/old.wav"]}
+        assert complete[0].kwargs["rows_booked"] == 0
+        assert "janitor.fallback_booking_failed" not in str(mock_log.error.call_args_list)
 
     async def test_disk_below_emergency_after_the_cycle_keeps_files(self, tmp_path: Path) -> None:
         """No row, but the disk measured after the cycle is below emergency → no fallback."""
