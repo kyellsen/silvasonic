@@ -40,6 +40,14 @@ class BatsSettings(BaseModel):
     trigger_min_frequency_hz: float = Field(9000.0, ge=9000.0, le=100000.0)
 
 
+#: The rule of the activity trigger the worker computes ``activity_db`` with
+#: (``silvasonic.bats.trigger``): each cell over the bin's averaged floor, or
+#: over its plain floor where it stays above that, since 2026-12-06. Rule 1
+#: took the plain floor alone. A worker that changes how the level is computed
+#: raises it.
+TRIGGER_RULE = 2
+
+
 class BatsAnalysisState(AnalysisState):
     """The ``bats`` entry of ``recordings.analysis_state`` for an analysed recording.
 
@@ -72,6 +80,11 @@ class BatsAnalysisState(AnalysisState):
     #: is a level in that band, so levels compare only between recordings
     #: with the same edge.
     trigger_min_frequency_hz: float = Field(..., gt=0.0)
+    #: Rule of the activity trigger that computed ``activity_db``
+    #: (:data:`TRIGGER_RULE`). Levels compare only between entries of one
+    #: rule. An entry without the key was written under rule 1, before the
+    #: key existed.
+    trigger_rule: int = Field(1, ge=1)
 
     @model_validator(mode="after")
     def _counts_its_detections(self) -> Self:
@@ -91,7 +104,7 @@ class BatsAnalysisState(AnalysisState):
         windows_active: int,
         trigger_min_frequency_hz: float,
     ) -> BatsAnalysisState:
-        """Analysis finished; the trigger was active in *windows_active* windows."""
+        """Analysis finished under :data:`TRIGGER_RULE`; *windows_active* windows were active."""
         return cls(
             state="done",
             finished_at=datetime.now(UTC),
@@ -101,6 +114,7 @@ class BatsAnalysisState(AnalysisState):
             windows=windows,
             windows_active=windows_active,
             trigger_min_frequency_hz=trigger_min_frequency_hz,
+            trigger_rule=TRIGGER_RULE,
         )
 
 

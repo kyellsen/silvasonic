@@ -6,7 +6,12 @@ import pytest
 from pydantic import ValidationError
 from silvasonic.core import schemas
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES, AnalysisState
-from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
+from silvasonic.core.schemas.bats import (
+    TRIGGER_RULE,
+    BatsAnalysisState,
+    BatsDetectionDetails,
+    BatsSettings,
+)
 
 
 def _details(**overrides: object) -> dict[str, object]:
@@ -133,6 +138,7 @@ class TestBatsAnalysisState:
             "windows",
             "windows_active",
             "trigger_min_frequency_hz",
+            "trigger_rule",
         }
         assert entry["ultrasonic_activity"] is True
         assert entry["trigger_min_frequency_hz"] == 17000.0
@@ -158,6 +164,22 @@ class TestBatsAnalysisState:
         for field in ("windows", "windows_active"):
             with pytest.raises(ValidationError):
                 BatsAnalysisState.model_validate({**entry, field: -1})
+
+    def test_a_new_entry_names_the_current_trigger_rule(self) -> None:
+        """The averaged floor is rule 2; its levels compare with none of rule 1."""
+        assert TRIGGER_RULE == 2
+        assert _analysed().to_json()["trigger_rule"] == 2
+
+    def test_an_entry_without_a_trigger_rule_is_rule_1(self) -> None:
+        """Entries written before the key existed hold levels of the plain floor alone."""
+        entry = _analysed().to_json()
+        del entry["trigger_rule"]
+        assert BatsAnalysisState.model_validate(entry).trigger_rule == 1
+
+    def test_trigger_rule_is_positive(self) -> None:
+        entry = _analysed().to_json()
+        with pytest.raises(ValidationError):
+            BatsAnalysisState.model_validate({**entry, "trigger_rule": 0})
 
     def test_band_edge_is_required(self) -> None:
         """A level without its band cannot be compared with another."""
