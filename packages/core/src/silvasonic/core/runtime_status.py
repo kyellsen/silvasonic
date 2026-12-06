@@ -62,6 +62,7 @@ class StatusFileWriter:
         """Write into ``directory``, the instance's own (created if missing)."""
         self._directory = directory
         self._failing = False
+        self._too_large = False
 
     @classmethod
     def for_instance(cls, runtime_path: Path | None, instance_id: str) -> StatusFileWriter | None:
@@ -87,13 +88,16 @@ class StatusFileWriter:
         whole directory); the runtime directory itself is never created, so
         a missing mount stays visible as a failure instead of a file that
         only this container can see.  A failure is logged once until a
-        write succeeds again.
+        write succeeds again.  So is a document over
+        :data:`MAX_STATUS_BYTES`: it is written, but a reader leaves it out.
         """
+        data = document.encode("utf-8")
+        self._note_size(len(data))
         temporary = self._directory / f".{STATUS_FILE}.tmp"
         try:
             if not self._directory.is_dir():
                 self._directory.mkdir()
-            temporary.write_text(document, encoding="utf-8")
+            temporary.write_bytes(data)
             os.replace(temporary, self.path)
         except OSError as exc:
             if not self._failing:
@@ -104,6 +108,15 @@ class StatusFileWriter:
             logger.info("status_file_write_recovered", path=str(self.path))
         self._failing = False
         return True
+
+    def _note_size(self, size: int) -> None:
+        """Log once when a document grows past what a reader reads."""
+        too_large = size > MAX_STATUS_BYTES
+        if too_large and not self._too_large:
+            logger.warning(
+                "status_file_too_large", path=str(self.path), size=size, limit=MAX_STATUS_BYTES
+            )
+        self._too_large = too_large
 
 
 @dataclass(frozen=True)

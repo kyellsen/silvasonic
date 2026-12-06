@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import pytest
+from silvasonic.core import runtime_status
 from silvasonic.core.runtime_status import (
     MAX_STATUS_BYTES,
     STATUS_FILE,
@@ -136,6 +137,27 @@ class TestStatusFileWriter:
         finally:
             directory.chmod(0o700)
         assert writer.write("{}") is True
+
+    def test_a_document_over_the_readers_limit_is_logged_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L-f: a reader drops such a file, so the writer says so, once until it fits again."""
+        warnings: list[tuple[str, dict[str, object]]] = []
+        monkeypatch.setattr(
+            runtime_status.logger,
+            "warning",
+            lambda event, **kw: warnings.append((event, kw)),
+        )
+        writer = StatusFileWriter(tmp_path / "api")
+        (tmp_path / "api").mkdir()
+        large = '{"x": "' + "a" * MAX_STATUS_BYTES + '"}'
+        assert writer.write(large) is True
+        assert writer.write(large) is True
+        assert [event for event, _ in warnings] == ["status_file_too_large"]
+        assert warnings[0][1]["limit"] == MAX_STATUS_BYTES
+        assert writer.write("{}") is True
+        assert writer.write(large) is True
+        assert [event for event, _ in warnings].count("status_file_too_large") == 2
 
 
 @pytest.mark.unit
