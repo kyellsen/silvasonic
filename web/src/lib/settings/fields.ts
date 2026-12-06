@@ -64,6 +64,10 @@ function own<T>(table: Record<string, T>, key: string): T | undefined {
 const WORDS: Record<string, () => string> = {
   oldest_first: () => m.settings_order_oldest_first(),
   newest_first: () => m.settings_order_newest_first(),
+  // BirdNET's models by the key of its `model` setting (core BirdnetModelKey);
+  // a model a later release offers is shown by its key.
+  "birdnet-2.4": () => m.settings_model_birdnet_2_4(),
+  "birdnet-plus-3.0-10k-bnl": () => m.settings_model_birdnet_plus_3_0_10k_bnl(),
 };
 
 /** What `null` means for a field, where the station gives it a meaning. */
