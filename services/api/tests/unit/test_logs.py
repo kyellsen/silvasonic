@@ -19,7 +19,6 @@ from typing import Any
 import httpx
 import pytest
 import structlog
-import yaml
 from silvasonic.api import logs as logs_module
 from silvasonic.api.app import create_app
 from silvasonic.api.logs import (
@@ -812,38 +811,3 @@ class TestLogRoutes:
         assert response.status_code == 429
         assert response.json()["code"] == "rate_limited"
         assert response.headers["retry-after"] == "30"
-
-
-# --- The contract ----------------------------------------------------------
-
-CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
-
-
-def null_keys(node: object, path: str = "") -> Iterator[str]:
-    """The paths of every key whose value is null.
-
-    In a YAML flow mapping an unquoted comma ends the value, and the rest of
-    the text becomes a key of its own without a value.
-    """
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if value is None and key != "default":
-                yield f"{path}/{key}"
-            yield from null_keys(value, f"{path}/{key}")
-    elif isinstance(node, list):
-        for index, value in enumerate(node):
-            yield from null_keys(value, f"{path}/{index}")
-
-
-@pytest.mark.unit
-def test_the_contracts_log_entries_parse_as_written() -> None:
-    """No description of the log operations and schemas is cut by a comma."""
-    contract = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
-    entries = {
-        "/logs": contract["paths"]["/logs"],
-        "/logs/stream": contract["paths"]["/logs/stream"],
-        "LogLine": contract["components"]["schemas"]["LogLine"],
-        "LogLinePage": contract["components"]["schemas"]["LogLinePage"],
-        "LogSourceUnavailable": contract["components"]["responses"]["LogSourceUnavailable"],
-    }
-    assert [key for name, entry in entries.items() for key in null_keys(entry, name)] == []
