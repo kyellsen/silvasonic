@@ -129,6 +129,7 @@ Service control (Phase 5), including the `modules` seed, is done.
 Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) and [v0.8.1](milestone_0_8_1.md) left open and that this milestone carries.
 
 - [ ] Gate check: `__version__`, the root `pyproject.toml` and the ROADMAP status block name the same version, and exactly one milestone of the ROADMAP is in progress
+- [x] Panic frees files the Indexer never booked: when its database pass runs out of recordings under Panic's rules and the disk stays at or above `emergency_percent`, the Janitor deletes the oldest finished segments by mtime down to below that threshold, books their rows at once and removes their clips (`no_deletable_rows`, ADR-0011 amended 2026-12-06). Closes the first known gap of the [v0.9.0 release notes](milestone_0_9_0.md#known-gaps). Not oldest-first across indexed and unindexed recordings: the database pass runs first
 - [ ] The API service reports a refused schema version in `/healthy`, as the other services do in their health component `database_schema`; today `/healthy` answers a plain ok and each request is refused with the 503 problem `database_schema_mismatch`
 
 ---
