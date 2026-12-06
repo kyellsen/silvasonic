@@ -188,9 +188,8 @@ async def _populate(station: Station, workspace: Path, status: StaticStatus) -> 
     deleted = recording(
         mic,
         T0 - timedelta(days=1),
-        processed_path=None,
         deleted_at=T0,
-        deletion_reason="retention",
+        deletion_reason="missing",  # the newest reason, as the Processor's reconciliation writes
         clock_synced=False,
     )
     await station.add(done, running, deleted)

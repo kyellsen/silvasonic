@@ -170,24 +170,31 @@ def activity_found(analyzers: Collection[str]) -> ColumnElement[bool]:
 def recording_of(
     recording: Recording, detection_count: int, enabled: Collection[str]
 ) -> v1.Recording:
-    """The contract's representation of one ``recordings`` row."""
-    available = recording.deleted_at is None
+    """The contract's representation of one ``recordings`` row.
+
+    Each stream is ``available`` on its own: the recording not deleted, the
+    stream's path booked and its size above 0.  A stream the Processor found
+    empty or gone is therefore not offered, even while the other one is.
+    """
+    kept = recording.deleted_at is None
+    raw_available = kept and bool(recording.raw_path) and recording.raw_size_bytes > 0
     raw = v1.RecordingFile(
-        available=available,
+        available=raw_available,
         size_bytes=recording.raw_size_bytes,
         sample_rate_hz=recording.sample_rate_hz,
-        audio_url=recording_audio_url(recording.id, "raw") if available else None,
+        audio_url=recording_audio_url(recording.id, "raw") if raw_available else None,
     )
-    processed = (
-        v1.RecordingFile(
-            available=available,
+    processed = None
+    if recording.processed_path is not None:
+        processed_available = kept and (recording.processed_size_bytes or 0) > 0
+        processed = v1.RecordingFile(
+            available=processed_available,
             size_bytes=recording.processed_size_bytes,
             sample_rate_hz=ANALYSIS_SAMPLE_RATE,
-            audio_url=recording_audio_url(recording.id, "processed") if available else None,
+            audio_url=(
+                recording_audio_url(recording.id, "processed") if processed_available else None
+            ),
         )
-        if recording.processed_path is not None
-        else None
-    )
     return v1.Recording(
         id=recording.id,
         microphone_id=recording.microphone_id,
@@ -198,7 +205,7 @@ def recording_of(
         channels=recording.channels,
         raw=raw,
         processed=processed,
-        analysis=analysis_of(recording.analysis_state or {}, enabled, not available),
+        analysis=analysis_of(recording.analysis_state or {}, enabled, not kept),
         detection_count=detection_count,
         uploaded_at=recording.uploaded_at,
         deleted_at=recording.deleted_at,

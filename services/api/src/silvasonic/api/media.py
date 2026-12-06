@@ -156,11 +156,15 @@ async def file_response(
         request: The request, for ``Range``, ``If-Range`` and ``If-None-Match``.
         path: The file, already resolved inside its workspace.
         media_type: Its ``Content-Type``.
-        missing: The error to answer if the file is not there.
+        missing: The error to answer if the file is not there, or empty: an
+            empty file is no media (a segment a power cut left unwritten).
         cache_control: How long a client may keep it.
     """
     file = await open_file(path)
     if file is None:
+        raise missing
+    if file.size == 0:
+        await file.handle.aclose()
         raise missing
     headers = {
         "Accept-Ranges": "bytes",
