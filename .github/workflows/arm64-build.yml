@@ -1,0 +1,93 @@
+name: arm64 image build
+
+# DRAFT: builds every image `just ci` builds, natively on arm64, the
+# architecture of the stations (Raspberry Pi 5). It runs no test, pushes no
+# image and reads no secret. It is no condition for "Auto-Merge to Main",
+# which waits for "Silvasonic CI" only: a red run here blocks nothing and is
+# a report to the roadmap. tests/unit/test_arm64_build_workflow.py keeps it
+# that way.
+
+on:
+  push:
+    branches: [dev]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes an older build of the same ref moot.
+concurrency:
+  group: arm64-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build all images (arm64)
+    # Native arm64, no emulation: free for public repositories like the
+    # x86 runners.
+    runs-on: ubuntu-24.04-arm
+    # The x86 build stage took about 3 min (run 47658214554). Above about
+    # 20 min the push trigger goes and tags and dispatch stay.
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system tools
+        run: |
+          # The arm64 runner image may lack Podman.
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman
+          fi
+          podman --version
+          # podman-compose ≥1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
+          pip install podman-compose
+          # just (command runner), pinned to the developer machines' version.
+          curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
+            | sudo bash -s -- --tag 1.59.0 --to /usr/local/bin
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Configure Rootless Podman
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> $GITHUB_ENV
+          loginctl enable-linger "$(whoami)" || true
+          systemctl --user start podman.socket
+          podman info --format '{{.Host.Arch}}'
+
+      - name: Create CI Environment
+        run: |
+          # The values of ci.yml's job, NOT the dev defaults. No leading
+          # whitespace in .env: dotenv and podman-compose keep it in the key.
+          UID_VAL=$(id -u)
+          cat > .env <<ENVEOF
+          SILVASONIC_DEVELOPMENT_MODE=False
+          SILVASONIC_REPO_PATH=${{ github.workspace }}
+          SILVASONIC_WORKSPACE_PATH=/tmp/silvasonic-workspace
+          SILVASONIC_PODMAN_SOCKET=/run/user/${UID_VAL}/podman/podman.sock
+          SILVASONIC_NETWORK=silvasonic-net
+          SILVASONIC_HW_PRIMARY_PROFILE=ultramic_384_evo
+          ENVEOF
+          sed -i 's/^[[:space:]]*//' .env
+
+      - name: Initialize Project
+        run: just setup
+
+      - name: Build every image
+        env:
+          # With a build ID `just build` builds the set `just ci` builds:
+          # the station's images, the managed workers, the Fleet-Agent and
+          # the fleet server (scripts/build.py, services_to_build).
+          SILVASONIC_BUILD_ID: arm64-${{ github.sha }}
+        run: just build
+
+      - name: Show the images and their architecture
+        run: podman images --filter "label=org.silvasonic.build=arm64-${{ github.sha }}" --format '{{.Repository}}:{{.Tag}} {{.Size}}'
