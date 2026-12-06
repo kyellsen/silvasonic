@@ -196,8 +196,6 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 
 ### Decided by Kyell on 2026-12-06
 
-He took over the recommendation of the roadmap session: »zu 1 bis 9: deine empfehlungen übernehmen« (German in the original: on 1 to 9, take over your recommendations; item 9 was this ADR).
-
 | Question | Decision |
 | --- | --- |
 | This ADR | Accepted |

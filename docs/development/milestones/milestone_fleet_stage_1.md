@@ -211,7 +211,7 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 **Operation (Kyell's decisions)**
 
 - The open questions of ADR-0047 §4: the alarm channel, the station's critical alerts and the outside watcher; the rest runs on its recommendations.
-- The server on `brain` as a Podman Quadlet (decided on 2026-12-06), provisioned by `linux_smarthome_brain`: its tailnet name, a backup of the database outside the house, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
+- The server on `brain` as a Podman Quadlet (decided on 2026-12-06), set up by the provisioning of that machine, outside this repository: its tailnet name, a backup of the database outside the house, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
 - Access to the listener for reading and administration: the tailnet only (decided on 2026-12-06). It gets no public address, since it has no login of its own.
 - One message channel that reaches Kyell, as an Apprise URL in the server's environment, outside every repository.
 - A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with the token on both stations with the `fleet` profile.
@@ -223,7 +223,7 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 
 | Item | Target |
 | --- | --- |
-| The server itself on `brain`: Quadlet, backup, watcher | `linux_smarthome_brain` ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
+| The server itself on `brain`: Quadlet, backup, watcher | The provisioning of that machine, outside this repository ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
 | Results, clips or audio on the fleet server | Fleet stage 2 |
 | Sessions, accounts and roles on the fleet server | With ADR-0034 |
 | Reminders, acknowledging an alert, the history of reports as an API | Reserved in the contract (`planned`) |
