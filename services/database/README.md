@@ -42,7 +42,7 @@
 | ---------------- | --------------------------------------------------------------------------------------------------- |
 | **Immutable**    | No (stateful by definition)                                                                         |
 | **Location**     | `${SILVASONIC_WORKSPACE_PATH}/database/`, mounted read-write at `/data/database` (`:z`)            |
-| **Concurrency**  | One writer at a time; readers never block. Every transaction is `BEGIN IMMEDIATE` and must be short |
+| **Concurrency**  | One writer at a time; readers never block. Every write transaction is `BEGIN IMMEDIATE`; a read that may find nothing to write runs in a snapshot (plain `BEGIN`, `get_read_session`). Every transaction must be short |
 | **Filesystem**   | Local disk only. Never NFS, SMB or FUSE: SQLite's locks need one kernel and a local file system      |
 | **Privileges**   | Rootless; the directory, not only the file, must be writable (WAL and lock index live beside it)   |
 | **Resources**    | A few MB of page cache per connection, inside each client                                           |
@@ -218,7 +218,7 @@ A picture is stored only together with its attribution: without a licence name a
 
 *   Never hold a transaction open across inference, file I/O or a network call. End a read with `rollback()` before such work; write in a short transaction afterwards.
 *   A transaction that holds the lock longer than one second is logged as `database.slow_transaction`.
-*   Analysis workers claim a recording with one `UPDATE … RETURNING` and a lease, commit, and analyse without a transaction (ADR-0018, ADR-0037).
+*   Analysis workers find the next recording in a snapshot, claim it with one `UPDATE … RETURNING` and a lease, by its id and under the same condition, commit, and analyse without a transaction (ADR-0018, ADR-0037).
 *   Delete many rows in batches, each batch its own transaction, with a pause in between. The Janitor's detection retention is the example.
 
 ### Retention and WAL Checkpoint

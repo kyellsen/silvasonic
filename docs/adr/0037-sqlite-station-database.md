@@ -30,7 +30,7 @@ ADR-0026 chose TimescaleDB for the station. It rejected SQLite for two reasons: 
 *   **One writer at a time.** SQLite serialises write transactions. Readers neither block nor are blocked. A few writes per second leave ample room, as long as no write transaction is long:
     *   Every write transaction starts with `BEGIN IMMEDIATE` and waits up to `busy_timeout` rather than failing at once. A `database is locked` error after the timeout is a transient error under [ADR-0030](0030-database-resilience.md).
     *   No lock is held while analysis runs. Today BirdNET holds its row lock for the whole inference. Under SQLite a worker instead:
-        1.  claims a recording in one short transaction (`UPDATE … SET analysis_state = running, claimed_at = now WHERE id = (SELECT … LIMIT 1) RETURNING …`) and commits;
+        1.  claims a recording in two short steps: it finds the next candidate in a read snapshot, without the write lock (`SELECT id … LIMIT 1` after a plain `BEGIN`), then writes the claim by that id under the same condition (`UPDATE … SET analysis_state = running, claimed_at = now WHERE id = :id AND <same condition> RETURNING …`) and commits; if no row comes back, the recording was claimed meanwhile and it looks again;
         2.  analyses with no transaction open;
         3.  writes its detections and the final state in a second short transaction.
 
