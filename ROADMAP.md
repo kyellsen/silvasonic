@@ -38,7 +38,7 @@
 
 > **Status column:** `✅ Current` is the released version, `🔨 In Progress` the one milestone the next release closes, `🧩 Begun` a later milestone with work already in the tree, `⏳ Planned` one without.
 >
-> **Pending decisions:** Accepted on 2026-12-02: ADR-0032 (API), ADR-0036 (web interface), ADR-0039 (migrations), ADR-0045 (Rust kernels) and ADR-0046 (analysis models). Accepted on 2026-12-05: ADR-0040 (storage classes), but for its §2.6 on the SD card and the smallest RAM. Accepted on 2026-12-06: ADR-0048 (network setup of a station, Wi-Fi) and ADR-0047 (fleet stage 1), with the Console reachable from the tailnet only and the server on `brain` as a Podman Quadlet; its alarm channel, the station's critical alerts and its other open questions stay with Kyell. Still *Proposed*: 0034, 0035, 0038, 0041. Not yet written: 0042 (supervisor), 0044 (rollout). Decided by Kyell on 2026-12-05, to be recorded in ADR-0044: a station runs a read-only A/B operating system image from its first installation on, and is installed over USB without an SD card. The first task of each milestone is to accept or reject its ADRs; a rejection re-plans the milestone, not the code. Measurements on the Raspberry Pi 5 (8 GB, NVMe; measured since 2026-12-05) feed the decisions of v0.13.0, v0.14.0 and v0.15.0.
+> **Pending decisions:** Accepted on 2026-12-02: ADR-0032 (API), ADR-0036 (web interface), ADR-0039 (migrations), ADR-0045 (Rust kernels) and ADR-0046 (analysis models). Accepted on 2026-12-05: ADR-0040 (storage classes), but for its §2.6 on the SD card and the smallest RAM. Accepted on 2026-12-06: ADR-0048 (network setup of a station, Wi-Fi) and ADR-0047 (fleet stage 1), with the Console reachable from the tailnet only and the server on `brain` as a Podman Quadlet; its alarm channel, the station's critical alerts and its other open questions stay with Kyell. Still *Proposed*: 0034, 0035, 0038 and 0041; of ADR-0041 Kyell decided on 2026-12-06 that its status half is built with v0.10.0 and its logs with v0.13.0, and the ADR is to be amended accordingly. ADR-0032 was amended on 2026-12-06: the contract is written by hand and bound to the models by a test. Not yet written: 0042 (supervisor), 0044 (rollout). Decided by Kyell on 2026-12-05, to be recorded in ADR-0044: a station runs a read-only A/B operating system image from its first installation on, and is installed over USB without an SD card. The first task of each milestone is to accept or reject its ADRs; a rejection re-plans the milestone, not the code. Measurements on the Raspberry Pi 5 (8 GB, NVMe; measured since 2026-12-05) feed the decisions of v0.13.0, v0.14.0 and v0.15.0.
 >
 > **Moved:** Tailscale was planned for v1.5.0 and is now part of v0.12.0, because v1.0.0 is reachable remotely. Bats were planned for v1.3.0 and are now v0.15.0, part of the MVP (ADR-0046). The marketing website (formerly v0.10.0) is its own project, `kyellsen/silvasonic.de`, and no longer a station version. With the release of v0.9.0 on 2026-12-06: v0.8.1 has no tag of its own, since its fixes reached `dev` together with the schema of v0.9.0; BirdNET+ V3.0 as the default bird model moved from v0.9.0 to v0.15.0, where it is measured on the station beside the bat worker; the other tasks v0.9.0 left open are named, each with its new milestone, in [Milestone v0.9.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md#moved-to-later-milestones).
 
@@ -63,6 +63,25 @@ When time is short the order is data before interface before fleet: identifiers,
 Secure Access (v0.12.0), Supervisor & Quadlets (v0.13.0) and Rollout & Updates (v0.14.0) follow during operation; the stations of the target are installed with the prototype playbook.
 
 **How releases are cut:** a release closes the milestone in progress, is tagged, and runs on a station before its final tag ([Release Checklist](https://github.com/kyellsen/silvasonic/blob/main/docs/development/release_checklist.md)). A task that does not block it moves, by name, to a later milestone. Work of later milestones may already be in the tree, switched off or marked incomplete; the release notes in the milestone document say what a station can do with the release. Version numbers follow the order of release: Fleet Stage 1 takes the next free number when it is cut, and a milestone released out of the planned order is renumbered then.
+
+---
+
+## Architecture Work beside the Milestones
+
+A review of the whole system on 2026-12-06 named where interfaces and data structures are defined twice or reach across a boundary. Kyell decided on that day which changes are made now. They run beside the milestones and change no behaviour, but for the defects they remove.
+
+| Change | What it removes | State on 2026-12-06 |
+| --- | --- | --- |
+| The contract is written by hand and bound to the models by a test (ADR-0032) | Nine differences between `docs/api/openapi.yaml` and `core/schemas/api.py` | **AS-IS:** the test is in the gate, six differences are settled, three are listed by name |
+| One package for the HTTP pieces two services share, `silvasonic.apikit` | The fleet server imported the Station API | **AS-IS:** the fleet server uses it. **TO-BE:** the Station API's own modules import it directly |
+| Gate rules as tests: which package may import which, which module may write which table, the ORM models against the schema the migrations build | Coupling that nobody decided | **AS-IS:** all three are in the gate, each exception with its reason and the condition under which it falls |
+| The resource limits of the Tier 2 services in one place, sized for a station with 4 GB RAM | Eleven differences between the Controller and `compose.yml`; four services without a memory limit (ADR-0020) | **TO-BE,** next |
+| The rules of a recording's state in one module of core, and a reconciliation at start that makes a booked but empty file honest | A recording listed as complete whose file is empty after a power cut | **TO-BE,** with the Recorder's durable segments |
+| Segment name and workspace layout as one module of core | The name is built and parsed in several services; a microphone's workspace name holds its profile | **TO-BE,** before 2027-01-01 |
+| The development tools: `db-viewer` read-only, `web-mock` retired | Free SQL on a writing session, started by default | **TO-BE** |
+| One base package for the analysis workers, `silvasonic.analysis` | BirdNET and bats repeat loop, claim and result writing | **TO-BE,** with the bats trigger |
+| A typed schema for the heartbeat's status | Each reader parses the status by hand | **TO-BE,** with status without Redis (ADR-0041, v0.10.0) |
+| A register of the modules, a slimmer core, the Janitor split by task | — | **TO-BE,** after 2027-01-01 |
 
 ---
 
