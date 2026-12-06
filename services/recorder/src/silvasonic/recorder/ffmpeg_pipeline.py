@@ -754,7 +754,7 @@ class SegmentPromoter(threading.Thread):
         own = [src for src in sorted(self._buffer_dir.glob("*.wav")) if self._own(src)]
         for src in own:
             # The newest one ended with the stop, not at its boundary.
-            self._promote_segment(src, wait_s=0.0, last=src == own[-1])
+            self._promote_segment(src, defer=True, last=src == own[-1])
 
     def _clock_jumped(self) -> bool:
         """Whether the wall clock jumped since the last promotion, or just before it.
@@ -805,7 +805,7 @@ class SegmentPromoter(threading.Thread):
             self._stats.record_short(self._stream_name, missing)
 
     def _promote_segment(
-        self, src: Path, wait_s: float | None = None, *, last: bool = False
+        self, src: Path, wait_s: float | None = None, *, defer: bool = False, last: bool = False
     ) -> None:
         """Atomically move a segment from .buffer/ to data/ taking safe timestamps."""
         # filename format in .buffer/: {run_id}_{seq}.wav
@@ -839,7 +839,7 @@ class SegmentPromoter(threading.Thread):
 
         try:
             file_size = src.stat().st_size
-            moved = self._mover.move(src, dst, wait_s=wait_s)
+            moved = self._mover.move(src, dst, wait_s=wait_s, defer=defer)
             with self._promoted_lock:
                 self._promoted_count += 1
             if self._stats is not None:
