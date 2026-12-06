@@ -142,6 +142,22 @@ KEEP_HOST_GROUPS = "keep-groups"
 # ---------------------------------------------------------------------------
 # Runtime directory (ADR-0041 §5)
 # ---------------------------------------------------------------------------
+#: Set to ``"absent"`` on a container started without its optional runtime
+#: mount: it writes no status file the Controller could see, so no watchdog
+#: may judge it by one.  A label, so not part of ``config_hash``.
+RUNTIME_MOUNT_LABEL = "io.silvasonic.runtime_mount"
+
+
+def without_optional_mounts(spec: Tier2ServiceSpec) -> Tier2ServiceSpec:
+    """``spec`` without its optional mounts, labelled as such."""
+    return spec.model_copy(
+        update={
+            "mounts": [m for m in spec.mounts if not m.optional],
+            "labels": {**spec.labels, RUNTIME_MOUNT_LABEL: "absent"},
+        }
+    )
+
+
 class RuntimeMountConfig(BaseSettings):
     """Where the station's runtime directory is, for the Controller and for Podman.
 
