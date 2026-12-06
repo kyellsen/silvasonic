@@ -54,6 +54,11 @@ function thresholds(data: Schemas["Storage"]): { name: string; percent: number }
   ];
 }
 
+/** Whether an archive is set, so that the storage holds what it still owes. */
+let archived = $derived(
+  station.sync.state.kind === "ok" && station.sync.state.data.target_state === "set",
+);
+
 function bytes(value: number | undefined): string | null {
   return value === undefined ? null : formatBytes(value, i18n.locale);
 }
@@ -112,6 +117,12 @@ function bytes(value: number | undefined): string | null {
                 },
                 { term: m.storage_clips(), value: bytes(data.breakdown.clips_bytes) },
                 { term: m.storage_other(), value: bytes(data.breakdown.other_bytes) },
+                {
+                  // What the archive still owes; retention frees it only at
+                  // `emergency`. Without an archive the station sends 0.
+                  term: m.storage_held_for_archive(),
+                  value: archived ? bytes(data.held_for_archive_bytes) : null,
+                },
               ]}
             />
           </div>
