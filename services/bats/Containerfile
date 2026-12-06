@@ -43,8 +43,8 @@ RUN uv pip install --no-cache --system -e ./packages/core -e ./services/bats
 
 # numpy's OpenBLAS, which computes the spectrogram, would start one thread per
 # core of the host, not per CPU of the worker's limit (one CPU, ADR-0020).
-# One thread, as the model runs with thread_count 1; the self-test checks the
-# arithmetic in this configuration.
+# One thread, as the model runs by default (thread_count 1); the self-test
+# checks the arithmetic in this configuration.
 ENV OPENBLAS_NUM_THREADS=1
 
 # The base SilvaService will automatically read SILVASONIC_PORT if needed,
