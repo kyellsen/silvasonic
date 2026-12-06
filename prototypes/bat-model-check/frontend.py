@@ -198,6 +198,9 @@ TRIGGER_MIN_BINS = 2
 TRIGGER_MIN_FRAMES = 2
 #: Level of a frame without any power, in place of minus infinity.
 TRIGGER_LEVEL_FLOOR_DB = -120.0
+#: A frame whose bins all hold less power than this is digital silence and
+#: no part of any floor.
+TRIGGER_SILENT_POWER = 1e-20
 
 
 def band_start(min_frequency_hz: float, min_bins: int = TRIGGER_MIN_BINS) -> int:
@@ -249,7 +252,9 @@ def periodicity(column: np.ndarray, floor: float) -> float:
     n = len(column)
     if n < 2 * (hi + 1):
         return -1.0
-    envelope = np.log10(np.maximum(column, max(float(floor), 1e-20)), dtype=np.float64)
+    envelope = np.log10(
+        np.maximum(column, max(float(floor), TRIGGER_SILENT_POWER)), dtype=np.float64
+    )
     sums = np.concatenate(([0.0], np.cumsum(envelope)))
     half = TRIGGER_FLOOR_BLOCK_FRAMES // 2
     starts = np.clip(np.arange(n) - half, 0, n)
@@ -264,21 +269,31 @@ def periodicity(column: np.ndarray, floor: float) -> float:
     return max(peaks, default=-1.0)
 
 
-def background(mel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Each mel bin's floor and plain floor, both raised to ``LOG_FLOOR``.
+def sounding(mel: np.ndarray) -> np.ndarray:
+    """The frames that are not digital silence; all of them where none is."""
+    heard = mel.max(axis=1, initial=0.0) >= TRIGGER_SILENT_POWER
+    return mel[heard] if np.any(heard) else mel
 
-    The floor is the averaged floor, at most ``TRIGGER_AVERAGED_RISE_DB``
-    above the plain floor unless the bin repeats like a pulse train.
+
+def background(mel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each mel bin's floor and its floor for sustained cells, raised to ``LOG_FLOOR``.
+
+    Both come from the frames that are not digital silence. The floor is the
+    averaged floor, at most ``TRIGGER_AVERAGED_RISE_DB`` above the plain
+    floor unless the bin repeats like a pulse train. The floor for sustained
+    cells is the plain floor, in a pulse train's bin the train's floor.
     """
-    plain = plain_floor(mel)
-    averaged = averaged_floor(mel)
+    heard = sounding(mel)
+    plain = plain_floor(heard)
+    averaged = averaged_floor(heard)
     floor = np.minimum(averaged, plain * np.float32(10.0 ** (TRIGGER_AVERAGED_RISE_DB / 10.0)))
+    held = plain.copy()
     for b in np.flatnonzero(floor < averaged):
-        if periodicity(mel[:, b], float(plain[b])) >= TRIGGER_PERIODICITY_MIN:
-            floor[b] = averaged[b]
+        if periodicity(heard[:, b], float(plain[b])) >= TRIGGER_PERIODICITY_MIN:
+            floor[b] = held[b] = averaged[b]
     return (
         np.maximum(floor, LOG_FLOOR).astype(np.float32),
-        np.maximum(plain, LOG_FLOOR).astype(np.float32),
+        np.maximum(held, LOG_FLOOR).astype(np.float32),
     )
 
 
@@ -304,15 +319,16 @@ def frame_levels(
     """Per frame, the excess over the background in dB that ``min_bins`` cells reach.
 
     A cell's excess is its power over the bin's floor (:func:`background`),
-    or over the plain floor where it stays above that for
+    or over the floor for sustained cells where it stays above that for
     ``TRIGGER_SUSTAINED_FRAMES``, whichever is larger. Rule 3 of the worker
-    (``TRIGGER_RULE``).
+    (``TRIGGER_RULE``); ``tests/unit/test_bat_prototype_trigger.py`` holds
+    the two to the same levels.
     """
     band = mel[:, band_start(min_frequency_hz, min_bins) :]
     if len(band) == 0:
         return np.empty(0, dtype=np.float32)
-    floor, plain = background(band)
-    ratio = np.maximum(band / floor, sustained(band / plain))
+    floor, held = background(band)
+    ratio = np.maximum(band / floor, sustained(band / held))
     k = ratio.shape[1] - min_bins
     reached = np.partition(ratio, k, axis=1)[:, k]
     level_floor = np.float32(10.0 ** (TRIGGER_LEVEL_FLOOR_DB / 10.0))

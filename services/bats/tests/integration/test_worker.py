@@ -265,7 +265,7 @@ class TestWorker:
         assert activity.ultrasonic_activity is True
         assert activity.windows == 19
         assert 0 < activity.windows_active < 19
-        assert activity.activity_db > 16.0
+        assert activity.activity_db >= BatsSettings().trigger_threshold_db
         assert entry["trigger_min_frequency_hz"] == 9000.0
         assert entry["trigger_rule"] == 3
         (detection,) = await _detections()
@@ -334,7 +334,7 @@ class TestWorker:
         activity = BatsAnalysisState.model_validate(entry)
         assert activity.ultrasonic_activity is False
         assert (activity.windows, activity.windows_active) == (19, 0)
-        assert activity.activity_db < 16.0
+        assert activity.activity_db < BatsSettings().trigger_threshold_db
         assert service.stats.total_silent == 1
         assert model.windows == service.stats.total_windows_active
         assert 0 < model.windows < 19

@@ -15,7 +15,7 @@
 | One checkpoint or the ensemble | **One, `r1`.** Both name 8 of 11 known species; the ensemble reports fewer extra species, at six times the time and 2.3 times the memory |
 | Cost, workstation, one thread | 24 ms per window; a 10 s recording with every window active takes 0.46 s (real-time factor 0.05); the worker's whole path peaks at about 370 MB |
 | Cost on the Raspberry Pi | **Open** |
-| Activity trigger on real recordings | Revised 2026-12-06: electronics in a quiet room made every window active, and the model named bats. The floor is now averaged over 40 ms where a bin repeats like a pulse train, and bounded elsewhere, so that dense calling stays activity; the threshold is 23 dB, provisional. The room's electronics leave 7 of 513 windows active, every bat recording still triggers. [Revision](#revision-quiet-room-2026-12-06), [dense calling](#revision-dense-calling-2026-12-06) |
+| Activity trigger on real recordings | Revised 2026-12-06: electronics in a quiet room made every window active, and the model named bats. The floor is now averaged over 40 ms where a bin repeats like a pulse train, and bounded elsewhere, so that dense calling stays activity; the threshold is 23 dB, provisional. The room's electronics leave 7 of 513 windows active, every bat recording still triggers. A review found pulse trains near 250 Hz and dropouts that still made every window active; both are background now. [Revision](#revision-quiet-room-2026-12-06), [dense calling](#revision-dense-calling-2026-12-06), [review](#review-of-rule-3-2026-12-06) |
 | Golden fixtures | Front end and trigger in every test run; the model when its file is present |
 | Which profiles record at 384 kHz | `ultramic_384_evo`, `pettersson_m500`, `audiomoth_usb`; `ultramic_192k` does not |
 | Rust kernel (ADR-0045) | None: NumPy runs the loop natively |
@@ -271,7 +271,7 @@ In the room the averaged bound binds in no bin, so its 40 recordings come out wi
 | Crowd of 90 a second, amplitude 0.1, in noise of 0.01 | 0 of 19 | 19 of 19 (32.5 dB) |
 | One bat calling regularly 20, 30 or 45 times a second | 0 of 19 | 19 of 19 (34 dB) |
 | Constant-frequency calls at 81 kHz filling 75 to 90 % of 50 or 100 ms, amplitude 0.02 | 0 of 19 in most cases | 19 of 19 (32 to 35 dB) |
-| Pulse trains of 50 to 240 Hz, amplitude 0.003 to 1, in noise of 0.0005 to 0.01 | No window | No window; strongest 16.1 dB |
+| Pulse trains of 50 to 240 Hz, pulses of 4 ms, amplitude 0.003 to 1, in noise of 0.0005 to 0.01 | No window | No window; strongest 16.1 dB. Shorter pulses near 240 Hz trigger: see the [review](#review-of-rule-3-2026-12-06) |
 | Golden pipistrelle pass attenuated by 20, 22 and 25 dB | 2, 1 and 0 of 2 | The same |
 
 **Where it stops.**
@@ -285,6 +285,28 @@ In the room the averaged bound binds in no bin, so its 40 recordings come out wi
 **The threshold stays 23 dB, provisional.** The numbers that set it are unchanged: the room's electronics reach 20.9 dB, 2.1 dB below it; the weakest positive window of the references 25.9 dB, 2.9 dB above. They come from 13 reference recordings and one quiet room, not from a station's nights outdoors. Until a station's recordings have measured it, no microphone opts into `sync.archive.release_silent`.
 
 **Cost.** 9.4 ms per 10 s recording on the workstation (median of 10 room recordings), 10.3 ms for a crowd of 90 calls a second; rule 2 took 8.2 ms. The model takes 24 ms per window.
+
+### Review of rule 3, 2026-12-06
+
+An independent review confirmed that rule 3 is better than rule 2, its units, lags and cost, and found the cases below. Two of them changed the rule. `trigger_rule` stays 3: no station has written an entry under the rule as reviewed, and the real recordings come out the same, window for window.
+
+**Changed.**
+
+- **Pulse trains near 250 Hz.** The frames, 500 a second, sample such a train at their Nyquist rate. Where its period drifts against theirs, every frame holds part of a pulse for long stretches, as during a call, and the sustained excess over the plain floor counted those stretches. Trains of 230 to 270 Hz with pulses of 1 to 2 ms made every window active at a station's noise level (240 Hz, 2 ms: 19 of 19 windows, 29 dB); the tests had used 4 ms, nearly a steady tone at 240 Hz. Of 78 trains from 50 to 280 Hz with pulses of 1, 2 and 4 ms, 28 triggered. Now, in a bin that is a pulse train, the sustained excess is measured over the averaged floor too: the train is the background of a long cell as well. 372 trains from 200 to 300 Hz, pulses of 0.5 to 3 ms, amplitude 0.03 to 1, trigger no window; the strongest reaches 20.9 dB (230 Hz, 2 ms, full scale).
+- **Digital silence.** Dropouts, zeros where the stream had no samples, are the quietest frames of a recording, and the gap bound took them for its gaps: 2.5 % of zeros in noise made every window active. Frames whose bins all hold less than 10⁻²⁰ in power are now no part of any floor. Noise at the least significant bit of 16 bits gives a frame 3·10⁻¹⁰ at least. Zeros of 0.5 to 5 %, at the start or in ten runs, in noise of 0.003 to 0.03, leave the strongest window at 9.9 to 10.2 dB, as without them.
+
+**Kept as limits, now named and tested.**
+
+- **Constant-frequency calls above the logarithm floor.** The gap bound of 12 dB costs a call filling four fifths of the time up to 12 dB: at ten times the noise's amplitude it reaches 22.8 dB (50 ms period) and 22.9 dB (100 ms) and is lost, at 1.5 times that 26.3 dB. The review found the test 0.08 dB from the threshold while its docstring said 3 dB; the tests now assert these levels and stay clear of the threshold. A gap bound of 8 dB would keep 4 dB more of such a call, but the side bins of a train near 230 Hz at full scale would then reach 24.9 dB, every window active.
+- **Pulse trains slower than 50 Hz** trigger, as a bat calling at that rate does (10 to 45 Hz: every window, 44 to 54 dB; 48 Hz: none). Ultrasonic distance and motion sensors ping 10 to 40 times a second; the model has to reject them.
+- **A pulse train through part of a recording** is activity where it runs. A 100 Hz train from 0 to 2 s of 10 s makes the windows that start before 2 s active; one through 8 s or more of the recording, in any place, is background. A device switching on or off within a segment makes that segment active.
+- **A feeding buzz** lies in the range of rates the rule takes for a pulse train. Within a pass it raises no floor: a pass of search and approach calls with a buzz of 150 to 250 calls a second reads the same, window for window within 0.01 dB, as without it, and every window of the pass stays active. A buzz of half a second alone, at 30 dB above the noise or more, is activity in the windows it overlaps.
+
+**Tests that hold the threshold.** A synthetic train modelled on the room's electronics reaches 21.5 dB, and a test turns red when the threshold falls by 2 dB; the golden pass attenuated by 20 dB turns another red when it rises by 2 dB. A fingerprint of six signals fails when the algorithm changes and `trigger_rule` does not. The bat model check's prototype carries the same trigger and is held to the worker's constants and levels.
+
+**Unchanged.** The quiet room's 40 recordings, the references, white noise and the golden pass come out window for window as before (largest change 0.00 dB); the cost is about 10 ms per recording for both.
+
+**What was written under earlier rules.** The worker claims pending recordings only, so an entry of rule 1 or 2 is not analysed again; its level and its detections stay as written, and the night query keeps one rule. The first station is cleared before it runs rule 3.
 
 ## Golden fixtures
 
