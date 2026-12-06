@@ -27,11 +27,21 @@ from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import get_session
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: ``io.silvasonic.service`` of the analysis workers. A worker whose
+#: heartbeat reports an error while its liveness watchdog holds (``live``) is
+#: working and says why (a model that does not load, a refused database
+#: version): a new container fixes none of it, and every start hashes the
+#: model files beside the Recorder. A stale, missing or unreadable heartbeat
+#: removes one, and so does a lapsed watchdog: its loop is stuck, say in an
+#: inference that never returns.
+WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -171,6 +181,9 @@ class ReconciliationLoop:
         self._missing_microphones: dict[str, float] = {}
         # Container name → monotonic time it was first seen unhealthy
         self._unhealthy_since: dict[str, float] = {}
+        # Analysis workers kept although their heartbeat reports an error,
+        # so that the Controller says so once, not every cycle
+        self._kept_errors: set[str] = set()
         # Container name → (heartbeat timestamp, monotonic time it was first read).
         # Freshness is measured on this clock, never against the wall clock:
         # an NTP step at boot moves `time.time()` but not the monotonic clock.
@@ -364,6 +377,7 @@ class ReconciliationLoop:
             payload = json.loads(raw)
             timestamp = float(payload.get("timestamp", 0.0))
             status = payload.get("health", {}).get("status")
+            live = payload.get("health", {}).get("live")
         except ValueError, TypeError, AttributeError:
             return "reconciler.heartbeat_invalid", False
         seen = self._heartbeat_seen.get(name)
@@ -372,7 +386,12 @@ class ReconciliationLoop:
         if mono_now - seen[1] > self._stale_timeout_s:
             return "reconciler.heartbeat_stale", True
         if status not in ("ok", "starting"):
-            return "reconciler.heartbeat_reports_error", False
+            # Only an explicit ``live: true`` says the error comes from a
+            # component while the service loop still runs; a lapsed watchdog,
+            # or a heartbeat that does not say, is the other case.
+            if live is True:
+                return "reconciler.heartbeat_reports_error", False
+            return "reconciler.heartbeat_not_live", False
         return None, False
 
     async def _filter_healthy(
@@ -380,7 +399,12 @@ class ReconciliationLoop:
     ) -> list[dict[str, object]]:
         """Stop unhealthy device containers and return the ones kept.
 
-        Containers without a device label are not heartbeat-checked.
+        Containers without a device label are not heartbeat-checked. A
+        stale heartbeat removes a container at once; a missing or unreadable
+        one, or one that reports an error, after ``stale_timeout_s``. An
+        analysis worker (``WORKER_SERVICES``) whose heartbeat reports an
+        error while it is live is kept, and logged once; one whose watchdog
+        has lapsed is removed like any other.
         """
         healthy: list[dict[str, object]] = []
         mono_now = time.monotonic()
@@ -397,6 +421,14 @@ class ReconciliationLoop:
             seen.add(name)
             raw = await redis.get(f"silvasonic:status:{device_id}")
             problem, immediate = self._heartbeat_problem(name, raw, mono_now)
+            service = labels.get("io.silvasonic.service") if isinstance(labels, dict) else None
+            if problem == "reconciler.heartbeat_reports_error" and service in WORKER_SERVICES:
+                if name not in self._kept_errors:
+                    log.info("reconciler.worker_error_kept", container=name, device_id=device_id)
+                    self._kept_errors.add(name)
+                problem = None
+            else:
+                self._kept_errors.discard(name)
 
             if problem is None:
                 self._unhealthy_since.pop(name, None)
@@ -430,6 +462,7 @@ class ReconciliationLoop:
             del self._unhealthy_since[name]
         for name in set(self._heartbeat_seen) - seen:
             del self._heartbeat_seen[name]
+        self._kept_errors &= seen
         return healthy
 
     async def scan_and_sync_devices(self) -> int:

@@ -752,3 +752,65 @@ class TestLazySessionInit:
 
         session._get_engine.cache_clear()
         session._get_session_factory.cache_clear()
+
+
+@pytest.mark.unit
+class TestHoldUnhealthy:
+    """A service that cannot work stays up, unhealthy, until it is stopped."""
+
+    async def test_reports_the_component_and_waits_for_shutdown(self) -> None:
+        """Unhealthy with its reason, and back only once the shutdown event is set."""
+        svc = _make_test_service()()
+        asyncio.get_running_loop().call_later(0.05, svc._shutdown_event.set)
+
+        await svc.hold_unhealthy("worker", "model file missing")
+
+        assert svc._shutdown_event.is_set(), "returned before it was stopped"
+        component = svc.health.get_status()["components"]["worker"]
+        assert component["healthy"] is False
+        assert component["details"] == "model file missing"
+
+    async def test_does_not_spin_under_a_patched_sleep(self) -> None:
+        """It waits on the event itself: a test's patched ``asyncio.sleep`` changes nothing."""
+        svc = _make_test_service()()
+        asyncio.get_running_loop().call_later(0.05, svc._shutdown_event.set)
+
+        with (
+            patch("asyncio.sleep", new=AsyncMock()) as sleep,
+            patch.object(svc.health, "touch", wraps=svc.health.touch) as touch,
+        ):
+            await svc.hold_unhealthy("worker", "model file missing")
+
+        sleep.assert_not_awaited()
+        assert touch.call_count == 1
+
+    async def test_touches_the_watchdog_while_it_holds(self) -> None:
+        """The liveness probe stays live, so the health endpoint names the component."""
+        svc = _make_test_service()()
+        asyncio.get_running_loop().call_later(0.05, svc._shutdown_event.set)
+
+        with (
+            patch("silvasonic.core.service.HOLD_TOUCH_INTERVAL_S", 0.01),
+            patch.object(svc.health, "touch", wraps=svc.health.touch) as touch,
+        ):
+            await svc.hold_unhealthy("worker", "model file missing")
+
+        assert touch.call_count >= 2
+        assert svc.health.is_live()
+
+    async def test_a_held_service_stays_live_past_the_liveness_limit(self) -> None:
+        """Its heartbeat says error and ``live``: the Controller keeps a held worker.
+
+        ``silvasonic.controller.reconciler`` keeps an analysis worker in error
+        only while ``live`` is true; a hold that let the watchdog lapse would
+        have it replaced every two minutes.
+        """
+        svc = _make_test_service()()
+        svc.health._liveness_timeout = 0.03
+        asyncio.get_running_loop().call_later(0.15, svc._shutdown_event.set)
+
+        with patch("silvasonic.core.service.HOLD_TOUCH_INTERVAL_S", 0.01):
+            await svc.hold_unhealthy("worker", "model file missing")
+
+        status = svc.health.get_status()
+        assert (status["status"], status["live"]) == ("error", True)
