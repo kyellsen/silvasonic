@@ -831,6 +831,10 @@ paths:
         detections than the limit turn up while it streams, because changes made more of them match, the
         server breaks the connection instead of finishing the file; a client then reports a failed
         download, never a complete-looking short file.
+
+        **One at a time.** A station streams one export at a time. While one streams, another request is
+        answered `429` (`rate_limited`) with `Retry-After`; the slot is free again when the transfer ends,
+        also when its client goes away.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -855,6 +859,7 @@ paths:
         '422':
           description: A parameter is invalid (`validation_failed`), or more detections match than the station exports in one file (`export_too_large`)
           content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '429': {$ref: '#/components/responses/RateLimited'}
         default: {$ref: '#/components/responses/Problem'}
   /detections/{detection_id}:
     parameters: [{$ref: '#/components/parameters/DetectionId'}]

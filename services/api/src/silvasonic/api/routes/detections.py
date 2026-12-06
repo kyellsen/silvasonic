@@ -24,6 +24,7 @@ from silvasonic.api.export import (
     FORMATS,
     TIME_ORDER_MIN_ROWS,
     ExportFormat,
+    SlotResponse,
     encode_chunks,
 )
 from silvasonic.api.localization import parse_accept_language, pick
@@ -293,21 +294,31 @@ async def export_detections(
     ``ix_detections_started_at`` (:meth:`DetectionFilters.apply`), below
     that as the planner chooses, through a filter's own index if it has one.
 
+    **One at a time.**  The route takes the station's export slot
+    (:class:`~silvasonic.api.export.ExportSlot`) before the count; the
+    response gives it back when the transfer ends, a refusal at once.
+
     Raises:
         ApiError: 422 ``export_too_large`` when more detections match than
-            the station exports in one file.
+            the station exports in one file; 429 ``rate_limited`` while
+            another export streams.
     """
-    limit = settings.API_EXPORT_MAX_ROWS
-    newest = select(func.max(_ROWID)).select_from(Detection)
-    fence = (await session.execute(newest)).scalar_one() or 0
-    fenced = filters.apply(statement()).where(under_fence(fence))
-    matches = await count_up_to(session, fenced, limit + 1, column=Detection.id)
-    if matches > limit:
-        raise ApiError(
-            422,
-            "export_too_large",
-            f"More than {limit} detections match; narrow the time range or the filters.",
-        )
+    release = request.app.state.export_slot.take()
+    try:
+        limit = settings.API_EXPORT_MAX_ROWS
+        newest = select(func.max(_ROWID)).select_from(Detection)
+        fence = (await session.execute(newest)).scalar_one() or 0
+        fenced = filters.apply(statement()).where(under_fence(fence))
+        matches = await count_up_to(session, fenced, limit + 1, column=Detection.id)
+        if matches > limit:
+            raise ApiError(
+                422,
+                "export_too_large",
+                f"More than {limit} detections match; narrow the time range or the filters.",
+            )
+    except BaseException:
+        release()
+        raise
     languages = parse_accept_language(accept_language)
     file_format = FORMATS[format_]
     in_time_order = matches >= TIME_ORDER_MIN_ROWS
@@ -321,8 +332,9 @@ async def export_detections(
         item_of=lambda row: detection_of(row, languages),
     )
     filename = f"silvasonic-detections-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{file_format.extension}"
-    return StreamingResponse(
+    return SlotResponse(
         encode_chunks(chunks, file_format),
+        release=release,
         media_type=file_format.media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',

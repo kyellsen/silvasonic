@@ -698,6 +698,10 @@ export interface paths {
          *     detections than the limit turn up while it streams, because changes made more of them match, the
          *     server breaks the connection instead of finishing the file; a client then reports a failed
          *     download, never a complete-looking short file.
+         *
+         *     **One at a time.** A station streams one export at a time. While one streams, another request is
+         *     answered `429` (`rate_limited`) with `Retry-After`; the slot is free again when the transfer ends,
+         *     also when its client goes away.
          */
         get: operations["exportDetections"];
         put?: never;
@@ -3897,6 +3901,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            429: components["responses"]["RateLimited"];
             default: components["responses"]["Problem"];
         };
     };
