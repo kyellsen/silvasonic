@@ -22,6 +22,7 @@
     "src/**/*.ts",
     "src/**/*.svelte",
     "e2e/**/*.ts",
+    "e2e-stack/**/*.ts",
     "vite.config.ts",
     "paraglide.config.ts",
     "playwright.config.ts"

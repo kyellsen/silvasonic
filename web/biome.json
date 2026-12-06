@@ -5,6 +5,7 @@
     "includes": [
       "src/**",
       "e2e/**",
+      "e2e-stack/**",
       "scripts/**",
       "messages/**",
       "*.ts",
