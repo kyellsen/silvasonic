@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn[standard]>=0.30.0",
     "numpy>=2.0",  # Spectrograms; 2.0 transforms in single precision
     "pyyaml>=6.0",  # Reads the contract's planned operations (safe_load only)
+    "silvasonic-apikit",
     "silvasonic-core",
 ]
 dynamic = ["version"]

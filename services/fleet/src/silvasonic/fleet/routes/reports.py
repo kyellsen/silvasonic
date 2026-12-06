@@ -11,7 +11,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
-from silvasonic.api.problems import ApiError, field_errors
+from silvasonic.apikit.problems import ApiError, field_errors
 from silvasonic.core.schemas.fleet import (
     MAX_REPORT_BYTES,
     MAX_REPORT_DEPTH,

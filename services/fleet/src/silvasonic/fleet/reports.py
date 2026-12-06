@@ -10,7 +10,7 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas.api import TimelineBucket
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
 from silvasonic.fleet import models

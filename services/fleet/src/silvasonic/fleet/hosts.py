@@ -21,7 +21,7 @@ import contextlib
 import ipaddress
 from collections.abc import Iterable
 
-from silvasonic.api.problems import ApiError, problem_response
+from silvasonic.apikit.problems import ApiError, problem_response
 from silvasonic.fleet.csrf import is_token_request
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -46,7 +46,7 @@ def host_name(host: str) -> str:
 class HostMiddleware:
     """Refuse a request whose ``Host`` names none of the allowed host names.
 
-    It sits inside :class:`~silvasonic.api.request_id.RequestIdMiddleware`,
+    It sits inside :class:`~silvasonic.apikit.request_id.RequestIdMiddleware`,
     so its refusal carries the request id like every other problem document.
     """
 

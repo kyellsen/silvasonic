@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 import pytest
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES
 from silvasonic.fleet.routes.reports import parse_report
 

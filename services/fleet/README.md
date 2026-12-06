@@ -90,7 +90,7 @@ None. The server has no settings table; everything is in the variables above.
 
 ## 6. Technology Stack
 
-*   **Framework:** `fastapi` on Uvicorn, with the HTTP plumbing of the `api` service (problem documents, request ids, paging, parameters), imported from the `silvasonic-api` package.
+*   **Framework:** `fastapi` on Uvicorn, with the HTTP pieces it shares with the Station API (problem documents, request ids, paging, parameters) from the `silvasonic-apikit` package (`packages/apikit`). It imports no module of the `api` service.
 *   **Database:** `sqlalchemy` async with `aiosqlite`; migrations are numbered SQL files in the format of [ADR-0039](../../docs/adr/0039-schema-migrations.md).
 *   **Shapes:** `silvasonic.core.schemas.fleet`, and the alert codes of `silvasonic.core.schemas.alerts`, which the station shares (AGENTS.md §8).
 *   **Messages:** `apprise` (BSD-2-Clause, pure Python): ntfy, e-mail, webhooks and the rest of its list, each configured as a URL.
