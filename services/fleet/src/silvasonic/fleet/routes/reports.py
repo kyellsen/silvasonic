@@ -68,8 +68,13 @@ def _int64(text: str) -> int:
 #: The answer to a body nested deeper than ``MAX_REPORT_DEPTH``.
 NESTED_TOO_DEEPLY = f"The body is nested too deeply: {MAX_REPORT_DEPTH} levels at most."
 
-#: A JSON string, escapes included; what lies inside one is no structure.
-_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
+#: A JSON string, escapes included; what lies inside one is no structure.  It
+#: ends at its closing quote or at the end of the body, a lone backslash
+#: included, so a match never fails and never starts over: a string that
+#: does not end would otherwise be tried again from each escaped quote in
+#: it, quadratic in the body (2026-12-06).  The possessive quantifiers never
+#: step back.
+_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+(?:"|\\?\Z)', re.DOTALL)
 #: Every byte but the four that open and close an array or an object.
 _NOT_BRACKETS = bytes(set(range(256)) - set(b"[]{}"))
 _OPENING = frozenset(b"[{")
@@ -82,9 +87,11 @@ def nested_deeper_than(body: bytes, limit: int) -> bool:
     document is kept as it came, fields the models drop included, and SQLite
     refuses one nested deeper than 1000 levels.  Whether the parser itself
     gives up depends on the host's stack size, which is not the server's to
-    choose; on a large stack it took 100 000 levels.  One pass over at most
-    ``MAX_REPORT_BYTES``, two of them in C.  A body that is not JSON may be
-    counted wrongly; the parser refuses it next.
+    choose; on a large stack it took 100 000 levels.  Linear on every body:
+    one pass over at most ``MAX_REPORT_BYTES`` to remove the strings and one
+    to keep the brackets, both in C, then one over the brackets; about 2 to
+    6 ms for 256 KiB.  A body that is not JSON may be counted wrongly; the
+    parser refuses it next.
     """
     depth = 0
     for byte in _STRING.sub(b"", body).translate(None, _NOT_BRACKETS):
