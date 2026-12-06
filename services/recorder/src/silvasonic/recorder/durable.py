@@ -199,18 +199,26 @@ class DurableMover:
         """Wait until every sync and the debt are done; ``False`` on timeout.
 
         A debt whose helper thread could not be started is not done either.
+        For tests: the service's stop moves its last files without waiting
+        and never waits for the debt.
         """
         with self._idle:
             return self._idle.wait_for(lambda: self._worker is None and not self._debt, timeout)
 
-    def move(self, src: Path, dst: Path, *, wait_s: float | None = None) -> MoveResult:
+    def move(
+        self, src: Path, dst: Path, *, wait_s: float | None = None, defer: bool = False
+    ) -> MoveResult:
         """Sync ``src``, move it to ``dst``, sync ``dst``'s directory.
 
         Args:
             src: Closed file in ``.buffer/``.
             dst: Its path in ``data/``.
             wait_s: Longest wait for the syncs, capped at ``timeout_s``;
-                ``0`` moves at once and syncs in the background.
+                ``0`` moves at once and syncs in the background: a pass
+                whose budget is spent, reported like a wait that ran out.
+            defer: The caller never waits (the final pass of a stop, the
+                rescue): moves at once, ``sync_deferred``, and its catch-up
+                is no news of a slow disk.
 
         No failure of the syncs or of their helper thread leaves this method:
         it costs durability, never the promotion.
@@ -218,7 +226,8 @@ class DurableMover:
         Raises:
             OSError: The move itself failed; ``src`` stays where it was.
         """
-        wait = self._timeout_s if wait_s is None else min(wait_s, self._timeout_s)
+        cap = self._timeout_s if wait_s is None else min(wait_s, self._timeout_s)
+        wait = 0.0 if defer else cap
         self._note_target(src, dst.name)
         with self._lock:
             busy = self._worker is not None
@@ -234,10 +243,12 @@ class DurableMover:
         if job is None:
             os.replace(src, dst)
             with self._lock:
-                self._add_debt(dst, deferred=wait <= 0)
+                self._add_debt(dst, deferred=defer)
                 if self._worker is None:
                     started = self._start_worker(None)
-            reason = SYNC_PENDING if busy else SYNC_DEFERRED
+            # Without a wait of its own: told not to wait, or its pass's budget is spent
+            unwaited = SYNC_DEFERRED if defer else SYNC_TIMEOUT
+            reason = SYNC_PENDING if busy else unwaited
             return self._report(
                 dst,
                 MoveResult(
@@ -397,8 +408,8 @@ class DurableMover:
     def _add_debt(self, path: Path, *, deferred: bool) -> None:
         """Keep ``path`` to sync later; the caller holds the lock.
 
-        ``deferred``: its move was told not to wait (``wait_s=0``), at a stop
-        or a rescue, rather than outlasting its wait.
+        ``deferred``: its move was told not to wait (``defer``), at a stop or
+        a rescue, rather than outlasting its wait or a pass's spent budget.
         """
         self._debt[path] = deferred
         if len(self._debt) > self._debt_max:
@@ -455,7 +466,12 @@ class DurableMover:
 
         ``cause`` tells a slow disk from the normal catch-up of a stop or a
         rescue: ``deferred`` when every file's move was told not to wait,
-        ``slow`` when at least one outlasted its wait.
+        ``slow`` when at least one was not synced within its own move: it
+        outlasted its wait, found the helper busy or none started, or came
+        after its pass had spent the budget.  It says why the files
+        were synced late, not how long it took: a stop on a slow disk reports
+        ``deferred`` for its files, and ``sync_s`` shows the slowness.  A move
+        in flight at the stop that outlasts its wait still reports ``slow``.
         """
         with self._lock:
             self._late_streak += 1

@@ -8,7 +8,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.recorder import durable
@@ -24,7 +25,9 @@ from silvasonic.recorder.durable import (
     recorded_target,
 )
 
-# Short enough to keep the tests fast, long enough for a sync on a loaded runner.
+# For syncs that hang: short enough to keep the tests fast.  A test whose
+# syncs return at once uses the default timeout, which costs nothing then and
+# leaves the helper thread time to be scheduled on a loaded runner.
 _TIMEOUT_S = 0.2
 
 
@@ -48,8 +51,11 @@ class _Blocking:
     def __init__(self) -> None:
         self.release = threading.Event()
         self.calls: list[Path] = []
+        self.entered = 0.0  # monotonic time the first sync began
 
     def __call__(self, path: Path, *, directory: bool) -> None:
+        if not self.calls:
+            self.entered = time.monotonic()
         self.calls.append(path)
         self.release.wait(timeout=10)
 
@@ -65,6 +71,25 @@ def _fsync_threads(name: str) -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name == f"fsync-{name}" and t.is_alive()]
 
 
+@pytest.fixture(autouse=True)
+def _no_helper_thread_left() -> Iterator[None]:
+    """Every test ends its movers' helper threads before the next one starts.
+
+    A helper thread a test leaves running logs into the ``durable.log`` the
+    next test patches: a sync that ends after a ``blocking`` test's teardown
+    released it is reported as ``segment.sync_late`` in a test that counts
+    those (gate run 40). Torn down after ``blocking``, which releases them.
+    Threads another module left in this worker are not this test's to judge.
+    """
+    before = {t for t in threading.enumerate() if t.name.startswith("fsync-")}
+    yield
+    deadline = time.monotonic() + 5
+    left = [t for t in threading.enumerate() if t.name.startswith("fsync-") and t not in before]
+    for thread in left:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    assert not [t.name for t in left if t.is_alive()], "a helper thread outlived its test"
+
+
 @pytest.mark.unit
 class TestOrder:
     """The file is synced before the move, its new directory after."""
@@ -78,7 +103,7 @@ class TestOrder:
         def record(path: Path, *, directory: bool) -> None:
             seen.append((path, directory, src.exists(), dst.exists()))
 
-        result = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=record).move(src, dst)
+        result = DurableMover("raw", fsync=record).move(src, dst)
 
         assert seen == [(src, False, True, False), (data_dir, True, False, True)]
         assert result.durable
@@ -112,7 +137,7 @@ class TestFailurePaths:
             raise OSError(5, "Input/output error")
 
         with patch.object(durable, "log") as mock_log:
-            result = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=fail).move(src, dst)
+            result = DurableMover("raw", fsync=fail).move(src, dst)
 
         assert calls == [False]  # the directory is not synced after a failed file
         assert dst.exists() and not src.exists()
@@ -130,7 +155,7 @@ class TestFailurePaths:
                 raise OSError(5, "Input/output error")
 
         with patch.object(durable, "log"):
-            result = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=fail_directory).move(src, dst)
+            result = DurableMover("raw", fsync=fail_directory).move(src, dst)
 
         assert dst.exists()
         assert (result.durable, result.reason) == (False, SYNC_FAILED)
@@ -138,7 +163,7 @@ class TestFailurePaths:
     def test_failed_replace_leaves_the_file_in_the_buffer(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
         src = _segment(buffer_dir)
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: None)
+        mover = DurableMover("raw", fsync=lambda p, *, directory: None)
 
         with pytest.raises(OSError):
             mover.move(src, data_dir / "missing" / "promoted.wav")
@@ -199,9 +224,11 @@ class TestHangingDisk:
             if len(calls) == 1:  # only the first sync hangs
                 release.wait(timeout=10)
 
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=fsync)
+        mover = DurableMover("raw", fsync=fsync)
         with patch.object(durable, "log") as mock_log:
-            mover.move(_segment(buffer_dir, "s_00000001.wav"), data_dir / "1.wav")
+            mover.move(
+                _segment(buffer_dir, "s_00000001.wav"), data_dir / "1.wav", wait_s=_TIMEOUT_S
+            )
             release.set()
             _wait_for(lambda: not mover.sync_pending)
             result = mover.move(_segment(buffer_dir, "s_00000002.wav"), data_dir / "2.wav")
@@ -233,7 +260,7 @@ class TestReporting:
     ) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
         monkeypatch.setattr(durable, "SYNC_SLOW_S", 0.0)
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: None)
+        mover = DurableMover("raw", fsync=lambda p, *, directory: None)
 
         with patch.object(durable, "log") as mock_log:
             result = mover.move(_segment(buffer_dir), data_dir / "promoted.wav")
@@ -242,6 +269,15 @@ class TestReporting:
         call = mock_log.warning.call_args
         assert call.args[0] == "segment.sync_slow"
         assert call.kwargs["sync_s"] == round(result.sync_s, 3)
+
+
+def _late(mock_log: MagicMock, stream: str) -> list[dict[str, Any]]:
+    """The ``segment.sync_late`` reports of one stream."""
+    return [
+        c.kwargs
+        for c in mock_log.info.call_args_list
+        if c.args[0] == "segment.sync_late" and c.kwargs["stream"] == stream
+    ]
 
 
 def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
@@ -277,8 +313,9 @@ class TestOneWaitPerMove:
 
     def test_two_syncs_share_one_wait(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
-        slow = _Slow(0.9 * _TIMEOUT_S)  # each sync alone is below the timeout
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=slow)
+        timeout_s = 0.5
+        slow = _Slow(0.9 * timeout_s)  # each sync alone is below the timeout
+        mover = DurableMover("one-wait", timeout_s=timeout_s, fsync=slow)
         dst = data_dir / "promoted.wav"
 
         started = time.monotonic()
@@ -287,17 +324,18 @@ class TestOneWaitPerMove:
             waited = time.monotonic() - started
             assert mover.wait_idle(5)
 
-        assert waited < _TIMEOUT_S + 0.1
+        # One wait ends at 0.5 s; a wait per sync would end at 0.9 s at the earliest.
+        assert waited < 0.8
         assert (result.durable, result.reason) == (False, SYNC_TIMEOUT)
         # The syncs finished after the move stopped waiting, and said so.
         assert slow.synced == [(buffer_dir / "a1b2c3d4_00000001.wav", False), (data_dir, True)]
-        late = [c for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
+        late = _late(mock_log, "one-wait")
         assert len(late) == 1
-        assert late[0].kwargs["cause"] == "slow"
+        assert late[0]["cause"] == "slow"
 
     def test_a_shorter_budget_waits_less(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=_Slow(_TIMEOUT_S))
+        mover = DurableMover("raw", timeout_s=0.5, fsync=_Slow(0.5))
 
         started = time.monotonic()
         with patch.object(durable, "log"):
@@ -305,23 +343,23 @@ class TestOneWaitPerMove:
             waited = time.monotonic() - started
             assert mover.wait_idle(5)
 
-        assert waited < 0.05 + 0.1
+        assert waited < 0.3  # the mover's own 0.5 s would end later
         assert result.reason == SYNC_TIMEOUT
 
     def test_no_wait_moves_at_once_and_syncs_afterwards(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
-        slow = _Slow(0.1)
+        slow = _Slow(0.5)
         mover = DurableMover("orphans", timeout_s=_TIMEOUT_S, fsync=slow)
         dst = data_dir / "promoted.wav"
 
         started = time.monotonic()
         with patch.object(durable, "log") as mock_log:
-            result = mover.move(_segment(buffer_dir), dst, wait_s=0.0)
+            result = mover.move(_segment(buffer_dir), dst, defer=True)
             waited = time.monotonic() - started
             assert dst.exists()
             assert mover.wait_idle(5)
 
-        assert waited < 0.05
+        assert waited < 0.25  # waiting for the first sync alone would take 0.5 s
         assert (result.durable, result.reason) == (False, SYNC_DEFERRED)
         assert slow.synced == [(dst, False), (data_dir, True)]
         mock_log.warning.assert_not_called()  # told not to wait: not news
@@ -374,7 +412,7 @@ class TestCatchUp:
                 release.wait(timeout=10)
             synced.append((path.name, directory))
 
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=fsync)
+        mover = DurableMover("catch-up", timeout_s=_TIMEOUT_S, fsync=fsync)
         with patch.object(durable, "log") as mock_log:
             mover.move(_segment(buffer_dir, "s_00000001.wav"), data_dir / "1.wav")
             for n in range(2, 5):
@@ -385,25 +423,74 @@ class TestCatchUp:
         files = [name for name, directory in synced if not directory]
         assert files == ["s_00000001.wav", "2.wav", "3.wav", "4.wav"]
         assert synced[-1] == ("raw", True)  # the directory after the debt's files
-        late = [c.kwargs for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
+        late = _late(mock_log, "catch-up")
         assert sum(k["files"] for k in late) == 4
         assert {k["cause"] for k in late} == {"slow"}
 
     def test_a_move_told_not_to_wait_is_caught_up_as_deferred(self, tmp_path: Path) -> None:
         """The final pass of a stop and the rescue: their catch-up is no slow disk."""
         buffer_dir, data_dir = _dirs(tmp_path)
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: None)
+        mover = DurableMover("deferred", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: None)
 
         with patch.object(durable, "log") as mock_log:
             for n in range(1, 3):
                 mover.move(
-                    _segment(buffer_dir, f"s_{n:08d}.wav"), data_dir / f"{n}.wav", wait_s=0.0
+                    _segment(buffer_dir, f"s_{n:08d}.wav"), data_dir / f"{n}.wav", defer=True
                 )
             assert mover.wait_idle(5)
 
-        late = [c.kwargs for c in mock_log.info.call_args_list if c.args[0] == "segment.sync_late"]
+        late = _late(mock_log, "deferred")
         assert sum(k["files"] for k in late) == sum(k["deferred"] for k in late) == 2
         assert {k["cause"] for k in late} == {"deferred"}
+
+    def test_a_pass_that_spent_its_budget_is_slow_not_deferred(self, tmp_path: Path) -> None:
+        """A pass's later files move with ``wait_s=0``: a slow card, not a stop (review M1)."""
+        buffer_dir, data_dir = _dirs(tmp_path)
+        release = threading.Event()
+        calls: list[Path] = []
+
+        def fsync(path: Path, *, directory: bool) -> None:
+            calls.append(path)
+            if len(calls) == 1:  # the first file's sync outlasts the pass's budget
+                release.wait(timeout=10)
+
+        mover = DurableMover("budget", timeout_s=_TIMEOUT_S, fsync=fsync)
+        with patch.object(durable, "log") as mock_log:
+            # One pass of three closed segments, as _poll_and_promote moves them
+            first = mover.move(_segment(buffer_dir, "s_00000001.wav"), data_dir / "1.wav")
+            rest = [
+                mover.move(
+                    _segment(buffer_dir, f"s_{n:08d}.wav"), data_dir / f"{n}.wav", wait_s=0.0
+                )
+                for n in (2, 3)
+            ]
+            release.set()
+            assert mover.wait_idle(5)
+
+        assert first.reason == SYNC_TIMEOUT
+        assert {r.reason for r in rest} == {SYNC_PENDING}
+        late = _late(mock_log, "budget")
+        assert sum(k["files"] for k in late) == 3
+        assert {k["cause"] for k in late} == {"slow"}
+        not_durable = [
+            c.kwargs["in_a_row"]
+            for c in mock_log.warning.call_args_list
+            if c.args[0] == "segment.not_durable"
+        ]
+        assert not_durable == [1, 2]  # files 1 and 2 of the pass; 3 is no power of two
+
+    def test_a_spent_budget_with_an_idle_helper_is_a_timeout(self, tmp_path: Path) -> None:
+        """The helper ended just inside the budget: the next file is still not news-free."""
+        buffer_dir, data_dir = _dirs(tmp_path)
+        mover = DurableMover("spent", fsync=lambda p, *, directory: None)
+
+        with patch.object(durable, "log") as mock_log:
+            result = mover.move(_segment(buffer_dir), data_dir / "1.wav", wait_s=0.0)
+            assert mover.wait_idle(5)
+
+        assert result.reason == SYNC_TIMEOUT
+        assert {k["cause"] for k in _late(mock_log, "spent")} == {"slow"}
+        assert [c.args[0] for c in mock_log.warning.call_args_list] == ["segment.not_durable"]
 
     def test_debt_is_bounded(self, tmp_path: Path, blocking: _Blocking) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
@@ -429,11 +516,12 @@ class TestCatchUp:
 
         with patch.object(durable, "log"):
             mover.move(_segment(buffer_dir, "s_00000001.wav"), data_dir / "1.wav")
+            second_started = time.monotonic()
             result = mover.move(_segment(buffer_dir, "s_00000002.wav"), data_dir / "2.wav")
 
         assert result.reason == SYNC_PENDING
-        # The hanging sync began just after the first move started waiting.
-        assert result.sync_s >= 0.8 * _TIMEOUT_S
+        # Its age counts from before the hanging sync began, however late that was.
+        assert result.sync_s >= second_started - blocking.entered
 
 
 @pytest.mark.unit
@@ -472,7 +560,7 @@ class TestPermanentFailure:
             if directory:
                 raise OSError(errno.EINVAL, "Invalid argument")
 
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=refuse_directory)
+        mover = DurableMover("raw", fsync=refuse_directory)
         with patch.object(durable, "log") as mock_log:
             results = [
                 mover.move(_segment(buffer_dir, f"s_{n:08d}.wav"), data_dir / f"{n}.wav")
@@ -558,9 +646,7 @@ class TestHelperThread:
     def test_a_thread_that_cannot_start_costs_durability_only(self, tmp_path: Path) -> None:
         buffer_dir, data_dir = _dirs(tmp_path)
         synced: list[Path] = []
-        mover = DurableMover(
-            "raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: synced.append(p)
-        )
+        mover = DurableMover("raw", fsync=lambda p, *, directory: synced.append(p))
 
         with (
             patch.object(durable.threading.Thread, "start", side_effect=RuntimeError("no thread")),
@@ -596,11 +682,11 @@ class TestHelperThread:
                 with lock:
                     synced.add(path)
 
-        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=record)
+        mover = DurableMover("raw", fsync=record)
         moved: list[Path] = []
         for n in range(200):
             dst = data_dir / f"{n}.wav"
-            mover.move(_segment(buffer_dir, f"a1b2c3d4_{n:08d}.wav"), dst, wait_s=0.0)
+            mover.move(_segment(buffer_dir, f"a1b2c3d4_{n:08d}.wav"), dst, defer=True)
             moved.append(dst)
             if n % 7 == 0:
                 time.sleep(0.001)  # let the worker drain and try to exit
