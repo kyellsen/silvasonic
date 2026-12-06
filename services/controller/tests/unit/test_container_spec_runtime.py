@@ -1,0 +1,261 @@
+"""Unit tests for the runtime directory in Tier 2 specs (ADR-0041 §5, stage 1a).
+
+A Recorder or worker gets its own runtime subdirectory, for its status file,
+only where the station has a runtime directory, and the mount can never keep
+a container from starting.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from podman.errors import NotFound
+from silvasonic.controller.container_manager import ContainerManager
+from silvasonic.controller.container_spec import (
+    MountSpec,
+    Tier2ServiceSpec,
+    build_recorder_spec,
+    build_worker_spec,
+    runtime_status_mount,
+)
+from silvasonic.controller.worker_registry import BackgroundWorker
+
+_BASE_ENV = {
+    "SILVASONIC_NETWORK": "test-net",
+    "SILVASONIC_WORKSPACE_PATH": "/mnt/workspace",
+    "SILVASONIC_REDIS_URL": "redis://test:6379/0",
+}
+_HARDWARE_ID = "0869-0389-00000000034F"
+
+
+def _microphone() -> MagicMock:
+    microphone = MagicMock()
+    microphone.hardware_id = _HARDWARE_ID
+    microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
+    microphone.workspace_name = None
+    return microphone
+
+
+def _profile() -> MagicMock:
+    profile = MagicMock()
+    profile.slug = "ultramic_384_evo"
+    profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
+    return profile
+
+
+def _worker() -> BackgroundWorker:
+    return BackgroundWorker(
+        name="birdnet",
+        image="localhost/silvasonic_birdnet:latest",
+        memory_limit="512m",
+        cpu_limit=1.0,
+        oom_score_adj=500,
+        needs_recorder_read_access=False,
+        needs_own_workspace=False,
+    )
+
+
+def _without_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("SILVASONIC_RUNTIME_PATH", "SILVASONIC_RUNTIME_HOST_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.unit
+class TestRuntimeStatusMount:
+    """Which mount a Tier 2 instance gets."""
+
+    def test_none_without_a_runtime_directory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unset, the stage is off: no mount, status stays in Redis."""
+        _without_runtime(monkeypatch)
+        assert runtime_status_mount("birdnet") is None
+
+    def test_host_and_controller_paths(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Podman gets the host path, the Controller makes the directory in its own view."""
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", "/run/user/1000/silvasonic")
+        mount = runtime_status_mount(_HARDWARE_ID)
+        assert mount == MountSpec(
+            source=f"/run/user/1000/silvasonic/{_HARDWARE_ID}",
+            target=f"/run/silvasonic/{_HARDWARE_ID}",
+            read_only=False,
+            controller_source=f"/run/silvasonic/{_HARDWARE_ID}",
+            optional=True,
+        )
+
+    def test_controller_on_the_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without a host path, the Controller's path is the host's."""
+        _without_runtime(monkeypatch)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/tmp/rt")
+        mount = runtime_status_mount("birdnet")
+        assert mount is not None
+        assert mount.source == mount.controller_source == "/tmp/rt/birdnet"
+
+    def test_unsafe_instance_id_gets_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An id that cannot name a directory gets no mount (and no file)."""
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+        assert runtime_status_mount("../etc") is None
+
+
+@pytest.mark.unit
+class TestSpecsCarryTheRuntimeDirectory:
+    """The Recorder and worker specs, with and without the runtime directory."""
+
+    def test_recorder_gets_its_subdirectory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The Recorder writes its status under its hardware id, the watchdog's key."""
+        for key, value in _BASE_ENV.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", "/run/user/1000/silvasonic")
+        spec = build_recorder_spec(_microphone(), _profile())
+
+        assert spec.environment["SILVASONIC_RUNTIME_PATH"] == "/run/silvasonic"
+        assert spec.environment["SILVASONIC_INSTANCE_ID"] == _HARDWARE_ID
+        targets = {m.target: m for m in spec.mounts}
+        assert targets[f"/run/silvasonic/{_HARDWARE_ID}"].optional is True
+
+    def test_worker_gets_its_subdirectory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A worker writes under its name."""
+        for key, value in _BASE_ENV.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+        spec = build_worker_spec(_worker())
+
+        assert spec.environment["SILVASONIC_RUNTIME_PATH"] == "/run/silvasonic"
+        assert "/run/silvasonic/birdnet" in {m.target for m in spec.mounts}
+
+    def test_without_runtime_directory_the_spec_is_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Turned off, neither mount nor variable appears."""
+        for key, value in _BASE_ENV.items():
+            monkeypatch.setenv(key, value)
+        _without_runtime(monkeypatch)
+        spec = build_recorder_spec(_microphone(), _profile())
+
+        assert "SILVASONIC_RUNTIME_PATH" not in spec.environment
+        assert all(not m.target.startswith("/run/silvasonic") for m in spec.mounts)
+
+    def test_optional_flag_is_not_in_the_hash(self) -> None:
+        """The flag was added after containers carrying the hash were running."""
+        base: dict[str, Any] = {
+            "image": "img",
+            "name": "n",
+            "network": "net",
+            "memory_limit": "1m",
+            "cpu_limit": 1.0,
+            "oom_score_adj": 0,
+        }
+        plain = Tier2ServiceSpec(**base, mounts=[MountSpec(source="/a", target="/b")])
+        flagged = Tier2ServiceSpec(
+            **base, mounts=[MountSpec(source="/a", target="/b", optional=True)]
+        )
+        assert plain.config_hash == flagged.config_hash
+
+
+def _manager() -> tuple[ContainerManager, MagicMock]:
+    client = MagicMock()
+    client.is_connected = True
+    client.containers.get.side_effect = NotFound("not found")
+    container = MagicMock()
+    container.id = "abc"
+    container.name = "silvasonic-recorder-x"
+    container.status = "running"
+    container.labels = {}
+    client.create_and_start.return_value = container
+    return ContainerManager(client), client
+
+
+def _spec_with(mounts: list[MountSpec]) -> Tier2ServiceSpec:
+    spec = Tier2ServiceSpec(
+        image="localhost/silvasonic_recorder:latest",
+        name="silvasonic-recorder-x",
+        network="silvasonic-net",
+        memory_limit="512m",
+        cpu_limit=1.0,
+        oom_score_adj=-999,
+        mounts=mounts,
+    )
+    spec.labels["io.silvasonic.config_hash"] = spec.config_hash
+    return spec
+
+
+@pytest.mark.unit
+class TestOptionalMountNeverBlocksAStart:
+    """A runtime subdirectory that cannot be made: the Recorder starts without it."""
+
+    def test_missing_runtime_directory_starts_without_the_mount(self, tmp_path: Path) -> None:
+        """The Controller does not share the directory: no private copy, no mount, a start."""
+        workspace = tmp_path / "workspace"
+        mgr, client = _manager()
+        spec = _spec_with(
+            [
+                MountSpec(source=str(workspace), target="/app/workspace"),
+                MountSpec(
+                    source="/host/rt/mic",
+                    target="/run/silvasonic/mic",
+                    controller_source=str(tmp_path / "not-mounted" / "mic"),
+                    optional=True,
+                ),
+            ]
+        )
+
+        assert mgr.start(spec) is not None
+
+        volumes = client.create_and_start.call_args.kwargs["volumes"]
+        assert set(volumes) == {str(workspace)}
+        assert not (tmp_path / "not-mounted").exists()
+        # The container still carries the spec's hash: no recreate loop.
+        labels = client.create_and_start.call_args.kwargs["labels"]
+        assert labels.get("io.silvasonic.config_hash") == spec.labels.get(
+            "io.silvasonic.config_hash"
+        )
+
+    def test_unwritable_runtime_directory_starts_without_the_mount(self, tmp_path: Path) -> None:
+        """A mkdir that fails for any OS reason drops the optional mount only."""
+        mgr, client = _manager()
+        runtime = tmp_path / "rt"
+        runtime.mkdir()
+        spec = _spec_with(
+            [
+                MountSpec(
+                    source="/host/rt/mic",
+                    target="/run/silvasonic/mic",
+                    controller_source=str(runtime / "mic"),
+                    optional=True,
+                )
+            ]
+        )
+        with patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")):
+            assert mgr.start(spec) is not None
+        assert client.create_and_start.call_args.kwargs["volumes"] == {}
+
+    def test_existing_runtime_directory_is_mounted(self, tmp_path: Path) -> None:
+        """Where the directory can be made, the mount is passed with relabelling."""
+        mgr, client = _manager()
+        runtime = tmp_path / "rt"
+        runtime.mkdir()
+        spec = _spec_with(
+            [
+                MountSpec(
+                    source="/host/rt/mic",
+                    target="/run/silvasonic/mic",
+                    controller_source=str(runtime / "mic"),
+                    optional=True,
+                )
+            ]
+        )
+        assert mgr.start(spec) is not None
+        assert (runtime / "mic").is_dir()
+        volumes = client.create_and_start.call_args.kwargs["volumes"]
+        assert volumes == {"/host/rt/mic": {"bind": "/run/silvasonic/mic", "mode": "z"}}
+
+    def test_required_mount_still_fails_the_start(self, tmp_path: Path) -> None:
+        """Only an optional mount is dropped; a workspace that cannot be made stops the start."""
+        mgr, client = _manager()
+        spec = _spec_with([MountSpec(source=str(tmp_path / "ws"), target="/app/workspace")])
+        with patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")):
+            assert mgr.start(spec) is None
+        client.create_and_start.assert_not_called()

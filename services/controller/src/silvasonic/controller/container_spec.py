@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.controller.worker_registry import BackgroundWorker
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, status_dir_name
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.core.settings import DEFAULT_DB_PATH, DatabaseSettings
 
@@ -32,6 +33,14 @@ class MountSpec(BaseModel):
     controller_source: str | None = Field(
         default=None,
         description="Controller-local path for mkdir (maps to host via bind mount)",
+    )
+    # Not part of ``config_hash``: whether a start may go without the mount
+    # does not change the container, and the field was added after
+    # containers carrying the hash were running.
+    optional: bool = Field(
+        default=False,
+        exclude=True,
+        description="Start without this mount if its directory cannot be made",
     )
 
 
@@ -128,6 +137,60 @@ TIER2_DEVELOPMENT_MODE = "false"
 # What `podman run --group-add` takes to keep the host user's supplementary
 # groups in a rootless container. It is not a group name.
 KEEP_HOST_GROUPS = "keep-groups"
+
+
+# ---------------------------------------------------------------------------
+# Runtime directory (ADR-0041 §5)
+# ---------------------------------------------------------------------------
+class RuntimeMountConfig(BaseSettings):
+    """Where the station's runtime directory is, for the Controller and for Podman.
+
+    Unset, no Tier 2 container gets the directory, and status stays in Redis
+    alone: the stage can be turned off by leaving the variables out.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="SILVASONIC_")
+
+    #: The directory as the Controller sees it (in its container: the mount).
+    RUNTIME_PATH: str | None = None
+    #: The same directory on the host, where Podman resolves a mount's source;
+    #: unset, the Controller runs on the host and both paths are one.
+    RUNTIME_HOST_PATH: str | None = None
+
+
+def runtime_status_mount(instance_id: str) -> MountSpec | None:
+    """The mount of ``instance_id``'s own runtime subdirectory, or ``None``.
+
+    The container sees only its own subdirectory, read-write, at
+    ``/run/silvasonic/<instance_id>``.  The mount is optional: a status file
+    is best-effort, and a directory that cannot be made never keeps a
+    Recorder from starting (``ContainerManager`` starts it without).
+    """
+    env = RuntimeMountConfig()
+    local = env.RUNTIME_PATH or env.RUNTIME_HOST_PATH
+    host = env.RUNTIME_HOST_PATH or env.RUNTIME_PATH
+    name = status_dir_name(instance_id)
+    if local is None or host is None or name is None:
+        return None
+    return MountSpec(
+        source=str(Path(host) / name),
+        target=str(CONTAINER_RUNTIME_PATH / name),
+        read_only=False,
+        controller_source=str(Path(local) / name),
+        optional=True,
+    )
+
+
+def _with_runtime_status(
+    instance_id: str, environment: dict[str, str], mounts: list[MountSpec]
+) -> None:
+    """Give a Tier 2 container its runtime subdirectory, if the station has one."""
+    mount = runtime_status_mount(instance_id)
+    if mount is None:
+        return
+    mounts.append(mount)
+    environment["SILVASONIC_RUNTIME_PATH"] = str(CONTAINER_RUNTIME_PATH)
+
 
 # ---------------------------------------------------------------------------
 # Factory: Recorder
@@ -283,25 +346,36 @@ def build_recorder_spec(
 
     runtime_payload = RecorderRuntimeConfig.model_validate(profile.config)
 
+    environment = {
+        "SILVASONIC_RECORDER_DEVICE": microphone.hardware.get("alsa_device", "hw:1,0"),
+        "SILVASONIC_RECORDER_PROFILE_SLUG": profile.slug,
+        "SILVASONIC_RECORDER_CONFIG_JSON": runtime_payload.model_dump_json(),
+        "SILVASONIC_REDIS_URL": env.REDIS_URL,
+        "SILVASONIC_INSTANCE_ID": device_id,
+        # structlog JSON lines, which the log forwarder passes on with
+        # their level and fields; the console renderer is for a terminal
+        "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
+        # Force PortAudio to use raw ALSA (not PulseAudio/PipeWire).
+        # Prevents "Invalid sample rate" errors on hosts with desktop
+        # audio stacks that cannot handle high sample rates (384kHz).
+        "PULSE_SERVER": "",
+        "PIPEWIRE_RUNTIME_DIR": "",
+    }
+    mounts = [
+        MountSpec(
+            source=str(Path(workspace_path) / "recorder" / workspace_dir),
+            target="/app/workspace",
+            read_only=False,  # Recorder is a producer → RW (ADR-0009)
+            controller_source=str(Path(recorder_local) / workspace_dir),
+        ),
+    ]
+    _with_runtime_status(device_id, environment, mounts)
+
     spec = Tier2ServiceSpec(
         image=env.RECORDER_IMAGE,
         name=container_name,
         network=network,
-        environment={
-            "SILVASONIC_RECORDER_DEVICE": microphone.hardware.get("alsa_device", "hw:1,0"),
-            "SILVASONIC_RECORDER_PROFILE_SLUG": profile.slug,
-            "SILVASONIC_RECORDER_CONFIG_JSON": runtime_payload.model_dump_json(),
-            "SILVASONIC_REDIS_URL": env.REDIS_URL,
-            "SILVASONIC_INSTANCE_ID": device_id,
-            # structlog JSON lines, which the log forwarder passes on with
-            # their level and fields; the console renderer is for a terminal
-            "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
-            # Force PortAudio to use raw ALSA (not PulseAudio/PipeWire).
-            # Prevents "Invalid sample rate" errors on hosts with desktop
-            # audio stacks that cannot handle high sample rates (384kHz).
-            "PULSE_SERVER": "",
-            "PIPEWIRE_RUNTIME_DIR": "",
-        },
+        environment=environment,
         labels={
             "io.silvasonic.tier": "2",
             "io.silvasonic.owner": "controller",
@@ -309,14 +383,7 @@ def build_recorder_spec(
             "io.silvasonic.device_id": device_id,
             "io.silvasonic.profile": profile.slug,
         },
-        mounts=[
-            MountSpec(
-                source=str(Path(workspace_path) / "recorder" / workspace_dir),
-                target="/app/workspace",
-                read_only=False,  # Recorder is a producer → RW (ADR-0009)
-                controller_source=str(Path(recorder_local) / workspace_dir),
-            ),
-        ],
+        mounts=mounts,
         devices=["/dev/snd:/dev/snd"],
         # Rootless, /dev/snd keeps the host's audio group, and no group inside
         # the container maps to it: the Recorder needs the host user's own
@@ -418,6 +485,8 @@ def build_worker_spec(
                 ),
             )
         )
+
+    _with_runtime_status(worker.name, environment, mounts)
 
     spec = Tier2ServiceSpec(
         image=worker.image,
