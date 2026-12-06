@@ -1,0 +1,157 @@
+"""Unit tests for the status files as the API's status source (ADR-0041 §5, stage 1a)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from silvasonic.api.app import create_app
+from silvasonic.api.heartbeats import FileStatusSource, Heartbeats, RedisStatusSource
+from silvasonic.api.settings import ApiSettings
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.heartbeat import HeartbeatPublisher
+from silvasonic.core.runtime_status import STATUS_FILE, Freshness, StatusFileWriter
+from silvasonic.core.schemas.status import HeartbeatPayload
+
+
+class _Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _beat(service: str, instance_id: str, interval_s: float | None = 10.0) -> HeartbeatPayload:
+    return HeartbeatPayload(
+        service=service,
+        instance_id=instance_id,
+        timestamp=1_000.0,
+        health={"status": "ok", "components": {}},
+        activity="idle",
+        meta={},
+        interval_s=interval_s,
+    )
+
+
+def _write(runtime: Path, directory: str, document: str, mtime_s: float = 1_000.0) -> None:
+    (runtime / directory).mkdir(exist_ok=True)
+    path = runtime / directory / STATUS_FILE
+    path.write_text(document)
+    os.utime(path, (mtime_s, mtime_s))
+
+
+def _source(runtime: Path, mono: _Clock, wall: _Clock) -> FileStatusSource:
+    return FileStatusSource(runtime, freshness=Freshness(monotonic=mono, wall=wall))
+
+
+@pytest.mark.unit
+class TestFileStatusSource:
+    """Heartbeats from the runtime directory."""
+
+    async def test_reads_every_fresh_status(self, tmp_path: Path) -> None:
+        """Each instance's file is one heartbeat, keyed by its directory."""
+        _write(tmp_path, "processor", _beat("processor", "processor").model_dump_json())
+        _write(tmp_path, "mic-1", _beat("recorder", "mic-1").model_dump_json())
+        source = _source(tmp_path, _Clock(50.0), _Clock(1_005.0))
+
+        result = await source.read()
+
+        assert result.available
+        assert set(result.by_instance) == {"processor", "mic-1"}
+        assert [b.instance_id for b in result.of_service("recorder")] == ["mic-1"]
+
+    async def test_stale_status_counts_as_gone(self, tmp_path: Path) -> None:
+        """A file unchanged for three intervals is a service that stopped reporting."""
+        _write(tmp_path, "processor", _beat("processor", "processor").model_dump_json())
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        source = _source(tmp_path, mono, wall)
+        assert "processor" in (await source.read()).by_instance
+
+        mono.now += 29.0
+        assert "processor" in (await source.read()).by_instance
+        mono.now += 2.0  # 31 s without a change, the limit is 30 s
+        assert (await source.read()).by_instance == {}
+
+    async def test_a_new_write_is_fresh_again(self, tmp_path: Path) -> None:
+        """A changed file is fresh, whatever the wall clock says about it."""
+        _write(tmp_path, "api", _beat("api", "api").model_dump_json())
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        source = _source(tmp_path, mono, wall)
+        await source.read()
+        mono.now += 100.0
+        _write(tmp_path, "api", _beat("api", "api").model_dump_json(), mtime_s=1_001.0)
+        assert "api" in (await source.read()).by_instance
+
+    async def test_a_slow_writer_is_judged_by_its_own_interval(self, tmp_path: Path) -> None:
+        """A 20 s heartbeat counts as gone after 60 s, not 30 s."""
+        _write(tmp_path, "bats", _beat("bats", "bats", interval_s=20.0).model_dump_json())
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        source = _source(tmp_path, mono, wall)
+        await source.read()
+        mono.now += 45.0
+        assert "bats" in (await source.read()).by_instance
+
+    async def test_old_file_found_at_start_is_stale(self, tmp_path: Path) -> None:
+        """A file the API first sees long after its last change is not reported."""
+        _write(tmp_path, "processor", _beat("processor", "processor").model_dump_json(), 100.0)
+        source = _source(tmp_path, _Clock(5.0), _Clock(1_000.0))
+        result = await source.read()
+        assert result.available
+        assert result.by_instance == {}
+
+    async def test_invalid_and_misplaced_documents_are_skipped(self, tmp_path: Path) -> None:
+        """Garbage, and a status that names another instance, report nothing."""
+        _write(tmp_path, "broken", "{not json")
+        _write(tmp_path, "mic-1", _beat("recorder", "mic-2").model_dump_json())
+        _write(tmp_path, "api", _beat("api", "api").model_dump_json())
+        source = _source(tmp_path, _Clock(50.0), _Clock(1_000.0))
+        assert set((await source.read()).by_instance) == {"api"}
+
+    async def test_missing_directory_is_unavailable_then_recovers(self, tmp_path: Path) -> None:
+        """No directory: nothing is known, which is not "nothing reports"."""
+        runtime = tmp_path / "rt"
+        source = _source(runtime, _Clock(50.0), _Clock(1_000.0))
+        assert (await source.read()) == Heartbeats.unavailable()
+        assert (await source.read()).available is False
+        runtime.mkdir()
+        result = await source.read()
+        assert result.available
+        assert result.by_instance == {}
+        await source.close()
+
+    async def test_reads_what_the_heartbeat_writes(self, tmp_path: Path) -> None:
+        """The core writer and this reader agree on path and document."""
+        writer = StatusFileWriter.for_instance(tmp_path, "0869-0389-1")
+        publisher = HeartbeatPublisher(
+            redis=None, service_name="recorder", instance_id="0869-0389-1", status_file=writer
+        )
+        publisher.set_meta_provider(lambda: {"recording": {"active": True}})
+        await publisher.publish_once({})
+
+        result = await FileStatusSource(tmp_path).read()
+
+        beat = result.get("0869-0389-1")
+        assert beat is not None
+        assert beat.meta["recording"] == {"active": True}
+
+
+@pytest.mark.unit
+class TestSourceChoice:
+    """Where the API reads status from, by its settings."""
+
+    def _app_source(self, tmp_path: Path, settings: ApiSettings) -> object:
+        engine = create_station_engine(tmp_path / "unused.db", read_only=True)
+        return create_app(settings, engine=engine).state.status_source
+
+    def test_files_where_there_is_a_runtime_directory(self, tmp_path: Path) -> None:
+        """SILVASONIC_RUNTIME_PATH set: the status files."""
+        settings = ApiSettings(RUNTIME_PATH=tmp_path)
+        assert isinstance(self._app_source(tmp_path, settings), FileStatusSource)
+
+    def test_redis_without_one(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unset: the Redis keys, as before the stage."""
+        monkeypatch.delenv("SILVASONIC_RUNTIME_PATH", raising=False)
+        settings = ApiSettings()
+        assert isinstance(self._app_source(tmp_path, settings), RedisStatusSource)

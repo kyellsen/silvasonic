@@ -24,7 +24,7 @@ from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.export import ExportSlot
-from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
+from silvasonic.api.heartbeats import FileStatusSource, RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
 from silvasonic.api.network_helper import NetworkHelper
@@ -49,6 +49,13 @@ async def healthy() -> dict[str, str]:
     return {"status": "ok", "service": SERVICE_NAME}
 
 
+def _status_source(settings: ApiSettings) -> StatusSource:
+    """The status files where the API has a runtime directory, else Redis (ADR-0041 §5)."""
+    if settings.RUNTIME_PATH is not None:
+        return FileStatusSource(settings.RUNTIME_PATH, timeout_s=settings.API_STATUS_TIMEOUT_S)
+    return RedisStatusSource(settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S)
+
+
 def create_app(
     settings: ApiSettings | None = None,
     *,
@@ -64,8 +71,9 @@ def create_app(
         settings: Infrastructure settings; read from the environment if omitted.
         engine: The database engine; a read-only engine on ``SILVASONIC_DB_PATH``
             if omitted.  Tests pass one on a temporary file.
-        status_source: Where the services' heartbeats are read; Redis at
-            ``SILVASONIC_REDIS_URL`` if omitted.
+        status_source: Where the services' heartbeats are read; if omitted,
+            the status files in ``SILVASONIC_RUNTIME_PATH``, or Redis at
+            ``SILVASONIC_REDIS_URL`` where that is unset.
         host: The probe of the station's computer.
         writer: The writable engine, used only while writes are enabled; a
             writable engine on ``SILVASONIC_DB_PATH`` if omitted.
@@ -79,9 +87,7 @@ def create_app(
     owns_writer = settings.API_WRITES_ENABLED and writer is None
     if settings.API_WRITES_ENABLED and writer is None:
         writer = create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH)
-    status_source = status_source or RedisStatusSource(
-        settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S
-    )
+    status_source = status_source or _status_source(settings)
     log_hub = log_hub or LogHub(
         settings.REDIS_URL,
         capacity=settings.API_LOG_BUFFER_LINES,
