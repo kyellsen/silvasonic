@@ -165,12 +165,14 @@ The Controller starts a Recorder for a Microphone **only** when all of the follo
 
 If any condition is not met, the Controller will not start (or will stop) the Recorder for that Microphone.
 
-Two further rules keep a Recorder out of another microphone's container and workspace directory. A microphone held by either rule gets no Recorder, and a Recorder already running for it is left as it is, never stopped:
+Two further rules keep a Recorder out of another microphone's container and workspace directory:
 
-*   **The workspace name is claimed.** A Recorder starts only under the name the hardware scan stored in `workspace_name`, numbered when another microphone holds the derived name (K-02). A profile assigned or changed through the Station API waits for the next scan, about a second (`reconciler.workspace_name_unclaimed`).
-*   **One microphone per name.** Two specs of one container name are never merged into one. With the rule above and the UNIQUE column this cannot happen; if it does, both microphones are held (`reconciler.workspace_name_claimed_twice`).
+*   **The workspace name is claimed, once.** A Recorder starts only under the name the hardware scan stored in `workspace_name`: derived from the first profile's slug and a hardware suffix, numbered when another microphone holds it (K-02). A first profile assigned through the Station API waits for the next scan, about a second (`reconciler.workspace_name_unclaimed`, info at once, a warning after three cycles). Once stored, the name is the microphone's identity: a changed or removed profile never moves or frees it, and the Recorder is built under it with the new profile's config, so the slug in the name may be an earlier profile's. The Indexer finds every segment under the name it was recorded under, and no other microphone can inherit them.
+*   **One microphone per name.** Two specs of one container name are never merged into one. With the rule above and the UNIQUE column this cannot happen; if it does, both microphones are held (`reconciler.workspace_name_claimed_twice`, a warning at once).
 
-The scan matches a profile only onto a microphone still `pending`. An `ignored` set through the Station API stays ignored when a new profile would match.
+A microphone held by either rule, or whose spec fails to build, gets no Recorder. A Recorder already running for it is hidden from the sync and keeps recording, with two exceptions: a Recorder whose heartbeat is stale is stopped as always (step 3.5) and is not started again while the hold lasts, and a container under a name another microphone's spec wants is stopped so that name goes back to its owner (step 3.6). Each time a microphone enters a hold it is logged again, and `reconciler.microphone_released` marks its end.
+
+The scan matches a profile only onto a microphone still `pending`. An `ignored` set through the Station API stays ignored when a new profile would match. A microphone set back to `pending` is matched again at the next scan. Unplugging and replugging keeps the row, and with it `ignored`; a microphone without a USB serial moved to another port has a new `hardware_id`, so it gets a new row and may be enrolled.
 
 ### Enrollment State Machine
 

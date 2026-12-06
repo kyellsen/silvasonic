@@ -14,7 +14,6 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     MountSpec,
     Tier2ServiceSpec,
-    _short_suffix,
     build_recorder_spec,
     generate_recorder_container_name,
     generate_workspace_name,
@@ -141,47 +140,6 @@ class TestBuildRecorderSpec:
 
         assert spec.environment["PULSE_SERVER"] == ""
         assert spec.environment["PIPEWIRE_RUNTIME_DIR"] == ""
-
-
-@pytest.mark.unit
-class TestShortSuffix:
-    """Tests for _short_suffix() — microphone identity suffix generation."""
-
-    def test_serial_suffix(self) -> None:
-        """Uses last 4 hex chars of USB serial."""
-        microphone = MagicMock()
-        microphone.hardware = {"usb_serial": "00000000034F"}
-        assert _short_suffix(microphone) == "034f"
-
-    def test_serial_uppercase_to_lower(self) -> None:
-        """Serial suffix is always lowercase."""
-        microphone = MagicMock()
-        microphone.hardware = {"usb_serial": "AABB1234CDEF"}
-        assert _short_suffix(microphone) == "cdef"
-
-    def test_bus_path_suffix(self) -> None:
-        """Falls back to USB bus path when no serial."""
-        microphone = MagicMock()
-        microphone.hardware = {"usb_serial": None, "usb_bus_path": "1-3.2"}
-        assert _short_suffix(microphone) == "p1d3"
-
-    def test_bus_path_no_serial_key(self) -> None:
-        """Works when serial key is missing entirely."""
-        microphone = MagicMock()
-        microphone.hardware = {"usb_bus_path": "2-1"}
-        assert _short_suffix(microphone) == "p2d1"
-
-    def test_card_index_fallback(self) -> None:
-        """Falls back to ALSA card index when no USB info."""
-        microphone = MagicMock()
-        microphone.hardware = {"alsa_card_index": 3}
-        assert _short_suffix(microphone) == "c003"
-
-    def test_empty_config_fallback(self) -> None:
-        """Returns c000 when config is empty."""
-        microphone = MagicMock()
-        microphone.hardware = {}
-        assert _short_suffix(microphone) == "c000"
 
 
 @pytest.mark.unit

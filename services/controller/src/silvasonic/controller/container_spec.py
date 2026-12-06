@@ -185,15 +185,6 @@ def _device_suffix(microphone: Microphone) -> str:
     return f"c{card_idx:03d}"
 
 
-def _short_suffix(microphone: Microphone) -> str:
-    """Return the suffix of the original scheme: ``_device_suffix`` cut to 4 characters.
-
-    Hub ports collide in this form (``"1-1.2"`` and ``"1-1.3"`` both give
-    ``"p1d1"``); it only serves to recognise workspace names stored before.
-    """
-    return _device_suffix(microphone)[:4]
-
-
 def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
     """Generate a human-readable workspace directory name.
 
@@ -211,6 +202,13 @@ def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
         >>> generate_workspace_name("rode_nt_usb", microphone_on_hub_port)
         'rode-nt-usb-p1d1d2'
 
+    Once the scan has stored a name in ``workspace_name``, that name is the
+    microphone's identity and is returned as it is, whatever the current
+    profile: the container, the workspace directory and the Indexer's lookup
+    never move.  The slug in it is then the first profile's, which is
+    cosmetic.  A stored name may be numbered (K-02) or carry the old
+    4-character suffix.
+
     Args:
         profile_slug: Microphone profile slug (e.g. ``"ultramic_384_evo"``).
         microphone: Microphone row with ``hardware`` containing its identity.
@@ -218,21 +216,11 @@ def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
     Returns:
         Podman-safe, human-readable name (lowercase alphanumeric + hyphens).
     """
-    safe_slug = _SLUG_RE.sub("-", profile_slug.lower()).strip("-")
-    name = f"{safe_slug}-{_SLUG_RE.sub('', _device_suffix(microphone).lower())}"
-    # The suffix used to be cut to 4 characters. A microphone whose stored
-    # name still has that form keeps it, so its recorder container and
-    # workspace directory (and the indexer's lookup) stay unchanged.
-    legacy_name = f"{safe_slug}-{_SLUG_RE.sub('', _short_suffix(microphone).lower())}"
     stored = getattr(microphone, "workspace_name", None)
-    if isinstance(stored, str) and stored != name:
-        if stored == legacy_name:
-            return legacy_name
-        # The scan numbered the name because another microphone held it
-        # (upsert_microphone, K-02); the microphone keeps that name.
-        if re.fullmatch(rf"{re.escape(name)}-[0-9]+", stored):
-            return stored
-    return name
+    if isinstance(stored, str) and stored:
+        return stored
+    safe_slug = _SLUG_RE.sub("-", profile_slug.lower()).strip("-")
+    return f"{safe_slug}-{_SLUG_RE.sub('', _device_suffix(microphone).lower())}"
 
 
 def generate_recorder_container_name(workspace_name: str) -> str:

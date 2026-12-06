@@ -22,7 +22,6 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     Tier2ServiceSpec,
     build_recorder_spec,
-    generate_recorder_container_name,
 )
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
@@ -68,6 +67,10 @@ CYCLE_WATCH_INTERVAL_S = 5.0
 #: is logged again in any case (a scan that flips logs at 1, 2, 4, 8 … changes).
 SCAN_QUIET_S = 600.0
 
+# A microphone waiting for its first workspace name longer than this many
+# cycles is warned about; the scan claims one in the next cycle.
+HELD_WARN_CYCLES = 3
+
 
 #: ``io.silvasonic.service`` of a Recorder container (``build_recorder_spec``).
 RECORDER_SERVICE = "recorder"
@@ -103,26 +106,28 @@ class MicrophoneStateEvaluator:
     Two more conditions keep a Recorder out of another microphone's container
     name and workspace directory:
 
-    - The spec's name is the one the scan stored in ``workspace_name``:
-      the scan claims it, numbered if another microphone holds the derived
-      name (K-02).  A profile written by the Station API in its own
-      transaction, a first one or a changed one, waits for the next scan,
-      about a second.
+    - The scan has stored a ``workspace_name``: it claims one, numbered if
+      another microphone holds the derived name (K-02).  A first profile
+      written by the Station API in its own transaction waits for the next
+      scan, about a second.  The spec is built from the stored name, which
+      no later profile changes.
     - No two specs share a name.  With the rule above and the UNIQUE
       ``workspace_name`` this cannot happen; if it does, every claimant is
       logged and held, never merged into one spec.
     """
 
     # Hardware ids of the eligible microphones the latest `evaluate()` gave no
-    # spec: their spec failed to build, their workspace name is not claimed
-    # yet, or another microphone holds their name.  The reconciler leaves
-    # their running Recorders as they are, never stops them.
+    # spec: their spec failed to build, no workspace name is stored yet, or
+    # two of them claim one name.  The reconciler hides their running
+    # Recorders from the sync (README, Microphone State Evaluation).
     failed_hardware_ids: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         """Initialize with empty rate-limiting sets for warnings."""
         self._warned_profiles: set[str] = set()
-        self._warned_held: set[str] = set()
+        # Holds of the latest `evaluate()`, each with the cycles it has lasted.
+        self._held: dict[tuple[str, str, str], int] = {}
+        self._held_now: dict[tuple[str, str, str], int] = {}
 
     async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
         """Query eligible microphones and build Tier2ServiceSpecs.
@@ -143,6 +148,7 @@ class MicrophoneStateEvaluator:
 
         built: list[tuple[Microphone, Tier2ServiceSpec]] = []
         failed: set[str] = set()
+        self._held_now = {}
 
         for microphone in microphones:
             # Fetch the linked profile
@@ -164,6 +170,17 @@ class MicrophoneStateEvaluator:
                     )
                 continue
 
+            if not microphone.workspace_name:
+                # A first profile from the API: the next scan claims a name.
+                failed.add(microphone.hardware_id)
+                self._hold(
+                    "reconciler.workspace_name_unclaimed",
+                    microphone,
+                    warn_after=HELD_WARN_CYCLES,
+                    profile_slug=microphone.profile_slug,
+                )
+                continue
+
             try:
                 spec = build_recorder_spec(microphone, profile)
             except Exception:
@@ -175,21 +192,11 @@ class MicrophoneStateEvaluator:
                     hardware_id=microphone.hardware_id,
                 )
                 continue
-
-            stored = microphone.workspace_name
-            if not stored or spec.name != generate_recorder_container_name(stored):
-                failed.add(microphone.hardware_id)
-                self._warn_held(
-                    "reconciler.workspace_name_unclaimed",
-                    microphone,
-                    stored=stored,
-                    container=spec.name,
-                )
-                continue
             built.append((microphone, spec))
 
         specs = self._one_spec_per_name(built, failed)
         self.failed_hardware_ids = frozenset(failed)
+        self._release_holds()
         log.debug("reconciler.evaluated", eligible_count=len(specs))
         return specs
 
@@ -201,8 +208,8 @@ class MicrophoneStateEvaluator:
         ``sync_state`` keys the desired state by name, so a second spec of a
         name would silently replace the first: another microphone's audio in
         this one's workspace, and its Recorder restarted.  Every spec here
-        carries the name its microphone stored, and ``workspace_name`` is
-        UNIQUE, so a name twice means the database cannot tell the owner:
+        is built from the name its microphone stored, and ``workspace_name``
+        is UNIQUE, so a name twice means the database cannot tell the owner:
         all claimants are added to ``held``, and their Recorders keep running.
         """
         by_name: dict[str, list[tuple[Microphone, Tier2ServiceSpec]]] = {}
@@ -215,20 +222,43 @@ class MicrophoneStateEvaluator:
                 continue
             for microphone, _spec in claimants:
                 held.add(microphone.hardware_id)
-                self._warn_held(
+                self._hold(
                     "reconciler.workspace_name_claimed_twice",
                     microphone,
+                    warn_after=1,
                     container=name,
                     claimants=sorted(m.hardware_id for m, _ in claimants),
                 )
         return specs
 
-    def _warn_held(self, event: str, microphone: Microphone, **facts: object) -> None:
-        """Log a held microphone once per reason, then at debug level."""
-        key = f"{event}:{microphone.hardware_id}"
-        emit = log.debug if key in self._warned_held else log.warning
-        self._warned_held.add(key)
-        emit(event, hardware_id=microphone.hardware_id, **facts)
+    def _hold(
+        self, event: str, microphone: Microphone, *, warn_after: int, **facts: object
+    ) -> None:
+        """Log a held microphone: a warning each time it enters the hold.
+
+        A hold that ends within ``warn_after`` cycles (a first profile from
+        the API waits one scan) is logged at info level only.  A hold that
+        ends and comes back, or comes back for another reason, warns again.
+        """
+        key = (event, microphone.hardware_id, repr(sorted(facts.items())))
+        cycles = self._held.get(key, 0) + 1
+        self._held_now[key] = cycles
+        if cycles == warn_after:
+            log.warning(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+        elif cycles == 1:
+            log.info(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+        else:
+            log.debug(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+
+    def _release_holds(self) -> None:
+        """Forget the holds this `evaluate()` did not see again."""
+        for event, hardware_id, _facts in self._held.keys() - self._held_now.keys():
+            log.info(
+                "reconciler.microphone_released",
+                hardware_id=hardware_id,
+                reason=event.removeprefix("reconciler."),
+            )
+        self._held = self._held_now
 
 
 class ReconciliationLoop:
