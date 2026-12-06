@@ -153,10 +153,14 @@ $effect(() => {
 
 let playing = $derived(player.track?.recording?.id === recording.id);
 
+// In seconds, as the waveform does: a click before the file's length is known
+// still counts, and a paused playback goes on from there.
 function seek(event: MouseEvent): void {
-  if (!playing || !host) return;
+  if (!playing || !host || !(recording.duration_s > 0)) return;
   const box = host.getBoundingClientRect();
-  player.seek((event.clientX - box.left) / box.width);
+  const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+  player.seekTo(share * recording.duration_s);
+  if (player.paused) player.toggle();
 }
 
 function khz(hz: number): string {
@@ -179,7 +183,7 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
       style:height="{height}px"
       aria-hidden="true"
     >
-      {#each ticks(0, top, 4).reverse() as hz (hz)}<span>{khz(hz)}</span>{/each}
+      {#each ticks(0, top, 4).reverse() as hz, index (index)}<span>{khz(hz)}</span>{/each}
     </div>
     <!-- The click moves the playback; the player bar's position slider is its keyboard way. -->
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
