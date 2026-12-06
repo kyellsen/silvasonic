@@ -24,6 +24,7 @@ from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
 from silvasonic.processor.janitor import RetentionMode, find_deletable
+from silvasonic.processor.modules.path_builder import station_folder
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.upload_worker import UploadWorker
 from sqlalchemy import text
@@ -38,6 +39,8 @@ TEST_KEY = b"Kaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa="
 NIGHT = datetime(2026, 11, 5, 22, 3, 5, tzinfo=UTC)
 #: The bat worker's verdict on a silent file.
 SILENT = {"state": "done", "ultrasonic_activity": False, "detection_count": 0}
+#: The station's archive folder, built as the Upload Worker builds it.
+HAUS_NORD = station_folder(uuid.UUID("01938a6e-7b2c-7d4e-8f00-0123456789ab"))
 
 
 def _wav(path: Path, rate: int, channels: int = 1) -> None:
@@ -200,7 +203,7 @@ def _worker(station: Station) -> UploadWorker:
 
 async def _run(station: Station, settings: SyncSettings) -> UploadWorker:
     worker = _worker(station)
-    assert await worker._process_batch("Haus Nord", settings, TEST_KEY) is True
+    assert await worker._process_batch(HAUS_NORD, settings, TEST_KEY) is True
     return worker
 
 
@@ -221,7 +224,7 @@ class TestWhatGoesUp:
         assert _streams(await station.uploads(ultra)) == ["processed", "raw"]
         [(stream, path, ok)] = await station.uploads(rode)
         assert (stream, ok) == ("raw", 1)
-        assert path.startswith("silvasonic/haus-nord/unprofiled-rode/raw/2026-11-05/")
+        assert path.startswith("silvasonic/0123456789ab/unprofiled-rode/raw/2026-11-05/")
         assert await station.settled(ultra) and await station.settled(rode)
 
     async def test_no_wait_without_the_opt_in(self, station: Station, remote: Any) -> None:
@@ -412,7 +415,7 @@ class TestBudget:
         worker = await _run(station, settings)
 
         later = await station.recording("rode", datetime.now(UTC) - timedelta(minutes=4))
-        assert await worker._process_batch("Haus Nord", settings, TEST_KEY)
+        assert await worker._process_batch(HAUS_NORD, settings, TEST_KEY)
 
         assert _streams(await station.uploads(later)) == ["raw"]
         assert worker.budget is not None
@@ -447,7 +450,7 @@ async def test_full_target_does_not_count_against_the_recording(
     )
     worker = _worker(station)
     for _ in range(4):  # more than max_retries
-        assert await worker._process_batch("Haus Nord", _settings(), TEST_KEY) is False
+        assert await worker._process_batch(HAUS_NORD, _settings(), TEST_KEY) is False
     assert worker.abort_reason == "target_full"
 
     async with station.factory() as session:
@@ -483,7 +486,7 @@ async def test_refusal_streak_does_not_count_against_the_recordings(
     )
     worker = _worker(station)
     for _ in range(4):  # more than max_retries
-        assert await worker._process_batch("Haus Nord", _settings(), TEST_KEY) is False
+        assert await worker._process_batch(HAUS_NORD, _settings(), TEST_KEY) is False
     assert worker.abort_reason == "target_failing"
 
     async with station.factory() as session:

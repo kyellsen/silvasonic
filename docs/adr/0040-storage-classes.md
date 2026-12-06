@@ -1,6 +1,6 @@
 # ADR-0040: Storage — What a Station Keeps, Archives and Runs On
 
-> **Status:** Accepted • **Date:** 2026-12-05 • **Amends:** [ADR-0011](0011-audio-recording-strategy.md) §6, [ADR-0038](0038-connection-classes-and-upload-path.md) (collection policy) • **Will supersede:** [ADR-0015](0015-nvme-only-storage.md), once §2.6 is decided
+> **Status:** Accepted (amended 2026-12-06) • **Date:** 2026-12-05 • **Amends:** [ADR-0011](0011-audio-recording-strategy.md) §6, [ADR-0038](0038-connection-classes-and-upload-path.md) (collection policy) • **Will supersede:** [ADR-0015](0015-nvme-only-storage.md), once §2.6 is decided
 
 ## 1. Context & Problem
 
@@ -62,7 +62,7 @@ A 1 TB NVMe at the Janitor's warning threshold of 70 % holds about **8 days** of
 *   **Unknown is not silent.** A file of an opted-in microphone waits for the bat analysis up to `analysis_wait_h` (default 24 h) after its start. A failed analysis, or none past the wait (no entry, or only a claim: the worker is down), sends the file up: a fault in the worker must not release exactly the recordings it could not judge. With the bat module switched off, nothing is judged and everything goes up. Microphones without the opt-in never wait.
 *   **The opt-in is for the archive only.** A released file stays in the station's ring buffer until the Janitor needs the space, like an uploaded one (§2.1).
 *   **Ultrasonic** means a native sample rate above 48 kHz (`recordings.sample_rate_hz`).
-*   **A microphone without a profile** (`microphones.profile_slug` is null: a device no profile matched) is archived like any other, under `silvasonic/{station}/unprofiled-{hardware_id}/{stream}/{YYYY-MM-DD}/{segment}.flac`. Its recordings are not refused: a recording the archive will not take would wait for Panic. The hardware ID alone keeps two such microphones apart; a profile assigned later starts a new directory, and the old one stays.
+*   **A microphone without a profile** (`microphones.profile_slug` is null: a device no profile matched) is archived like any other, under `silvasonic/{station}/unprofiled-{hardware_id}/{stream}/{YYYY-MM-DD}/{segment}.flac` (`{station}` as in §2.7). Its recordings are not refused: a recording the archive will not take would wait for Panic. The hardware ID alone keeps two such microphones apart; a profile assigned later starts a new directory, and the old one stays.
 
 ### 2.3 What is lost, and what cannot be analysed again
 
@@ -142,6 +142,14 @@ Station 1 as in §1. Station 2's microphone is assumed at **48 kHz, mono, 16 bit
 *   **rclone options for DSM:** `shell_type = none`, because a DSM user without shell access cannot run `md5sum` and rclone would otherwise probe for it. Without a hash, `--checksum` compares sizes.
 *   **A password, not a key.** A key pair the station makes itself would mean no secret is ever typed. DSM does not offer it for a user that is not an administrator: Synology documents key login for administrators only ([KB](https://kb.synology.com/en-uk/DSM/tutorial/How_to_log_in_to_DSM_with_key_pairs_as_admin_or_root_permission_via_SSH_on_computers)), and for any other user it takes the user home service, an `authorized_keys` file placed and given strict modes through an administrator's shell, and in some reports a changed `sshd_config` that a DSM update can reset (community guides, not verified on this NAS). The house's other machine that writes to the NAS, brain's backup mirror, logs in with a password as well (`home_network` repository, NETWORK.md §4.1). Revisit when the target is no longer DSM.
 *   **Not yet: the host key.** rclone checks it only against a `known_hosts_file`, and it has no "trust on first use": pinning it means the owner runs `ssh-keyscan <NAS address>` once and hands the line to the station, a fifth variable for the seeder. In the home LAN that step buys little; it comes before the first station outside the house.
+*   **The station's folder is its ID** (*amended 2026-12-06*). `{station}` in the remote path is the last 12 hex digits of `station.id`, for example `silvasonic/0123456789ab/…`, and the name is not in the path:
+    *   A name is not unique: two stations left at the default name would write into one folder, and a rename in the archive is the only repair once files are there.
+    *   The name can change (`PATCH /station`), and a path built from it would split one station's archive into two folders.
+    *   A name with nothing left to slug would leave the path part empty.
+    *   The digits are the last group of the UUID's canonical form, random bits of the UUIDv7 ([ADR-0033](0033-unified-naming-and-global-identifiers.md)). The leading digits are its creation time, and two stations set up in the same minute would share them.
+    *   Whoever browses the archive tells the stations apart by the place each writes to: one NAS user per station, named after the station. `GET /station` gives the ID.
+    *   A station without `station.id` uploads nothing.
+    *   No station had uploaded before this change, so no archive has an old folder to move.
 *   **Not yet: delete protection.** The station may delete on its share. Without snapshots on the NAS (not installed) a station can empty its own share, and the loss is accepted.
 
 ### 2.8 Settings
@@ -176,7 +184,7 @@ The `sync` section gets an `archive` object. Every field has a default.
 *   **Negative:**
     *   Archiving everything needs 4.1 to 5.2 TB for both stations a quarter (§2.5); the NAS has 2–3 TB. Until the target grows or station 1's UltraMic is opted in, the stations lose what their ring buffers drop after five to nine weeks.
     *   An opted-in microphone's archive is only as complete as the trigger's recall below its level; `activity_db` makes that countable.
-    *   The remote path gains the stream (`…/{profile}-{hardware_id}/{stream}/{YYYY-MM-DD}/{file}.flac`), because a raw and a processed file share a name. A microphone without a profile is filed as `unprofiled-{hardware_id}` (§2.2).
+    *   The remote path gains the stream (`…/{profile}-{hardware_id}/{stream}/{YYYY-MM-DD}/{file}.flac`), because a raw and a processed file share a name. A microphone without a profile is filed as `unprofiled-{hardware_id}` (§2.2). The station's folder ends in its short ID (§2.7).
 *   **Schema ([ADR-0039](0039-schema-migrations.md), in the baseline before the v0.9.0 tag):** `uploads.stream` (`raw` | `processed`), nullable for the rows before it; the `archive` object in every `sync` row.
 *   **API:** `GET /sync` says whether an archive exists (`target_state`: `off`, `no_target`, `set`; the count of waiting recordings is null unless `set`) and carries `archive`: budget, used, the pace's allowance, the phase (`none` = no budget, `not_started`, `running`, `ahead_of_pace`, `exhausted`, `ended`), the period and `exhausted_on`, by the same `silvasonic.core.archive.budget_state` the Upload Worker paces itself by. `state` gains no value: a full target is `failing`. Alarms `sync.budget_ahead` and `sync.budget_exhausted` (§2.4); `sync.failing` names its reason (§2.4.1). `GET /storage` carries `held_for_archive_bytes`, the local bytes the archive still owes and Housekeeping and Defensive may not delete (0 unless `target_state` is `set`). `analysis.lagging` follows `analysis_wait_h`: half of it, never less than 30 minutes.
 *   **Decided (Kyell, 2026-12-05, revised the same day):**
