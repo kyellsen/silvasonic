@@ -656,6 +656,8 @@ class BirdNETService(SilvaService):
             try:
                 await register_models(model)
                 return
+            # A raw sqlite3 error while connecting arrives wrapped as an
+            # SQLAlchemyError (core tests/integration/test_connect_errors.py)
             except (SQLAlchemyError, OSError, SchemaVersionError) as exc:
                 if self._shutdown_event.is_set():
                     raise
