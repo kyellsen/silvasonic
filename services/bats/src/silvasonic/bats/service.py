@@ -38,6 +38,7 @@ from silvasonic.core.schemas.analysis import (
 )
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
+from silvasonic.core.schemas.settings import valid_section
 from silvasonic.core.service import SilvaService
 from sqlalchemy import select
 
@@ -146,7 +147,9 @@ class BatsService(SilvaService):
         """Load the worker's settings from the database.
 
         A station whose ``settings`` table has no ``bats`` section yet runs
-        on the defaults of ``BatsSettings``.
+        on the defaults of ``BatsSettings``.  A stored value the model
+        rejects costs only its own field, which keeps its value in use
+        (core's ``valid_section``); the worker logs ``bats.settings_invalid``.
         """
         async with get_session() as session:
             value = (
@@ -154,7 +157,14 @@ class BatsService(SilvaService):
                     select(SettingsSection.value).where(SettingsSection.section == SETTINGS_SECTION)
                 )
             ).scalar_one_or_none()
-        self.bats_config = BatsSettings(**(value or {}))
+        config, rejected = valid_section(BatsSettings, value or {}, self.bats_config)
+        if rejected:
+            log.error(
+                "bats.settings_invalid",
+                errors=[{"field": item.field, "error": item.error} for item in rejected],
+                replaced="section" if any(not item.field for item in rejected) else "fields",
+            )
+        self.bats_config = config
 
     async def _open_model(self) -> Classifier:
         """Return the classifier; opening the session verifies the weights."""
