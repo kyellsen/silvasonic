@@ -303,7 +303,8 @@ async def export_detections(
 
     **One at a time.**  The route takes the station's export slot
     (:class:`~silvasonic.api.export.ExportSlot`) before the count; the
-    response gives it back when the transfer ends, a refusal at once.
+    response gives it back when the transfer ends; a refusal, or any other
+    failure before the response exists, gives it back at once.
 
     Raises:
         ApiError: 422 ``export_too_large`` when more detections match than
@@ -323,32 +324,35 @@ async def export_detections(
                 "export_too_large",
                 f"More than {limit} detections match; narrow the time range or the filters.",
             )
+        languages = parse_accept_language(lang if lang is not None else accept_language)
+        file_format = FORMATS[format_]
+        in_time_order = matches >= TIME_ORDER_MIN_ROWS
+        chunks = fetch_chunks(
+            request.app.state.sessions,
+            filters.apply(statement(), in_time_order=in_time_order).where(under_fence(fence)),
+            SORT_ORDERS["started_at"],
+            chunk=CHUNK_ROWS,
+            limit=limit,
+            key_of=lambda row: sort_key("started_at", row.Detection),
+            item_of=lambda row: detection_of(row, languages),
+        )
+        stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+        return SlotResponse(
+            encode_chunks(chunks, file_format),
+            release=release,
+            media_type=file_format.media_type,
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="silvasonic-detections-{stamp}.{file_format.extension}"'
+                ),
+                "Cache-Control": "no-store",
+                "Vary": "Accept-Language",
+            },
+        )
     except BaseException:
+        # Until the response exists nothing else gives the slot back.
         release()
         raise
-    languages = parse_accept_language(lang if lang is not None else accept_language)
-    file_format = FORMATS[format_]
-    in_time_order = matches >= TIME_ORDER_MIN_ROWS
-    chunks = fetch_chunks(
-        request.app.state.sessions,
-        filters.apply(statement(), in_time_order=in_time_order).where(under_fence(fence)),
-        SORT_ORDERS["started_at"],
-        chunk=CHUNK_ROWS,
-        limit=limit,
-        key_of=lambda row: sort_key("started_at", row.Detection),
-        item_of=lambda row: detection_of(row, languages),
-    )
-    filename = f"silvasonic-detections-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{file_format.extension}"
-    return SlotResponse(
-        encode_chunks(chunks, file_format),
-        release=release,
-        media_type=file_format.media_type,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
-            "Vary": "Accept-Language",
-        },
-    )
 
 
 @router.get(
