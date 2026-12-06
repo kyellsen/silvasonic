@@ -16,13 +16,15 @@ history).  The codes and their severities are
 *   ``clock.unsynced`` — a Recorder reports a clock without a time source.
 *   ``station.location_missing`` — BirdNET is switched on and the station
     has no latitude or longitude.
-*   ``sync.failing`` — an archive target is set and the upload state is
-    ``failing`` (``params.pending_count``; ``params.reason``, an open enum:
-    the reason the Upload Worker ended its last batch with —
-    ``connection_error``, ``target_full``, ``target_failing`` — or
-    ``worker_failed`` for any other problem it reports; without a word from
-    it, the kind of the newest failed upload, ``upload_failed`` if it has
-    none).
+*   ``sync.failing`` — the upload state is ``failing``: an archive target
+    is set and the upload fails, or the ``sync`` section is one the model
+    refuses, whether or not a target can be read from it
+    (``params.pending_count``, ``null`` without a target; ``params.reason``,
+    an open enum: ``config_invalid`` for a refused section; else the reason
+    the Upload Worker ended its last batch with — ``connection_error``,
+    ``target_full``, ``target_failing`` — or ``worker_failed`` for any other
+    problem it reports; without a word from it, the kind of the newest
+    failed upload, ``upload_failed`` if it has none).
 *   ``sync.budget_ahead`` — an archive target is set and it uses its budget
     faster than the pace of the period allows (phase ``ahead_of_pace``;
     ``params.used_bytes``, ``params.allowance_bytes``,
@@ -258,8 +260,11 @@ def conditions(facts: StationFacts) -> list[Condition]:
         found.append(
             Condition(AlertCode.STATION_LOCATION_MISSING, since=facts.location_missing_since)
         )
+    if facts.sync.state == "failing":
+        # Failing needs a target or a refused section: the latter may name none.
+        found.append(sync_failing(facts))
     if facts.sync.target_state == "set":
-        found += sync_conditions(facts)
+        found += budget_conditions(facts)
     for outcome in facts.analysis:
         if outcome.failed_count >= ANALYSIS_FAILURES and outcome.done_count == 0:
             found.append(
@@ -299,17 +304,18 @@ def conditions(facts: StationFacts) -> list[Condition]:
     return found
 
 
-def sync_conditions(facts: StationFacts) -> list[Condition]:
-    """The archive's conditions, judged only while a target is set."""
+def sync_failing(facts: StationFacts) -> Condition:
+    """``sync.failing`` with its count and reason."""
+    params: dict[str, Any] = {"pending_count": facts.sync.pending_count}
+    if facts.sync_failing_reason is not None:
+        params["reason"] = facts.sync_failing_reason
+    return Condition(AlertCode.SYNC_FAILING, params=params, since=facts.sync_failing_since)
+
+
+def budget_conditions(facts: StationFacts) -> list[Condition]:
+    """The archive budget's conditions, judged only while a target is set."""
     found: list[Condition] = []
-    sync, archive = facts.sync, facts.sync.archive
-    if sync.state == "failing":
-        params: dict[str, Any] = {"pending_count": sync.pending_count}
-        if facts.sync_failing_reason is not None:
-            params["reason"] = facts.sync_failing_reason
-        found.append(
-            Condition(AlertCode.SYNC_FAILING, params=params, since=facts.sync_failing_since)
-        )
+    archive = facts.sync.archive
     if archive.phase == BudgetPhase.AHEAD_OF_PACE.value:
         found.append(
             Condition(

@@ -135,8 +135,11 @@ class TestConditions:
         assert found[1].since == since
         assert found[2].params == {"pending_count": 4}
         assert conditions(facts(clock_synced=None)) == []
-        no_target = sync.model_copy(update={"target_state": "no_target"})
-        assert conditions(facts(sync=no_target)) == []
+        # Failing without a target is a refused section that names none: it is raised.
+        no_target = sync.model_copy(update={"target_state": "no_target", "pending_count": None})
+        assert codes(conditions(facts(sync=no_target))) == [AlertCode.SYNC_FAILING]
+        unconfigured = no_target.model_copy(update={"state": "unconfigured"})
+        assert conditions(facts(sync=unconfigured)) == []
 
     def test_sync_failing_reason(self) -> None:
         """The reason the station gives is passed on."""
