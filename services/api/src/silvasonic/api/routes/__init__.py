@@ -5,6 +5,7 @@ from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.routes import (
     alerts,
     detections,
+    logs,
     meta,
     microphones,
     modules,
@@ -29,5 +30,6 @@ for _module in (
     sync,
     modules,
     alerts,
+    logs,
 ):
     router.include_router(_module.router)

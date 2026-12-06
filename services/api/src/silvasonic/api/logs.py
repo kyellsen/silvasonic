@@ -1,0 +1,571 @@
+"""Live log lines of the Tier 2 containers, as the Controller forwards them.
+
+**What exists (ADR-0022).**  The Controller follows the output of every
+container it manages — the Recorders and the analysis workers (BirdNET, bats),
+Tier 2 only — and publishes each line as JSON (``LogPayload``) on the Redis
+Pub/Sub channel ``silvasonic:logs``.  Pub/Sub keeps nothing: a line reaches
+whoever is subscribed at that moment.  The Tier 1 services (Controller,
+Processor, API, Gateway, Redis) are not forwarded, and nothing here reads
+them another way.
+
+**What the API makes of it.**  One :class:`LogHub` per process holds one
+subscription, from start to shutdown, whether anyone watches or not:
+
+*   It keeps the newest lines in a ring buffer (``GET /logs``): what arrived
+    since the API started, at most ``capacity`` lines, gone with a restart.
+*   It hands each line to the open streams (``GET /logs/stream``).  A stream
+    is a bounded queue, filtered as the line is handed over; a client that
+    reads too slowly loses lines, never the API's memory.  A stream holds no
+    Redis connection of its own, so an idle open stream costs one queue, one
+    task and one heartbeat comment per interval.
+*   At most ``max_streams`` streams are open at once; one more is refused.
+*   One timer puts a heartbeat into every stream, so proxies keep idle ones.
+*   :meth:`LogHub.end_streams` ends every stream at once.  The server calls
+    it before it waits for open connections on SIGTERM; an open stream would
+    otherwise hold the shutdown.
+*   While Redis cannot be read the hub is unavailable: the routes answer
+    ``503``, open streams end, and it reconnects with backoff.
+
+**A log line is data.**  It is turned into a ``LogLine`` here, once: control
+characters and terminal escapes are removed, the credentials of a URL
+(``scheme://user:password@``) are masked, texts are cut to a fixed length,
+and a payload too large or not of the forwarder's shape is dropped and
+counted.  The client shows the text as text.
+
+**Levels.**  A structlog JSON line has its level.  A line the forwarder
+marks ``raw`` (not JSON) is read for the console renderer's ``[level]``
+token, which every Tier 2 service prints while
+``SILVASONIC_DEVELOPMENT_MODE`` is not ``false`` in its container; without
+one it is ``info`` and carries ``fields.raw``.
+
+ADR-0041 (proposed) moves the lines into files the API tails; the source of
+the hub changes then, the routes do not.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import re
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Protocol, get_args
+
+import structlog
+from pydantic import ValidationError
+from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.logs import LOGS_CHANNEL, RAW_LEVEL, LogPayload
+
+logger = structlog.get_logger()
+
+#: The contract's levels by name.
+LEVELS: Mapping[str, v1.LogLevel] = {level: level for level in get_args(v1.LogLevel)}
+
+#: The contract's levels by rank, lowest first.
+LEVEL_RANK: Mapping[str, int] = {level: rank for rank, level in enumerate(LEVELS)}
+
+#: Level names structlog or the standard library use that the contract spells otherwise.
+_LEVEL_ALIASES: Mapping[str, str] = {
+    "warn": "warning",
+    "exception": "error",
+    "fatal": "critical",
+    "notset": "debug",
+    "trace": "debug",
+}
+
+#: Lines kept for ``GET /logs`` unless the settings say otherwise.
+DEFAULT_CAPACITY = 1000
+
+#: Streams open at once unless the settings say otherwise.
+DEFAULT_MAX_STREAMS = 4
+
+#: Lines one stream holds for a client that reads slowly; more are dropped.
+STREAM_QUEUE_LINES = 256
+
+#: Seconds between heartbeats unless the settings say otherwise.
+DEFAULT_HEARTBEAT_S = 15.0
+
+#: Longest message kept; a longer one is cut and carries ``fields.truncated``.
+MAX_MESSAGE_CHARS = 2000
+
+#: Longest text of one entry of ``fields``.
+MAX_FIELD_CHARS = 1000
+
+#: Longest service, instance or container name.
+MAX_NAME_CHARS = 200
+
+#: A published payload larger than this is dropped unread.
+MAX_PAYLOAD_BYTES = 64 * 1024
+
+#: Seconds before the next attempt to reach Redis, by attempt; the last repeats.
+RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
+
+#: Seconds a connection to Redis may take.
+CONNECT_TIMEOUT_S = 2.0
+
+#: Seconds of silence after which the subscription pings Redis.
+HEALTH_CHECK_S = 30.0
+
+# Terminal escape sequences (CSI) and C0 control characters but tab and newline.
+_CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f]")
+
+# The credentials of a URL: ``scheme://user:password@``.
+_URL_CREDENTIALS = re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]*:[^\s/@]*@")
+
+# The console renderer's prefix: ``10:01:58 [info     ] event  key=value``.
+_CONSOLE_PREFIX = re.compile(r"^(?:[0-9][0-9:T.+\-Z]* )?\[(?P<level>[a-z]+)\s*\] ?")
+
+
+# --- One line --------------------------------------------------------------
+
+
+def clean_text(value: object, limit: int) -> tuple[str, bool]:
+    """``value`` as plain text without control characters or URL credentials.
+
+    Returns:
+        The text, cut to ``limit`` characters (``…`` marks the cut), and
+        whether it was cut.
+    """
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = _URL_CREDENTIALS.sub(r"\g<scheme>***@", _CONTROL.sub("", text))
+    if len(text) <= limit:
+        return text, False
+    return text[: limit - 1] + "…", True
+
+
+def contract_level(name: str) -> v1.LogLevel | None:
+    """The contract's level for a level name, or ``None`` if it is not one."""
+    lowered = name.strip().lower()
+    return LEVELS.get(_LEVEL_ALIASES.get(lowered, lowered))
+
+
+def _time_of(value: object, received: datetime) -> datetime:
+    """The line's own time in UTC if it is an RFC 3339 time, else ``received``."""
+    if not isinstance(value, str):
+        return received
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return received
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def component_id_of(service: str, instance_id: str) -> str:
+    """``service``, and ``service:instance`` where a service runs more than once."""
+    if not instance_id or instance_id == service:
+        return service
+    return f"{service}:{instance_id}"
+
+
+def to_log_line(payload: LogPayload, received: datetime) -> v1.LogLine:
+    """Turn a forwarded payload into the contract's ``LogLine``, treated as data."""
+    service, _ = clean_text(payload.service, MAX_NAME_CHARS)
+    instance_id, _ = clean_text(payload.instance_id, MAX_NAME_CHARS)
+    container, _ = clean_text(payload.container_name, MAX_NAME_CHARS)
+    fields: dict[str, Any] = {"service": service, "instance_id": instance_id}
+    if container:
+        fields["container_name"] = container
+
+    raw_message = payload.message
+    level = contract_level(payload.level)
+    if payload.level == RAW_LEVEL:
+        fields["raw"] = True
+        if isinstance(raw_message, str) and (prefix := _CONSOLE_PREFIX.match(raw_message)):
+            level = contract_level(prefix["level"])
+            if level is not None:
+                raw_message = raw_message[prefix.end() :]
+    message, cut = clean_text(raw_message, MAX_MESSAGE_CHARS)
+    if cut:
+        fields["truncated"] = True
+
+    for key in ("logger", "exc_info", "stack_info"):
+        value = getattr(payload, key)
+        if value is not None and value is not False:
+            fields[key] = clean_text(value, MAX_FIELD_CHARS)[0]
+
+    return v1.LogLine(
+        time=_time_of(payload.timestamp, received),
+        component_id=component_id_of(service, instance_id),
+        level=level or "info",
+        message=message.rstrip(),
+        fields=fields,
+    )
+
+
+def parse_payload(data: str | bytes, received: datetime) -> v1.LogLine | None:
+    """The ``LogLine`` of one published message, or ``None`` if it is not one."""
+    if len(data) > MAX_PAYLOAD_BYTES:
+        return None
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    try:
+        payload = LogPayload.model_validate_json(text)
+    except ValidationError:
+        return None
+    return to_log_line(payload, received)
+
+
+@dataclass(frozen=True, slots=True)
+class LogEntry:
+    """A kept line and its place in the order of arrival."""
+
+    seq: int
+    line: v1.LogLine
+
+
+@dataclass(frozen=True)
+class LogFilter:
+    """Which lines a reader wants.
+
+    Attributes:
+        components: Component ids; a value matches the id itself and every id
+            that starts with it and a colon (``recorder`` matches
+            ``recorder:<hardware id>``).  Empty: every component.
+        min_level: The lowest level wanted; ``None``: every level.
+    """
+
+    components: tuple[str, ...] = ()
+    min_level: str | None = None
+
+    def matches(self, line: v1.LogLine) -> bool:
+        """Whether ``line`` passes the filter."""
+        if self.min_level is not None and LEVEL_RANK[line.level] < LEVEL_RANK[self.min_level]:
+            return False
+        if not self.components:
+            return True
+        return any(
+            line.component_id == wanted or line.component_id.startswith(wanted + ":")
+            for wanted in self.components
+        )
+
+
+# --- Streams ---------------------------------------------------------------
+
+
+class _Marker:
+    """A queue item that is not a line."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"<{self.name}>"
+
+
+#: Queue item: send a heartbeat comment.
+HEARTBEAT = _Marker("heartbeat")
+
+#: Queue item: end the stream.
+END = _Marker("end")
+
+type StreamItem = v1.LogLine | _Marker
+
+#: The first bytes of a stream: sent at once, so a proxy passes the headers on.
+STREAM_OPENING = b": stream open\n\n"
+
+#: A heartbeat on the wire: an SSE comment, which clients ignore.
+HEARTBEAT_COMMENT = b": heartbeat\n\n"
+
+
+def sse_message(line: v1.LogLine) -> bytes:
+    """One SSE message carrying ``line`` as JSON; JSON holds no raw newline."""
+    return b"data: " + line.model_dump_json().encode() + b"\n\n"
+
+
+class LogStream:
+    """One open ``GET /logs/stream``: a bounded queue the hub fills."""
+
+    def __init__(self, hub: LogHub, log_filter: LogFilter, queue_lines: int) -> None:
+        """Register nothing; :meth:`LogHub.open_stream` does."""
+        self.filter = log_filter
+        self.queue: asyncio.Queue[StreamItem] = asyncio.Queue(maxsize=queue_lines)
+        self.dropped = 0
+        self._hub = hub
+
+    def offer(self, item: StreamItem) -> None:
+        """Queue ``item`` without waiting; a full queue drops lines, never the end."""
+        if self.queue.full():
+            if item is not END:
+                if item is not HEARTBEAT:
+                    self.dropped += 1
+                return
+            self.queue.get_nowait()  # make room: the end must arrive
+            self.dropped += 1
+        self.queue.put_nowait(item)
+
+    def close(self) -> None:
+        """Leave the hub; idempotent."""
+        self._hub.release(self)
+
+    async def events(self) -> AsyncGenerator[bytes]:
+        """The bytes of the response, until the hub ends the stream.
+
+        A client that goes away cancels the iteration (Starlette listens for
+        the disconnect); either way the stream leaves the hub.
+        """
+        try:
+            yield STREAM_OPENING
+            while True:
+                item = await self.queue.get()
+                if item is END:
+                    return
+                if item is HEARTBEAT:
+                    yield HEARTBEAT_COMMENT
+                elif isinstance(item, v1.LogLine):
+                    yield sse_message(item)
+        finally:
+            self.close()
+
+
+class LogsUnavailableError(Exception):
+    """The log lines cannot be read now (Redis away, or the API stopping)."""
+
+
+class TooManyStreamsError(Exception):
+    """As many streams are open as the API allows."""
+
+
+# --- The hub ---------------------------------------------------------------
+
+
+class PubSubLike(Protocol):
+    """The part of redis-py's ``PubSub`` the hub uses."""
+
+    async def subscribe(self, *channels: str) -> Any:
+        """Subscribe to ``channels``."""
+        ...
+
+    async def get_message(
+        self, ignore_subscribe_messages: bool = False, timeout: float | None = 0.0
+    ) -> Any:
+        """The next message, or ``None`` after ``timeout`` seconds."""
+        ...
+
+    async def aclose(self) -> None:
+        """Close the subscription's connection."""
+        ...
+
+
+class RedisLike(Protocol):
+    """The part of redis-py's ``Redis`` the hub uses."""
+
+    def pubsub(self) -> Any:
+        """A new subscription object."""
+        ...
+
+    async def aclose(self) -> None:
+        """Close the connection pool."""
+        ...
+
+
+def redis_client(url: str) -> RedisLike:
+    """A client for the subscription: no retries of its own (the hub retries)."""
+    return Redis.from_url(
+        url,
+        socket_connect_timeout=CONNECT_TIMEOUT_S,
+        socket_keepalive=True,
+        health_check_interval=HEALTH_CHECK_S,
+        retry=Retry(NoBackoff(), 0),
+    )
+
+
+class LogHub:
+    """The API's one subscription to the live log lines; see the module docstring."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        capacity: int = DEFAULT_CAPACITY,
+        max_streams: int = DEFAULT_MAX_STREAMS,
+        heartbeat_s: float = DEFAULT_HEARTBEAT_S,
+        queue_lines: int = STREAM_QUEUE_LINES,
+        retry_delays_s: Iterable[float] = RETRY_DELAYS_S,
+        client_factory: Callable[[str], RedisLike] = redis_client,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Prepare the hub; nothing connects before :meth:`start`."""
+        self._url = url
+        self._lines: deque[LogEntry] = deque(maxlen=capacity)
+        self._seq = 0
+        self._streams: set[LogStream] = set()
+        self._max_streams = max_streams
+        self._heartbeat_s = heartbeat_s
+        self._queue_lines = queue_lines
+        self._retry_delays_s = tuple(retry_delays_s) or (1.0,)
+        self._client_factory = client_factory
+        self._clock = clock
+        # ``None`` until the first attempt, so a first failure is logged too.
+        self._available: bool | None = None
+        self._closing = False
+        self._up = asyncio.Event()
+        self._down = asyncio.Event()
+        self._stopping = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
+        #: Published messages that were not log lines of the forwarder's shape.
+        self.rejected = 0
+
+    # -- what the routes use --
+
+    @property
+    def available(self) -> bool:
+        """Whether the subscription is up and the API is not stopping."""
+        return self._available is True and not self._closing
+
+    @property
+    def stream_count(self) -> int:
+        """Streams open now."""
+        return len(self._streams)
+
+    def recent(self) -> list[LogEntry]:
+        """The kept lines, oldest first.
+
+        Raises:
+            LogsUnavailableError: While the lines cannot be read.
+        """
+        if not self.available:
+            raise LogsUnavailableError
+        return list(self._lines)
+
+    def open_stream(self, log_filter: LogFilter) -> LogStream:
+        """Register a new stream.
+
+        Raises:
+            LogsUnavailableError: While the lines cannot be read.
+            TooManyStreamsError: While ``max_streams`` streams are open.
+        """
+        if not self.available:
+            raise LogsUnavailableError
+        if len(self._streams) >= self._max_streams:
+            raise TooManyStreamsError
+        stream = LogStream(self, log_filter, self._queue_lines)
+        self._streams.add(stream)
+        return stream
+
+    def release(self, stream: LogStream) -> None:
+        """Forget ``stream``; idempotent."""
+        self._streams.discard(stream)
+
+    # -- what the source and the timer do --
+
+    def accept(self, data: str | bytes) -> LogEntry | None:
+        """Keep one published message and hand it to the streams that want it."""
+        line = parse_payload(data, self._clock())
+        if line is None:
+            self.rejected += 1
+            logger.debug("api.log_line_rejected", size=len(data), rejected=self.rejected)
+            return None
+        self._seq += 1
+        entry = LogEntry(self._seq, line)
+        self._lines.append(entry)
+        for stream in list(self._streams):
+            if stream.filter.matches(line):
+                stream.offer(line)
+        return entry
+
+    def beat(self) -> None:
+        """Put a heartbeat into every stream."""
+        for stream in list(self._streams):
+            stream.offer(HEARTBEAT)
+
+    def end_streams(self, *, closing: bool = True) -> None:
+        """End every open stream; with ``closing``, open no new one (shutdown)."""
+        if closing:
+            self._closing = True
+        for stream in list(self._streams):
+            stream.offer(END)
+            self._streams.discard(stream)
+
+    def _set_available(self, available: bool, error: Exception | None = None) -> None:
+        # Logged once per change, not once per attempt.
+        if available and self._available is not True:
+            logger.info("api.log_source_available", channel=LOGS_CHANNEL)
+        elif not available and self._available is not False:
+            logger.warning("api.log_source_unavailable", channel=LOGS_CHANNEL, error=str(error))
+        if not available:
+            self.end_streams(closing=False)
+        self._available = available
+        (self._up if available else self._down).set()
+        (self._down if available else self._up).clear()
+
+    async def wait_available(self, available: bool = True) -> None:
+        """Return once the subscription is up (or, with ``False``, down)."""
+        await (self._up if available else self._down).wait()
+
+    # -- lifecycle --
+
+    async def start(self) -> None:
+        """Subscribe in the background and start the heartbeat timer."""
+        if self._tasks:
+            return
+        self._stopping.clear()
+        self._closing = False
+        self._tasks = [
+            asyncio.create_task(self.run(), name="log-hub-source"),
+            asyncio.create_task(self._tick(), name="log-hub-heartbeat"),
+        ]
+
+    async def stop(self) -> None:
+        """End the streams, stop both tasks and close the subscription."""
+        self.end_streams()
+        self._stopping.set()
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._tasks = []
+        self._available = None
+        self._up.clear()
+        self._down.clear()
+
+    async def run(self) -> None:
+        """Read the channel until :meth:`stop`; reconnect with backoff when Redis goes."""
+        attempt = 0
+        while not self._stopping.is_set():
+            client = self._client_factory(self._url)
+            pubsub: PubSubLike = client.pubsub()
+            try:
+                await pubsub.subscribe(LOGS_CHANNEL)
+                self._set_available(True)
+                attempt = 0
+                while not self._stopping.is_set():
+                    message = await pubsub.get_message(
+                        ignore_subscribe_messages=True, timeout=HEALTH_CHECK_S
+                    )
+                    if isinstance(message, Mapping) and message.get("type") == "message":
+                        data = message.get("data")
+                        if isinstance(data, str | bytes):
+                            self.accept(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Redis away, restarting or refusing: the routes say so (503),
+                # open streams end, and the next attempt follows the backoff.
+                self._set_available(False, exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    await pubsub.aclose()
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+            delay = self._retry_delays_s[min(attempt, len(self._retry_delays_s) - 1)]
+            attempt += 1
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), delay)
+
+    async def _tick(self) -> None:
+        """Put a heartbeat into every stream each ``heartbeat_s`` until :meth:`stop`."""
+        while True:
+            try:
+                await asyncio.wait_for(self._stopping.wait(), self._heartbeat_s)
+            except TimeoutError:
+                self.beat()
+            else:
+                return
