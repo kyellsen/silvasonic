@@ -5,15 +5,21 @@ mounts it.  Its heartbeat appears as ``status.json`` there, the Station API's
 own reader takes it as the Recorder's status, and deleting the whole runtime
 directory under the running container never stops it: the watchdog still
 judges it by Redis.  A mount Podman refuses starts the Recorder without it.
+The Controller's own reconcile starts a worker module with its runtime
+mount, labelled with the directory it comes from, and the API's reader
+reports the worker from its file.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import shutil
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -23,14 +29,21 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     RUNTIME_MOUNT_LABEL,
     RUNTIME_PATH_VARIABLE,
+    RUNTIME_SOURCE_LABEL,
     MountSpec,
     RestartPolicy,
     Tier2ServiceSpec,
 )
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
-from silvasonic.controller.reconciler import ReconciliationLoop
+from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
+from silvasonic.controller.seeder import ConfigSeeder
+from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.worker_registry import SYSTEM_WORKERS
+from silvasonic.core.database.models.system import Module
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, STATUS_FILE
 from silvasonic.core.schemas.status import HeartbeatPayload
+from silvasonic.test_utils.built_images import require_image
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
     PODMAN_SOCKET,
@@ -38,6 +51,7 @@ from .conftest import (
     SOCKET_AVAILABLE,
     TEST_RUN_ID,
     require_recorder_image,
+    seed_test_defaults,
 )
 
 pytestmark = [
@@ -258,4 +272,103 @@ class TestStatusFiles:
         finally:
             with contextlib.suppress(Exception):
                 client.containers.get(name).remove(force=True)
+            client.close()
+
+
+class _NoMicrophones(MicrophoneStateEvaluator):
+    """No Recorder: a Controller-started one needs a real card (system_hw)."""
+
+    async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
+        return []
+
+
+@pytest.mark.timeout(120)
+class TestControllerStartsAWorkerWithItsRuntimeMount:
+    """The Controller's own reconcile mounts, labels and lets the API see a worker.
+
+    The pattern of ``test_singleton_worker_lifecycle.py``: the real
+    ``SystemWorkerEvaluator`` builds the worker's spec from the module table,
+    ``ContainerManager`` makes its subdirectory and starts it on real Podman.
+    The Controller runs on the host here, so its view of the runtime
+    directory and the host's are one; the split of a Controller in its
+    container is held by ``tests/unit/test_runtime_host_path_split.py``.
+    """
+
+    async def test_worker_writes_its_file_into_the_labelled_directory(
+        self,
+        tmp_path: Path,
+        system_network: str,
+        session_factory: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Mount present, label is the host path, the file is written, the reader reports it."""
+        worker = next(w for w in SYSTEM_WORKERS if w.name == "birdnet")
+        require_image(worker.image)
+        instance = f"birdnet-{TEST_RUN_ID}"
+        container_name = f"silvasonic-{instance}"
+        monkeypatch.setattr(
+            "silvasonic.controller.worker_evaluator.SYSTEM_WORKERS",
+            [dataclasses.replace(worker, name=instance)],
+        )
+        monkeypatch.setenv("SILVASONIC_NETWORK", system_network)
+        workspace = tmp_path / "workspace"
+        for sub in ("database", "recorder"):
+            (workspace / sub).mkdir(parents=True)
+            (workspace / sub).chmod(0o777)
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(workspace))
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(workspace / "database" / "silvasonic.db"))
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime))
+        monkeypatch.delenv("SILVASONIC_RUNTIME_HOST_PATH", raising=False)
+
+        async with session_factory() as session:
+            await ConfigSeeder(defaults_path=seed_test_defaults(tmp_path)).seed(session)
+            session.add(Module(id=instance, enabled=True))
+            await session.commit()
+
+        @asynccontextmanager
+        async def get_session() -> AsyncGenerator[AsyncSession]:
+            async with session_factory() as s:
+                yield s
+
+        client = SilvasonicPodmanClient(socket_path=PODMAN_SOCKET, max_retries=2, retry_delay=0.5)
+        client.connect()
+        try:
+            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
+            loop = ReconciliationLoop(
+                mgr,
+                hardware_evaluator=_NoMicrophones(),
+                sys_evaluator=SystemWorkerEvaluator(),
+                interval=1.0,
+            )
+            with patch("silvasonic.controller.reconciler.get_session", side_effect=get_session):
+                await loop._reconcile_once()
+
+            started = mgr.get(container_name)
+            assert started is not None and started["status"] == "running", started
+            labels = _labels(started)
+            assert labels.get(RUNTIME_SOURCE_LABEL) == str(runtime)
+            assert RUNTIME_MOUNT_LABEL not in labels
+
+            inspected = client.containers.get(container_name)
+            inspected.reload()
+            mounts = {m["Destination"]: m["Source"] for m in inspected.attrs["Mounts"]}
+            target = str(CONTAINER_RUNTIME_PATH / instance)
+            assert mounts.get(target) == str(runtime / instance), mounts
+            env = inspected.attrs["Config"]["Env"] or []
+            assert f"{RUNTIME_PATH_VARIABLE}={CONTAINER_RUNTIME_PATH}" in env
+
+            status_file = runtime / instance / STATUS_FILE
+            deadline = time.monotonic() + 60
+            while not status_file.is_file() and time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+            assert status_file.is_file(), "the worker wrote no status file"
+
+            heartbeats = await FileStatusSource(runtime).read()
+            assert heartbeats.available
+            assert instance in heartbeats.by_instance, heartbeats.by_instance
+        finally:
+            with contextlib.suppress(Exception):
+                client.containers.get(container_name).remove(force=True)
             client.close()
