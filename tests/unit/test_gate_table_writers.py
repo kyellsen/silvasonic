@@ -69,9 +69,11 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
         }
     ),
     "microphone_profiles": frozenset({"controller.seeder"}),
-    # The Controller's scan writes what it finds; the Station API writes what
-    # a client sets: name, switch, enrolment, a first profile
-    # (PATCH /microphones/{microphone_id}).
+    # By column: the Station API writes what a client sets — name, enabled,
+    # enrollment_state, profile_slug (PATCH /microphones/{microphone_id});
+    # the Controller's scan writes what it finds (connection, last seen,
+    # hardware), profile_slug and enrollment_state only on a pending row,
+    # and workspace_name alone.
     "microphones": frozenset({"api.routes.microphones", "controller.microphone_repository"}),
     # The seeder writes the modules' first state, the Station API switches them.
     "modules": frozenset({"api.routes.modules", "controller.seeder"}),
