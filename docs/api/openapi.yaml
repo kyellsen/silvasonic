@@ -2006,8 +2006,9 @@ components:
             microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention
             level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
             `station.location_missing` (BirdNET is on and the station has no location),
-            `sync.failing` (an archive target is set and the upload fails; `params.pending_count`,
-            `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak
+            `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are
+            invalid, whether or not they name a target; `params.pending_count`, `null` without a
+            target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak
             of refusals ended a batch), `upload_failed` (one upload failed for no known reason),
             `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are
             corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget
