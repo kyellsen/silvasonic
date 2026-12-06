@@ -262,8 +262,7 @@ def _refused(errors: list[ProblemFieldError]) -> ApiError:
 #: What each threshold starts the Janitor deleting, for the 409's detail.
 _MODES = {
     "warning_percent": (
-        "Housekeeping deletes recordings that are analysed and uploaded, "
-        "or owed to no archive"
+        "Housekeeping deletes recordings that are analysed and uploaded, or owed to no archive"
     ),
     "critical_percent": (
         "Defensive deletes uploaded recordings, analysed or not, and without an "
@@ -278,46 +277,90 @@ ConfirmDeletion = Annotated[
 ]
 
 
-async def _deletions_refused(
-    section: str, before: Mapping[str, Any], after: Mapping[str, Any], storage_path: Path
-) -> None:
-    """Refuse a valid change that would delete recordings or detections at once (409)."""
-    if section != "storage":
-        return
-    if any(after[field] < before[field] for field in _MODES):
-        usage = await disk_usage(storage_path)  # 503 if it cannot be measured
-        percent = used_percent(usage)
-        if reached := lowered_thresholds(before, after, percent):
-            raise ApiError(
-                409,
-                "would_delete_recordings",
-                f"The disk is at {percent:.1f} % of its writable space; at the thresholds "
-                "sent, retention starts deleting recordings in its next cycle. "
-                "Send confirm=true to go ahead.",
-                errors=[
-                    ProblemFieldError(
-                        pointer=f"/{field}",
-                        code="would_delete_recordings",
-                        detail=f"{after[field]:g} is at or below the disk's {percent:.1f} %: "
-                        f"{_MODES[field]}.",
-                    )
-                    for field in reached
-                ],
+@dataclass(frozen=True)
+class Deletion:
+    """What a valid change deletes at once: the 409 without ``confirm``, the audit with it."""
+
+    error: ApiError
+    used_percent: float | None  # None: not measured, or not a matter of the disk
+
+    def audited(self) -> dict[str, Any]:
+        """The ``new`` value of the ``confirm`` audit line."""
+        return {
+            "code": self.error.code,
+            "fields": [entry.pointer for entry in self.error.errors],
+            "used_percent": self.used_percent,
+        }
+
+
+def _recordings_deleted(
+    after: Mapping[str, Any], fields: list[str], percent: float | None
+) -> ApiError:
+    """The 409 for thresholds lowered to or below the disk's use (``None``: not measured)."""
+    use = "could not be measured" if percent is None else f"is at {percent:.1f} %"
+    return ApiError(
+        409,
+        "would_delete_recordings",
+        f"The disk {use} of its writable space; at the thresholds sent, retention "
+        "deletes recordings from its next cycle on. Send confirm=true to go ahead.",
+        errors=[
+            ProblemFieldError(
+                pointer=f"/{field}",
+                code="would_delete_recordings",
+                detail=f"{after[field]:g} is at or below the disk's use: "
+                f"{_MODES[field]}, until the disk is below {after[field]:g} %.",
             )
+            for field in fields
+        ],
+    )
+
+
+async def _deletions(
+    section: str,
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    storage_path: Path,
+    *,
+    confirm: bool,
+) -> list[Deletion]:
+    """What the change deletes at once: each a 409 without ``confirm``, an audit line with it.
+
+    A lowered threshold needs the disk's use: one not measurable is 503,
+    unless the client confirmed, when every lowered threshold counts.
+    """
+    deletions: list[Deletion] = []
+    if section != "storage":
+        return deletions
+    if lowered := [field for field in _MODES if after[field] < before[field]]:
+        try:
+            percent: float | None = round(used_percent(await disk_usage(storage_path)), 1)
+        except ApiError:
+            if not confirm:
+                raise
+            percent = None
+        reached = lowered if percent is None else lowered_thresholds(before, after, percent)
+        if reached:
+            deletions.append(Deletion(_recordings_deleted(after, reached, percent), percent))
     if horizon_lowered(before, after):
-        raise ApiError(
-            409,
-            "would_delete_detections",
-            "Detections older than the new horizon are deleted with their clips in the "
-            "next cleanup; the hourly counts stay. Send confirm=true to go ahead.",
-            errors=[
-                ProblemFieldError(
-                    pointer="/detection_max_age_days",
-                    code="would_delete_detections",
-                    detail="Shorter than the horizon stored.",
-                )
-            ],
+        deletions.append(
+            Deletion(
+                ApiError(
+                    409,
+                    "would_delete_detections",
+                    "Detections older than the new horizon are deleted with their clips in "
+                    "the next cleanup; the hourly counts stay. Send confirm=true to go ahead.",
+                    errors=[
+                        ProblemFieldError(
+                            pointer="/detection_max_age_days",
+                            code="would_delete_detections",
+                            detail="Shorter than the horizon in use.",
+                        )
+                    ],
+                ),
+                None,
+            )
         )
+    return deletions
 
 
 @router.get("/settings/{section}")
@@ -378,13 +421,18 @@ async def update_settings_section(
         if errors := merged_errors(section, patch, merged):
             raise _refused(errors)
         before, after = merge(defaults, stored), merge(defaults, merged)
-        if not confirm:
-            # Judged against what the services run on now: a rejected stored
-            # value is in use as its default (valid_section), as they read it.
-            in_use = valid_section(model, row.value if row is not None else None, None)[0]
-            await _deletions_refused(
-                section, in_use.model_dump(mode="json"), after, settings.API_STORAGE_PATH
-            )
+        # Judged against what the services run on now: a rejected stored
+        # value is in use as its default (valid_section), as they read it.
+        in_use = valid_section(model, row.value if row is not None else None, None)[0]
+        deletions = await _deletions(
+            section,
+            in_use.model_dump(mode="json"),
+            after,
+            settings.API_STORAGE_PATH,
+            confirm=confirm,
+        )
+        if deletions and not confirm:
+            raise deletions[0].error
         changes = [
             (path, value_at(before, path), value_at(after, path))
             for path in leaves(patch)
@@ -407,6 +455,9 @@ async def update_settings_section(
             await writer.flush()
             await writer.refresh(row)
         answer = read_section(section, row)
+    for deletion in deletions:
+        # A deletion the client confirmed, with the disk's use it was judged at.
+        audit("settings", section, "confirm", False, deletion.audited(), now)
     if repaired:
         # The whole section: what was stored did not validate, and an object
         # that was none is replaced by the defaults with the patch.

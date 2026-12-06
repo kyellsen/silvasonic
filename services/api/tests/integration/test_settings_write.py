@@ -256,9 +256,44 @@ class TestUpdateSection:
         assert _writes(logs) == []
         assert await _rows(seeded) == before
 
-        response = await _patch(writable, "storage", body, confirm=True)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, "storage", body, confirm=True)
         assert response.status_code == 200, response.text
         assert (await _rows(seeded))["storage"][0] == {**SEEDED["storage"], **body}
+        assert _writes(logs)[0] == (
+            "confirm",
+            False,
+            {
+                "code": "would_delete_recordings",
+                "fields": ["/warning_percent", "/critical_percent"],
+                "used_percent": 65.0,
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("field", "value", "used"),
+        [
+            ("warning_percent", 60, 72.0),
+            ("critical_percent", 75, 82.0),
+            ("emergency_percent", 85, 92.0),
+        ],
+    )
+    async def test_lowered_threshold_the_disk_is_already_above(
+        self,
+        writable: httpx.AsyncClient,
+        seeded: Station,
+        disk: Disk,
+        field: str,
+        value: int,
+        used: float,
+    ) -> None:
+        """Above the old value and the new: retention deletes down to the new one, so 409."""
+        disk.used_percent = used
+        before = await _rows(seeded)
+        response = await _patch(writable, "storage", {field: value})
+        _assert_problem(response, 409, "would_delete_recordings")
+        assert _first_error(response) == (f"/{field}", "would_delete_recordings")
+        assert await _rows(seeded) == before
 
     async def test_disk_that_cannot_be_measured(
         self, writable: httpx.AsyncClient, seeded: Station, disk: Disk
@@ -268,7 +303,29 @@ class TestUpdateSection:
         before = await _rows(seeded)
         response = await _patch(writable, "storage", {"warning_percent": 60})
         _assert_problem(response, 503, "storage_unavailable")
+        assert "retry-after" not in response.headers
         assert await _rows(seeded) == before
+
+    async def test_confirmed_on_a_disk_that_cannot_be_measured(
+        self, writable: httpx.AsyncClient, seeded: Station, disk: Disk
+    ) -> None:
+        """With ``confirm`` the change goes ahead; the audit line names every lowered field."""
+        disk.used_percent = None
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, "storage", {"warning_percent": 60}, confirm=True)
+        assert response.status_code == 200, response.text
+        assert _writes(logs) == [
+            (
+                "confirm",
+                False,
+                {
+                    "code": "would_delete_recordings",
+                    "fields": ["/warning_percent"],
+                    "used_percent": None,
+                },
+            ),
+            ("warning_percent", 70.0, 60),
+        ]
 
     async def test_detection_horizon(
         self, writable: httpx.AsyncClient, seeded: Station, contract: dict[str, Any]
@@ -279,8 +336,20 @@ class TestUpdateSection:
         _assert_problem(response, 409, "would_delete_detections")
         assert_conforms(contract, response)
         assert await _rows(seeded) == before
-        response = await _patch(writable, "storage", {"detection_max_age_days": 365}, confirm=True)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(
+                writable, "storage", {"detection_max_age_days": 365}, confirm=True
+            )
         assert response.status_code == 200, response.text
+        assert _writes(logs)[0] == (
+            "confirm",
+            False,
+            {
+                "code": "would_delete_detections",
+                "fields": ["/detection_max_age_days"],
+                "used_percent": None,
+            },
+        )
         response = await _patch(writable, "storage", {"detection_max_age_days": 0})
         assert response.status_code == 200, response.text
         stored = (await _rows(seeded))["storage"][0]

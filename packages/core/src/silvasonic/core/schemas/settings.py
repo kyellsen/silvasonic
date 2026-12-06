@@ -155,8 +155,10 @@ class StorageSettings(BaseModel):
     index_interval_s: float = 2.0
     #: Detections older than this many days are deleted in batches, the
     #: rollups stay (ADR-0037).  0 means never delete: every detection is
-    #: kept, as with ``None``.  A negative number of days is refused.
-    detection_max_age_days: int | None = Field(None, ge=0)
+    #: kept, as with ``None``.  A negative number of days is refused, and so
+    #: is one past 36500 (a hundred years): a horizon is days, not a way to
+    #: say "never", which 0 and ``None`` already say.
+    detection_max_age_days: int | None = Field(None, ge=0, le=36500)
     #: Detections deleted per transaction of that retention, 1 to 1000.  A
     #: batch is one transaction and one ``IN (…)`` list: measured on a
     #: laptop, 5000 rows held the write lock for up to 1.6 s, and 1000 keeps

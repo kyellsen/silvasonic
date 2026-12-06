@@ -176,15 +176,16 @@ class TestStorageSettingsBounds:
         with pytest.raises(ValidationError, match="cleanup_interval_s"):
             StorageSettings(cleanup_interval_s=value)
 
-    @pytest.mark.parametrize("value", [None, 0, 1, 3650])
+    @pytest.mark.parametrize("value", [None, 0, 1, 3650, 36500])
     def test_detection_max_age_accepts_none_zero_and_days(self, value: int | None) -> None:
         """``None`` and 0 keep every detection; a positive number is the horizon."""
         assert StorageSettings(detection_max_age_days=value).detection_max_age_days == value
 
-    def test_detection_max_age_refuses_negative_days(self) -> None:
-        """A negative horizon is no "keep everything": it is refused."""
+    @pytest.mark.parametrize("value", [-1, 36501])
+    def test_detection_max_age_refuses_negative_and_endless_days(self, value: int) -> None:
+        """A negative horizon is no "keep everything", nor one past a hundred years."""
         with pytest.raises(ValidationError, match="detection_max_age_days"):
-            StorageSettings(detection_max_age_days=-1)
+            StorageSettings(detection_max_age_days=value)
 
     @pytest.mark.parametrize("value", [1, 500, 1000])
     def test_detection_batch_rows_accepts_1_to_1000(self, value: int) -> None:
