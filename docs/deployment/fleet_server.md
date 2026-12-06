@@ -48,16 +48,24 @@ The second listener asks nobody for a password. It listens on loopback behind th
 
 ### Before the server goes to a public address
 
-**TO-BE.** The server is not ready for a public address yet. In the LAN or the tailnet the faults below wait; on a public address the server does not run until each is fixed and tested. All four are reached with a station token or without one, and a station token lives on a device in the field:
+**TO-BE.** The faults the reviews found are fixed (below), but the server has not run at a public address yet, and five points of the review of 2026-12-06 are open. Decide them before a VM:
 
-| Fault | What it allows | The fix |
+*   Public `GET /health` tells anyone `watch_stalled` or `messages_undelivered`, that is when alarms do not leave, and `GET /info` shows the software version. A bare status on the public listener and the problem codes on the admin listener would say less.
+*   A wall clock stepped back hides a real silence for as long as the step: the stored time of the last report lies ahead of the clock.
+*   A channel that rests or refuses beside one that works shows in the log only; health stays `200`.
+*   The server warns about a trusted proxy list of exactly `*` only; `0.0.0.0/0` and `::/0` trust everyone as well, without a warning.
+*   A message sent and then not marked, because the database was locked, is sent once more in the next round.
+
+**AS-IS.** The four faults the review of 2026-12-06 found, reached with a station token or without one (a station token lives on a device in the field):
+
+| Fault | What it allowed | How the server holds now |
 | --- | --- | --- |
-| The body of a report is read before its token is looked up, without a time limit, and Uvicorn and Caddy limit neither connections nor bodies | A client without a token opens about a thousand slow uploads and the container runs out of memory; every restart starts the listening anew, so no station is ever reported silent | Look the token up before the body, a time limit on reading it, `limit_concurrency` on the public listener, and body size and timeouts in the Caddyfile |
-| A time near year 1 with an offset is accepted and then breaks the judging | One token stops the judging of every station | Judge each station on its own, and accept times only in a sensible range |
-| `detection_timeline` has no limit on its days, and daily counts are never pruned | One token fills the disk | Take only the last eight days or so, and check `start` |
-| No limit on microphones, station names or new alerts per station, and a message every channel refuses holds up the ones after it | One token floods the channels or blocks every message | Cap names and microphones, limit new alerts per station, and go on to the next message after a refusal |
+| The body of a report was read before its token was looked up, without a time limit, and neither Uvicorn nor Caddy limited connections or bodies | A client without a token opened about a thousand slow uploads and the container ran out of memory; every restart started the listening anew, so no station was ever reported silent | The token is looked up before the body; the body has 15 seconds (`408`); the public listener serves 64 connections at once (`503` beyond); the Caddyfile limits a station's body to 256 KiB and gives 10 seconds for headers and 15 for a body |
+| A time near year 1 with an offset was accepted and then broke the judging | One token stopped the judging of every station | Times outside 1970 to 2200 are refused (`422`), and each station is judged on its own |
+| `detection_timeline` had no limit on its days | One token filled the disk with daily counts, about 30 million rows a day | Only days that start at midnight in the timeline's zone, from nine days before the server's clock to one after, at most ten, each once |
+| No limit on microphones, names or new alerts, and a message every channel refused held up the ones after it | One token flooded the channels or blocked every message | 32 microphones a report at most (`422`); names in a message on one line and 80 characters; twelve stalls a station an hour; the round goes on after a refusal and stops only when every channel rests |
 
-The six faults the review of 2026-12-05 found first are fixed. Each is covered by a test; the healthcheck's test runs its shell command, and the container was also tried by hand:
+The six faults the review of 2026-12-05 found first. Each fix of both tables is covered by a test; the healthcheck's test runs its shell command, the container and the Caddyfile were also tried by hand:
 
 | Fault | What it allowed | How the server holds now |
 | --- | --- | --- |
