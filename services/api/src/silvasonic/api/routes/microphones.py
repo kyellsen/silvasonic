@@ -16,12 +16,14 @@ owns the connection, the hardware facts and the workspace name.
     (``422 unknown_profile``, ``422 invalid_profile``).  Once it has a
     recording, it keeps its profile (``409 profile_assigned``): its
     recordings were made with that profile's settings, and one microphone's
-    recordings stay one series.  Before that, a profile is changed or
-    removed only while the stored state records nothing — switched off or
-    not enrolled (``409 microphone_active``).  The workspace name is no
-    concern of the API: the Controller's scan assigns it with the first
-    profile, and it stays the microphone's identity whatever profile
-    follows (``generate_workspace_name``).  The state the Recorders report is
+    recordings stay one series.  Before that, a profile is changed only
+    while the stored state records nothing — switched off or not enrolled
+    (``409 microphone_active``); removing it needs the same and ``ignored``
+    (below).  Such a change alters the recording settings, not the
+    workspace name or its directory: the Controller's scan claims the name
+    once, with the first profile, and it stays the microphone's identity
+    (``generate_workspace_name``).  The API never writes it.  The state the
+    Recorders report is
     no condition: it is a moment's reading, and a Recorder before its first
     heartbeat would read as idle.
 *   **Enrolled needs a profile.**  Enrolling a microphone that has no

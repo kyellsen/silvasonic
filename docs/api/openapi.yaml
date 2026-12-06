@@ -591,12 +591,13 @@ paths:
         validate is `422` (`invalid_profile`). A profile changes only before the
         microphone's first recording: once it has one, it keeps its profile, `409`
         (`profile_assigned`), because its recordings were made with that profile's
-        settings. The microphone's workspace name is assigned by the station with its
-        first profile and stays, whatever profile follows. Before that, a profile assigned
-        by mistake is changed or removed while the microphone, as stored, records nothing:
-        switch it off (`enabled: false`) or set it to `pending` first, in a change of its
-        own; else `409` (`microphone_active`). The new profile takes effect with the
-        Controller's next scan. Names need not be unique. Send the `ETag` of
+        settings. Before that, a profile assigned by mistake is changed while the
+        microphone, as stored, records nothing: switch it off (`enabled: false`) or set it
+        to `pending` first, in a change of its own; else `409` (`microphone_active`).
+        Removing it needs the same and, as above, `ignored`; `pending` is not enough. The
+        new profile takes effect with the Controller's next scan and changes the recording
+        settings, not the microphone's workspace name or its directory: the station claims
+        the name once, with the first profile, and it stays. Names need not be unique. Send the `ETag` of
         `GET /microphones/{microphone_id}` in `If-Match`.
       x-maturity: core
       x-required-role: operator
@@ -2373,7 +2374,7 @@ components:
         name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
-        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed or removed (`null`) only before the first recording and while the microphone is switched off or not enrolled; removed only together with `enrollment_state: ignored`'}
+        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed only before the first recording and while the microphone, as stored, is switched off or not enrolled; removed (`null`) under the same conditions and only together with `enrollment_state: ignored`, stored or sent along'}
     MicrophonePage:
       type: object
       required: [items, next_cursor]
