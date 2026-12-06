@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🔨 In Progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
+> **Status:** 🔨 In Progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) is not decided yet; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -14,7 +14,7 @@
 
 The Web-Interface (v0.11.0), scripts and a future fleet server all talk to the station through `/api/v1`, defined by the OpenAPI document in [`docs/api/`](../../api/index.md). No client reads the database directly any more. The API service authenticates every request itself; a station ships without credentials.
 
-The API is also the new reader of service status and logs. Before it is built on Redis, ADR-0041 decides whether the station keeps Redis at all: status as one file per service in a tmpfs runtime directory instead (mtime is freshness, inotify the live push), logs as size-bounded files beside it. `web-mock`, the only other Redis reader, goes with v0.11.0.
+The API is also the new reader of service status and logs. ADR-0041 takes status off Redis in this milestone: one file per service in a tmpfs runtime directory, its freshness judged by each reader on its own monotonic clock. Logs keep Redis until v0.13.0, where they become size-bounded files beside the status (ADR-0041 §5, decided by Kyell on 2026-12-06). `web-mock`, the only other Redis reader, goes with v0.11.0.
 
 ### Prerequisites
 
@@ -30,7 +30,7 @@ The API is also the new reader of service status and logs. Before it is built on
 
 - [x] Accept or reject ADR-0032 (API-first station contract); accepted on 2026-12-02
 - [ ] Accept or reject ADR-0034 (authentication and authorization) *(still `Proposed`; nothing of Phase 3 can start before it)*
-- [ ] ADR-0041: service status and logs without Redis; on acceptance it amends ADR-0017, ADR-0019 and ADR-0022 *(still `Proposed`)*
+- [x] ADR-0041: service status and logs without Redis *(decided by Kyell on 2026-12-06 in two stages, ADR-0041 §5: the status with this milestone, amending ADR-0017 and ADR-0019; the logs with v0.13.0, amending ADR-0022)*
 
 ---
 
@@ -62,20 +62,19 @@ None of this phase is built. The contract defines the operations (`/setup`, nine
 
 ---
 
-## Phase 4: Status & Logs without Redis (if ADR-0041 is accepted)
+## Phase 4: Status without Redis (ADR-0041, first stage)
 
 **Goal:** One failure mode less: no service depends on a broker for its status, and an outage of it cannot evict a Recorder.
 
-Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`. Heartbeats, the log forwarder, the nudge and the API's status and log reads all use it.
+Not started. Heartbeats, the log forwarder, the nudge and the API's status and log reads all use Redis today. This phase moves the status in two steps, each reversible on its own (ADR-0041 §5); the logs and the `redis` container stay until v0.13.0.
 
 ### Tasks
 
-- [ ] The core heartbeat writes a status file per service into the shared runtime directory; it stays the only place services publish status
-- [ ] The Controller's watchdog reads the status file (mtime instead of the heartbeat timestamp, same grace period)
-- [ ] The log forwarder writes one size-bounded JSONL file per service beside the status; the API reads it. Its source stays `podman logs` until ADR-0042 (v0.13.0)
-- [ ] The reconcile nudge is removed; the reconciler's one-second loop picks up changes
-- [ ] The `redis` container, its port and `SILVASONIC_REDIS_*` variables are removed
+- [ ] Step 1, writer and readers: the core heartbeat writes a status file per service instance into the runtime directory, with a typed schema in core, beside the Redis key it writes today; it stays the only place services publish status. `compose.yml` and the Controller's container specifications mount the directory; the API reads status from the files. Tests show that a missing, stale or unreadable file stops no Recorder
+- [ ] Step 2, the watchdog: the Controller's watchdog reads the status file with the same grace period and the same monotonic-clock rule as today, and judges nothing in a cycle in which it cannot read the directory; then the Redis status key, the `silvasonic:status` channel and the reconcile nudge are removed, and the reconciler's one-second loop picks up changes
 - [ ] Integration, system and smoke tests move from Redis keys to status files; the health reconciliation test ages the file instead of deleting a key
+
+Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the log files beside the status, which the API reads, and the removal of the `redis` container, its port and the `SILVASONIC_REDIS_*` variables.
 
 ---
 
@@ -106,7 +105,7 @@ Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`
 
 **The rest:**
 
-- ADR-0041 decided, and Phase 4 if accepted: Redis is still the status, log and nudge channel.
+- Phase 4, the status stage of ADR-0041: Redis is still the status, log and nudge channel.
 - Closed schemas in the response check and the compatibility check against `main` (ADR-0032).
 - The remaining core writes: `PATCH /settings/{section}`, `PATCH /microphones/{id}`, the profile writes, `DELETE /recordings/{id}`, `PATCH /detections/{id}` (review) and `/sync/target` with its test. `GET /events` and its stream.
 - The 21 planned operations.
