@@ -2,7 +2,7 @@
 
 > **Target:** v0.11.0 — The station's interface: a Svelte single-page app on the Station API, replacing `web-mock`
 >
-> **Status:** ⏳ Planned
+> **Status:** 🔨 In Progress (the app runs on `dev` since 2026-12-02 on the read-only slice of the Station API; login, settings and users wait for v0.10.0's writes; audited against `dev` f1266e5f on 2026-12-06)
 >
 > **References:** [ADR-0036](../../adr/0036-svelte-spa-frontend.md), [ADR-0021](../../adr/0021-frontend-design-system.md), [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0017](../../adr/0017-service-state-management.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -29,9 +29,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [x] Accept or reject ADR-0036; on acceptance set ADR-0003 to *Superseded*, amend ADR-0021 and update the documents ADR-0036 lists (`AGENTS.md` §5 Web and Frontend rows, `docs/arch/frontend_design_system.md`, `docs/services/web_interface.md`)
 - [x] Colour direction of the product family decided: shared neutrals, one action blue, one area colour per screen, the cornflower-to-magenta gradient as the family's signature (`arbo_design`, ADR-0036)
 - [x] Silvasonic's area colours decided: magenta for observing, teal for environment, slate for the station (`arbo_design`)
-- [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (first version exists, not yet released)
+- [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (its first version is vendored in the tree as `web/vendor/arbo-design` and linked from `web/package.json`; no tagged release yet)
 - [x] Shell and interaction model decided on a click prototype: header, menu and inspector as panels, player bar, one time range, theme in one click ([Shell and Interaction Model](../../arch/web_interface_shell.md))
-- [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings)
+- [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings) (the catalogue still has the `web-mock` pages: Dashboard, Recorders, Processor, Cloud Sync, Birds, Bats …)
 - [x] Give the click prototype's sources a durable home, or decide that the specification alone is the reference (frozen in `prototypes/station-mock/` on 2026-12-02; the specification holds where they differ)
 
 ---
@@ -42,14 +42,14 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] SvelteKit (Svelte 5, TypeScript, `adapter-static`), built at image build time
-- [ ] Tailwind CSS 4 and shadcn-svelte on `bits-ui`, themed from the shared design tokens; light and dark follow the system (ADR-0036)
-- [ ] Biome and `svelte-check` (runes only) in the gate for the web package
-- [ ] Paraglide message catalogues for English and German; species names come from the API (AGENTS.md §2)
-- [ ] Login and session handling against the API (ADR-0034)
-- [ ] App shell per the [Shell and Interaction Model](../../arch/web_interface_shell.md): header with station menu, menu that folds to a rail, inspector, player bar, time range; phone shell with tab bar and sheets
-- [ ] The time range is part of the URL; chart marks that open the inspector are reachable by keyboard (both open in the prototype)
-- [ ] Gateway serves the build; Playwright end-to-end tests in CI
+- [x] SvelteKit (Svelte 5, TypeScript, `adapter-static`), built at image build time (4cd150bd; the Gateway image builds `web/` in its first stage, 4a15cc90)
+- [x] Tailwind CSS 4 and shadcn-svelte on `bits-ui`, themed from the shared design tokens; light and dark follow the system (ADR-0036) (4cd150bd; `lib/theme/theme.svelte.ts` follows `prefers-color-scheme`; a toggle in the header and in Settings sets the other scheme, `e2e/shell.spec.ts`)
+- [x] Biome and `svelte-check` (runes only) in the gate for the web package (`pnpm run gate`: Biome, design check, generated-types check, `svelte-check`, Vitest; stage 7 of `scripts/ci.py` and the job `web` in `.github/workflows/ci.yml`)
+- [x] Paraglide message catalogues for English and German; species names come from the API (AGENTS.md §2) (4cd150bd; `web/messages/en.json`, `de.json`; German in `e2e/overview.spec.ts`, `shell.spec.ts`, `fleet.spec.ts`)
+- [ ] Login and session handling against the API (ADR-0034) (the API serves no `/auth` route yet, v0.10.0; the app has no login view, and a write carries only the CSRF header the contract names)
+- [x] App shell per the [Shell and Interaction Model](../../arch/web_interface_shell.md): header with station menu, menu that folds to a rail, inspector, player bar, time range; phone shell with tab bar and sheets (4cd150bd; `e2e/shell.spec.ts` on a desktop and a phone viewport)
+- [x] The time range is part of the URL; chart marks that open the inspector are reachable by keyboard (both open in the prototype) (4cd150bd; `?range=` in `e2e/discover.spec.ts`, `lib/charts/marks.ts` with `marks.test.ts`, arrow keys in `e2e/timeline.spec.ts`)
+- [ ] Gateway serves the build; Playwright end-to-end tests in CI (the Gateway serves it since 4a15cc90; the Playwright suite runs in a container with `pnpm run test:e2e:container`, against recorded answers of a real station, but not yet in CI, whose job `web` runs the gate only)
 
 ---
 
@@ -59,10 +59,10 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Service cards with live health from the API (heartbeats)
-- [ ] System overview: disk, CPU, memory, clock sync state
-- [ ] Recording statistics: indexed, pending analysis, storage used
-- [ ] Service control toggles (API, v0.10.0 Phase 4)
+- [x] Service cards with live health from the API (heartbeats) (98fc8664; Station › Diagnostics lists the components of `GET /station/status`, each opening in the inspector; `e2e/station.spec.ts`; a status that cannot be read again shows as last reported, with a hollow dot, from `claude/web-stale-reads`, adb1510b, run 21)
+- [x] System overview: disk, CPU, memory, clock sync state (Station › Diagnostics and Station › Storage and Sync, 4cd150bd; `e2e/station.spec.ts`)
+- [x] Recording statistics: indexed, pending analysis, storage used (the Overview's tiles and Diagnostics, 4cd150bd; `e2e/overview.spec.ts`)
+- [x] Service control toggles (API, v0.10.0 Phase 4) (a637645f; Station › Modules switches a module through `PATCH /modules/{id}`, shown only while `GET /info` says `writes_enabled`, which is off until the API has login; `e2e/station.spec.ts`)
 
 ---
 
@@ -70,8 +70,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Form-based editing of settings, validated by the API
-- [ ] User management for administrators: invite, role, revoke (ADR-0034)
+- [ ] Form-based editing of settings, validated by the API (Settings shows the station's settings read-only, 2e548615; the API serves `GET /settings` only)
+- [ ] User management for administrators: invite, role, revoke (ADR-0034) (not started; the API serves no `/users` route yet)
 
 ---
 
@@ -79,9 +79,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Recording list with sort and filter (time, microphone, duration, state)
-- [ ] Player with Wavesurfer.js v7; spectrogram drawn in the browser
-- [ ] Detection overlay on the waveform
+- [ ] Recording list with sort and filter (time, microphone, duration, state) (Timeline lists the recordings of the time range, filtered by microphone and by what an analyzer found, sorted by start, 271a0508, `e2e/timeline.spec.ts`; no filter by duration or state)
+- [ ] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508; no Wavesurfer, and the API serves no audio or clip route yet, so nothing plays on a real station)
+- [ ] Detection overlay on the waveform (not started; there is no waveform yet)
 
 ---
 
@@ -89,8 +89,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Detection timeline and top species (ECharts, themed from `arbo_design`; ADR-0036), from the rollups of v0.9.0
-- [ ] Species pages with description and image (v0.9.0 Phase 6)
+- [x] Detection timeline and top species (ECharts, themed from `arbo_design`; ADR-0036), from the rollups of v0.9.0 (4cd150bd, statistics in 9ff7337f; `e2e/overview.spec.ts`, `e2e/discover-tabs.spec.ts`)
+- [x] Species pages with description and image (v0.9.0 Phase 6) (6995b6cb; the image comes from the species' `image_url` with its attribution; `e2e/species.spec.ts` covers the page, not the image)
 
 ---
 
@@ -98,7 +98,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Remove `web-mock` from compose and the Gateway once the app covers its views (ADR-0036)
+- [ ] Remove `web-mock` from compose and the Gateway once the app covers its views (ADR-0036) (still in `compose.yml` and `services/gateway/Caddyfile`; the Live and Environment pages are placeholders yet)
 
 ---
 
