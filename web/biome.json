@@ -12,6 +12,7 @@
       "*.json",
       "!src/lib/paraglide",
       "!src/lib/api/schema.d.ts",
+      "!src/lib/api/fleet-schema.d.ts",
       "!e2e/recorded"
     ]
   },

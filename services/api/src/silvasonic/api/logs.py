@@ -34,6 +34,18 @@ bidirectional overrides are removed and what looks like a secret is masked
 tokens, ``enc:`` values); a payload too large or not of the forwarder's
 shape is dropped and counted.  The client shows the text as text.
 
+**Fields.**  The keys a service logged beside the event (the forwarder's
+``fields``, ``exception`` among them) reach ``LogLine.fields`` as they were
+logged, cleaned the same way at every level: every text and key is cleaned
+and masked, a value under a key that names a secret (``password``,
+``token`` …, the rule of ``redaction.is_secret_key``) becomes ``***``, an
+object or list keeps its first
+``MAX_FIELD_ENTRIES`` entries, and below ``MAX_FIELD_DEPTH`` levels a value
+becomes its text.  ``exception`` keeps longer texts (``MAX_EXCEPTION_CHARS``).
+A logged key that the API sets itself (``service``, ``raw`` …) gives way.
+The forwarder's notes (``truncated_fields``, ``dropped_fields``,
+``truncated_line``) come first, ahead of the cap.
+
 **Levels.**  A structlog JSON line has its level.  A line the forwarder
 marks ``raw`` (not JSON) is read for the console renderer's ``[level]``
 token, which every Tier 2 service prints while
@@ -49,6 +61,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import re
 import time
 from collections import deque
@@ -62,8 +75,9 @@ from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
+from silvasonic.api.redaction import is_secret_key
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.logs import LOGS_CHANNEL, RAW_LEVEL, LogPayload
+from silvasonic.core.schemas.logs import FORWARDER_NOTES, LOGS_CHANNEL, RAW_LEVEL, LogPayload
 
 logger = structlog.get_logger()
 
@@ -85,6 +99,11 @@ _LEVEL_ALIASES: Mapping[str, str] = {
 #: Lines kept for ``GET /logs`` unless the settings say otherwise.
 DEFAULT_CAPACITY = 1000
 
+#: Bytes of published payload the kept lines may hold together.  A line with
+#: large ``fields`` (the forwarder allows 32 KiB) would otherwise let 1000 to
+#: 2000 lines take a quarter of the API's memory limit; the oldest go first.
+DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+
 #: Streams open at once unless the settings say otherwise.
 DEFAULT_MAX_STREAMS = 4
 
@@ -99,6 +118,22 @@ MAX_MESSAGE_CHARS = 2000
 
 #: Longest text of one entry of ``fields``.
 MAX_FIELD_CHARS = 1000
+
+#: Longest text inside ``fields.exception``: a traceback is worth more room.
+MAX_EXCEPTION_CHARS = 8000
+
+#: Levels of objects and lists of a logged field kept as structure.
+MAX_FIELD_DEPTH = 4
+
+#: Entries of one object or list of a logged field kept; the rest are counted.
+MAX_FIELD_ENTRIES = 50
+
+#: Keys of ``LogLine.fields`` the API sets itself; a logged key of that name gives way.
+_OWN_FIELDS = frozenset(
+    {"service", "instance_id", "container_name", "level", "raw", "truncated"}
+    | {"logger", "exc_info", "stack_info"}
+)
+
 
 #: Longest service, instance or container name.
 MAX_NAME_CHARS = 200
@@ -185,6 +220,58 @@ def clean_text(value: object, limit: int) -> tuple[str, bool]:
     return text[: limit - 1] + "…", True
 
 
+def clean_value(value: object, limit: int, depth: int = 0) -> object:
+    """A logged value with every text cleaned (:func:`clean_text`) and secrets masked.
+
+    Numbers, booleans and ``null`` stay as they are (a float that is not
+    finite becomes its text); an object or list keeps its first
+    ``MAX_FIELD_ENTRIES`` entries, and one level below ``MAX_FIELD_DEPTH``
+    becomes its text.
+    """
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return clean_text(value, limit)[0]
+    if depth >= MAX_FIELD_DEPTH or not isinstance(value, dict | list):
+        return clean_text(value, limit)[0]
+    if isinstance(value, list):
+        kept: list[object] = [
+            clean_value(item, limit, depth + 1) for item in value[:MAX_FIELD_ENTRIES]
+        ]
+        if len(value) > MAX_FIELD_ENTRIES:
+            kept.append(f"… {len(value) - MAX_FIELD_ENTRIES} more")
+        return kept
+    cleaned: dict[str, object] = {}
+    for count, (key, item) in enumerate(value.items()):
+        if count == MAX_FIELD_ENTRIES:
+            cleaned["…"] = f"{len(value) - MAX_FIELD_ENTRIES} more"
+            break
+        name = clean_text(str(key), MAX_NAME_CHARS)[0]
+        # A key that names a secret (``db_password``, ``auth_token``, ``api_key``;
+        # the rule of ``redaction.py``) has its value masked whatever it holds.
+        secret = is_secret_key(name) and item is not None
+        cleaned[name] = "***" if secret else clean_value(item, limit, depth + 1)
+    return cleaned
+
+
+def logged_fields(fields: Mapping[str, object]) -> dict[str, object]:
+    """The forwarder's ``fields`` for ``LogLine.fields``, cleaned; see the module docstring.
+
+    The forwarder's notes (``FORWARDER_NOTES``) go first, so the cap of
+    ``MAX_FIELD_ENTRIES`` never cuts the notes that explain its own cuts.
+    """
+    notes = {key: fields[key] for key in FORWARDER_NOTES if key in fields}
+    ordered = {**notes, **{key: value for key, value in fields.items() if key not in notes}}
+    cleaned = clean_value(ordered, MAX_FIELD_CHARS)
+    if not isinstance(cleaned, dict):
+        return {}
+    if "exception" in fields and isinstance(cleaned.get("exception"), str | list | dict):
+        cleaned["exception"] = clean_value(fields["exception"], MAX_EXCEPTION_CHARS, 1)
+    return {key: value for key, value in cleaned.items() if key not in _OWN_FIELDS}
+
+
 def contract_level(name: str) -> v1.LogLevel | None:
     """The contract's level for a level name, or ``None`` if it is not one."""
     lowered = name.strip().lower()
@@ -217,7 +304,8 @@ def to_log_line(payload: LogPayload, received: datetime) -> v1.LogLine:
     service, _ = clean_text(payload.service, MAX_NAME_CHARS)
     instance_id, _ = clean_text(payload.instance_id, MAX_NAME_CHARS)
     container, _ = clean_text(payload.container_name, MAX_NAME_CHARS)
-    fields: dict[str, Any] = {"service": service, "instance_id": instance_id}
+    fields: dict[str, Any] = logged_fields(payload.fields)
+    fields.update(service=service, instance_id=instance_id)
     if container:
         fields["container_name"] = container
 
@@ -270,6 +358,8 @@ class LogEntry:
 
     seq: int
     line: v1.LogLine
+    #: Length of the published message, counted against ``max_bytes``.
+    size: int = 0
 
 
 @dataclass(frozen=True)
@@ -452,6 +542,7 @@ class LogHub:
         url: str,
         *,
         capacity: int = DEFAULT_CAPACITY,
+        max_bytes: int = DEFAULT_MAX_BYTES,
         max_streams: int = DEFAULT_MAX_STREAMS,
         heartbeat_s: float = DEFAULT_HEARTBEAT_S,
         queue_lines: int = STREAM_QUEUE_LINES,
@@ -463,6 +554,8 @@ class LogHub:
         """Prepare the hub; nothing connects before :meth:`start`."""
         self._url = url
         self._lines: deque[LogEntry] = deque(maxlen=capacity)
+        self._max_bytes = max_bytes
+        self._bytes = 0
         self._seq = 0
         self._streams: set[LogStream] = set()
         self._max_streams = max_streams
@@ -545,8 +638,8 @@ class LogHub:
             self._reject(len(data))
             return None
         self._seq += 1
-        entry = LogEntry(self._seq, line)
-        self._lines.append(entry)
+        entry = LogEntry(self._seq, line, len(data))
+        self._keep(entry)
         # Serialised once for every stream that wants it, and only if one does.
         data: bytes | None = None
         for stream in list(self._streams):
@@ -555,6 +648,19 @@ class LogHub:
                     data = sse_message(line)
                 stream.offer(data)
         return entry
+
+    def _keep(self, entry: LogEntry) -> None:
+        """Append ``entry``; drop the oldest lines beyond the line or byte limit.
+
+        The newest line is always kept, however large.
+        """
+        lines = self._lines
+        if lines.maxlen is not None and len(lines) == lines.maxlen and lines:
+            self._bytes -= lines[0].size  # the deque drops it on append
+        lines.append(entry)
+        self._bytes += entry.size
+        while self._bytes > self._max_bytes and len(lines) > 1:
+            self._bytes -= lines.popleft().size
 
     def receive(self, message: object) -> None:
         """Take one message of the subscription; a bad one costs that message only.
