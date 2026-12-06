@@ -1286,6 +1286,169 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/network": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The uplink, the Wi-Fi radio and the outcome of the last trial
+         * @description Read from NetworkManager through the station's network helper (ADR-0048). The helper is
+         *     the only part of the station that talks to NetworkManager; without it (a development
+         *     machine, a station before its installation) every operation under `/network` answers
+         *     `503 network_unavailable`. How the station is reached by name is `GET /system/network`.
+         */
+        get: operations["getNetworkStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/network/wifi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Switch the Wi-Fi radio on or off, or set the Wi-Fi country
+         * @description Switching the radio off while it carries the station's only uplink (no Ethernet link
+         *     is up) would cut the station off: refused with `409 last_uplink` unless `confirm=true`
+         *     is passed. The station never changes the country by itself. While the station accepts
+         *     no changes (`Info.writes_enabled: false`) this answers `403 writes_disabled`.
+         */
+        patch: operations["updateWifi"];
+        trace?: never;
+    };
+    "/network/wifi/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The Wi-Fi networks in reach of the station
+         * @description One page, strongest first. A scan shows the networks around the station and so where
+         *     it is, which is why it needs `admin`. While the setup access point is open the radio
+         *     is not a client, and the list is the one of the last scan.
+         */
+        get: operations["scanWifiNetworks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/network/wifi/networks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The known Wi-Fi networks in the order the station tries them
+         * @description One page, highest `priority` first. Every Wi-Fi client profile of NetworkManager is a
+         *     known network, whoever created it: the web interface, the installer or `nmcli` at the
+         *     device. No answer ever carries a password; `has_password` says whether one is stored.
+         */
+        get: operations["listKnownWifiNetworks"];
+        put?: never;
+        /**
+         * Add a Wi-Fi network; the station does not switch to it
+         * @description The network is stored as a candidate. A station with one radio cannot join a second
+         *     network while it stays on the first, so the password is proven only by
+         *     `POST /network/wifi/networks/{network_id}/connect` or when the station next chooses a
+         *     network. The password goes to NetworkManager and nowhere else (ADR-0048 §2.3).
+         *
+         *     While a trial runs (ADR-0048 §2.4) adding is refused with `409 conflict`: the trial's
+         *     checkpoint rolls back with `DELETE_NEW_CONNECTIONS`, so a profile added meanwhile would
+         *     be deleted by a rollback.
+         */
+        post: operations["addKnownWifiNetwork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/network/wifi/networks/{network_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque id of a known Wi-Fi network */
+                network_id: components["parameters"]["WifiNetworkId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Forget a known network and its password
+         * @description Removing the network that carries the station's only uplink would cut the station off:
+         *     refused with `409 last_uplink` unless `confirm=true` is passed.
+         */
+        delete: operations["deleteKnownWifiNetwork"];
+        options?: never;
+        head?: never;
+        /**
+         * Change the password, the priority or the hidden flag of a known network
+         * @description `200` for a network that does not carry the uplink. A new password for the network
+         *     that does carry it is stored as a new profile and tried under a checkpoint (ADR-0048
+         *     §2.4): `202` with the trial, whose outcome `GET /network` serves. The trial's
+         *     `network_id` is the new profile and `replaces_network_id` the old one: when it succeeds
+         *     the old profile is deleted and the network goes on under the new id; when it fails the
+         *     new profile is deleted and the old id stays. A profile that is not a Wi-Fi client
+         *     profile answers `404`.
+         */
+        patch: operations["updateKnownWifiNetwork"];
+        trace?: never;
+    };
+    "/network/wifi/networks/{network_id}/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque id of a known Wi-Fi network */
+                network_id: components["parameters"]["WifiNetworkId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Switch to a known network now, as a trial that rolls back by itself
+         * @description The helper takes a NetworkManager checkpoint of the Wi-Fi device and activates the
+         *     network. If the device has an address and a default route before the rollback
+         *     timeout, the change stays; otherwise NetworkManager restores the previous connection
+         *     by itself (ADR-0048 §2.4). Ethernet is not touched. A client connected over the old
+         *     Wi-Fi loses the connection meanwhile and reads the outcome from `GET /network` once it
+         *     is back. A trial already running answers `409 conflict`.
+         */
+        post: operations["connectKnownWifiNetwork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/system/network": {
         parameters: {
             query?: never;
@@ -2706,6 +2869,148 @@ export interface components {
             items: components["schemas"]["Export"][];
             next_cursor: components["schemas"]["Cursor"];
         };
+        /**
+         * @description Open enum
+         * @enum {string}
+         */
+        WifiBand: "2.4ghz" | "5ghz" | "6ghz";
+        /**
+         * @description Open enum. `personal`: WPA2 or WPA3 with a password, the kind the station joins. `enterprise` (802.1X) and `other` are shown but not supported.
+         * @enum {string}
+         */
+        WifiSecurity: "open" | "personal" | "enterprise" | "other";
+        NetworkStatus: {
+            /** @description The connection that carries the station's default route; `null` while there is none */
+            uplink: components["schemas"]["NetworkUplink"] | null;
+            wifi: components["schemas"]["WifiRadio"];
+            /** @description The latest trial of a network; kept across the switch it caused */
+            last_trial: components["schemas"]["WifiTrial"] | null;
+        };
+        /** @description The connection that carries the default route. On `wifi` the network, its signal and its rate are in `WifiRadio.link` */
+        NetworkUplink: {
+            /**
+             * @description Open enum
+             * @enum {string}
+             */
+            type: "ethernet" | "wifi";
+            connected_at: components["schemas"]["NullableTimestamp"];
+            /** Format: ipv4 */
+            ipv4_address: string | null;
+            /** @description NetworkManager's `connection.metered`, `yes` or `guess-yes`; ADR-0038 chooses the connection class from it */
+            metered: boolean;
+        };
+        WifiRadio: {
+            /**
+             * @description Whether the Wi-Fi radio is on; on by default
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * @description ISO 3166-1 alpha-2 code of the Wi-Fi regulatory country; `null` until set, and the radio does not transmit before it is
+             * @example DE
+             */
+            country: string | null;
+            /** @description Whether the station's own setup access point is open (ADR-0048 §2.5) */
+            access_point_open: boolean;
+            /** @description The Wi-Fi network the station is in, whether or not it carries the uplink; `null` while the station is in none */
+            link: components["schemas"]["WifiLink"] | null;
+        };
+        /** @description The station's connection to a Wi-Fi network. It is shown whether or not Wi-Fi carries the default route, so that the signal can be read while Ethernet is still plugged in */
+        WifiLink: {
+            /** @description The known network (`KnownWifiNetwork.id`) the station is in */
+            network_id: string;
+            /** @example example-network */
+            ssid: string;
+            connected_at: components["schemas"]["NullableTimestamp"];
+            /** @description Signal strength; `null` while the driver does not report it */
+            signal_percent: number | null;
+            band: components["schemas"]["WifiBand"] | null;
+            /**
+             * Format: int64
+             * @description Negotiated link rate
+             */
+            link_rate_bits_per_s: number | null;
+        };
+        WifiUpdate: {
+            enabled?: boolean;
+            /** @example DE */
+            country?: string;
+        };
+        WifiTrial: {
+            /** @description The id of the profile being tried. After a new password for the network carrying the uplink it is the id of the new profile, which the network keeps once the trial succeeds; the old id then no longer exists */
+            network_id: string;
+            /** @description The profile the trial replaces when it succeeds: the old profile of a network whose password changed; `null` for a plain switch */
+            replaces_network_id?: string | null;
+            /** @example example-network */
+            ssid: string;
+            /**
+             * @description Open enum. `rolled_back`: the network did not come up before the timeout and NetworkManager restored the previous connection.
+             * @enum {string}
+             */
+            outcome: "running" | "connected" | "rolled_back";
+            /**
+             * @description Open enum; why a trial rolled back
+             * @enum {string|null}
+             */
+            reason?: "wrong_password" | "not_in_reach" | "no_address" | "timeout" | null;
+            started_at: components["schemas"]["Timestamp"];
+            finished_at: components["schemas"]["NullableTimestamp"];
+        };
+        KnownWifiNetwork: {
+            /** @description Opaque; changes when a new password replaces the profile of the network carrying the uplink */
+            id: string;
+            /** @example example-network */
+            ssid: string;
+            /** @description The network does not broadcast its name */
+            hidden: boolean;
+            /** @description NetworkManager's `connection.autoconnect-priority`; among networks in reach the highest is joined */
+            priority: number;
+            /** @description Whether a password is stored. The password itself never leaves the station's network setup */
+            has_password: boolean;
+            /** @description Whether this network carries the station's Wi-Fi connection now */
+            active: boolean;
+        };
+        KnownWifiNetworkPage: {
+            items: components["schemas"]["KnownWifiNetwork"][];
+            next_cursor: components["schemas"]["Cursor"];
+        };
+        /**
+         * Format: password
+         * @description WPA2/WPA3 Personal passphrase: 8 to 63 characters, or 64 hexadecimal digits. Sent once; no answer ever returns it
+         */
+        WifiPassword: string;
+        KnownWifiNetworkCreate: {
+            /**
+             * @description Network name, at most 32 bytes as UTF-8
+             * @example example-network
+             */
+            ssid: string;
+            /** @description `null` or absent for an open network */
+            password?: components["schemas"]["WifiPassword"] | null;
+            /** @default false */
+            hidden: boolean;
+            /** @default 0 */
+            priority: number;
+        };
+        KnownWifiNetworkUpdate: {
+            /** @description `null` makes it an open network */
+            password?: components["schemas"]["WifiPassword"] | null;
+            hidden?: boolean;
+            priority?: number;
+        };
+        VisibleWifiNetwork: {
+            /** @example example-network */
+            ssid: string;
+            signal_percent: number;
+            band: components["schemas"]["WifiBand"];
+            security: components["schemas"]["WifiSecurity"];
+            /** @description Whether a known network has this name */
+            known: boolean;
+        };
+        VisibleWifiNetworkPage: {
+            items: components["schemas"]["VisibleWifiNetwork"][];
+            next_cursor: components["schemas"]["Cursor"];
+        };
         Network: {
             hostnames: {
                 /**
@@ -2777,7 +3082,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`) */
+        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`) */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -2797,6 +3102,15 @@ export interface components {
         };
         /** @description The station database stayed locked (`database_busy`); retry after `Retry-After` seconds */
         DatabaseBusy: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The station's network helper does not answer (`network_unavailable`), as on a development machine or before the station's installation */
+        NetworkUnavailable: {
             headers: {
                 [name: string]: unknown;
             };
@@ -2873,6 +3187,10 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Opaque id of a known Wi-Fi network */
+        WifiNetworkId: string;
+        /** @description `true` to go ahead with a change that cuts the station's only uplink */
+        Confirm: boolean;
         Limit: number;
         /** @description The `next_cursor` of the previous page */
         Cursor: string;
@@ -5106,6 +5424,232 @@ export interface operations {
             };
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    getNetworkStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkStatus"];
+                };
+            };
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    updateWifi: {
+        parameters: {
+            query?: {
+                /** @description `true` to go ahead with a change that cuts the station's only uplink */
+                confirm?: components["parameters"]["Confirm"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/merge-patch+json": components["schemas"]["WifiUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WifiRadio"];
+                };
+            };
+            403: components["responses"]["WritesDisabled"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    scanWifiNetworks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisibleWifiNetworkPage"];
+                };
+            };
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    listKnownWifiNetworks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownWifiNetworkPage"];
+                };
+            };
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    addKnownWifiNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KnownWifiNetworkCreate"];
+            };
+        };
+        responses: {
+            /** @description Stored */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownWifiNetwork"];
+                };
+            };
+            403: components["responses"]["WritesDisabled"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    deleteKnownWifiNetwork: {
+        parameters: {
+            query?: {
+                /** @description `true` to go ahead with a change that cuts the station's only uplink */
+                confirm?: components["parameters"]["Confirm"];
+            };
+            header?: never;
+            path: {
+                /** @description Opaque id of a known Wi-Fi network */
+                network_id: components["parameters"]["WifiNetworkId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["WritesDisabled"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    updateKnownWifiNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque id of a known Wi-Fi network */
+                network_id: components["parameters"]["WifiNetworkId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/merge-patch+json": components["schemas"]["KnownWifiNetworkUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownWifiNetwork"];
+                };
+            };
+            /** @description Trial started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WifiTrial"];
+                };
+            };
+            403: components["responses"]["WritesDisabled"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            503: components["responses"]["NetworkUnavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    connectKnownWifiNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque id of a known Wi-Fi network */
+                network_id: components["parameters"]["WifiNetworkId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trial started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WifiTrial"];
+                };
+            };
+            403: components["responses"]["WritesDisabled"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["NetworkUnavailable"];
             default: components["responses"]["Problem"];
         };
     };
