@@ -166,3 +166,8 @@ jobs:
         # Lint, design-token copy, generated API types against
         # docs/api/openapi.yaml, svelte-check, unit tests. No network needed.
         run: pnpm run gate
+
+      - name: Check that the gate changed no tracked file
+        # A fresh checkout: any change is the install's or the gate's. `just ci`
+        # compares only web/'s manifests, since its checkout may be shared.
+        run: git diff --exit-code -- .

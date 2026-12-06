@@ -28,7 +28,7 @@ from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
-from silvasonic.test_utils.built_images import check_built_images
+from silvasonic.test_utils.built_images import check_built_images, require_image
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -91,15 +91,8 @@ def require_podman_socket() -> None:
 
 
 def require_recorder_image() -> None:
-    """Skip the test if the Recorder image is not built."""
-    import subprocess
-
-    result = subprocess.run(
-        ["podman", "image", "exists", RECORDER_IMAGE],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip("Recorder image not built (run 'just build' first)")
+    """Skip the test if the Recorder image is not built, or inside ``just ci`` not by this run."""
+    require_image(RECORDER_IMAGE)
 
 
 @pytest.fixture(scope="session")

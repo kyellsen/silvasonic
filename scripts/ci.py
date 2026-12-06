@@ -20,9 +20,10 @@ gets full lint+type feedback in a single pass.  If any fails the
 pipeline aborts before moving on to the test stages.
 
 The Web Gate runs the Station app's own gate (``pnpm run gate`` in web/).
-A stage whose tool is missing here (pnpm or node, hadolint) shows WARN with
-the tool's name, never PASS. On GitHub the job ``ci`` sets
-SILVASONIC_WEB_GATE=skip, because the job ``web`` runs the same gate.
+Without pnpm or node it fails; SILVASONIC_WEB_GATE=skip skips it on purpose,
+which the summary shows as WARN. On GitHub the job ``ci`` sets that, because
+the job ``web`` runs the same gate; there the summary says so instead. A
+missing hadolint shows WARN with its name, never PASS.
 
 Smoke tests are self-contained via testcontainers — no need to
 start/stop the real compose stack.
@@ -191,17 +192,26 @@ WEB_DIR = PROJECT_ROOT / "web"
 WEB_GATE_VAR = "SILVASONIC_WEB_GATE"
 
 
-def _tracked_state(path: Path) -> str:
-    """Git's view of the tracked files under ``path``: changes and their content."""
+# The tracked files of web/ that `pnpm install` may write. The gate's own
+# commands only read tracked files (lint, svelte-check, the --check scripts);
+# Paraglide's output and .svelte-kit are ignored. Only these are compared: in
+# a shared checkout another session may edit the rest of web/ meanwhile. The
+# GitHub job `web` starts from a fresh checkout and checks all of web/.
+WEB_MANIFESTS = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+
+
+def _tracked_state(paths: list[Path]) -> str:
+    """Git's view of these tracked files: changes and their content."""
+    names = [str(path) for path in paths]
     status = subprocess.run(
-        ["git", "status", "--porcelain=v1", "--untracked-files=no", "--", str(path)],
+        ["git", "status", "--porcelain=v1", "--untracked-files=no", "--", *names],
         cwd=PROJECT_ROOT,
         capture_output=True,
         text=True,
         check=False,
     ).stdout
     diff = subprocess.run(
-        ["git", "diff", "--", str(path)],
+        ["git", "diff", "--", *names],
         cwd=PROJECT_ROOT,
         capture_output=True,
         text=True,
@@ -215,20 +225,28 @@ def _stage_web_gate() -> StageNote | None:
 
     Lint, design-token copy, generated API types against docs/api/openapi.yaml,
     svelte-check and the unit tests. Dependencies come from the lock file and,
-    once in pnpm's store, without the network. WARN only when pnpm or node is
-    missing; a failing install or gate is a failure. Tracked files must stay
-    as they were.
+    once in pnpm's store, without the network. Fails without pnpm or node, on
+    a failing install or gate, and when the install changes web/'s manifests.
+    ``SILVASONIC_WEB_GATE=skip`` skips it: WARN here, "runs in the web job"
+    on GitHub.
     """
     if os.environ.get(WEB_GATE_VAR, "").strip().lower() == "skip":
-        print(f"  ↪️  {WEB_GATE_VAR}=skip: the web job runs this gate.")
-        return StageNote("runs in the web job", elsewhere=True)
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"  ↪️  {WEB_GATE_VAR}=skip: the web job runs this gate.")
+            return StageNote("runs in the web job", elsewhere=True)
+        print(f"  ⚠️  {WEB_GATE_VAR}=skip: the web gate did not run.")
+        return StageNote(f"skipped by {WEB_GATE_VAR}=skip")
 
     missing = [tool for tool in ("pnpm", "node") if not shutil.which(tool)]
     if missing:
-        print(f"  ⚠️  {' and '.join(missing)} not found — skipping the web gate.")
-        return StageNote(f"{' and '.join(missing)} not found")
+        print(
+            f"  ❌ {' and '.join(missing)} not found: the web gate cannot run. "
+            f"Put it on PATH, or set {WEB_GATE_VAR}=skip to skip it on purpose."
+        )
+        sys.exit(1)
 
-    before = _tracked_state(WEB_DIR)
+    manifests = [WEB_DIR / name for name in WEB_MANIFESTS]
+    before = _tracked_state(manifests)
     for cmd in (
         ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"],
         ["pnpm", "run", "gate"],
@@ -236,8 +254,8 @@ def _stage_web_gate() -> StageNote | None:
         result = run_capped(cmd, stage="Web Gate", cwd=WEB_DIR)
         if result.returncode != 0:
             sys.exit(result.returncode)
-    if _tracked_state(WEB_DIR) != before:
-        print("  ❌ The web gate changed tracked files under web/ (see git status).")
+    if _tracked_state(manifests) != before:
+        print("  ❌ The web gate changed web/'s manifests (see git status -- web).")
         sys.exit(1)
     return None
 

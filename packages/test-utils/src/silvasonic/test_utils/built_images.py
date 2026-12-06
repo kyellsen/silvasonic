@@ -12,6 +12,9 @@ the label before the first test:
   the stage.
 - Without it (``just test-system`` after a build of its own, or none) the
   stage warns and says how old the images are.
+
+Each test's own image guard (``require_image``) skips an image of another
+build inside ``just ci``, so an image the build skipped is never tested stale.
 """
 
 import os
@@ -44,6 +47,25 @@ def build_label(image: str) -> str | None:
         return None
     label = shown.stdout.strip()
     return "" if label == "<no value>" else label
+
+
+def require_image(image: str) -> None:
+    """Skip the test unless ``image`` exists and, inside ``just ci``, is this run's build.
+
+    The session check covers the images the build made. A test can also start
+    one the build skipped (fleet-agent without a fleet URL, the fleet server,
+    db-viewer when off) or one an override names (``SILVASONIC_RECORDER_IMAGE``):
+    inside ``just ci`` such an image counts as not built, and the skip says so.
+    """
+    label = build_label(image)
+    if label is None:
+        pytest.skip(f"Image '{image}' not found — run 'just build' first")
+    build_id = os.environ.get(BUILD_ID_VAR, "").strip()
+    if build_id and label != build_id:
+        pytest.skip(
+            f"Image '{image}' is from another build ({label or 'no build ID'}), "
+            f"not from this run's {build_id}"
+        )
 
 
 def stale_images(build_id: str, services: list[str]) -> list[str]:
