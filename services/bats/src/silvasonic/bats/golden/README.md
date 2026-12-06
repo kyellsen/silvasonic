@@ -1,4 +1,4 @@
-# Golden fixtures of the bat worker
+# Golden values of the bat worker
 
 | File | What |
 | --- | --- |
@@ -9,6 +9,11 @@ Written by `prototypes/bat-model-check/make_golden.py` from the catalogue entrie
 `ZENODO/BSGBAT`, `HUGGINGFACE/BSGBAT_ONNX` and `XENOCANTO/BAT_REFERENCES`.
 The expected values never come from the code under test, except
 `trigger_levels_db`: the original has no trigger.
+
+They lie in the package, not among the tests, because the worker reads them
+at every start: its self-test (`silvasonic.bats.selftest`) runs the excerpt
+through spectrogram and model and refuses to claim a recording when the
+result misses these values. The two files are 350 KB.
 
 `tests/unit/test_golden.py` checks the front end and the trigger against
 them in every run. `tests/integration/test_golden_model.py` checks the model

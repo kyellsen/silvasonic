@@ -36,6 +36,9 @@ class BatPass:
     mean_confidence: float
     #: Windows merged into the pass.
     window_count: int
+    #: First frame of the window with the highest probability; the clip is
+    #: cut around this window, not around the whole pass.
+    peak_frame: int
 
 
 def merge_windows(
@@ -87,4 +90,6 @@ def _close(label_index: int, run: list[tuple[int, float]], n_frames: int) -> Bat
         confidence=float(scores.max()),
         mean_confidence=float(scores.mean()),
         window_count=len(run),
+        # The first of equal maxima
+        peak_frame=run[int(scores.argmax())][0],
     )

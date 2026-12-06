@@ -34,11 +34,11 @@
 ### Processing
 
 *   **Sample rate first.** The model's spectrogram is defined for 384 kHz. A recording whose microphone records at another rate is not analysed: it gets the state `skipped` with the reason `sample_rate_unsupported`, in batches, without opening the file. Should a file be at another rate than its database row says, it is skipped the same way when it is read.
-*   **Spectrogram.** A log-mel spectrogram, 9–150 kHz in 128 mel bins, one frame every 2 ms, computed with NumPy alone to the numbers of the model's own `data384.py` ([`spectrogram.py`](src/silvasonic/bats/spectrogram.py)).
+*   **Spectrogram.** A log-mel spectrogram, 9–150 kHz in 128 mel bins, one frame every 2 ms, computed with NumPy alone to the numbers of the model's own `data384.py` ([`spectrogram.py`](src/silvasonic/bats/spectrogram.py)). The recording is read about a second at a time and never held whole, so memory grows with the spectrogram (0.26 MB per second of audio), not with the samples (1.5 MB per second as float32).
 *   **Activity trigger.** The first stage, in the worker and never in the Recorder. Every window gets a level: by how many decibels it rises above the recording's own noise floor. A window is active from `trigger_threshold_db` on, and only active windows reach the model; a recording without one is `done` with no detection and no inference. What the trigger found is stored with the recording, apart from what the model made of it ([Activity trigger](#activity-trigger), [`trigger.py`](src/silvasonic/bats/trigger.py)).
 *   **Model.** Windows of 1.024 s that advance by 0.5 s, plus one aligned to the recording's end so that every frame is analysed. The model answers each window with a probability per species; a species is reported in a window from `min_confidence` on.
 *   **Passes.** Windows of one species that overlap or touch are merged into one detection, a *pass*: from the first window's start to the last window's end, with the highest probability among them. A bat that calls for three seconds is one detection, not six. A pass never crosses a recording.
-*   **Clips.** Each pass is cut out of the raw recording with `clip_padding_s` before and after it: same sample rate, same sample format, no sample changed.
+*   **Clips.** The clip of a pass is its strongest window (1.024 s) with `clip_padding_s` before and after it, cut out of the raw recording: same sample rate, same sample format, no sample changed. Not the whole pass: a bat hunting through a 10 s segment would make every clip as long as the recording, once per species. The detection keeps the span of the whole pass (`started_at`, `ended_at`); its clip is an excerpt of that span, and `details` names where the clip lies in the recording (`clip_start_s`, `clip_end_s`, seconds from the recording's start; both `null` when no clip was written). A row written before 2026-12-06 has neither key; its clip, if it has one, is the whole pass with the padding of that time.
 
 ### Outputs
 
@@ -53,7 +53,7 @@
 
 | Aspect           | Value / Rule                                                                                  |
 | ---------------- | --------------------------------------------------------------------------------------------- |
-| **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at restart  |
+| **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at the worker's next start |
 | **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` + its own `analysis_state` entry |
 | **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`) |
 | **State**        | Stateless (clips are output artifacts, not internal state)                                    |
@@ -62,7 +62,7 @@
 | **QoS Priority** | `oom_score_adj=+500` — **Expendable**. OOM Killer targets this before Recorder.               |
 
 > [!IMPORTANT]
-> The worker is **expendable** (ADR-0020). It reads recordings the Recorder has finished, holds no database transaction while the model runs, uses one inference thread that does not spin while idle, and is the first to go under memory pressure. Limits and `oom_score_adj` are set by the Controller's worker registry (`worker_registry.py`): 512 MB, one CPU, `oom_score_adj=500`. On the workstation the worker's whole path peaks at about 370 MB with one checkpoint and four windows per inference, and a 10 s recording with every window active takes 0.46 s on one thread ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#cost)). The limit stays an estimate until the same is measured on the reference station.
+> The worker is **expendable** (ADR-0020). It reads recordings the Recorder has finished, holds no database transaction while the model runs, uses one inference thread that does not spin while idle, and is the first to go under memory pressure. The image keeps the spectrogram's matrix product on one thread as well (`OPENBLAS_NUM_THREADS=1`): numpy's OpenBLAS would otherwise start one per core of the host, four on the Pi, inside the one CPU of the limit. Limits and `oom_score_adj` are set by the Controller's worker registry (`worker_registry.py`): 512 MB, one CPU, `oom_score_adj=500`. On the workstation the worker's whole path peaks at about 370 MB with one checkpoint and four windows per inference, and a 10 s recording with every window active takes 0.46 s on one thread ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#cost)). The limit stays an estimate until the same is measured on the reference station. The 370 MB were measured while the worker still read a recording whole; read block by block, reading and the spectrogram peak at about 15 MB for a 10 s recording instead of 44 MB, and at 33 MB for 60 s instead of 210 MB.
 
 ---
 
@@ -90,8 +90,8 @@
 | Setting            | Default        | Meaning                                                              |
 | ------------------ | -------------- | -------------------------------------------------------------------- |
 | `min_confidence`   | `0.5`          | Probability a species must reach in a window; 0.5 is the model's own threshold |
-| `clip_padding_s`   | `0.25`         | Audio kept before and after a pass in its clip                       |
-| `thread_count`     | `1`            | Inference threads; read when the model is opened                     |
+| `clip_padding_s`   | `0.25`         | Audio kept before and after the pass's strongest window in its clip  |
+| `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
 | `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
 | `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
@@ -134,7 +134,9 @@
 | **Input** | Log-mel spectrogram, 512 frames × 128 mel bins (1.024 s at 384 kHz) |
 | **Output** | 21 European bat species and `Background`, each with its own probability |
 
-The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). At start the worker registers the file as its row in `analysis_models` (`bsg-bat-0-21-42f209d0`: name, version, SHA-256 and size of the weights, licence, source); a station whose row describes the model otherwise stops the worker before it claims a recording (`AnalysisModelConflictError`). The row a detection names is therefore the file that produced it. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) found the ONNX file equal to the authors' PyTorch checkpoint (largest logit difference 5 · 10⁻⁶, no decision changed) and the worker's own path equal to the logits the authors published for their examples; it also says why the worker runs one of the six checkpoints and not their ensemble. Golden fixtures keep it so ([`tests/fixtures/`](tests/fixtures/README.md)).
+The weights are not in the repository. The image fetches the file at build time and checks its SHA-256; the worker checks it again when it opens the model and refuses any other file (`ModelFileError`). At start the worker registers the file as its row in `analysis_models` (`bsg-bat-0-21-42f209d0`: name, version, SHA-256 and size of the weights, licence, source); a station whose row describes the model otherwise stops the worker before it claims a recording (`AnalysisModelConflictError`). The row a detection names is therefore the file that produced it. The [model check](../../docs/development/research/bsg_bat_check_2026_12.md) found the ONNX file equal to the authors' PyTorch checkpoint (largest logit difference 5 · 10⁻⁶, no decision changed) and the worker's own path equal to the logits the authors published for their examples; it also says why the worker runs one of the six checkpoints and not their ensemble. Golden values keep it so ([`golden/`](src/silvasonic/bats/golden/README.md)).
+
+The hash proves the file, not the arithmetic that runs it: under arm64 emulation a BLAS kernel chosen for the emulated CPU returned NaN from the spectrogram's matrix product, and the worker found another species without any error. After opening the weights the worker therefore runs a self-test ([`selftest.py`](src/silvasonic/bats/selftest.py)): the golden excerpt (1.1 s, 350 KB with its values, in the package and so in the image) goes through spectrogram and model, the segment must match the original's within 10⁻⁴ and the logits within 10⁻³. It takes about 0.2 s on the workstation. A miss (`SelfTestError`) stops the worker as wrong weights do, before it registers its model row or claims a recording; the log line `bats.self_test_passed` names the deviations found and the kernel OpenBLAS chose for the CPU (`blas_core`, e.g. `Haswell`; `OPENBLAS_CORETYPE` overrides the choice), and a failure's message names that kernel too.
 
 **Species the model knows:** *Barbastella barbastellus*, *Eptesicus nilssonii*, *E. serotinus*, *Hypsugo savii*, *Miniopterus schreibersii*, *Myotis alcathoe*, *M. crypticus*, *M. daubentonii*, *Nyctalus leisleri*, *N. noctula*, *Pipistrellus kuhlii*, *P. nathusii*, *P. pipistrellus*, *P. pygmaeus*, *Plecotus auritus*, *P. austriacus*, *Rhinolophus euryale*, *R. ferrumequinum*, *R. hipposideros*, *Tadarida teniotis*, *Vespertilio murinus*.
 
@@ -142,13 +144,13 @@ The weights are not in the repository. The image fetches the file at build time 
 
 ### Worker Pull
 
-The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any analyzer key:
+The statements are in core, [`silvasonic.core.database.pull`](../../packages/core/src/silvasonic/core/database/pull.py), written for any analyzer key:
 
-1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever. The bat worker runs one model, so what it gave up stays given up; the BirdNET worker, which can change its model, lets the new one try again (`release_exhausted`), and a second bat model would do the same.
-2. **Analyse:** no transaction is open while spectrogram, trigger and model run.
+1. **Claim:** the next 384 kHz recording on disk without a `bats` entry is looked for in a snapshot, without the write lock, so an idle poll writes nothing. One `UPDATE … RETURNING` then writes a claim (`{"state": "running", "claimed_at": …}`) into its entry, by its id and under the same condition, and commits; a recording claimed since the snapshot is left, and the next one is looked for. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever. The bat worker runs one model, so what it gave up stays given up; the BirdNET worker, which can change its model, lets the new one try again (`release_exhausted`), and a second bat model would do the same.
+2. **Analyse:** no transaction is open while spectrogram, trigger and model run. They run in a thread in short steps: one block of about a second, the trigger, one batch of four windows for the model, one clip. Before each step the event loop touches the liveness watchdog, so a long recording does not make the Controller take the worker for hung.
 3. **Finish:** the detections, their hourly counts and the recording's state are written in one transaction (`store_detections`): `done` with the number of detections and the trigger's result, `failed` with `file_missing` or `error`, or `skipped` with `sample_rate_unsupported`.
 
-Marking the recordings of other sample rates and counting the backlog both read every recording without a `bats` entry, so they run every 30 s, not in every poll.
+Marking the recordings of other sample rates and counting the backlog both read every recording without a `bats` entry, so they run every 30 s, not in every poll. Both read in a snapshot as well, as does the settings read of every loop; marking writes only a batch that found some.
 
 **What a failure leaves behind.** The Janitor and the station's alarm on a failing analyzer read these entries:
 
@@ -156,11 +158,14 @@ Marking the recordings of other sample rates and counting the backlog both read 
 | --- | --- | --- |
 | The recording's file is not where its row says, or is deleted while it is read | `failed`, `file_missing` | Final: never claimed again |
 | The analysis raises | `failed`, `error` | Final |
+| The spectrogram or the model output holds NaN or infinity (a float file with NaN samples, wrong arithmetic) | `failed`, `error` | Final. Never `done`: a NaN level would read as silent, a NaN probability as a detection (`NonFiniteValuesError`) |
 | The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
-| The model cannot be opened (file missing, another SHA-256) | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |
-| The database cannot be reached | None | The loop retries; health state `database_unavailable` |
-| The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names |
+| The model cannot be opened (file missing, another SHA-256), misses the golden values in the self-test, or its row in `analysis_models` describes it differently | None | The worker holds until it is stopped (`hold_unhealthy` in core, `bats.init_failed`): its health endpoint answers 503 with the reason, its heartbeats go on and report the error, and the Controller keeps it instead of starting it again and again. It lets go of the model first, so a held worker keeps no ONNX session in its memory limit. A hold lasts until the container starts again; once the cause is fixed, an update, a restart of the station or switching the module `bats` off and on starts it. No recording is marked and the backlog grows |
+| Opening or registering the model fails otherwise (a read error of the weights, an error of ONNX Runtime) | None | Tried again every 5 minutes (`INIT_RETRY_INTERVAL_S`, `bats.init_retry`); meanwhile the health endpoint answers 503 with the error, and the worker lets go of the model as above. A passing error ends by itself, without a restart; one that stays shows in every heartbeat |
+| An orderly stop in the middle of a recording (a deploy, `SIGTERM`) | The claim is given back (`pull.release` in core) | Claimed again at once. The first release of a recording does not count as an attempt, every later one does; a worker killed hard cannot release, and its claim runs out and counts |
+| The database cannot be reached, also while the model's row is registered at the start | None | The loop retries; health state `database_unavailable` |
+| The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names; a clip of another pass (the settings changed meanwhile) stays without a row ([Clips without a row](#clips-without-a-row)) |
 
 A recording whose audio the Janitor has deleted is never claimed, so a deletion does not produce `failed` entries. The last three cases, and a worker dying on one recording until its third takeover, write neither `failed` nor `done` meanwhile: a check that counts `failed` entries does not see them. The station's alarm on an analyzer that writes no end state for 30 minutes while recordings wait does.
 
@@ -243,7 +248,13 @@ Bat species get what bird species get, from the same code (`silvasonic.core.enri
 └── {workspace_dir}/data/raw/*.wav   # input: 384 kHz
 ```
 
-A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB for a pass of one window with the default padding, at most the size of the recording.
+A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB with the default padding, however long the pass. When a bat hunts through a whole 10 s segment (7.7 MB), its clip takes about 15 % of the recording; a clip of the whole pass took about 105 %, and as much again for a second species in the same segment.
+
+#### Clips without a row
+
+A clip is written under a temporary name (`.<name>.part.wav`) and renamed when complete; a worker killed in between leaves that file. At every start, before the first claim, the worker removes these temporary files in `clips/` when they are older than the claim lease (ten minutes), since a younger one may be another worker's write in progress. A failed cleanup is logged (`bats.partial_clip_cleanup_failed`) and leaves the files to the next start.
+
+A finished clip that no detection names stays: the database refused the result and the next attempt found other passes, or the recording was given up (`attempts_exhausted`). Who deletes a clip and when is the Janitor's, by the storage rule (ADR-0040), clips no detection names included. The worker removes none: started beside a workspace whose database was set aside, it would otherwise remove every clip of that database.
 
 ### Two-Phase Logging & Soft-Fail
 
@@ -254,7 +265,7 @@ Verbose per recording during the startup phase, then periodic summaries with del
 The module `bats` is seeded switched off. Before a station switches it on for continuous operation, each of these must hold:
 
 1.  **The model is checked.** Holds since 2026-12-05: the ONNX file gives the results of the authors' PyTorch checkpoint, and the trigger's defaults are measured on 13 reference recordings ([model check](../../docs/development/research/bsg_bat_check_2026_12.md)). Golden fixtures keep the front end and the trigger in every test run, the model when its file is present.
-2.  **The image is built and a system test runs it.** The build fetches the model at a pinned revision and refuses another SHA-256. Holds on the workstation since 2026-12-05 (459 MB, x86-64): system tests run the model inside the image against the golden values, the whole path from the Processor's index to a detection with its clip, and the Controller starting and stopping the worker (`tests/system/test_bats_*.py`, `test_singleton_worker_lifecycle.py`). It is not built for arm64 yet.
+2.  **The image is built and a system test runs it.** The build fetches the model at a pinned revision and refuses another SHA-256. Holds on the workstation since 2026-12-05 (459 MB, x86-64): system tests run the model inside the image against the golden values, the whole path from the Processor's index to a detection with its clip, and the Controller starting and stopping the worker (`tests/system/test_bats_*.py`, `test_singleton_worker_lifecycle.py`). Built for arm64 under emulation on 2026-12-05: with OpenBLAS's Cortex-A76 kernel (the Pi 5's) the golden logits match within 6.5 · 10⁻⁶; with the kernel it picks for the emulated CPU (SVE/SME) the spectrogram turns NaN, which the self-test refuses. A golden check on the reference station itself is still to come.
 3.  **The limits are measured.** 512 MB and one CPU are estimates; the workstation needs about 370 MB. Real-time factor, peak memory and CPU are measured on the reference station beside the running Recorder, and the limits in the Controller's worker registry are set from that measurement.
 4.  **The Janitor counts enabled analyzers.** The rule this worker was written against treats a recording as fully analysed when every entry in `analysis_state` is `done`. With `bats` switched on, a `skipped` entry (every recording that is not at 384 kHz gets one) then keeps a recording out of Housekeeping deletion, and a recording BirdNET has finished may be deleted before this worker has seen it. The station's version must hold the rule that every enabled analyzer has reached an end state (with the storage rule, ADR-0040, proposed).
 

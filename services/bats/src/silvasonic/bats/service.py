@@ -3,34 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 import structlog
-from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
-from silvasonic.bats.clips import CLIPS_DIR, clip_filename, write_clip
-from silvasonic.bats.detections import build_detection, pass_bounds_s
-from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
-from silvasonic.bats.pull import (
+from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analysis_steps
+from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
+from silvasonic.bats.detections import build_detection, clip_bounds_s
+from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelFileError
+from silvasonic.bats.selftest import SelfTestError, self_test
+from silvasonic.bats.settings import BatsEnvSettings
+from silvasonic.bats.species import ANALYZER, label_species_id, register_species
+from silvasonic.bats.spectrogram import SAMPLE_RATE
+from silvasonic.bats.stats import BatsStats
+from silvasonic.core.database.analysis_models import (
+    AnalysisModelConflictError,
+    register_analysis_model,
+)
+from silvasonic.core.database.models.detections import Detection
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.models.system import SettingsSection
+from silvasonic.core.database.pull import (
     MAX_ATTEMPTS,
     claim_attempt,
     claim_next,
     count_pending,
     finish,
     mark_skipped,
+    release,
 )
-from silvasonic.bats.settings import BatsEnvSettings
-from silvasonic.bats.species import ANALYZER, label_species_id, register_species
-from silvasonic.bats.spectrogram import SAMPLE_RATE
-from silvasonic.bats.stats import BatsStats
-from silvasonic.core.database.analysis_models import register_analysis_model
-from silvasonic.core.database.models.detections import Detection
-from silvasonic.core.database.models.recordings import Recording
-from silvasonic.core.database.models.system import SettingsSection
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.schema import SchemaVersionError
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
+    CLAIM_LEASE,
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_ERROR,
     REASON_FILE_MISSING,
@@ -40,8 +49,9 @@ from silvasonic.core.schemas.analysis import (
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.schemas.settings import valid_section
-from silvasonic.core.service import SilvaService
+from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S, SilvaService
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
 
@@ -52,6 +62,14 @@ SKIP_BATCH = 500
 #: Seconds between two rounds of marking skipped recordings and counting the
 #: backlog. Both read every recording that has no entry of this analyzer yet.
 HOUSEKEEPING_INTERVAL_S = 30.0
+#: Errors at start that every later attempt in the same container meets
+#: again: weights that are not the pinned file, arithmetic that misses the
+#: golden values, a model row that describes the model differently.
+PERMANENT_INIT_ERRORS = (ModelFileError, SelfTestError, AnalysisModelConflictError)
+#: Seconds between two attempts to start after any other error, such as a
+#: read error of the weights. The backlog loses nothing by the wait, and
+#: every attempt reads the 83 MB weights from the disk the Recorder writes to.
+INIT_RETRY_INTERVAL_S = 300.0
 
 #: The model's spectrogram is defined for 384 kHz only (see ``spectrogram``).
 _ANALYSABLE = Recording.sample_rate_hz == SAMPLE_RATE
@@ -157,8 +175,9 @@ class BatsService(SilvaService):
         on the defaults of ``BatsSettings``.  A stored value the model
         rejects costs only its own field, which keeps its value in use
         (core's ``valid_section``); the worker logs ``bats.settings_invalid``.
+        It reads in a snapshot, without the write lock, once per loop.
         """
-        async with get_session() as session:
+        async with get_read_session() as session:
             value = (
                 await session.execute(
                     select(SettingsSection.value).where(SettingsSection.section == SETTINGS_SECTION)
@@ -174,13 +193,48 @@ class BatsService(SilvaService):
         self.bats_config = config
 
     async def _open_model(self) -> Classifier:
-        """Return the classifier; opening the session verifies the weights."""
+        """Return the classifier.
+
+        Opening the session verifies the weights; the self-test then checks
+        that this machine computes the golden values with them. A classifier
+        given to the constructor (tests) is used as it is.
+
+        Raises:
+            ModelFileError: If the weights are not the file the worker was built for.
+            SelfTestError: If spectrogram or model miss the golden values.
+        """
         if self._model is None:
             loop = asyncio.get_running_loop()
-            self._model = await loop.run_in_executor(
+            model = await loop.run_in_executor(
                 None, BsgBatModel, self.model_dir, self.bats_config.thread_count
             )
+            result = await loop.run_in_executor(None, self_test, model)
+            log.info(
+                "bats.self_test_passed",
+                segment_deviation=result.segment_deviation,
+                logit_deviation=result.logit_deviation,
+                blas_core=result.blas_core,
+            )
+            self._model = model
         return self._model
+
+    async def _remove_partial_clips(self) -> int:
+        """Remove what killed clip writes left behind, before the first claim.
+
+        Files younger than ``CLAIM_LEASE`` stay; see
+        :func:`~silvasonic.bats.clips.remove_partial_clips`.
+
+        Returns:
+            The number of files removed.
+        """
+        modified_before = time.time() - CLAIM_LEASE.total_seconds()
+        loop = asyncio.get_running_loop()
+        removed = await loop.run_in_executor(
+            None, remove_partial_clips, self.clips_dir, modified_before
+        )
+        if removed:
+            log.info("bats.partial_clips_removed", count=removed)
+        return removed
 
     async def _housekeeping(self) -> None:
         """Skip what the model cannot analyse and count what is waiting.
@@ -210,23 +264,30 @@ class BatsService(SilvaService):
         """Analyse one recording and write the clips of its passes.
 
         No database transaction is open here. Spectrogram, trigger and model
-        run in a thread, so the heartbeat keeps beating.
+        run in a thread, one short step at a time, so the heartbeat keeps
+        beating. Before every step the event loop touches the liveness
+        watchdog: a long recording is many short steps, and the Controller
+        keeps a worker only while its watchdog does not lapse.
         """
         config = self.bats_config
         loop = asyncio.get_running_loop()
-        analysis = await loop.run_in_executor(None, analyse_file, audio_path, model, config)
+        steps = analysis_steps(audio_path, model, config)
+        analysis: RecordingAnalysis | None = None
+        while analysis is None:
+            self.health.touch()
+            analysis = await loop.run_in_executor(None, next, steps)
 
         detections: list[Detection] = []
         for bat_pass in analysis.passes:
-            start_s, end_s = pass_bounds_s(bat_pass, analysis.duration_s)
-            name = clip_filename(recording.id, start_s, end_s, LABELS[bat_pass.label_index])
+            clip_start_s, clip_end_s = clip_bounds_s(
+                bat_pass, analysis.duration_s, config.clip_padding_s
+            )
+            name = clip_filename(
+                recording.id, clip_start_s, clip_end_s, LABELS[bat_pass.label_index]
+            )
+            self.health.touch()
             written = await loop.run_in_executor(
-                None,
-                write_clip,
-                audio_path,
-                self.clips_dir / name,
-                start_s - config.clip_padding_s,
-                end_s + config.clip_padding_s,
+                None, write_clip, audio_path, self.clips_dir / name, clip_start_s, clip_end_s
             )
             detections.append(
                 build_detection(
@@ -237,6 +298,7 @@ class BatsService(SilvaService):
                     model_id=model.provenance.id,
                     min_confidence=config.min_confidence,
                     clip_path=f"{CLIPS_DIR}/{name}" if written else None,
+                    clip_span_s=(clip_start_s, clip_end_s) if written else None,
                 )
             )
         return analysis, detections
@@ -309,6 +371,41 @@ class BatsService(SilvaService):
         # Handing over returns at once: no I/O, and nothing from the lookup comes back here
         self.enrichment.enqueue(detection.label for detection in detections)
 
+    async def _release_claim(self, recording_id: uuid.UUID) -> None:
+        """Give the claim back, uncounted the first time (core ``pull.release``).
+
+        Shielded, so that the stop that cancelled the analysis does not
+        cancel this short transaction too. When it fails, the claim stays,
+        runs out and counts as an attempt.
+        """
+        try:
+            await asyncio.shield(release(ANALYZER, recording_id))
+        except Exception as exc:
+            log.warning("bats.claim_release_failed", recording_id=recording_id, error=str(exc))
+
+    async def _register_model(self, info: AnalysisModelInfo) -> None:
+        """Register the model's row, waiting out a database that is not available.
+
+        A row that describes the model differently is final
+        (``AnalysisModelConflictError`` is raised). An error of the database
+        (locked, unavailable, an I/O error, a refused schema version) says
+        nothing about the model: the worker reports ``database_unavailable``
+        and tries again after ``DB_RETRY_INTERVAL_S`` (ADR-0030), until it is
+        stopped. Anything else is a fault of the code and is raised.
+        """
+        while True:
+            try:
+                await register_model(info)
+                return
+            # A raw sqlite3 error while connecting arrives wrapped as an SQLAlchemyError
+            except (SQLAlchemyError, OSError, SchemaVersionError) as exc:
+                if self._shutdown_event.is_set():
+                    raise
+                log.warning("bats.model_registration_retry", error=str(exc))
+                self.health.update_status("bats", False, "database_unavailable")
+            self.health.touch()
+            await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+
     async def _teardown(self) -> None:
         """Stop the enrichment task, then the shared infrastructure."""
         try:
@@ -316,22 +413,74 @@ class BatsService(SilvaService):
         finally:
             await super()._teardown()
 
+    async def _ready_model(self) -> Classifier | None:
+        """Open the model and register its row; ``None`` once stopped without one.
+
+        An error of :data:`PERMANENT_INIT_ERRORS` holds the worker until it
+        is stopped (``hold_unhealthy``): another attempt in this container
+        fails the same way, and ending would make the Controller start it
+        into the same failure within seconds. The next start of its container
+        tries again. Any other error, a read error of the weights for
+        instance, is tried again after :data:`INIT_RETRY_INTERVAL_S`; the
+        health endpoint reports it meanwhile.
+
+        It lets go of the failed model before either wait, so that a waiting
+        worker keeps no ONNX session in its memory limit. The exception's
+        frames hold the model as well; the event loop and the executor let go
+        of them as soon as the wait first yields.
+        """
+        while True:
+            self.health.update_status("bats", True, "loading model")
+            model: Classifier | None = None
+            permanent = False
+            try:
+                model = await self._open_model()
+                # Results are stored only under a row that describes this model (ADR-0046)
+                await self._register_model(model.provenance)
+                return model
+            except PERMANENT_INIT_ERRORS as e:
+                permanent, reason = True, str(e)
+                log.error("bats.init_failed", error=reason)
+            except Exception as e:
+                reason = str(e)
+                log.warning("bats.init_retry", error=reason, retry_in_s=INIT_RETRY_INTERVAL_S)
+            del model
+            self._model = None
+            if permanent:
+                await self.hold_unhealthy("bats", reason)
+                return None
+            self.health.update_status("bats", False, reason)
+            await self._wait_or_stop(INIT_RETRY_INTERVAL_S)
+            if self._shutdown_event.is_set():
+                return None
+
+    async def _wait_or_stop(self, seconds: float) -> None:
+        """Wait *seconds* or until stopped, touching the liveness watchdog meanwhile."""
+        deadline = time.monotonic() + seconds
+        while not self._shutdown_event.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self.health.touch()
+            # Waits on the event itself, so a patched ``asyncio.sleep`` cannot make it spin
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(), min(left, HOLD_TOUCH_INTERVAL_S)
+                )
+
     async def run(self) -> None:
         """Open the model, then analyse recordings until shutdown."""
-        self.health.update_status("bats", True, "loading model")
-        try:
-            model = await self._open_model()
-            # Results are stored only under a row that describes this model (ADR-0046)
-            await register_model(model.provenance)
-        except Exception as e:
-            log.error("bats.init_failed", error=str(e))
-            self.health.update_status("bats", False, str(e))
-            await asyncio.sleep(5)
-            # Crash fast: without the model there is nothing to do
+        model = await self._ready_model()
+        if model is None:
             return
 
         self._provenance = model.provenance
         log.info("bats.model_ready", **model_meta(model.provenance))
+        try:
+            await self._remove_partial_clips()
+        except Exception as e:
+            # Housekeeping: the files wait for the next start
+            log.warning("bats.partial_clip_cleanup_failed", error=str(e))
         self.health.update_status("bats", True, "idle")
 
         self.enrichment.start()
@@ -355,7 +504,14 @@ class BatsService(SilvaService):
                     await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
                     continue
 
-                await self._handle(recording, model)
+                try:
+                    await self._handle(recording, model)
+                except asyncio.CancelledError:
+                    # An orderly stop (SIGTERM cancels run()): the claim goes
+                    # back uncounted. A hard kill leaves it to run out and
+                    # count, which gives up a recording workers die on.
+                    await self._release_claim(recording.id)
+                    raise
 
             except Exception as exc:
                 # Soft-fail transient database errors (ADR-0030)

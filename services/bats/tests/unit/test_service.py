@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import itertools
+import os
+import time
 import uuid
+import weakref
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,17 +16,22 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import numpy as np
 import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
-from silvasonic.bats.pull import MAX_ATTEMPTS
+from silvasonic.bats.selftest import SelfTestError, SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
-from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.database.pull import MAX_ATTEMPTS
+from silvasonic.core.schemas.analysis import CLAIM_LEASE
+from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
 from sqlalchemy.exc import OperationalError
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
+#: What the self-test returns for the real weights on a sound machine.
+PASSED = SelfTestResult(segment_deviation=3e-6, logit_deviation=5e-6, blas_core="Haswell")
 
 
 def _service(tmp_path: Path, model: Any = None) -> BatsService:
@@ -164,13 +174,13 @@ class TestHeartbeat:
 class TestModelStart:
     """Opening the model."""
 
-    async def test_missing_weights_end_the_worker(
+    async def test_missing_weights_hold_the_worker(
         self, tmp_path: Path, pull: SimpleNamespace
     ) -> None:
-        """No model, nothing to do: report unhealthy and return."""
+        """No model, nothing to do: report unhealthy and hold until stopped."""
         service = _service(tmp_path)
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         pull.claim.assert_not_called()
         status = service.health.get_status()
@@ -183,38 +193,270 @@ class TestModelStart:
         service = _service(tmp_path)
         service.bats_config = BatsSettings(thread_count=3)
         service._shutdown_event.set()
-        with patch.object(
-            service_module, "BsgBatModel", return_value=fake_classifier()
-        ) as open_model:
+        with (
+            patch.object(
+                service_module, "BsgBatModel", return_value=fake_classifier()
+            ) as open_model,
+            patch.object(service_module, "self_test", return_value=PASSED),
+        ):
             await service.run()
         open_model.assert_called_once_with(tmp_path / "models", 3)
 
-    async def test_wrong_weights_end_the_worker(
+    async def test_the_opened_model_is_self_tested_before_it_is_registered(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        model = fake_classifier()
+        service = _service(tmp_path)
+        service._shutdown_event.set()
+        with (
+            patch.object(service_module, "BsgBatModel", return_value=model),
+            patch.object(service_module, "self_test", return_value=PASSED) as check,
+        ):
+            await service.run()
+        check.assert_called_once_with(model)
+        pull.model.assert_awaited_once_with(model.provenance)
+
+    async def test_a_failed_self_test_holds_the_worker(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """Wrong arithmetic holds the worker as wrong weights do: no row, no claim."""
+        service = _service(tmp_path)
+        service._shutdown_event.set()
+        # The fake's answers are not the golden logits: the real self-test refuses them
+        with patch.object(service_module, "BsgBatModel", return_value=fake_classifier()):
+            await service.run()
+
+        pull.model.assert_not_called()
+        pull.claim.assert_not_called()
+        status = service.health.get_status()
+        assert status["components"]["bats"]["healthy"] is False
+        assert "self-test" in status["components"]["bats"]["details"]
+        assert service.get_extra_meta()["model"] is None
+
+    async def test_partial_clips_are_removed_before_the_first_claim(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        old = time.time() - 2 * CLAIM_LEASE.total_seconds()
+        part = service.clips_dir / f".{uuid.uuid4()}_0_1024_Nyctalusnoctula.part.wav"
+        orphan = service.clips_dir / f"{uuid.uuid4()}_0_1024_Nyctalusnoctula.wav"
+        for path in (part, orphan):
+            path.write_bytes(b"RIFF")
+            os.utime(path, (old, old))
+        left: list[bool] = []
+        _stop_after(service, pull.claim, 1, result=lambda _: left.append(part.exists()))
+        await service.run()
+        assert left == [False]
+        assert orphan.exists(), "a finished clip is the Janitor's, row or no row"
+
+    async def test_a_failed_cleanup_does_not_stop_the_worker(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        _stop_after(service, pull.claim, 1)
+        with patch.object(
+            service_module, "remove_partial_clips", side_effect=OSError("read-only file system")
+        ):
+            await service.run()
+        pull.claim.assert_awaited()
+
+    async def test_a_given_classifier_is_not_self_tested(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path, model=fake_classifier())
+        service._shutdown_event.set()
+        with patch.object(service_module, "self_test") as check:
+            await service.run()
+        check.assert_not_called()
+
+    async def test_wrong_weights_hold_the_worker(
         self, tmp_path: Path, pull: SimpleNamespace
     ) -> None:
         service = _service(tmp_path)
-        with (
-            patch.object(service_module, "BsgBatModel", side_effect=ModelFileError("wrong hash")),
-            patch("asyncio.sleep", new=AsyncMock()),
-        ):
+        service._shutdown_event.set()
+        with patch.object(service_module, "BsgBatModel", side_effect=ModelFileError("wrong hash")):
             await service.run()
         pull.claim.assert_not_called()
         pull.model.assert_not_called()
+        assert service.health.get_status()["components"]["bats"]["healthy"] is False
 
-    async def test_a_conflicting_model_row_ends_the_worker(
+    async def test_a_conflicting_model_row_holds_the_worker(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
     ) -> None:
         """No result is stored under a row that describes another model (ADR-0046)."""
         pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
         service = _service(tmp_path, model=fake_classifier())
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         pull.claim.assert_not_called()
         status = service.health.get_status()
         assert status["components"]["bats"]["healthy"] is False
         assert "different license" in status["components"]["bats"]["details"]
         assert service.get_extra_meta()["model"] is None
+
+    @pytest.mark.parametrize(
+        ("cause", "waits_in"), [("self-test", "hold"), ("model row", "hold"), ("runtime", "retry")]
+    )
+    async def test_a_waiting_worker_keeps_no_reference_to_the_failed_model(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, cause: str, waits_in: str
+    ) -> None:
+        """Its ONNX session would take up to 300 MB of the 512 MB for as long as it waits."""
+        refs: list[weakref.ref[Any]] = []
+
+        def open_model(*_: Any) -> Any:
+            model = fake_classifier()
+            refs.append(weakref.ref(model))
+            return model
+
+        def check(model: Any) -> SelfTestResult:
+            if cause == "self-test":
+                raise SelfTestError("the logits miss the golden values")
+            if cause == "runtime":
+                raise RuntimeError("ONNX Runtime could not allocate the arena")
+            return PASSED
+
+        alive: dict[str, bool] = {}
+
+        async def still_alive() -> bool:
+            """Whether a model outlives the first turns of the wait.
+
+            The executor thread drops its finished task, which holds the
+            model, only after it has woken the event loop, and the loop lets
+            go of the failed future only once the step that raised has ended.
+            """
+            deadline = time.monotonic() + 2.0
+            while any(ref() is not None for ref in refs):
+                if time.monotonic() > deadline:
+                    return True
+                await asyncio.sleep(0.001)
+            return False
+
+        async def hold(component: str, details: str) -> None:
+            alive["hold"] = await still_alive()
+
+        async def wait(seconds: float) -> None:
+            alive["retry"] = await still_alive()
+            service._shutdown_event.set()
+
+        if cause == "model row":
+            pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
+        service = _service(tmp_path)
+        # The collector is off throughout: a model kept only by a reference
+        # cycle would go in a collection the polling sets off, while a
+        # waiting worker would keep it until the next one
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            # Plain functions, not mocks: a mock would keep the model in its call list
+            with (
+                patch.object(service_module, "BsgBatModel", new=open_model),
+                patch.object(service_module, "self_test", new=check),
+                patch.object(service, "hold_unhealthy", new=hold),
+                patch.object(service, "_wait_or_stop", new=wait),
+            ):
+                await service.run()
+        finally:
+            if collecting:
+                gc.enable()
+        assert len(refs) == 1
+        assert alive == {waits_in: False}
+        pull.claim.assert_not_called()
+
+    async def test_a_start_error_that_is_not_permanent_is_tried_again(
+        self,
+        tmp_path: Path,
+        fake_classifier: Any,
+        pull: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A read error of the weights at boot does not keep the worker down."""
+        monkeypatch.setattr(service_module, "INIT_RETRY_INTERVAL_S", 0.01)
+        service = _service(tmp_path)
+        _stop_after(service, pull.claim, 1)
+        with (
+            patch.object(
+                service_module,
+                "BsgBatModel",
+                side_effect=[OSError(5, "Input/output error"), fake_classifier()],
+            ) as open_model,
+            patch.object(service_module, "self_test", return_value=PASSED),
+        ):
+            await service.run()
+        assert open_model.call_count == 2
+        pull.model.assert_awaited_once()
+        pull.claim.assert_awaited()
+
+    async def test_a_retrying_worker_reports_the_error_and_stops_when_asked(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path)
+        with patch.object(
+            service_module, "BsgBatModel", side_effect=OSError(5, "Input/output error")
+        ) as open_model:
+            task = asyncio.create_task(service.run())
+            for _ in range(500):
+                status = service.health.get_status()["components"].get("bats", {})
+                if status.get("healthy") is False:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert (
+                "Input/output error" in service.health.get_status()["components"]["bats"]["details"]
+            )
+            assert open_model.call_count == 1, "the next attempt waits INIT_RETRY_INTERVAL_S"
+
+            service._shutdown_event.set()
+            await asyncio.wait_for(task, 5)
+        pull.model.assert_not_called()
+        pull.claim.assert_not_called()
+
+    async def test_the_retry_wait_touches_the_watchdog_and_ends_on_a_stop(
+        self, tmp_path: Path
+    ) -> None:
+        service = _service(tmp_path)
+        with patch.object(service.health, "touch") as touch:
+            started = time.monotonic()
+            await service._wait_or_stop(0.05)
+            assert time.monotonic() - started >= 0.05
+            touch.assert_called()
+            service._shutdown_event.set()
+            started = time.monotonic()
+            await service._wait_or_stop(60.0)
+            assert time.monotonic() - started < 1.0
+
+    async def test_a_held_worker_stays_until_it_is_stopped(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Ending would make the Controller start it into the same failure, again and again."""
+        service = _service(tmp_path)
+        task = asyncio.create_task(service.run())
+        for _ in range(500):
+            if service.health.get_status()["components"].get("bats", {}).get("healthy") is False:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert "not found" in service.health.get_status()["components"]["bats"]["details"]
+
+        service._shutdown_event.set()
+        await asyncio.wait_for(task, 5)
+        pull.claim.assert_not_called()
+
+    async def test_a_database_error_while_registering_is_waited_out(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """A locked database says nothing about the model: retried, never held."""
+        pull.model.side_effect = [
+            OperationalError("INSERT INTO analysis_models", {}, Exception("database is locked")),
+            "fake-bat-0-0-abababab",
+        ]
+        service = _service(tmp_path, model=fake_classifier())
+        _stop_after(service, pull.claim, 1)
+        await service.run()
+        assert pull.model.await_count == 2
+        pull.claim.assert_awaited()
 
 
 @pytest.mark.unit
@@ -384,6 +626,35 @@ class TestHandle:
         await service._handle(_recording("mic/data/raw/seg.wav"), model)
         assert pull.finish.await_args.args[2].state == "done"
 
+    async def test_the_watchdog_is_touched_before_every_step(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A long recording is many short steps; the event loop touches the watchdog before each."""
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(4.0, [1.0, 1.1])
+        )
+        touches: list[None] = []
+        touched_by_step: list[int] = []
+        analysis_steps = service_module.analysis_steps
+
+        def counted(*args: Any) -> Iterator[Any]:
+            for result in analysis_steps(*args):
+                touched_by_step.append(len(touches))
+                yield result
+
+        with (
+            patch.object(service.health, "touch", side_effect=lambda: touches.append(None)),
+            patch.object(service_module, "analysis_steps", side_effect=counted),
+        ):
+            await service._handle(_recording(), model)
+
+        assert len(touched_by_step) > 4, "four blocks of audio, then the trigger and the model"
+        assert touched_by_step[0] >= 1
+        assert all(b > a for a, b in itertools.pairwise(touched_by_step))
+        assert pull.finish.await_args.args[2].state == "done"
+
     async def test_third_takeover_gives_up(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
     ) -> None:
@@ -531,10 +802,50 @@ class TestHandle:
         await service._handle(recording, model)
 
         (detection,) = pull.finish.await_args.args[3]
-        span_s = (detection.ended_at - detection.started_at).total_seconds()
         info = sf.info(str(tmp_path / "bats" / detection.clip_path))
         assert info.samplerate == SAMPLE_RATE
-        assert info.frames / SAMPLE_RATE == pytest.approx(span_s + 1.0, abs=0.001)
+        # One window of 1.024 s with 0.5 s on either side
+        assert info.frames / SAMPLE_RATE == pytest.approx(1.024 + 1.0, abs=0.001)
+
+        # The details say where in the recording the clip lies, to the sample
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert details.clip_start_s is not None and details.clip_end_s is not None
+        source, _ = sf.read(str(tmp_path / "recorder" / "mic/data/raw/seg.wav"), dtype="int32")
+        clip, _ = sf.read(str(tmp_path / "bats" / detection.clip_path), dtype="int32")
+        start = round(details.clip_start_s * SAMPLE_RATE)
+        stop = round(details.clip_end_s * SAMPLE_RATE)
+        assert np.array_equal(clip, source[start:stop])
+        # ... and its name carries that span, not the pass's
+        assert detection.clip_path == (
+            f"clips/{recording.id}_{round(details.clip_start_s * 1000)}"
+            f"_{round(details.clip_end_s * 1000)}_Pipistrelluspipistrellus.wav"
+        )
+
+    async def test_a_long_pass_gets_the_clip_of_one_window(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """A bat hunting through the segment: the detection spans it, the clip does not."""
+        import soundfile as sf
+
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        service = _service(tmp_path, model=model)
+        calls = [0.2 + 0.25 * i for i in range(38)]
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(10.0, calls)
+        )
+        await service._handle(_recording(), model)
+
+        (detection,) = pull.finish.await_args.args[3]
+        span_s = (detection.ended_at - detection.started_at).total_seconds()
+        clip_s = sf.info(str(tmp_path / "bats" / detection.clip_path)).frames / SAMPLE_RATE
+        assert span_s > 9.0
+        # Every window scores the same, so the first is the strongest: the clip
+        # starts with the recording and has its padding after the window only
+        assert clip_s == pytest.approx(1.024 + service.bats_config.clip_padding_s, abs=0.001)
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert (details.clip_start_s, details.clip_end_s) == pytest.approx(
+            (0.0, 1.024 + service.bats_config.clip_padding_s)
+        )
 
     async def test_failed_clip_keeps_the_detection(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
@@ -550,6 +861,8 @@ class TestHandle:
 
         (detection,) = pull.finish.await_args.args[3]
         assert detection.clip_path is None
+        details = BatsDetectionDetails.model_validate(detection.details)
+        assert (details.clip_start_s, details.clip_end_s) == (None, None)
 
     async def test_file_at_another_rate_is_skipped_with_a_reason(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
@@ -582,6 +895,23 @@ class TestHandle:
         state = pull.finish.await_args.args[2]
         assert (state.state, state.reason) == ("failed", "error")
         assert service.stats.total_errors == 1
+
+    async def test_a_model_answering_nan_fails_the_recording(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
+    ) -> None:
+        """No ``done`` entry and no detection from values that are not numbers."""
+        model = fake_classifier({PIPISTRELLE: float("nan")})
+        service = _service(tmp_path, model=model)
+        synth.write_wav(
+            tmp_path / "recorder" / "mic/data/raw/seg.wav", synth.with_calls(3.0, [1.0, 1.1])
+        )
+        await service._handle(_recording(), model)
+
+        state = pull.finish.await_args.args[2]
+        assert (state.state, state.reason) == ("failed", "error")
+        assert len(pull.finish.await_args.args) == 3
+        pull.species.assert_not_called()
+        assert list((tmp_path / "bats" / "clips").iterdir()) == []
 
     async def test_file_deleted_while_it_is_read_is_missing(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any
@@ -676,6 +1006,54 @@ class TestRunHandlesRecordings:
 
         assert pull.finish.await_count == 1
         assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_an_orderly_stop_gives_the_claim_back(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """SIGTERM cancels run() mid-analysis: the claim goes back uncounted (core ``release``)."""
+        service = _service(tmp_path, model=fake_classifier())
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(service, "_handle", side_effect=hang),
+            patch.object(service_module, "release", new=AsyncMock()) as release,
+        ):
+            task = asyncio.create_task(service.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.assert_awaited_once_with("bats", uuid.UUID(int=42))
+        pull.finish.assert_not_called()
+
+    async def test_a_failed_release_leaves_the_claim_to_run_out(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """The stop goes on; the claim runs out and counts as an attempt."""
+        service = _service(tmp_path, model=fake_classifier())
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        locked = OperationalError("UPDATE recordings", {}, Exception("database is locked"))
+        with (
+            patch.object(service, "_handle", side_effect=hang),
+            patch.object(service_module, "release", new=AsyncMock(side_effect=locked)) as release,
+        ):
+            task = asyncio.create_task(service.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.assert_awaited_once()
 
     async def test_a_database_error_on_the_result_is_retried_soft(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

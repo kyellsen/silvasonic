@@ -2,24 +2,49 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+from silvasonic.bats import analysis as analysis_module
 from silvasonic.bats.analysis import (
     CHUNK_WINDOWS,
+    NonFiniteValuesError,
     UnsupportedSampleRateError,
     analyse_file,
     analyse_samples,
+    analysis_steps,
     read_mono,
+    read_spectrogram,
 )
 from silvasonic.bats.model import LABELS
-from silvasonic.bats.spectrogram import FRAME_S, SAMPLE_RATE, WINDOW_FRAMES
+from silvasonic.bats.passes import merge_windows
+from silvasonic.bats.spectrogram import (
+    FRAME_S,
+    GROUP_SAMPLES,
+    N_MELS,
+    SAMPLE_RATE,
+    WINDOW_FRAMES,
+    FloatArray,
+    mel_power,
+    window_starts,
+)
+from silvasonic.bats.trigger import active_windows, frame_levels, window_levels
 from silvasonic.core.schemas.bats import BatsSettings
 
 PIPISTRELLE = "Pipistrellus pipistrellus"
 DEFAULTS = BatsSettings()
+
+
+def _active_windows(mel: FloatArray) -> int:
+    """Count the windows the trigger finds active, asked as the analysis asks it."""
+    levels = window_levels(
+        frame_levels(mel, DEFAULTS.trigger_min_frequency_hz), window_starts(len(mel))
+    )
+    return sum(active_windows(levels, DEFAULTS.trigger_threshold_db))
 
 
 @pytest.mark.unit
@@ -164,6 +189,115 @@ class TestPasses:
 
 
 @pytest.mark.unit
+class TestNonFiniteValues:
+    """NaN never becomes a silent recording or a detection."""
+
+    def test_samples_with_nan_stop_before_the_trigger(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        samples = synth.with_calls(3.0, [1.0, 1.1])
+        samples[SAMPLE_RATE // 2] = np.nan
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        with pytest.raises(NonFiniteValuesError, match="samples"):
+            analyse_samples(samples, model, DEFAULTS)
+        assert model.windows == 0
+
+    def test_nan_over_bat_calls_would_store_them_as_silent(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        """What a wrong BLAS kernel did under arm64 emulation, from finite samples.
+
+        NaN frames over the calls leave the trigger without an active window:
+        without the guard the recording would be ``done`` with
+        ``ultrasonic_activity`` false, silent for ``sync.archive.release_silent``.
+        """
+        samples = synth.with_calls(3.0, [1.0, 1.1])
+        mel = mel_power(samples)
+        broken = mel.copy()
+        # The calls lie in frames 500 to 560
+        broken[400:700] = np.nan
+        assert _active_windows(mel) > 0
+        assert _active_windows(broken) == 0
+
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        with (
+            patch.object(analysis_module, "mel_power", return_value=broken),
+            pytest.raises(NonFiniteValuesError, match="arithmetic"),
+        ):
+            analyse_samples(samples, model, DEFAULTS)
+        assert model.windows == 0
+
+    def test_nan_from_the_model_would_be_a_detection(
+        self, synth: Any, fake_classifier: Any
+    ) -> None:
+        """A NaN probability is not below the threshold.
+
+        Without the guard it would merge into a pass: a detection of a
+        species the model never scored.
+        """
+        model = fake_classifier({PIPISTRELLE: float("nan")})
+        answers = model.probabilities(np.zeros((1, WINDOW_FRAMES, N_MELS), dtype=np.float32))
+        passes = merge_windows([0], answers, DEFAULTS.min_confidence, WINDOW_FRAMES)
+        assert [LABELS[p.label_index] for p in passes] == [PIPISTRELLE]
+
+        model.windows = 0
+        with pytest.raises(NonFiniteValuesError, match="model output"):
+            analyse_samples(synth.with_calls(3.0, [1.0, 1.1]), model, DEFAULTS)
+        assert model.windows > 0
+
+    def test_a_float_file_with_nan_stops(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        samples = synth.noise(1.5)
+        samples[1000] = np.nan
+        path = synth.write_wav(tmp_path / "float.wav", samples, subtype="FLOAT")
+        with pytest.raises(NonFiniteValuesError):
+            analyse_file(path, fake_classifier(), DEFAULTS)
+
+
+@pytest.mark.unit
+class TestReadSpectrogram:
+    """A recording is read block by block, never whole."""
+
+    @pytest.mark.parametrize("seconds", [0.3, 2.5])
+    def test_same_spectrogram_as_the_whole_file(
+        self, synth: Any, tmp_path: Path, seconds: float
+    ) -> None:
+        path = synth.write_wav(tmp_path / "seg.wav", synth.with_calls(seconds, [0.1]))
+        spectrogram = read_spectrogram(path)
+        np.testing.assert_array_equal(spectrogram.mel, mel_power(read_mono(path)))
+        assert spectrogram.n_samples == round(seconds * SAMPLE_RATE)
+        assert spectrogram.samples_finite
+
+    def test_stereo_is_averaged_block_by_block(self, synth: Any, tmp_path: Path) -> None:
+        left, right = synth.noise(1.5, seed=1), synth.noise(1.5, seed=2)
+        path = synth.write_wav(tmp_path / "stereo.wav", np.stack([left, right], axis=1))
+        np.testing.assert_array_equal(read_spectrogram(path).mel, mel_power(read_mono(path)))
+
+    def test_other_sample_rates_are_refused(self, synth: Any, tmp_path: Path) -> None:
+        path = synth.write_wav(tmp_path / "bird.wav", synth.noise(0.1), sample_rate=48_000)
+        with pytest.raises(UnsupportedSampleRateError, match="48000"):
+            read_spectrogram(path)
+
+    def test_memory_does_not_hold_the_samples(self, synth: Any, tmp_path: Path) -> None:
+        """60 s at 384 kHz: 92 MB as float32, about 15 MB as spectrogram.
+
+        Reading the whole file and padding it took 210 MB at its peak.
+        """
+        seconds = 60
+        path = synth.write_wav(tmp_path / "long.wav", synth.noise(seconds))
+        tracemalloc.start()
+        try:
+            spectrogram = read_spectrogram(path)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        float32_size = seconds * SAMPLE_RATE * 4
+        assert spectrogram.n_samples == seconds * SAMPLE_RATE
+        assert peak < float32_size / 2
+
+
+@pytest.mark.unit
 class TestReadMono:
     """Reading a recording for the model."""
 
@@ -195,3 +329,35 @@ class TestReadMono:
         path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
         result = analyse_file(path, fake_classifier({PIPISTRELLE: 0.9}), DEFAULTS)
         assert len(result.passes) == 1
+
+
+@pytest.mark.unit
+class TestAnalysisSteps:
+    """The analysis in short steps, as the worker runs it."""
+
+    def test_the_last_step_yields_what_analyse_file_returns(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(3.0, [1.0, 1.1]))
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        steps = list(analysis_steps(path, model, DEFAULTS))
+        assert steps[:-1] == [None] * (len(steps) - 1)
+        assert steps[-1] == analyse_file(path, model, DEFAULTS)
+
+    def test_a_block_of_audio_or_a_batch_of_windows_per_step(
+        self, synth: Any, fake_classifier: Any, tmp_path: Path
+    ) -> None:
+        """No step reads more than one block or runs more than one batch of the model."""
+        seconds = 5.0
+        path = synth.write_wav(tmp_path / "calls.wav", synth.with_calls(seconds, [1.0, 3.0, 4.5]))
+        model = fake_classifier({PIPISTRELLE: 0.9})
+        windows_by_step: list[int] = []
+        for _ in analysis_steps(path, model, DEFAULTS):
+            windows_by_step.append(model.windows)
+        blocks = -(-int(seconds * SAMPLE_RATE) // GROUP_SAMPLES)
+        batches = -(-model.windows // CHUNK_WINDOWS)
+        assert batches > 1
+        # One step per block, one for the rest of the spectrogram and the trigger, one per batch
+        assert len(windows_by_step) == blocks + 1 + batches
+        added = np.diff([0, *windows_by_step])
+        assert added.max() <= CHUNK_WINDOWS

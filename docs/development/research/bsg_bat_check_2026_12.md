@@ -198,7 +198,7 @@ Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on a
 
 ## Golden fixtures
 
-The worker's tests hold a piece of a real recording and what the original code makes of it ([`services/bats/tests/fixtures/`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/tests/fixtures/README.md), written by `make_golden.py`): the first 1.1 s of XC1195920 (*P. pipistrellus*, CC0), the segment of `data384.py`, the logits of checkpoint r1 in PyTorch. The expected values never come from the code under test, except the trigger levels, which the original does not have.
+The worker's tests hold a piece of a real recording and what the original code makes of it ([`services/bats/src/silvasonic/bats/golden/`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/golden/README.md), written by `make_golden.py`; the worker's self-test reads them at every start): the first 1.1 s of XC1195920 (*P. pipistrellus*, CC0), the segment of `data384.py`, the logits of checkpoint r1 in PyTorch. The expected values never come from the code under test, except the trigger levels, which the original does not have.
 
 - **Every test run** compares the worker's front end with the original's segment (to 10⁻⁵) and the trigger levels with their recorded values.
 - **With the model file** (`SILVASONIC_BATS_TEST_MODEL_DIR`) an integration test compares the worker's logits with PyTorch's (to 10⁻³) and runs the whole analysis of the excerpt: both windows active, one species, *P. pipistrellus*. Without the file it is skipped; the 83 MB file is not in the repository, so CI does not run it.

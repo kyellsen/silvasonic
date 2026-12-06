@@ -484,7 +484,7 @@ class TestTimeWindow:
 
 
 def _fake_settings_session(rows: list[dict[str, Any]]) -> AsyncMock:
-    """Fake ``get_session()`` context for a select over ``settings`` columns.
+    """Fake ``get_read_session()`` context for a select over ``settings`` columns.
 
     Each row is a dict of column values.  The fake answers with the tuple
     of the columns the statement selects, so a test does not depend on
@@ -554,7 +554,7 @@ class TestRefreshConfig:
         svc.load_config = AsyncMock()
 
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
@@ -573,7 +573,7 @@ class TestRefreshConfig:
         svc.load_config = AsyncMock()
 
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
@@ -597,7 +597,7 @@ class TestRefreshConfig:
         svc.load_config = AsyncMock()
 
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
@@ -614,7 +614,7 @@ class TestRefreshConfig:
 
         # Simulate DB unreachable
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             side_effect=ConnectionError("db down"),
         ):
             # Must NOT raise
@@ -638,7 +638,7 @@ class TestRefreshConfig:
         svc.load_config = AsyncMock(side_effect=[RuntimeError("database is locked"), None])
 
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
@@ -663,7 +663,7 @@ class TestRefreshConfig:
         svc.load_config = AsyncMock()
 
         with patch(
-            "silvasonic.core.database.session.get_session",
+            "silvasonic.core.database.session.get_read_session",
             return_value=_fake_settings_session(rows),
         ):
             await svc._refresh_config()
@@ -692,7 +692,7 @@ class TestRefreshConfig:
 
         with (
             patch(
-                "silvasonic.core.database.session.get_session",
+                "silvasonic.core.database.session.get_read_session",
                 return_value=_fake_settings_session(rows),
             ),
             patch("silvasonic.core.service.logger") as mock_logger,

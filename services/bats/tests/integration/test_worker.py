@@ -8,18 +8,18 @@ setup, as the BirdNET tests do.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 import soundfile as sf
 from silvasonic.bats import service as service_module
-from silvasonic.bats.pull import claim_attempt, claim_next
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
 from silvasonic.core.database.analysis_models import model_row
@@ -28,6 +28,7 @@ from silvasonic.core.database.models.detections import Detection, DetectionRollu
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import SettingsSection
+from silvasonic.core.database.pull import claim_attempt, claim_next
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings
@@ -178,6 +179,60 @@ class TestSettings:
 
 
 @pytest.mark.integration
+class TestIdleRound:
+    """A worker with nothing to do waits for no writer and holds none up."""
+
+    async def test_an_idle_round_opens_no_write_transaction(
+        self, tmp_path: Path, station: Any, station_db: Path, fake_classifier: Any
+    ) -> None:
+        """Settings check, housekeeping and claim all pass a write lock held by another.
+
+        Any of them in a write transaction would wait out the busy timeout
+        (5 s) behind that writer.
+        """
+        ultra = await station.microphone("ultra")
+        await station.recording(ultra, analysis_state={"bats": AnalysisState.done(0).to_json()})
+        async with get_session() as session:
+            session.add(SettingsSection(section="bats", value={"min_confidence": 0.5}))
+            await session.commit()
+        service = _service(tmp_path, fake_classifier())
+        rounds = 0
+
+        async def counted_claim(*args: Any, **kwargs: Any) -> Recording | None:
+            nonlocal rounds
+            rounds += 1
+            return await claim_next(*args, **kwargs)
+
+        async def until(count: int, timeout_s: float) -> None:
+            deadline = time.monotonic() + timeout_s
+            while rounds < count:
+                if task.done():
+                    task.result()
+                assert time.monotonic() < deadline, f"{rounds} rounds, waited for {count}"
+                await asyncio.sleep(0.01)
+
+        writer: sqlite3.Connection | None = None
+        with patch.object(service_module, "claim_next", new=counted_claim):
+            task = asyncio.create_task(service.run())
+            try:
+                # The model is registered and the settings loaded: both write or may
+                await until(1, 20.0)
+                writer = sqlite3.connect(station_db, isolation_level=None, timeout=0)
+                writer.execute("BEGIN IMMEDIATE")
+                service._housekeeping_due = 0.0
+                await until(rounds + 3, 2.0)
+            finally:
+                if writer is not None:
+                    writer.execute("ROLLBACK")
+                    writer.close()
+                service._shutdown_event.set()
+                await task
+
+        assert service.bats_config.min_confidence == 0.5
+        assert service.health.get_status()["components"]["bats"]["healthy"] is True
+
+
+@pytest.mark.integration
 class TestWorker:
     """One night at a station with a bird and an ultrasonic microphone."""
 
@@ -240,11 +295,18 @@ class TestWorker:
         details = BatsDetectionDetails.model_validate(detection.details)
         assert details.min_confidence == 0.5
 
-        # ... with its clip, cut from the raw file at its own rate
+        # ... with its clip, cut from the raw file at its own rate: the pass's
+        # strongest window with the default padding on both sides
         assert detection.clip_path is not None
         clip = sf.info(str(tmp_path / "bats" / detection.clip_path))
         assert clip.samplerate == 384_000
-        assert clip.frames / 384_000 == pytest.approx(end_s - start_s + 0.5, abs=0.001)
+        assert clip.frames / 384_000 == pytest.approx(1.024 + 0.5, abs=0.001)
+        # ... an excerpt of the pass, which the details place in the recording
+        assert details.clip_start_s is not None and details.clip_end_s is not None
+        assert details.clip_end_s - details.clip_start_s == pytest.approx(
+            clip.frames / 384_000, abs=1e-5
+        )
+        assert start_s - 0.25 <= details.clip_start_s < details.clip_end_s <= end_s + 0.25
 
         # ... with its species registered as a bat
         async with get_session() as session:
@@ -510,10 +572,13 @@ class TestModelRow:
             rows = list((await session.execute(select(AnalysisModel))).scalars())
         assert [row.id for row in rows] == ["fake-bat-0-0-abababab"]
 
-    async def test_a_conflicting_row_stops_the_worker_before_it_claims(
+    async def test_a_conflicting_row_holds_the_worker_before_it_claims(
         self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
     ) -> None:
-        """A row that says another licence: no recording is claimed, no result stored."""
+        """A row that says another licence: no recording is claimed, no result stored.
+
+        The worker holds unhealthy until it is stopped; the stop is requested first.
+        """
         model = fake_classifier({PIPISTRELLE: 0.9})
         async with get_session() as session:
             session.add(AnalysisModel(**{**model_row(model.provenance), "license": "Apache-2.0"}))
@@ -525,8 +590,8 @@ class TestModelRow:
         )
 
         service = _service(tmp_path, model)
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         assert "bats" not in await station.state(calls)
         assert await _detections() == []

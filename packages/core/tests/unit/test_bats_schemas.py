@@ -14,6 +14,8 @@ def _details(**overrides: object) -> dict[str, object]:
         "min_confidence": 0.5,
         "window_count": 3,
         "mean_confidence": 0.8,
+        "clip_start_s": 2.75,
+        "clip_end_s": 4.274,
     }
     values.update(overrides)
     return values
@@ -74,6 +76,7 @@ class TestBatsSettings:
             {"clip_padding_s": -0.1},
             {"clip_padding_s": 5.1},
             {"thread_count": 0},
+            {"thread_count": 5},
             {"processing_order": "random"},
             {"trigger_threshold_db": 2.9},
             {"trigger_threshold_db": 60.1},
@@ -201,3 +204,28 @@ class TestBatsDetectionDetails:
     def test_a_pass_has_at_least_one_window(self) -> None:
         with pytest.raises(ValidationError):
             BatsDetectionDetails.model_validate(_details(window_count=0))
+
+    def test_without_a_clip_its_span_is_none(self) -> None:
+        details = BatsDetectionDetails.model_validate(_details(clip_start_s=None, clip_end_s=None))
+        assert (details.clip_start_s, details.clip_end_s) == (None, None)
+
+    def test_a_row_older_than_the_clip_span_is_read(self) -> None:
+        """Rows of the worker before 2026-12-06 have no span; both ends read as ``None``."""
+        values = _details()
+        del values["clip_start_s"], values["clip_end_s"]
+        details = BatsDetectionDetails.model_validate(values)
+        assert (details.clip_start_s, details.clip_end_s) == (None, None)
+
+    @pytest.mark.parametrize(
+        "span",
+        [
+            {"clip_start_s": None},
+            {"clip_end_s": None},
+            {"clip_start_s": -0.1},
+            {"clip_start_s": 4.274},
+            {"clip_start_s": 5.0},
+        ],
+    )
+    def test_a_clip_span_that_is_no_span_is_refused(self, span: dict[str, object]) -> None:
+        with pytest.raises(ValidationError):
+            BatsDetectionDetails.model_validate(_details(**span))
