@@ -72,6 +72,16 @@ The privilege gain only holds if the Controller does not start units itself: a C
 
 ---
 
+## Network Setup: Wi-Fi (ADR-0048)
+
+> **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md).
+
+- [ ] The network helper becomes part of the host component (ADR-0042), with the same socket interface
+- [ ] Setup access point: after 10 minutes without Ethernet and without a known network the station opens `Silvasonic-<short id>`, WPA2 with a password unique to the unit; it closes when a known network is joined, steps aside every 15 minutes for a scan, and `admin` can switch it off
+- [ ] The connection type of ADR-0038 is read through the helper; no container needs the system D-Bus
+
+---
+
 ## Carried over from v0.9.0
 
 A task that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
