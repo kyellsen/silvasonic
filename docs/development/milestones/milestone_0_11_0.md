@@ -102,6 +102,19 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ---
 
+## Network Setup: Wi-Fi (ADR-0048)
+
+> **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md). **AS-IS:** the prototype playbook switches the radio on and sets the country; the operator enters the network once with `nmcli --ask` on the station ([deploy/prototype](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md)).
+
+- [ ] Network helper: a root systemd unit on the host that talks to NetworkManager over D-Bus, reaches Wi-Fi client profiles only, listens on a Unix socket mounted into the `api` container alone (`SO_PEERCRED`), with a memory limit and a high `OOMScoreAdjust`
+- [ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, `DELETE_NEW_CONNECTIONS`), its outcome kept for `GET /network`; tested on the Raspberry Pi against a real NetworkManager
+- [ ] Network helper: the Wi-Fi country through the operating system's mechanism, read off the station first
+- [ ] The prototype playbook installs the helper
+- [ ] Settings page "Network": known networks in priority order, add, change, remove and connect now, radio on and off, country with the time zone's proposal, scan, last trial; a warning while the page is served over plain HTTP (ADR-0048 §2.3)
+- [ ] Docs: frontend features and web interface §4.7 (the Network tab), glossary (network helper, known network, setup access point)
+
+---
+
 ## Carried over from v0.9.0
 
 A task that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
