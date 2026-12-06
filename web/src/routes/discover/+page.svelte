@@ -1,8 +1,8 @@
 <script lang="ts">
-// Discover (web_interface_shell.md §8): the detections of the time range as a
-// list, narrowed by the animal group, a species, a microphone and a least
-// confidence, in the chosen order. A row opens in the inspector, with its
-// clip. The filters are in the address (lib/discover/filters.ts).
+// Discover (web_interface_shell.md §8), its first tab: the detections of the
+// time range as a list, narrowed by the animal group, a species, a microphone
+// and a least confidence, in the chosen order. A row opens in the inspector,
+// with its clip. The filters are in the address (lib/discover/filters.ts).
 //
 // The animal group is a species category (`category` of `GET /detections`).
 // The species filter offers the species of the group detected in the range.
@@ -12,19 +12,17 @@ import { Listing } from "#lib/api/listing.svelte.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import DetectionRow from "#lib/components/DetectionRow.svelte";
 import ListFooter from "#lib/components/ListFooter.svelte";
-import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import ExportMenu from "#lib/discover/ExportMenu.svelte";
 import {
   CONFIDENCE_STEPS,
   categoryOf,
   type Filters,
   filtersKey,
-  GROUPS,
-  type Group,
   NO_FILTERS,
   narrows,
   parseFilters,
@@ -51,11 +49,6 @@ interface Option {
   label: string;
 }
 
-const GROUP_LABELS: Record<Group, () => string> = {
-  all: () => m.discover_group_all(),
-  birds: () => m.discover_group_birds(),
-  bats: () => m.discover_group_bats(),
-};
 const SORT_LABELS: Record<Sort, () => string> = {
   newest: () => m.list_sort_newest(),
   oldest: () => m.list_sort_oldest(),
@@ -170,24 +163,8 @@ let confidenceOptions = $derived(
 let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABELS[sort]() })));
 </script>
 
-<PageHead title={m.nav_discover()} />
-
-<nav
-  aria-label={m.discover_group()}
-  class="mb-4 flex gap-1 overflow-x-auto overflow-y-hidden shadow-[inset_0_-1px_0_var(--border)] [scrollbar-width:none]"
-  data-testid="discover-groups"
->
-  {#each GROUPS as group (group)}
-    <!-- A species belongs to one group, so another group starts without one. -->
-    <a
-      href={hrefOf({ group, species: null })}
-      aria-current={filters.group === group ? "true" : undefined}
-      class="flex min-h-11 items-center border-b-2 border-transparent px-3 text-base whitespace-nowrap text-muted-foreground hover:text-foreground aria-[current=true]:border-area aria-[current=true]:font-medium aria-[current=true]:text-foreground"
-    >
-      {GROUP_LABELS[group]()}
-    </a>
-  {/each}
-</nav>
+<!-- A species belongs to one group, so another group starts without one. -->
+<DiscoverHead hrefOf={(group) => hrefOf({ group, species: null })} />
 
 <form
   aria-label={m.discover_filters()}

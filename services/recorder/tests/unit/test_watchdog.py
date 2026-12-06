@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from silvasonic.recorder.watchdog import RecordingWatchdog
+from silvasonic.test_utils.loops import budgeted
 
 if TYPE_CHECKING:
     from silvasonic.recorder.ffmpeg_pipeline import FFmpegPipeline
@@ -154,8 +155,11 @@ class TestWatchdogCrashReaction:
         )
         shutdown = asyncio.Event()
 
-        # Ensure delay doesn't drag out the test unnecessarily
-        with patch("silvasonic.recorder.watchdog.asyncio.sleep", new_callable=AsyncMock):
+        # The delay returns at once; budgeted, so that a watch loop that no
+        # longer ends fails the test instead of spinning
+        with patch(
+            "silvasonic.recorder.watchdog.asyncio.sleep", new=AsyncMock(side_effect=budgeted())
+        ):
 
             def on_start() -> None:
                 # Once restarted, pipeline becomes healthy and we set shutdown
