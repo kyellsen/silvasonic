@@ -67,6 +67,18 @@ def _minutes(hh_mm: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
+def validation_reasons(error: ValidationError) -> str:
+    """Which fields failed and why, never their values.
+
+    pydantic's own text quotes every input, and the sync settings hold the
+    target's credentials; logs travel on to Redis (S-01).
+    """
+    return "; ".join(
+        f"{'.'.join(map(str, err['loc'])) or '(section)'}: {err['msg']}"
+        for err in error.errors(include_url=False, include_input=False, include_context=False)
+    )
+
+
 def station_zone(name: str | None) -> tuple[tzinfo, str | None]:
     """The station's time zone for the upload window, and why it is UTC instead.
 
@@ -187,8 +199,12 @@ class UploadWorker:
             try:
                 settings = SyncSettings(**sync_conf.value)
                 return station_name, settings, enabled
-            except Exception as e:
-                log.error("upload_worker.config_invalid", error=str(e))
+            except ValidationError as e:
+                log.error("upload_worker.config_invalid", reasons=validation_reasons(e))
+                return station_name, None, enabled
+            except TypeError as e:
+                # Not a mapping: the type alone, its text may quote the value.
+                log.error("upload_worker.config_invalid", reasons=type(e).__name__)
                 return station_name, None, enabled
 
     def _set_zone(self, name: str | None) -> None:
@@ -367,10 +383,7 @@ class UploadWorker:
                 # pydantic quotes the decrypted remote config, plaintext password
                 # included, and the crash log travels on to Redis (S-01): keep
                 # only which fields failed and why, without the chained original.
-                reasons = "; ".join(
-                    f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()
-                )
-                raise ValueError(f"invalid remote config: {reasons}") from None
+                raise ValueError(f"invalid remote config: {validation_reasons(e)}") from None
 
             refused_in_a_row = 0
             self._refusals = []
