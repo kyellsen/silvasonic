@@ -36,6 +36,7 @@ def _make_bare_service() -> Any:
     svc._ctx = MagicMock()
     svc._ctx.health = HealthMonitor()
     svc._podman_client = MagicMock()
+    svc._podman_client.ping_failures = 0
     svc._container_manager = MagicMock()
     svc._reconciliation_loop = MagicMock()
     svc._nudge_subscriber = MagicMock()
@@ -122,7 +123,7 @@ class TestMonitorPodman:
         svc = _make_bare_service()
         svc._podman_client.socket_path = "/run/podman/podman.sock"
         svc._podman_client.ping.return_value = True
-        svc._podman_client.list_managed_containers.return_value = [
+        svc._podman_client.list_managed_containers_or_raise.return_value = [
             {"id": "abc", "name": "rec1", "status": "running", "labels": {}}
         ]
         svc._podman_client.connect.return_value = None
@@ -246,7 +247,7 @@ class TestMonitorPodman:
         svc = _make_bare_service()
         svc._podman_client.socket_path = "/run/podman/podman.sock"
         svc._podman_client.ping.return_value = True
-        svc._podman_client.list_managed_containers.return_value = []
+        svc._podman_client.list_managed_containers_or_raise.return_value = []
         sleeps: list[float] = []
 
         async def mock_sleep(seconds: float) -> None:
@@ -275,6 +276,53 @@ class TestMonitorPodman:
         assert status["components"]["podman"]["details"] == "Connected"
         assert status["components"]["podman"]["required"] is True
 
+    async def _monitor_once(self, svc: Any) -> dict[str, Any]:
+        async def mock_sleep(_seconds: float) -> None:
+            svc._shutdown_event.set()
+
+        with (
+            patch("pathlib.Path.exists", return_value=True),
+            patch(
+                "silvasonic.controller.__main__.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+            patch("silvasonic.controller.__main__.asyncio.sleep", side_effect=mock_sleep),
+        ):
+            svc._shutdown_event = asyncio.Event()
+            await svc._monitor_podman()
+        return svc.health.get_status()
+
+    async def test_a_failed_listing_shows_unknown_not_zero(self) -> None:
+        """L3: the component says "unknown" and stays healthy, so /healthy stays as it is."""
+        from silvasonic.controller.podman_client import PodmanUnavailableError
+
+        svc = _make_bare_service()
+        svc._podman_client.ping.return_value = True
+        svc._podman_client.list_managed_containers_or_raise.side_effect = PodmanUnavailableError(
+            "timed out"
+        )
+
+        status = await self._monitor_once(svc)
+
+        assert status["components"]["containers"] == {
+            "healthy": True,
+            "details": "unknown: the listing failed",
+            "required": True,
+        }
+
+    async def test_a_tolerated_ping_failure_is_shown_and_stays_healthy(self) -> None:
+        """L4: one slow ping keeps the required podman component healthy."""
+        svc = _make_bare_service()
+        svc._podman_client.ping.return_value = True
+        svc._podman_client.ping_failures = 1
+        svc._podman_client.list_managed_containers_or_raise.return_value = []
+
+        status = await self._monitor_once(svc)
+
+        assert status["components"]["podman"]["healthy"] is True
+        assert status["components"]["podman"]["details"] == "Connected; 1 ping(s) failed in a row"
+
     async def test_monitor_podman_recovers_after_failed_start(self) -> None:
         """Keeps pinging with capped backoff after a failed connect()."""
         from silvasonic.controller.podman_client import PodmanConnectionError
@@ -285,7 +333,7 @@ class TestMonitorPodman:
         svc._podman_client.connect.side_effect = PodmanConnectionError("no answer")
         # ping() reconnects by itself while no client exists; Podman answers on try 5.
         svc._podman_client.ping.side_effect = [False, False, False, False, True]
-        svc._podman_client.list_managed_containers.return_value = []
+        svc._podman_client.list_managed_containers_or_raise.return_value = []
         sleeps: list[float] = []
 
         async def mock_sleep(seconds: float) -> None:
@@ -510,4 +558,6 @@ class TestEmitStatusSummary:
 
         info_calls = [c for c in mock_log.info.call_args_list if c[0][0] == "controller.summary"]
         assert len(info_calls) == 1
-        assert info_calls[0].kwargs["containers_running"] == 0
+        # A listing that fails is unknown, never 0 (L3)
+        assert info_calls[0].kwargs["containers_running"] == "unknown"
+        assert info_calls[0].kwargs["container_names"] == "unknown"

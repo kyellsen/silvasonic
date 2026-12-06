@@ -158,9 +158,13 @@ class TestReconcilerBackoff:
         ]
 
     async def test_a_lapsed_watchdog_soon_after_the_start_is_a_short_run(self) -> None:
-        """A worker removed for its heartbeat within two minutes of its start waits too."""
+        """A worker removed for its heartbeat within two minutes of its start waits too.
+
+        It is removed after the sync of the cycle that finds it, and held in
+        the next one, where it is gone.
+        """
         mgr = MagicMock()
-        mgr.list_managed.side_effect = [[], [_running(WORKER)]]
+        mgr.list_managed.side_effect = [[], [_running(WORKER)], []]
         # stale_timeout_s=0: a heartbeat that is not live removes it at once
         loop = _loop([WORKER], mgr, redis_url="redis://unused", stale_timeout_s=0.0)
         heartbeat = json.dumps({"timestamp": 1.0, "health": {"status": "error", "live": False}})
@@ -179,6 +183,9 @@ class TestReconcilerBackoff:
         ):
             await loop._reconcile_once()
             assert _desired(mgr) == [WORKER.name]
+            await loop._reconcile_once()
+            names = [c[0] for c in mgr.mock_calls if c[0] in ("sync_state", "stop_and_remove")]
+            assert names == ["sync_state", "sync_state", "stop_and_remove"], "after the sync"
             await loop._reconcile_once()
 
         mgr.stop_and_remove.assert_called_once_with(WORKER.name)
@@ -269,3 +276,38 @@ class TestBackoffFailsOpen:
         failed = [e["failures"] for e in logs if e["event"] == "reconciler.start_backoff_failed"]
         assert failed == [1, 2, 4]
         assert mgr.sync_state.call_count == 5
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestDeferredStarts:
+    async def test_a_start_that_could_not_be_tried_is_no_short_run(self) -> None:
+        """L1: Podman stalls every cycle; the worker is let through every time."""
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = {WORKER.name}
+        loop = _loop([WORKER], mgr)
+
+        with _no_database(), capture_logs() as logs:
+            for _ in range(4):
+                await loop._reconcile_once()
+                assert _desired(mgr) == [WORKER.name]
+
+        assert [
+            e for e in logs if e["event"] in ("reconciler.start_held", "reconciler.short_run")
+        ] == []
+        assert loop._backoff.short_runs() == {}
+
+    async def test_the_count_goes_on_once_the_start_works(self) -> None:
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.side_effect = [{WORKER.name}, set(), set()]
+        loop = _loop([WORKER], mgr)
+
+        with _no_database():
+            await loop._reconcile_once()  # deferred
+            await loop._reconcile_once()  # let through again, started
+            await loop._reconcile_once()  # gone at once: a short run, held
+
+        assert loop._backoff.short_runs() == {WORKER.name: 1}
+        assert _desired(mgr) == []
