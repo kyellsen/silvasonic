@@ -1,11 +1,14 @@
 """Unit tests for the error mapping: every error is an RFC 9457 problem document."""
 
+import json
 from collections.abc import AsyncIterator
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Any
 
 import httpx
 import pytest
 from fastapi import FastAPI, Query
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from silvasonic.apikit.problems import (
     PROBLEM_MEDIA_TYPE,
     PROBLEM_TYPE_BASE,
@@ -52,6 +55,10 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
         yield http
 
 
+class _Window(BaseModel):
+    start: str
+
+
 @pytest.mark.unit
 class TestMapping:
     """Pure helpers of the mapping."""
@@ -67,12 +74,49 @@ class TestMapping:
             ("timezone_aware", "invalid_format"),
             ("int_parsing", "invalid_type"),
             ("string_pattern_mismatch", "invalid_format"),
+            ("date_parsing", "invalid_format"),
+            ("date_from_datetime_parsing", "invalid_format"),
+            ("date_from_datetime_inexact", "invalid_format"),
+            ("date_type", "invalid_format"),
+            ("time_parsing", "invalid_format"),
+            ("string_type", "invalid_type"),
+            ("list_type", "invalid_type"),
+            ("dict_type", "invalid_type"),
+            ("model_type", "invalid_type"),
+            ("model_attributes_type", "invalid_type"),
             ("something_new", "invalid"),
         ],
     )
     def test_field_error_code(self, error_type: str, code: str) -> None:
         """Each pydantic error type maps to a stable per-field code."""
         assert field_error_code(error_type) == code
+
+    @pytest.mark.parametrize(
+        ("annotation", "value", "code"),
+        [
+            (date, "tomorrow", "invalid_format"),
+            (date, "2027-02-30", "invalid_format"),
+            (date, 3.5, "invalid_format"),
+            (str, 7, "invalid_type"),
+            (list[str], "mic", "invalid_type"),
+            (dict[str, int], [1], "invalid_type"),
+            (_Window, "always", "invalid_type"),
+        ],
+        ids=[
+            "word-date",
+            "no-such-day",
+            "number-date",
+            "number-string",
+            "string-list",
+            "list-object",
+            "string-model",
+        ],
+    )
+    def test_pydantic_errors_map(self, annotation: Any, value: Any, code: str) -> None:
+        """The error types pydantic raises for a date or a value of another kind are mapped."""
+        with pytest.raises(ValidationError) as caught:
+            TypeAdapter(annotation).validate_json(json.dumps(value), strict=True)
+        assert field_error_code(caught.value.errors()[0]["type"]) == code
 
     @pytest.mark.parametrize(
         ("location", "expected"),

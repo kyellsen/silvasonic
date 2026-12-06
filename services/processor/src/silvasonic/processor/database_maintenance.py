@@ -132,8 +132,9 @@ def detection_cutoff(now: datetime, max_age_days: int | None) -> datetime | None
     ``None`` means the retention is off: no setting, ``0`` (the model's
     "never delete"), or a horizon so large that the cutoff lies before the
     first representable date.  No detection is that old, so treating such a
-    horizon as off deletes nothing it would have deleted; the model sets no
-    upper bound, so this check stays.  A negative number of days, which the
+    horizon as off deletes nothing it would have deleted.  The model caps the
+    horizon at 36500 days, which never overflows; this check stays for
+    settings built past its validation.  A negative number of days, which the
     model refuses, is off as well: it would put the cutoff in the future and
     delete every detection.
     """
