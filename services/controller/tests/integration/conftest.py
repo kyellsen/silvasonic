@@ -22,6 +22,22 @@ from silvasonic.test_utils.helpers import clean_database
 
 
 @pytest.fixture(autouse=True)
+def runtime_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The station's runtime directory, under this test's ``tmp_path``.
+
+    The Controller makes each Tier 2 container's status subdirectory there
+    and mounts it (ADR-0041 §5), so the directory the environment names, as
+    the gate sets it, is never written.  The Controller runs on the host
+    here: one path for its view and Podman's.
+    """
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime))
+    monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", str(runtime))
+    return runtime
+
+
+@pytest.fixture(autouse=True)
 async def _clean_db_tables(station_db: Path) -> AsyncIterator[None]:
     """Reset application tables around each test for parallel safety.
 

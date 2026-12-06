@@ -1,5 +1,7 @@
 """Integration tests for SystemWorkerEvaluator."""
 
+from pathlib import Path
+
 import pytest
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
@@ -88,7 +90,7 @@ async def test_evaluator_ignores_cloud_sync_module() -> None:
     assert [spec.name for spec in specs] == ["silvasonic-birdnet"]
 
 
-async def test_evaluator_builds_spec_for_the_bats_worker() -> None:
+async def test_evaluator_builds_spec_for_the_bats_worker(runtime_dir: Path) -> None:
     """The bat worker runs with limits, an expendable OOM score and its mounts (ADR-0020)."""
     async with get_session() as session:
         session.add(Module(id="bats", enabled=True))
@@ -104,12 +106,16 @@ async def test_evaluator_builds_spec_for_the_bats_worker() -> None:
     assert spec.oom_score_adj == 500
     assert spec.environment["SILVASONIC_INSTANCE_ID"] == "bats"
 
-    # Recordings read-only, its own workspace and the database read-write
+    # Recordings read-only; its own workspace, the database and its own
+    # runtime subdirectory read-write
     assert {m.target: m.read_only for m in spec.mounts} == {
         "/data/database": False,
         "/data/recorder": True,
         "/data/bats": False,
+        "/run/silvasonic/bats": False,
     }
+    (runtime,) = (m for m in spec.mounts if m.target == "/run/silvasonic/bats")
+    assert runtime.source == str(runtime_dir / "bats")
 
 
 async def test_evaluator_starts_both_analysis_workers() -> None:
