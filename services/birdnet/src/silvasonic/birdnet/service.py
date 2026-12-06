@@ -38,6 +38,7 @@ from silvasonic.core.database.pull import (
     count_pending,
     finish,
     release,
+    release_exhausted,
 )
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_session
@@ -581,13 +582,35 @@ class BirdNETService(SilvaService):
         if attempt > MAX_ATTEMPTS:
             log.error("birdnet.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
             await self._finish_recording(
-                recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED)
+                recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED, model=self.model.key)
             )
             self.stats.record_gave_up()
             return True
         if attempt > 1:
             log.warning("birdnet.claim_taken_over", recording_id=recording.id, attempt=attempt)
         return False
+
+    async def _release_exhausted(self) -> None:
+        """Let the model now loaded try what an earlier model gave up.
+
+        Runs at the start and after each change of model
+        (``silvasonic.core.database.pull.release_exhausted``); entries from
+        before the model was recorded count as V2.4's.  Best effort: a
+        database that fails here leaves the entries for the next start or
+        change.
+        """
+        try:
+            released = await release_exhausted(
+                ANALYZER_KEY,
+                self.model.key,
+                legacy_model=BIRDNET_V2_4.key,
+                each_chunk=self.health.touch,
+            )
+        except Exception as exc:
+            log.warning("birdnet.exhausted_release_failed", model=self.model.key, error=str(exc))
+            return
+        if released:
+            log.info("birdnet.exhausted_released", model=self.model.key, recordings=released)
 
     async def _release_claim(self, recording_id: uuid.UUID) -> None:
         """Give the claim back, uncounted the first time (``pull.release``).
@@ -776,6 +799,7 @@ class BirdNETService(SilvaService):
 
         if self.model.key != self.birdnet_config.model:
             self.failed_model = self.birdnet_config.model
+        await self._release_exhausted()
         self.health.update_status("birdnet", True, "idle")
         self.enrichment.start()
 
@@ -811,6 +835,7 @@ class BirdNETService(SilvaService):
                     self.health.update_status("birdnet", False, "no model could be loaded")
                     return
                 engine, labels = switched
+                await self._release_exhausted()
             # A new location invalidates every cached species mask
             if self.station_config and (
                 self.station_config.latitude != prev_lat
