@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +27,10 @@ from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.pull import (
     MAX_ATTEMPTS,
+    ClaimLostError,
     claim_attempt,
     claim_next,
+    claim_stamp,
     count_pending,
     finish,
     mark_skipped,
@@ -309,13 +310,22 @@ class BatsService(SilvaService):
         Only a failure of the analysis itself is stored as ``failed``. A
         database error while the result is stored reaches the loop, which
         retries soft (ADR-0030): the claim stays, runs out, and the next
-        attempt analyses the recording again and counts as one.
+        attempt analyses the recording again and counts as one. Every result
+        is stored under this claim (``claimed_at``); a claim lost meanwhile
+        raises ``ClaimLostError`` to the loop, and nothing after the store
+        (statistics, enrichment) happens.
         """
+        claimed_at = claim_stamp(recording.analysis_state, ANALYZER)
         attempt = claim_attempt(recording.analysis_state, ANALYZER)
         if attempt > MAX_ATTEMPTS:
             # Workers died on it again and again: give up instead of dying once more
             log.error("bats.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
-            await finish(ANALYZER, recording.id, AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED))
+            await finish(
+                ANALYZER,
+                recording.id,
+                AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED),
+                claimed_at=claimed_at,
+            )
             self.stats.record_gave_up()
             return
         if attempt > 1:
@@ -325,7 +335,12 @@ class BatsService(SilvaService):
         audio_path = self.recordings_dir / recording.raw_path
         if not audio_path.exists():
             log.error("bats.file_missing", path=str(audio_path))
-            await finish(ANALYZER, recording.id, AnalysisState.failed(REASON_FILE_MISSING))
+            await finish(
+                ANALYZER,
+                recording.id,
+                AnalysisState.failed(REASON_FILE_MISSING),
+                claimed_at=claimed_at,
+            )
             return
 
         self.health.update_status("bats", True, f"analyzing {recording.id}")
@@ -337,7 +352,10 @@ class BatsService(SilvaService):
             # The file is not at the rate its database row names
             log.warning("bats.unsupported_sample_rate", recording_id=recording.id, error=str(e))
             await finish(
-                ANALYZER, recording.id, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
+                ANALYZER,
+                recording.id,
+                AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED),
+                claimed_at=claimed_at,
             )
             self.stats.record_skipped(1, REASON_SAMPLE_RATE_UNSUPPORTED)
             return
@@ -347,7 +365,9 @@ class BatsService(SilvaService):
             # Deleted while it was read (the Janitor's Panic level) is no analysis error
             reason = REASON_FILE_MISSING if not audio_path.exists() else REASON_ERROR
             # Store the failure in state; the error text is in the log
-            await finish(ANALYZER, recording.id, AnalysisState.failed(reason))
+            await finish(
+                ANALYZER, recording.id, AnalysisState.failed(reason), claimed_at=claimed_at
+            )
             return
 
         # From here on every error is the database's: it is not caught here
@@ -360,7 +380,7 @@ class BatsService(SilvaService):
             windows_active=analysis.windows_active,
             trigger_min_frequency_hz=analysis.trigger_min_frequency_hz,
         )
-        await finish(ANALYZER, recording.id, state, detections)
+        await finish(ANALYZER, recording.id, state, detections, claimed_at=claimed_at)
         self.stats.record_analyzed(
             recording.id,
             time.perf_counter() - started,
@@ -371,17 +391,21 @@ class BatsService(SilvaService):
         # Handing over returns at once: no I/O, and nothing from the lookup comes back here
         self.enrichment.enqueue(detection.label for detection in detections)
 
-    async def _release_claim(self, recording_id: uuid.UUID) -> None:
+    async def _release_claim(self, recording: Recording) -> None:
         """Give the claim back, uncounted the first time (core ``pull.release``).
 
         Shielded, so that the stop that cancelled the analysis does not
         cancel this short transaction too. When it fails, the claim stays,
-        runs out and counts as an attempt.
+        runs out and counts as an attempt. A claim another worker holds by
+        now stays as it is.
         """
+        claimed_at = claim_stamp(recording.analysis_state, ANALYZER)
         try:
-            await asyncio.shield(release(ANALYZER, recording_id))
+            await asyncio.shield(release(ANALYZER, recording.id, claimed_at=claimed_at))
+        except ClaimLostError:
+            log.warning("bats.claim_lost", recording_id=recording.id, when="release")
         except Exception as exc:
-            log.warning("bats.claim_release_failed", recording_id=recording_id, error=str(exc))
+            log.warning("bats.claim_release_failed", recording_id=recording.id, error=str(exc))
 
     async def _register_model(self, info: AnalysisModelInfo) -> None:
         """Register the model's row, waiting out a database that is not available.
@@ -510,8 +534,13 @@ class BatsService(SilvaService):
                     # An orderly stop (SIGTERM cancels run()): the claim goes
                     # back uncounted. A hard kill leaves it to run out and
                     # count, which gives up a recording workers die on.
-                    await self._release_claim(recording.id)
+                    await self._release_claim(recording)
                     raise
+                except ClaimLostError:
+                    # Taken over after the lease ran out: the other worker's
+                    # result stands, this one is dropped (its clips stay, they
+                    # may be the files the other worker's rows name)
+                    log.warning("bats.claim_lost", recording_id=recording.id, when="finish")
 
             except Exception as exc:
                 # Soft-fail transient database errors (ADR-0030)
