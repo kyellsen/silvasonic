@@ -33,6 +33,7 @@ from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.recordings import enabled_analyzers
 from silvasonic.api.routes.storage import storage_usage
 from silvasonic.api.routes.sync import (
+    CONFIG_INVALID_REASON,
     failing_since,
     sync_failing_reason,
     sync_settings,
@@ -420,15 +421,18 @@ async def read_station(
     analysis = await cache.get(
         enabled, now, lambda: analysis_reading(session, enabled, now, lag), lag
     )
-    failing = sync.target_state == "set" and sync.state == "failing"
+    failing = sync.state == "failing"
+    reason = await sync_failing_reason(session, heartbeats) if failing else None
+    # A refused section has no start the station knows; an old failed upload is none.
+    since = await failing_since(session) if failing and reason != CONFIG_INVALID_REASON else None
     facts = StationFacts(
         rows=await microphone_rows(session),
         heartbeats=heartbeats,
         storage=await storage_usage(session, settings.API_STORAGE_PATH),
         clock_synced=clock_synced(heartbeats),
         sync=sync,
-        sync_failing_since=await failing_since(session) if failing else None,
-        sync_failing_reason=await sync_failing_reason(session, heartbeats) if failing else None,
+        sync_failing_since=since,
+        sync_failing_reason=reason,
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
         analysis=analysis.outcomes,
