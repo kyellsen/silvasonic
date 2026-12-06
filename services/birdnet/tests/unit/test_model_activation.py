@@ -26,6 +26,7 @@ from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+from silvasonic.test_utils.loops import budgeted
 from sqlalchemy.exc import OperationalError
 
 LABEL_FIXTURES = Path(__file__).parent.parent / "fixtures" / "labels"
@@ -273,7 +274,8 @@ async def _run_two_recordings(
     with (
         patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
         patch.object(service, "_refresh_config", side_effect=refresh),
-        patch.object(service, "_claim_next_recording", side_effect=claim),
+        # Budgeted: a loop that lost its sleep fails at once instead of spinning
+        patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted(claim))),
         patch.object(service, "_finish_recording", new=finish or AsyncMock()),
         patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
         patch.object(service, "_process_recording", new=process),
@@ -629,7 +631,8 @@ class TestLockedDatabaseAtRegistration:
         model_registration.side_effect = [LOCKED, None]
 
         sleep = loop_sleep(service)
-        await service.run()
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
+            await service.run()
 
         assert model_runtime.load_engine.call_count == 1
         assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
@@ -673,7 +676,8 @@ class TestLockedDatabaseAtRegistration:
         model_registration.side_effect = [TypeError("model_row() got 3 arguments"), None]
 
         loop_sleep(service)
-        await service.run()
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
+            await service.run()
 
         assert service.model is BIRDNET_V2_4
         assert [c.args[0] for c in model_registration.await_args_list] == [

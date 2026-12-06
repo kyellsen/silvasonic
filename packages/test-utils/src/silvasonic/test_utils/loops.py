@@ -42,9 +42,12 @@ def budgeted(side_effect: Any = None, budget: int = LOOP_BUDGET) -> Any:
     For a mock a loop calls on every round, ``_claim_next_recording`` say:
     should the loop lose its sleep, the test fails at once instead of
     spinning until pytest-timeout. ``side_effect`` is what the mock does
-    within the budget: ``None`` (return its ``return_value``), a value to
-    return, an exception, a list of results (one more call raises), or a
-    callable.
+    within the budget: ``None`` or a value to return, an exception, a list
+    of results (one more call raises), or a callable. A ``return_value``
+    set on the mock is not used: the mock returns what this returns.
+
+    The wrapper is a coroutine function, so it belongs on an ``AsyncMock``
+    only; on a ``MagicMock`` each call would return an unawaited coroutine.
     """
     results = iter(side_effect) if isinstance(side_effect, list) else None
     calls = 0
