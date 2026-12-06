@@ -122,7 +122,7 @@ A station on the v0.8.0 schema (PostgreSQL) cannot be migrated: it starts v0.9.0
 - [x] `just ci` passes, including smoke and system tests: GitHub run 47615115613 of "Silvasonic CI" on `dev` f1266e5f, 2026-12-06 (unit 3310, integration 1048, system 54 passed, then smoke and e2e); before it the local gate runs 16 to 20
 - [x] ~~Repeat the v0.8.1 measurement on the same hardware with the same script: SQLite against PostgreSQL, RAM per container, fsync load on the SD card~~ — outdated: there was no v0.8.1 measurement and no PostgreSQL station is left to compare against. The runs of 2026-12-05 already ran SQLite and give RAM per container and the SD card's writes and flushes ([hardware](../../hardware.md#runs-from-an-sd-card)); a run of hours is part of the V3.0 measurement in Phase 5
 - [ ] Release Checklist (Feature Release)
-- [ ] Station: rebuild images; the database is migrated, not recreated (ADR-0039 §2, amended 2026-12-06). The measurement device is not yet migrated to `0002`; its rollout through the prototype playbook is also the first start of a station's stack through the one-shot step
+- [ ] Station: rebuild images; the database is migrated, not recreated (ADR-0039 §2, amended 2026-12-06). Migrated on the measurement device on 2026-12-06: the step wrote its backup at version 1 and reached version 2 in 0.18 s, `ix_recordings_microphone_id` is gone and its successor there, no "database is locked". Because the play skipped stopping the old stack, the old code ran against version 2 for a while and refused it as Phase 4 says (Controller, Processor and BirdNET reported the newer schema; the Recorder recorded on, no audio lost). Left: the start of the new stack on version 2, the first start of a station's stack through the one-shot step
 
 ---
 
@@ -141,7 +141,7 @@ What the audit against `dev` f1266e5f found open, whether it blocks the v0.9.0 r
 
 | Task | Blocks v0.9.0? | Recommendation |
 | --- | --- | --- |
-| Station migrated to `0002` (Phase 7) | Yes | The proof that a station is migrated, not recreated: roll it out on the measurement device before the tag |
+| Station on `0002` (Phase 7) | Yes | Migrated on 2026-12-06; the new stack's start on version 2 is the last proof before the tag |
 | Release Checklist (Phase 7) | Yes | The release itself, after the station; it also brings §3 in line with the auto-merge workflow ([v0.8.1](milestone_0_8_1.md)) |
 | BirdNET+ V3.0 as the default: Containerfile and default (Phase 5) | No | The schema already records the model of every detection, and a new default is a setting value, no migration. Move it with its measurement unless that runs within days |
 | V3.0 against V2.4 on the Pi (Phase 5) | No | Measure before the default changes; it also sets the worker's memory limit (512 MB, below the 700 MB of the 12K build). Move with the line above |
