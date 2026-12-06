@@ -215,7 +215,8 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
     aria-hidden="true"
   >
     <span>kHz</span>
-    {#each ticks(0, recording.duration_s, 3).slice(1) as seconds (seconds)}
+    <!-- By place, not by value: a recording of no length has the same tick three times. -->
+    {#each ticks(0, recording.duration_s, 3).slice(1) as seconds, index (index)}
       <span>{formatNumber(seconds, i18n.locale, 0)} s</span>
     {/each}
   </div>
