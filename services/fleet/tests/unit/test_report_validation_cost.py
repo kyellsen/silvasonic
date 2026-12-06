@@ -14,6 +14,9 @@ LISTS = [("microphones",), ("status", "components"), ("detection_timeline", "ite
 
 #: Before 2026-12-06 a quarter MiB of ``{}`` as microphones made 1.2 million
 #: errors and took 5.7 s, on the event loop; now about 10 ms and 14 errors.
+#: The errors carry the claim without a clock.  The budget is CPU time of the
+#: test's thread, so a process the scheduler holds back under load does not
+#: count: by the wall clock a parallel unit stage once took 1.16 s.
 BUDGET_S = 1.0
 MOST_ERRORS = 20
 
@@ -43,10 +46,10 @@ class TestRefusedReports:
         body = _filled(example, path, item)
         assert len(body) <= MAX_REPORT_BYTES
 
-        started = time.perf_counter()
+        started = time.thread_time()
         with pytest.raises(ApiError) as refused:
             parse_report(body)
-        took_s = time.perf_counter() - started
+        took_s = time.thread_time() - started
 
         assert refused.value.status == 422
         assert 0 < len(refused.value.errors) <= MOST_ERRORS
