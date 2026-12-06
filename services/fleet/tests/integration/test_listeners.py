@@ -1,6 +1,7 @@
 """Two listeners: stations on the public one, reading and administration on loopback."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from silvasonic.fleet import listeners as listeners_module
 from silvasonic.fleet.app import FleetServer, public_app
-from silvasonic.fleet.listeners import Listeners
+from silvasonic.fleet.listeners import PUBLIC_MAX_HEADER_BYTES, Listeners
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from structlog.testing import capture_logs
@@ -182,6 +183,60 @@ class TestTwoSockets:
         assert refused.status_code == 503
         assert admin.status_code == 200, "the admin listener has no such limit"
         assert served.status_code == 200
+
+    async def test_an_endless_header_is_cut_off_without_a_proxy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """h11 bounds the headers; httptools filled the memory (review of 2026-12-06, S1)."""
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+        try:
+            host, port = Listeners.address(listeners.public)
+            reader, writer = await asyncio.open_connection(host, port)
+            writer.write(b"GET /api/v1/health HTTP/1.1\r\nHost: fleet\r\nX-Pad: ")
+            # Four times the bound, and no end of the headers: httptools
+            # would wait for more, holding all of it.
+            writer.write(b"x" * (4 * PUBLIC_MAX_HEADER_BYTES))
+            answer = b""
+            # The server answers 400 and closes; the close may arrive as a
+            # reset, the answer unread.
+            with contextlib.suppress(ConnectionError):
+                await writer.drain()
+                answer = await asyncio.wait_for(reader.read(), 5)
+            closed = reader.at_eof() or writer.is_closing() or answer == b""
+            writer.close()
+        finally:
+            listeners.stop()
+            await task
+
+        assert listeners.public.config.http == "h11"
+        assert answer == b"" or answer.startswith(b"HTTP/1.1 400"), answer[:80]
+        assert closed
+
+    async def test_a_refused_upload_does_not_keep_its_connection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A client without a token cannot go on feeding a body after its 401 (review B1, S1)."""
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+        try:
+            host, port = Listeners.address(listeners.public)
+            reader, writer = await asyncio.open_connection(host, port)
+            writer.write(
+                b"POST /api/v1/reports HTTP/1.1\r\nHost: fleet\r\n"
+                b"Authorization: Bearer sft_unknown\r\nContent-Length: 100000\r\n\r\n{"
+            )
+            await writer.drain()
+            answer = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+        finally:
+            listeners.stop()
+            await task
+
+        assert answer.startswith(b"HTTP/1.1 401")
+        assert b"connection: close" in answer.lower()
 
     async def test_when_one_listener_ends_the_other_ends_too(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
