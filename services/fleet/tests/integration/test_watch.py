@@ -630,6 +630,73 @@ class TestAMessageThatDoesNotLeave:
         ]
         assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
 
+    async def test_a_time_zone_the_server_cannot_load_does_not_hold_the_message(
+        self, fleet: Fleet, clock: FakeClock, watch: Watch, outbox: Outbox, example: dict[str, Any]
+    ) -> None:
+        """A name too long for a file made every round fail before any message (review M1)."""
+        for part in ("station", "detection_timeline"):
+            example[part]["timezone"] = "x" * 300
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == "Garten Nord is silent"
+        assert "UTC" in message.body
+
+    async def test_a_segment_outside_the_calendar_in_its_zone_does_not_hold_the_message(
+        self, fleet: Fleet, watch: Watch, outbox: Outbox, example: dict[str, Any]
+    ) -> None:
+        for part in ("station", "detection_timeline"):
+            example[part]["timezone"] = "Etc/GMT+12"
+        microphones = copy.deepcopy(example["microphones"])
+        microphones[0]["recording"]["last_segment_at"] = "0001-01-01T05:00:00Z"
+        await fleet.add("Garten Nord", microphones=microphones)
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title.endswith("records nothing")
+        assert message.body == "No segment since an unknown time."
+
+    async def test_a_round_that_fails_counts_as_alarms_that_do_not_leave(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Health turns 503 instead of staying 200 while nothing can be sent (review M1)."""
+        broken = True
+        real = watch_module.due_messages
+
+        async def due(*args: Any, **kwargs: Any) -> Any:
+            if broken:
+                raise RuntimeError("a message that cannot be read")
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(watch_module, "due_messages", due)
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        failed: list[str] = []
+        with capture_logs() as logs:
+            watch.start()
+            try:
+                await _until(lambda: any(e["event"] == "fleet.sending_failed" for e in logs))
+                clock.advance(seconds=watch_module.UNDELIVERED_AFTER_S)
+                undelivered = await client.get(HEALTH)
+                broken = False
+                await _until(lambda: not watch.undelivered())
+                delivered = await client.get(HEALTH)
+            finally:
+                await watch.stop()
+            failed = [e["event"] for e in logs if e["event"] == "fleet.sending_failed"]
+
+        assert failed
+        assert undelivered.status_code == 503
+        assert undelivered.json()["code"] == "messages_undelivered"
+        assert delivered.status_code == 200
+
     async def test_a_forgotten_station_sends_nothing_any_more(
         self,
         client: httpx.AsyncClient,

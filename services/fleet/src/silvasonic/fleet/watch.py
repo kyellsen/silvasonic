@@ -240,7 +240,11 @@ class Watch:
                 await self.send_due()
             except Exception:
                 # The next pass starts another round; the messages are still due.
+                # Until a round gets through they count as undelivered, so health
+                # tells the outside monitor once they have waited long enough.
                 logger.exception("fleet.sending_failed")
+                if self._undelivered_since is None:
+                    self._undelivered_since = self._clock()
                 return
             if not self._send_again:
                 return
