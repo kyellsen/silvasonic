@@ -1833,7 +1833,7 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails; `params.pending_count`, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are invalid, whether or not they name a target; `params.pending_count`, `null` without a target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
              * @example recording.stalled
              * @example station.silent
              * @example clock.unsynced
@@ -2037,12 +2037,17 @@ export interface components {
         AnalysisState: {
             /** @enum {string} */
             state: "pending" | "done" | "failed" | "skipped";
-            /** @description Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `error` */
+            /** @description Why it failed or was skipped; open enum, e.g. `file_missing`, `sample_rate_unsupported`, `attempts_exhausted`, `error` */
             reason?: string | null;
             finished_at?: components["schemas"]["NullableTimestamp"];
             detection_count?: number | null;
             /** @description Whether the analyzer's activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`) */
             activity?: boolean | null;
+            /**
+             * @description The model that gave up on the recording, as the analyzer's `model` setting names it; set only on `failed` with reason `attempts_exhausted`, since another model tries the recording again. `null` otherwise, and for an entry recorded before the analyzer named its model
+             * @example birdnet-2.4
+             */
+            model?: string | null;
         };
         Recording: {
             id: components["schemas"]["Uuid"];
@@ -2277,7 +2282,7 @@ export interface components {
              */
             secret?: string;
         };
-        /** @description The archive's budget (ADR-0040). It only reports and warns; it never holds an upload back. Present whether or not an archive exists: `phase: none` means no budget is set, "no archive" is `SyncStatus.target_state`. */
+        /** @description The archive's budget (ADR-0040). It only reports and warns; it never holds an upload back. Present whether or not an archive exists: `phase: none` means no budget is set, "no archive" is `SyncStatus.target_state`. While `SyncStatus.state` is `failing` with the reason `config_invalid`, these are the defaults and say nothing about the stored settings. */
         SyncArchive: {
             /**
              * @description Open enum. `none` no budget, `not_started` before `budget_start`, `running` within the pace, `ahead_of_pace` more used than the pace allows by now, `exhausted` the whole budget used, `ended` after `budget_end`.
@@ -2476,14 +2481,27 @@ export interface components {
              */
             budget_end: string | null;
         };
+        /** @description The `birdnet` section. Mirrors `BirdnetSettings` in `silvasonic.core.schemas.settings` field for field; that model is the source, and a change there changes this schema. */
         BirdnetSettings: {
-            /** @default 0.65 */
+            /**
+             * @description Probability a species must reach in an analysis window to be reported; at least BirdNET's own floor
+             * @default 0.65
+             */
             min_confidence: number;
-            /** @default 1 */
+            /**
+             * @description Slope on the model's logit; BirdNET-Analyzer's own range
+             * @default 1
+             */
             sensitivity: number;
-            /** @default 0 */
+            /**
+             * @description Overlap of consecutive analysis windows; below the 3 s window
+             * @default 0
+             */
             overlap_s: number;
-            /** @default 3 */
+            /**
+             * @description Audio kept before and after a detection's window in its clip
+             * @default 3
+             */
             clip_padding_s: number;
             /**
              * @description Which model analyses; a change takes effect at the worker's next cycle
@@ -2501,16 +2519,6 @@ export interface components {
              * @enum {string}
              */
             processing_order: "oldest_first" | "newest_first";
-            /**
-             * @description Report only species plausible at the station's location and season; needs a location
-             * @default true
-             */
-            location_filter: boolean;
-            /**
-             * @description Analyse only recordings made within this window
-             * @default null
-             */
-            window: components["schemas"]["TimeWindow"] | null;
         };
         /** @description The `bats` section. Mirrors `BatsSettings` in `silvasonic.core.schemas.bats` field for field; that model is the source, and a change there changes this schema. */
         BatsSettings: {
@@ -2524,13 +2532,26 @@ export interface components {
              * @default 0.25
              */
             clip_padding_s: number;
-            /** @default 1 */
+            /**
+             * @description Inference threads of the model; read when the worker starts
+             * @default 1
+             */
             thread_count: number;
             /**
              * @default oldest_first
              * @enum {string}
              */
             processing_order: "oldest_first" | "newest_first";
+            /**
+             * @description Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model
+             * @default 16
+             */
+            trigger_threshold_db: number;
+            /**
+             * @description Activity trigger: lower edge of the band it listens in; sound below it neither reaches the model nor counts as ultrasonic activity
+             * @default 9000
+             */
+            trigger_min_frequency_hz: number;
         };
         WeatherSettings: {
             /** @example open_meteo */
