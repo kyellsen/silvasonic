@@ -43,7 +43,7 @@ const FORMAT_LABELS: Record<ExportFormat, () => string> = {
             <a
               {...props}
               href={exportHref(exportQuery(format, filters, range.window, i18n.locale))}
-              download
+              download=""
               aria-describedby={limitId}
               data-testid={`discover-export-${format}`}
             >
