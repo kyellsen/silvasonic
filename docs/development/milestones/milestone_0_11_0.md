@@ -102,6 +102,14 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ---
 
+## Carried over from v0.9.0
+
+A task that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
+
+- [ ] Decide, with the review of detections in the interface, what the retention does with a reviewed detection (`review_state`): today it deletes it like every other. The retention is off by default (`detection_max_age_days` unset)
+
+---
+
 ## Out of Scope (Deferred)
 
 | Item                                    | Target Version |

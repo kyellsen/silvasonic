@@ -2,7 +2,7 @@
 
 **Autonomous Bioacoustic Recording Station for Raspberry Pi 5**
 
-> **Status:** v0.8.0 — BirdNET ✅
+> **Status:** v0.9.0 — Station Data Foundation ✅
 
 ---
 

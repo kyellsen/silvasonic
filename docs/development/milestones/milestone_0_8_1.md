@@ -2,7 +2,7 @@
 
 > **Target:** v0.8.1 — Patch release: bugs and unsafe defaults found in a review of v0.8.0
 >
-> **Status:** 🔨 Implemented, not released (audited against `dev` f1266e5f on 2026-12-06): every fix is in `dev`, together with the work of v0.9.0; there is no tag `v0.8.1`, and the version is still 0.8.0. Whether v0.8.1 gets a tag of its own or ships inside v0.9.0 is Kyell's decision (see [Not in `dev`](#not-in-dev-audit-2026-12-06))
+> **Status:** ✅ Done — shipped inside [v0.9.0](milestone_0_9_0.md) on 2026-12-06, without a tag of its own: every fix is in the release, and a v0.8.1 cut from `dev` would have carried the schema of v0.9.0
 >
 > **References:** [ADR-0011](../../adr/0011-audio-recording-strategy.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [Issue 002](../issues/002-ntp-time-jump.md), [Issue 006](../issues/006-controller-adopts-unhealthy-recorders.md), [Release Checklist](../release_checklist.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -88,12 +88,12 @@ This milestone was written after the work was done, to bring the roadmap back in
 ### Tasks
 
 - [x] Repair the diverged `main`: merge `origin/main` (three tree-identical PR merge commits) into the release line, so `main` can fast-forward again (`origin/main` equals `dev` at f1266e5f on 2026-12-06)
-- [ ] Decide one way to move `main`: the auto-merge workflow or the manual steps of the Release Checklist, not both. In use: `.github/workflows/auto_merge.yml` fast-forwards `main` after every green CI on `dev`; the [Release Checklist](../release_checklist.md) §3 still pushes `main` by hand
-- [ ] Gate check: `__version__`, root `pyproject.toml` and the ROADMAP status agree, and exactly one milestone is in progress. Not built: no check in `scripts/` compares them, and the ROADMAP shows v0.8.1 and v0.9.0 both in progress
+- [x] Decide one way to move `main`: the auto-merge workflow or the manual steps of the Release Checklist, not both. Decided with the release of v0.9.0: `.github/workflows/auto_merge.yml` fast-forwards `main` after every green CI on `dev`, and the [Release Checklist](../release_checklist.md) §3 no longer pushes `main` by hand
+- [x] ~~Gate check: `__version__`, root `pyproject.toml` and the ROADMAP status agree, and exactly one milestone is in progress~~ — moved to [v0.10.0](milestone_0_10_0.md#carried-over-from-v090): no check in `scripts/` compares them yet. They agree since the release commit of v0.9.0
 - [x] `just ci` passes (first green CI since 2026-08-17): GitHub run 47615115613 of "Silvasonic CI" on `dev` f1266e5f, 2026-12-06, through all stages (unit 3310, integration 1048 and system 54 passed)
 - [x] ~~Measure the release candidate on real hardware (Raspberry Pi 4, 4 GB, endurance SD card): RAM per container, CPU, storage writes including fsync load. The numbers feed the hardware and storage decisions of v0.9.0 and the ADRs of v0.13.0 and v0.14.0~~ — outdated: the measurement device is a Raspberry Pi 5 (8 GB, NVMe), and there is no v0.8.1 candidate to measure. The same figures were taken on 2026-12-05 from `dev` with `scripts/measure_station.py`, from the NVMe and from an endurance SD card ([hardware](../../hardware.md#measurement-device))
-- [ ] Version 0.8.1 in `packages/core/src/silvasonic/core/__init__.py`, `pyproject.toml`, `uv.lock`; ROADMAP and README status blocks. Still 0.8.0 on f1266e5f
-- [ ] Tag `v0.8.1` and push (human step, Release Checklist §3). No such tag; the last is `v0.8.0`
+- [x] ~~Version 0.8.1 in `packages/core/src/silvasonic/core/__init__.py`, `pyproject.toml`, `uv.lock`; ROADMAP and README status blocks~~ — superseded: the version went from 0.8.0 to 0.9.0
+- [x] ~~Tag `v0.8.1` and push (human step, Release Checklist §3)~~ — superseded: no such tag; the fixes of this milestone are in the tag `v0.9.0`
 - [x] ~~Station: rebuild images, add the column and indexes as described in the [database README](https://github.com/kyellsen/silvasonic/blob/main/services/database/README.md), note the Gateway password printed by `just start`~~ — outdated: the station database is SQLite now, and a schema change reaches a station as a migration ([ADR-0039](../../adr/0039-schema-migrations.md)), never by hand. The station step is [v0.9.0](milestone_0_9_0.md)'s, Phase 7
 
 ---
@@ -109,12 +109,12 @@ This milestone was written after the work was done, to bring the roadmap back in
 
 ---
 
-## Not in `dev` (audit 2026-12-06)
+## Closed with v0.9.0 (2026-12-06)
 
-What the audit against `dev` f1266e5f found open. None of it blocks [v0.9.0](milestone_0_9_0.md): every fix of this milestone is in `dev` and goes out with it.
+The audit against `dev` f1266e5f found three tasks open. They were settled with the release of [v0.9.0](milestone_0_9_0.md):
 
-| Task | State | Recommendation |
-| --- | --- | --- |
-| One way to move `main` | The auto-merge workflow moves it; the Release Checklist §3 still says `git push origin main` | Keep the workflow; the release of v0.9.0 brings the checklist in line |
-| Gate check of version and ROADMAP status | Not built | Into v0.9.0's release: a small check in the gate, or the release notes say why not |
-| Version 0.8.1, tag `v0.8.1` | Not done | No tag of its own: a v0.8.1 from `dev` would carry v0.9.0's schema. Close this milestone as part of v0.9.0, its fixes named in the v0.9.0 release notes. Kyell decides |
+| Task | Outcome |
+| --- | --- |
+| One way to move `main` | The auto-merge workflow; the Release Checklist §3 says so |
+| Gate check of version and ROADMAP status | Moved to [v0.10.0](milestone_0_10_0.md#carried-over-from-v090) |
+| Version 0.8.1, tag `v0.8.1` | No tag of its own; the fixes are named in the [release notes of v0.9.0](milestone_0_9_0.md#release-notes) |

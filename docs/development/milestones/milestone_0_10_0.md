@@ -113,6 +113,15 @@ Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`
 
 Service control (Phase 5), including the `modules` seed, is done.
 
+## Carried over from v0.9.0
+
+Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) and [v0.8.1](milestone_0_8_1.md) left open and that this milestone carries.
+
+- [ ] Gate check: `__version__`, the root `pyproject.toml` and the ROADMAP status block name the same version, and exactly one milestone of the ROADMAP is in progress
+- [ ] The API service reports a refused schema version in `/healthy`, as the other services do in their health component `database_schema`; today `/healthy` answers a plain ok and each request is refused with the 503 problem `database_schema_mismatch`
+
+---
+
 ## Out of Scope (Deferred)
 
 | Item                               | Target Version |

@@ -89,6 +89,15 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 
 ---
 
+## Carried over from v0.9.0
+
+Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
+
+- [ ] Reference hardware for v1.0.0 decided (Raspberry Pi 4 or 5, RAM), based on a measurement. Measured since 2026-12-05 on a Raspberry Pi 5, 8 GB, 1 TB NVMe ([hardware](../../hardware.md#measurement-device)): from the NVMe, from an endurance SD card, and five minutes at `mem=2G`. Not measured: 4 GB, a run of hours, BirdNET+ V3.0
+- [ ] ADR-0040 §2.6: the SD card and the smallest RAM a station runs on; with it ADR-0040 supersedes ADR-0015
+
+---
+
 ## Out of Scope (Deferred)
 
 | Item                                     | Target Version |

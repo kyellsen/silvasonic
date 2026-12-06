@@ -81,6 +81,16 @@ In this order, because each point changes what the next one measures:
 
 ---
 
+## Carried over from v0.9.0
+
+The bird model's tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open. They share ADR-0046 and the measurement beside running Recorders with the bat worker. What is built is recorded in [v0.9.0, Phase 5](milestone_0_9_0.md#phase-5-analysis-models-adr-0046).
+
+- [ ] The BirdNET image installs from `uv.lock` and fetches the BirdNET+ V3.0 files against the pins in `silvasonic.birdnet.models`; the default model moves to V3.0
+- [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU), both V3.0 builds, also for the station with 4 GB RAM; the result sets the default model and the worker's limits (ADR-0020). The 12K FP32 build peaked at 700 MB on x86_64, above the worker's 512 MB
+- [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09); moot for a model that states the group per class, as V3.0 does
+
+---
+
 ## Out of Scope (Deferred)
 
 | Item                                               | Target Version |
