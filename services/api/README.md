@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [api.md](../../docs/user_stories/api.md)
 
-**AS-IS:** Serves a mostly read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, the modules with their switch and state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures from the workspaces, read-only, and spectrograms rendered from the audio. One write — switching a module — and only while `SILVASONIC_API_WRITES_ENABLED` is on; no event streams, no sign-in.
+**AS-IS:** Serves a mostly read-only slice of the [Station API contract](../../docs/api/index.md) under `/api/v1`: meta, station identity and live status, microphones with their recording state, recordings, detections, species, statistics with recording coverage, storage and upload state, the modules with their switch and state, as JSON read from the station database and the services' heartbeats; and the media behind them — recordings' audio, detection clips and species pictures from the workspaces, read-only, and spectrograms rendered from the audio; the Tier 2 services' log lines, recent and live as Server-Sent Events. One write — switching a module — and only while `SILVASONIC_API_WRITES_ENABLED` is on; no other event stream, no sign-in.
 **Target:** The whole contract of [ADR-0032](../../docs/adr/0032-api-first-station-contract.md): writes to desired state, media, Server-Sent Events, and authentication with roles ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). Milestone: [v0.10.0](../../docs/development/milestones/milestone_0_10_0.md).
 
 > [!WARNING]
@@ -32,6 +32,7 @@
 *   The Recorder workspace, read-only: its disk usage, and the recordings' audio.
 *   The Analysis Worker workspaces (`birdnet`), read-only: detection clips and species pictures.
 *   The station computer's CPU, memory, temperature and uptime (`/proc`, `/sys/class/thermal`, via `psutil`).
+*   The Controller's log channel `silvasonic:logs` on Redis (Pub/Sub, [ADR-0022](../../docs/adr/0022-live-log-streaming.md)): every line the Tier 2 containers write, through one subscription per API process.
 
 ### Processing
 
@@ -42,7 +43,7 @@
 
 ### Outputs
 
-*   JSON responses, media files (`audio/wav`, `image/*`) streamed as they are stored, and greyscale spectrograms (`image/png`) rendered in memory. Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
+*   JSON responses, media files (`audio/wav`, `image/*`) streamed as they are stored, and greyscale spectrograms (`image/png`) rendered in memory, and log lines as Server-Sent Events (`text/event-stream`). Nothing is written: not to the database, not to Redis beyond the service's own heartbeat, not to disk.
 
 ## 4. Operational Constraints & Rules
 
@@ -51,7 +52,7 @@
 | **Immutable**    | Yes (configured by environment; settings rows are read per request)          |
 | **DB Access**    | Read-Only (`query_only`, lock-free WAL snapshots)                            |
 | **Concurrency**  | Event Loop (FastAPI / Uvicorn)                                               |
-| **State**        | Stateless                                                                    |
+| **State**        | Stateless, but for the newest log lines in memory (bounded; lost on restart) |
 | **Privileges**   | Rootless; no Podman socket, no device access                                 |
 | **Resources**    | Low                                                                          |
 | **QoS Priority** | `oom_score_adj=300` — Tier 1, above the Recorder (ADR-0020 §2.3); recording never depends on the API |
@@ -67,7 +68,10 @@
 | `SILVASONIC_API_STORAGE_PATH`                    | A path on the recordings' filesystem, measured for storage use | `/data/recorder`               |
 | `SILVASONIC_API_RECORDINGS_PATH`                 | Recorder workspace; recordings' paths are relative to it       | `/data/recorder`               |
 | `SILVASONIC_API_ANALYZER_WORKSPACES_PATH`        | Parent of one workspace per analyzer, named after it           | `/data`                        |
-| `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat and for reading everyone's         | `redis://redis:6379/0`         |
+| `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat, for reading everyone's, and for the log channel | `redis://redis:6379/0`         |
+| `SILVASONIC_API_LOG_BUFFER_LINES`                | Newest log lines kept in memory for `GET /logs` (1 … 10000)    | `1000`                         |
+| `SILVASONIC_API_LOG_STREAMS_MAX`                 | Log streams open at once; one more is `429` (1 … 32)           | `4`                            |
+| `SILVASONIC_API_LOG_HEARTBEAT_S`                 | Seconds between the comment lines that keep a log stream open  | `15.0`                         |
 | `SILVASONIC_API_STATUS_TIMEOUT_S`                | Longest a read of the heartbeats may take                      | `1.0`                          |
 | `SILVASONIC_API_WRITES_ENABLED`                  | Accept changes (`PATCH /modules/{id}`); off until sign-in exists (ADR-0034) | `false`                        |
 | `SILVASONIC_API_ANALYSIS_REFRESH_S`              | Seconds the analysis reading (alerts, `pending_count`) is reused | `60.0`                         |
@@ -96,6 +100,7 @@
 *   **Does NOT** transcode media: audio is served as the station stores it (WAV).
 *   **Does NOT** keep a metrics history (`GET /station/metrics` stays `planned`): `/station/status` carries the current readings.
 *   **Does NOT** start, stop or inspect containers (Controller's job), render HTML or terminate TLS (Gateway's job).
+*   **Does NOT** read the logs of Tier 1 services (Controller, Processor, API, Gateway, Redis): no Podman socket, no log files; it serves only what the Controller forwards.
 *   **Does NOT** touch audio capture; recording continues when the API is down.
 
 ## 8. Implementation Details (Domain Specific)
@@ -114,6 +119,7 @@
 *   **Upload state** (`GET /sync`, `GET /sync/uploads`, `routes/sync.py`). From the `cloud_sync` module, the `sync` settings, the `uploads` rows and the Upload Worker's health; the target is shown without user name or password when they are stored encrypted, and with an allow-list of plain options only. `target_state` says whether an archive exists (`off`, `no_target`, `set`); only an archive owes anything, so `pending_count` and `pending_bytes` are `null` unless it is `set`, here, in `StationStatus.sync` and for the alert `sync.failing`. `last_connection_error_at` is the newest attempt the Upload Worker marked `"kind": "connection"` (`silvasonic.core.schemas.cloud_sync.CONNECTION_ERROR_KIND`); newer than `last_success_at` means the target is unreachable.
 *   **Media** (`media.py`). Files are opened for reading and never locked; the Recorder promotes a segment by renaming it before the Indexer records it, so a served file is complete. A file opened before the response starts is sent whole even if the Janitor deletes it meanwhile. One byte range per request (RFC 9110), which is what audio players ask; a malformed or multiple range gets the whole file, a range past the end a `416` problem. `ETag` and `Cache-Control` (recordings and clips `immutable`, pictures revalidated daily) spare a phone the second download. A stored path that leaves its workspace is refused (`410`). A gone file is `410 media_unavailable`; an entry without media `404`.
 *   **Spectrograms** (`GET /recordings/{id}/spectrogram`, `spectrogram.py`). For ultrasound, which the browser cannot draw; `raw` by default. An 8-bit greyscale PNG without palette, axes or text — the client colours it — with time, frequency and level mapped as the contract describes. Each pixel is the loudest value of its cell, so a 2-ms bat call survives a 10-s image. **Bounded:** one rendering at a time in a worker thread, at most two requests waiting up to 5 s, then `503 busy` with `Retry-After`; the file is read in blocks, so memory does not grow with its length; nothing is written to disk; a strong `ETag` and `immutable` let the client keep the image. Measured on the workstation (Core Ultra 9 285H, one thread) for 10 s at 384 kHz: 70 ms and 15 MiB peak at 1200 × 400, 280 ms and 35 MiB at the contract's largest 4000 × 2000; `numpy` adds 8 MiB to the process.
+*   **Log lines** (`GET /logs`, `GET /logs/stream`, `logs.py`, `routes/logs.py`). **Covered:** what the Controller forwards on `silvasonic:logs` (ADR-0022) — the containers it manages, Tier 2 only: each Recorder (`recorder:<hardware id>`) and the analysis workers (`birdnet`, `bats`). **Not covered:** Controller, Processor (Indexer, Janitor, Upload Worker), API, Gateway, Redis; nothing reads them another way. One `LogHub` per process holds one subscription from start to shutdown and keeps the newest `SILVASONIC_API_LOG_BUFFER_LINES` (1000) lines in memory: `GET /logs` pages through them newest first with the contract's filters, and they are gone with a restart. A stream is a queue of 256 lines filled by the hub, filtered as a line is handed over; a client that reads too slowly loses lines, never the API's memory. A stream holds no Redis connection of its own: an idle open stream costs one queue, one task and a comment line every `SILVASONIC_API_LOG_HEARTBEAT_S` (15 s). At most `SILVASONIC_API_LOG_STREAMS_MAX` (4) streams are open at once; one more is `429 rate_limited` with `Retry-After: 30`. A client that goes away releases its stream at once. While Redis cannot be read both routes answer `503 log_source_unavailable` with `Retry-After: 5`, open streams end, and the hub connects again after 1, 2, 5, 10, then every 30 s. On SIGTERM the server ends every stream before it waits for open connections (`StationServer`, `__main__.py`), so an open stream never holds the shutdown. **A line is data:** control characters and terminal escapes are removed, a URL's credentials (`scheme://user:password@`) masked, a message cut at 2000 characters (`fields.truncated`), a field at 1000, and a payload over 64 KiB or not of the forwarder's shape (`silvasonic.core.schemas.logs.LogPayload`) dropped. The Tier 2 containers log with structlog's console renderer while their `SILVASONIC_DEVELOPMENT_MODE` is not `false` — today always, as the Controller does not set it — so the forwarder marks every line `raw`; the level is read from the renderer's `[level]` token, `info` without one, and the line carries `fields.raw`. The forwarder passes on `logger`, `exc_info` and `stack_info` only, so a JSON line's other keys (its context, a formatted `exception`) do not arrive. The responses carry `Cache-Control: no-store` and `X-Accel-Buffering: no`; the Gateway's `reverse_proxy` flushes `text/event-stream` at once and compresses nothing, so the Caddyfile needs no change.
 *   **Bandwidth.** A 10-second segment is about 0.96 MB processed (48 kHz) and 7.7 MB raw (384 kHz); a clip about 0.9 MB. The contract offers WAV only; a compressed format is a contract change, not built silently.
 *   **Time zone.** `GET /station` gives the station's IANA time zone (`station.timezone`), `null` until it is set. It is the default of every statistic's `timezone` parameter; while it is unset, or names a zone the time zone database does not know, the statistics count in UTC. Every time on the wire stays UTC. The language is English until it becomes a setting.
 *   **Names by language** (`localization.py`). `common_name` and `description` follow one chain: the languages of `Accept-Language`, then English, then the scientific name (a description: `null`). A species carries its full dictionaries; a detection only the chosen name (a dictionary of dozens of languages per row would weigh more than the page). Detections and species answer with `Vary: Accept-Language`; they carry no `ETag` yet, so none has to tell languages apart.
