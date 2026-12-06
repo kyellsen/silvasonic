@@ -46,3 +46,15 @@ class TestWorkspaceNameSuffix:
         mic = _mic("1-1", workspace_name="generic-usb-p1d1-2")
         assert generate_workspace_name("generic_usb", mic) == "generic-usb-p1d1-2"
         assert generate_workspace_name("rode_nt_usb", mic) == "generic-usb-p1d1-2"
+
+    def test_without_serial_or_bus_path_the_card_index_names(self) -> None:
+        """The last fallback, unstable across reboots (review L4)."""
+        mic = Microphone(
+            hardware_id="0d8c-0014-card3",
+            hardware={"usb_serial": None, "usb_bus_path": None, "alsa_card_index": 3},
+        )
+        assert generate_workspace_name("generic_usb", mic) == "generic-usb-c003"
+
+    def test_empty_hardware_names_card_zero(self) -> None:
+        mic = Microphone(hardware_id="0d8c-0014-none", hardware={})
+        assert generate_workspace_name("generic_usb", mic) == "generic-usb-c000"

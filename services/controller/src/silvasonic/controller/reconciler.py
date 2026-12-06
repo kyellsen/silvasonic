@@ -126,8 +126,8 @@ class MicrophoneStateEvaluator:
         """Initialize with empty rate-limiting sets for warnings."""
         self._warned_profiles: set[str] = set()
         # Holds of the latest `evaluate()`, each with the cycles it has lasted.
-        self._held: dict[tuple[str, str, str], int] = {}
-        self._held_now: dict[tuple[str, str, str], int] = {}
+        self._held: dict[tuple[str, str], int] = {}
+        self._held_now: dict[tuple[str, str], int] = {}
 
     async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
         """Query eligible microphones and build Tier2ServiceSpecs.
@@ -196,7 +196,7 @@ class MicrophoneStateEvaluator:
 
         specs = self._one_spec_per_name(built, failed)
         self.failed_hardware_ids = frozenset(failed)
-        self._release_holds()
+        self._release_holds({m.hardware_id for m, _ in built} - failed)
         log.debug("reconciler.evaluated", eligible_count=len(specs))
         return specs
 
@@ -239,8 +239,11 @@ class MicrophoneStateEvaluator:
         A hold that ends within ``warn_after`` cycles (a first profile from
         the API waits one scan) is logged at info level only.  A hold that
         ends and comes back, or comes back for another reason, warns again.
+        A hold is one microphone held for one reason: a fact that changes
+        while it lasts, such as a profile the API changes again before the
+        name is claimed, does not start it anew.
         """
-        key = (event, microphone.hardware_id, repr(sorted(facts.items())))
+        key = (event, microphone.hardware_id)
         cycles = self._held.get(key, 0) + 1
         self._held_now[key] = cycles
         if cycles == warn_after:
@@ -250,11 +253,19 @@ class MicrophoneStateEvaluator:
         else:
             log.debug(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
 
-    def _release_holds(self) -> None:
-        """Forget the holds this `evaluate()` did not see again."""
-        for event, hardware_id, _facts in self._held.keys() - self._held_now.keys():
+    def _release_holds(self, recording: set[str]) -> None:
+        """Forget the holds this `evaluate()` did not see again.
+
+        ``reconciler.microphone_released`` only for a microphone that has a
+        Recorder spec now.  One that left the query (disabled, unplugged,
+        unenrolled) or is held for another reason ends its hold with
+        ``reconciler.microphone_hold_ended``.
+        """
+        for event, hardware_id in self._held.keys() - self._held_now.keys():
             log.info(
-                "reconciler.microphone_released",
+                "reconciler.microphone_released"
+                if hardware_id in recording
+                else "reconciler.microphone_hold_ended",
                 hardware_id=hardware_id,
                 reason=event.removeprefix("reconciler."),
             )
