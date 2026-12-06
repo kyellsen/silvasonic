@@ -14,7 +14,7 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -76,6 +76,8 @@ def api_on(
     workspace: Path | None = None,
     *,
     writes: bool = False,
+    volumes: Sequence[tuple[str, str, str]] = (),
+    environment: Mapping[str, str] | None = None,
 ) -> Generator[DockerContainer]:
     """The Station API on ``network`` under the alias the Caddyfile names.
 
@@ -86,6 +88,9 @@ def api_on(
         workspace: A directory with ``recorder`` and ``birdnet``, mounted
             read-only as in ``compose.yml``; none if omitted.
         writes: ``SILVASONIC_API_WRITES_ENABLED``; off, a station's default.
+        volumes: Further mounts as ``(host, container, mode)``, such as the
+            runtime directory's of ``compose.yml``.
+        environment: Further variables.
     """
     require_image("silvasonic_api")
     api = (
@@ -102,6 +107,10 @@ def api_on(
         ).with_volume_mapping(str(workspace / "birdnet"), "/data/birdnet", "ro,z")
     if writes:
         api = api.with_env("SILVASONIC_API_WRITES_ENABLED", "true")
+    for host, target, mode in volumes:
+        api = api.with_volume_mapping(host, target, mode)
+    for key, value in (environment or {}).items():
+        api = api.with_env(key, value)
     api.start()
     try:
         wait_for_http(api.get_container_host_ip(), int(api.get_exposed_port(8000)))
