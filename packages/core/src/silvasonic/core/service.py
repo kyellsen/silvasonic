@@ -152,8 +152,9 @@ class SilvaService:
         without end. The service stays up like one that refuses the
         database's schema version (ADR-0039): its health endpoint answers
         ``503`` with *details*, its heartbeats go on and report the error,
-        which does not make the Controller replace an analysis worker
-        (``silvasonic.controller.reconciler.WORKER_SERVICES``), and the next
+        and it keeps touching the liveness watchdog, so they also report
+        ``live``; that does not make the Controller replace an analysis
+        worker (``silvasonic.controller.reconciler.WORKER_SERVICES``), and the next
         start of the container, after an update for example, tries again.
 
         Args:
