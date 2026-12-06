@@ -19,7 +19,7 @@
 
 ### Hardware Platform
 - **Raspberry Pi 5** as the compute node
-- **Local disk (SD card or SSD)**: an endurance SD card on the reference station, an NVMe SSD where many Recorders or an ultrasonic microphone write ([ADR-0049](docs/adr/0049-reference-hardware-media-and-platforms.md))
+- **Local disk (SD card or SSD)**: an endurance SD card on the reference station, an NVMe SSD where many Recorders or an ultrasonic microphone write ([ADR-0049](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0049-reference-hardware-media-and-platforms.md))
 - Professional-grade audio interface for full-spectrum capture
 
 ### Soundscape Scope
