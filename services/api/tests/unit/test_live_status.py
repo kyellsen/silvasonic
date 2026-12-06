@@ -22,9 +22,10 @@ from silvasonic.api.routes.sync import (
     error_kind,
     failing_reason,
     target_of,
+    target_only,
     target_state_of,
-    within_window,
 )
+from silvasonic.core.archive import within_window
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
@@ -401,9 +402,31 @@ class TestSyncReading:
         ],
     )
     def test_window(self, window: tuple[str, str] | None, hour: int, inside: bool) -> None:
-        """The window is UTC, may cross midnight, and is empty when start equals end."""
+        """In UTC, the window may cross midnight and is empty when start equals end."""
         span = TimeWindow(start=window[0], end=window[1]) if window else None
-        assert within_window(span, NOW.replace(hour=hour)) is inside
+        assert within_window(span, UTC, NOW.replace(hour=hour)) is inside
+
+    @pytest.mark.parametrize(
+        ("value", "remote_type", "host"),
+        [
+            (
+                {"remote_type": "sftp", "remote_config": {"host": "nas"}, "poll_interval_s": 0},
+                "sftp",
+                "nas",
+            ),
+            ({"remote_type": "sftp", "remote_config": "host=nas"}, "sftp", None),
+            ({"remote_type": 7}, None, None),
+            (["sftp"], None, None),
+        ],
+    )
+    def test_a_refused_section_keeps_its_target(
+        self, value: object, remote_type: str | None, host: str | None
+    ) -> None:
+        """Only the target of a refused ``sync`` section is read; the rest is not acted on."""
+        settings = target_only(value)
+        assert settings.remote_type == remote_type
+        assert settings.remote_config.get("host") == host
+        assert settings.poll_interval_s == 30
 
     def test_target(self) -> None:
         """Encrypted values stay hidden; plain options and the server are shown."""
@@ -449,6 +472,7 @@ class TestSyncReading:
             (None, "target_full", "target_full"),
             (None, "target_failing", "target_failing"),
             (None, None, "upload_failed"),
+            ("error: config_invalid", None, "config_invalid"),
             (None, "checksum", "upload_failed"),
         ],
     )

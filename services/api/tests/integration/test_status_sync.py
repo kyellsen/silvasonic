@@ -1,6 +1,6 @@
 """Integration tests: GET /station/status, /sync and /sync/uploads."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -355,6 +355,55 @@ class TestSync:
         assert body["target"]["url"] == "backup.example.org"
         assert body["target"]["username"] == "station"
         assert body["target"]["has_secret"] is True
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            {"poll_interval_s": 0},
+            {"window": {"start": "25:00", "end": "06:00"}},
+            {"archive": {"budget_bytes": 1000}},
+        ],
+        ids=["a field", "the window", "only the archive"],
+    )
+    async def test_a_refused_section_is_failing_with_its_target(
+        self, client: httpx.AsyncClient, station: Station, broken: dict[str, Any]
+    ) -> None:
+        """The Upload Worker uploads nothing from a refused row; the API says so, target shown."""
+        await station.modules(cloud_sync=True)
+        await _sync_settings(
+            station, remote_type="sftp", remote_config={"host": "backup.example.org"}, **broken
+        )
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0))
+        body = (await client.get("/api/v1/sync")).json()
+        assert (body["target_state"], body["state"]) == ("set", "failing")
+        assert body["target"]["url"] == "backup.example.org"
+        assert body["pending_count"] == 1
+        assert body["archive"]["budget_bytes"] is None
+
+    async def test_the_window_is_the_station_wall_clock(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A window open now in UTC is closed on the clock of a station 14 hours ahead."""
+        now = datetime.now(UTC)
+        window = {
+            "start": (now - timedelta(minutes=30)).strftime("%H:%M"),
+            "end": (now + timedelta(minutes=30)).strftime("%H:%M"),
+        }
+        await station.modules(cloud_sync=True)
+        await _sync_settings(
+            station, remote_type="sftp", remote_config={"host": "nas"}, window=window
+        )
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0))
+        assert (await client.get("/api/v1/sync")).json()["state"] == "uploading"
+
+        await station.add(
+            SettingsSection(section="station", value={"timezone": "Pacific/Kiritimati"})
+        )
+        assert (await client.get("/api/v1/sync")).json()["state"] == "waiting_for_window"
 
     async def test_uploads_newest_first_with_filters_and_paging(
         self, client: httpx.AsyncClient, station: Station
