@@ -26,6 +26,7 @@ from pathlib import Path
 
 import structlog
 from fastapi import APIRouter
+from silvasonic.api.clips import CLIP_SIZES
 from silvasonic.api.deps import Session, Settings
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.sync import target_state
@@ -202,6 +203,8 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
     growth = growth_per_day(
         await written_per_microphone(session, datetime.now(UTC) - GROWTH_WINDOW)
     )
+    raw, processed = int(on_disk[0]), int(on_disk[1])
+    clips = await CLIP_SIZES.get(settings.API_ANALYZER_WORKSPACES_PATH, settings.API_STORAGE_PATH)
     return v1.Storage(
         **current.model_dump(),
         thresholds=v1.StorageThresholds(
@@ -210,7 +213,10 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
             emergency_percent=thresholds.emergency_percent,
         ),
         breakdown=v1.StorageBreakdown(
-            recordings_raw_bytes=int(on_disk[0]), recordings_processed_bytes=int(on_disk[1])
+            recordings_raw_bytes=raw,
+            recordings_processed_bytes=processed,
+            clips_bytes=clips,
+            other_bytes=None if clips is None else max(0, usage.used - raw - processed - clips),
         ),
         growth_bytes_per_day=growth,
         days_until_cleanup=days_until_cleanup(

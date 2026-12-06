@@ -1815,7 +1815,7 @@ components:
       description: '`normal`: nothing is deleted. From `warning` on the oldest recordings go first, with rising urgency.'
     SpeciesCategory:
       type: string
-      enum: [bird, bat, mammal, amphibian, insect, human, environment, other]
+      enum: [bird, bat, mammal, amphibian, reptile, fish, insect, arachnid, human, environment, other]
       description: Open enum. `human` and `environment` are sound classes an analyzer reports that are not species, such as speech or engines.
 
     # ───── errors ─────
@@ -2113,7 +2113,7 @@ components:
         sync:
           type: object
           properties:
-            state: {type: string}
+            state: {type: string, enum: [disabled, unconfigured, idle, uploading, waiting_for_window, failing], description: As in `SyncStatus.state`}
             pending_count: {type: [integer, 'null'], description: As in `SyncStatus`; `null` unless an archive target is set}
         alerts:
           type: object
@@ -2590,8 +2590,8 @@ components:
               properties:
                 recordings_raw_bytes: {type: integer, format: int64}
                 recordings_processed_bytes: {type: integer, format: int64}
-                clips_bytes: {type: integer, format: int64}
-                other_bytes: {type: integer, format: int64}
+                clips_bytes: {type: integer, format: int64, description: 'The analyzers'' clips on the same filesystem, summed at most every five minutes; absent where the station cannot see them'}
+                other_bytes: {type: integer, format: int64, description: 'Everything else on the filesystem: `used_bytes` minus recordings and clips, never below 0; absent with `clips_bytes`'}
             growth_bytes_per_day: {type: [number, 'null'], description: Bytes a day at the rate the microphones recorded at in the last 24 hours; pauses and a young station's first hours do not lower it}
             days_until_cleanup: {type: [number, 'null'], description: Until the warning threshold at the current growth; `null` when unknown or already cleaning}
             oldest_recording_at: {$ref: '#/components/schemas/NullableTimestamp'}
@@ -2608,7 +2608,7 @@ components:
       type: object
       required: [type, has_secret]
       properties:
-        type: {type: string, enum: [webdav, s3, sftp], description: Open enum}
+        type: {type: string, enum: [webdav, s3, sftp, drive], description: 'Open enum: the rclone backend; another one the station is configured with is reported as it is'}
         url: {type: [string, 'null'], description: Server address without credentials}
         path: {type: [string, 'null'], description: Folder or bucket prefix}
         username: {type: [string, 'null']}

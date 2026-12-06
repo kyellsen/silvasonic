@@ -349,6 +349,9 @@ class MicrophoneProfile(ProfileConfig):
     there is served without a change here, plus what only the station knows.
     """
 
+    #: The format version of the profile file: the Recorder's concern, not a
+    #: client's, so it stays off the wire.
+    schema_version: str = Field(default="2.0", exclude=True)
     #: Shipped with the software; read-only.
     built_in: bool
     #: A microphone names this profile.
@@ -573,6 +576,11 @@ class StorageBreakdown(BaseModel):
 
     recordings_raw_bytes: int
     recordings_processed_bytes: int
+    #: The analyzers' clips on the same filesystem; left out where the station
+    #: cannot see their workspaces (``silvasonic.api.clips``).
+    clips_bytes: int | None = omitted()
+    #: Everything else the filesystem holds; left out with ``clips_bytes``.
+    other_bytes: int | None = omitted()
 
 
 class Storage(StorageUsage):
@@ -596,7 +604,7 @@ class Storage(StorageUsage):
 class SyncTarget(BaseModel):
     """The configured remote target, without its secret (``SyncTarget``)."""
 
-    #: Open enum: ``webdav``, ``s3``, ``sftp``, and whatever rclone backend is set.
+    #: Open enum: ``webdav``, ``s3``, ``sftp``, ``drive``, and whatever rclone backend is set.
     type: str
     url: str | None
     path: str | None
@@ -690,7 +698,7 @@ class Module(BaseModel):
     enabled: bool
     state: ModuleState
     message: str | None = None
-    activity: ModuleActivity | None = None
+    activity: ModuleActivity
     updated_at: AwareDatetime
 
 
