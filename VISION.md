@@ -11,7 +11,7 @@
 > **Data Capture Integrity is paramount.** 
 > Any operation that risks the continuity of sound recording is forbidden.
 
-**TO-BE:** The system is designed to run autonomously for **years** without human intervention, buffering data locally on high-speed NVMe storage and synchronizing with central servers (e.g., Nextcloud) via a **Store & Forward** architecture.
+**TO-BE:** The system is designed to run autonomously for **years** without human intervention, buffering data on its local disk (SD card or SSD) and synchronizing with central servers (e.g., Nextcloud) via a **Store & Forward** architecture.
 
 ---
 
@@ -19,7 +19,7 @@
 
 ### Hardware Platform
 - **Raspberry Pi 5** as the compute node
-- **NVMe SSD** for high-throughput, reliable local storage
+- **Local disk (SD card or SSD)**: an endurance SD card on the reference station, an NVMe SSD where many Recorders or an ultrasonic microphone write ([ADR-0049](docs/adr/0049-reference-hardware-media-and-platforms.md))
 - Professional-grade audio interface for full-spectrum capture
 
 ### Soundscape Scope
@@ -29,7 +29,7 @@
 **AS-IS:** All services run in **Podman containers** (see ADR-0004). Processes run as root inside the container for simplicity; Podman's rootless mode maps container-root to an unprivileged host user automatically. This maximizes security and isolation while simplifying deployment and updates on remote devices.
 
 ### Store & Forward
-**TO-BE:** Recordings are written to local NVMe storage first. Synchronization to central infrastructure happens opportunistically — the station never depends on network connectivity for its primary mission.
+**TO-BE:** Recordings are written to the local disk (SD card or SSD) first. Synchronization to central infrastructure happens opportunistically — the station never depends on network connectivity for its primary mission.
 
 ---
 
@@ -59,7 +59,7 @@
 
 | Service    | Role                                                                                                                          | Criticality   | Status    |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------- |
-| **recorder** | Critical path. Managed directly by Controller via Profile Injection (No DB Access). Captures audio via FFmpeg subprocess (ADR-0024), writes dual-stream output (Raw Native & Processed 48kHz) to NVMe. 🔮 Will send a live Opus stream to Icecast | Critical     | ✅ AS-IS    |
+| **recorder** | Critical path. Managed directly by Controller via Profile Injection (No DB Access). Captures audio via FFmpeg subprocess (ADR-0024), writes dual-stream output (Raw Native & Processed 48kHz) to the local disk. 🔮 Will send a live Opus stream to Icecast | Critical     | ✅ AS-IS    |
 
 | **birdnet**  | On-device inference for avian species classification                                                                                                   | Core Feature   | 🔨 In Progress |
 | **bats** | On-device inference for bat species classification                                                                                                    | Optional Feature | 🔨 In Progress |
