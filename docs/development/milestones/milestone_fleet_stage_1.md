@@ -190,6 +190,14 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ---
 
+## Network Setup: Wi-Fi (ADR-0048)
+
+> **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md) (§2.7). Not part of the 72-hour goal below.
+
+- [ ] Station report: optional network fields (type, signal, link rate, connected since; no network name, no addresses); ADR-0047 and `docs/api/fleet-openapi.yaml` follow
+
+---
+
 ## Remaining Until Two Stations Report for 72 Hours (TO-BE)
 
 The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-06:
