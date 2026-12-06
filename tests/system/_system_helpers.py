@@ -123,6 +123,7 @@ def podman_run(
     volumes: list[str] | None = None,
     network: str,
     network_aliases: list[str] | None = None,
+    labels: dict[str, str] | None = None,
 ) -> str:
     """Start a container via podman run. Returns container ID.
 
@@ -139,6 +140,8 @@ def podman_run(
         volumes: Volume mount specifications.
         network: Podman network to join.
         network_aliases: DNS aliases for the container on the network.
+        labels: Container labels, e.g. the ``io.silvasonic.*`` labels the
+            Controller sets.
     """
     cmd = [
         "podman",
@@ -165,6 +168,9 @@ def podman_run(
                 msg = f"{name} needs the database, but no system_db fixture is active"
                 raise RuntimeError(msg)
             cmd.extend(["-v", f"{_ACTIVE_DB_DIR}:{DB_DIR_IN_CONTAINER}:z"])
+    if labels:
+        for k, v in labels.items():
+            cmd.extend(["--label", f"{k}={v}"])
     if publish:
         for port_spec in publish:
             cmd.extend(["-p", port_spec])
