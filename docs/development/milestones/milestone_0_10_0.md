@@ -113,6 +113,17 @@ Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`
 
 Service control (Phase 5), including the `modules` seed, is done.
 
+## Network Setup: Wi-Fi (ADR-0048)
+
+> **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md): Wi-Fi is part of the product, a station keeps known networks, and a password goes straight to NetworkManager. The host side, the network helper, is built with [v0.11.0](milestone_0_11_0.md); until it exists the routes answer `503`.
+
+- [ ] Contract: the eight network operations of ADR-0048 §2.8 in `docs/api/openapi.yaml`. It is a wagon of its own, announced to the Station app as a changed contract
+- [ ] `api`: routes for `/network` against the network helper's socket; `503 network_unavailable` without it; a password is never logged and never answered (`has_password`)
+- [ ] `api`: `409` without `confirm: true` when a change cuts the last uplink
+- [ ] Tests: contract and route tests against a fake helper socket
+
+---
+
 ## Carried over from v0.9.0
 
 Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) and [v0.8.1](milestone_0_8_1.md) left open and that this milestone carries.

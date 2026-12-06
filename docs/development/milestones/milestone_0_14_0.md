@@ -89,6 +89,16 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 
 ---
 
+## Network Setup: Wi-Fi (ADR-0048)
+
+> **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md).
+
+- [ ] A/B image: NetworkManager's profiles and the Wi-Fi country live on the persistent partition (ADR-0044)
+- [ ] The installer asks for the Wi-Fi country and, optionally, the first network
+- [ ] Each unit gets the password of its setup access point, printed on the unit
+
+---
+
 ## Carried over from v0.9.0
 
 Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
