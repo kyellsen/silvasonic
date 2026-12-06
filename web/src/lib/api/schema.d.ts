@@ -729,7 +729,7 @@ export interface paths {
         };
         /**
          * Species with their detection statistics
-         * @description With `from`/`to`, `stats` covers that window; without, the whole history. `detected=true` leaves out species never detected in the window.
+         * @description With `from`/`to`, `stats` covers that window; without, the whole history. `detected=true` leaves out species never detected in the window. `detection_count` sorts the fewest detections first (the rarest species); in every order but `name`, species never detected in the window come last.
          */
         get: operations["listSpecies"];
         put?: never;
@@ -826,6 +826,26 @@ export interface paths {
         };
         /** Detections by hour of day and date */
         get: operations["getDetectionHeatmap"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/stats/detections/confidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Detections per tenth of confidence
+         * @description A histogram of the analyzers' confidence: the detections of the window in ten bands of a tenth each, from the hourly counts that keep the confidence in tenths. Like the other detection statistics it counts detections later rejected in review.
+         */
+        get: operations["getDetectionConfidence"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2113,6 +2133,16 @@ export interface components {
                 /** Format: date */
                 date: string;
                 hour: number;
+                detection_count: number;
+            }[];
+        };
+        DetectionConfidence: {
+            /** @description The ten bands, lowest first; a band without detections counts 0 */
+            items: {
+                /** @description Lower edge, inclusive */
+                confidence_from: number;
+                /** @description Upper edge, exclusive; the last band holds a confidence of 1.0 as well */
+                confidence_to: number;
                 detection_count: number;
             }[];
         };
@@ -3967,7 +3997,7 @@ export interface operations {
                 to?: components["parameters"]["To"];
                 /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
-                sort?: "-detection_count" | "-last_detected_at" | "-first_detected_at" | "name";
+                sort?: "-detection_count" | "detection_count" | "-last_detected_at" | "-first_detected_at" | "name";
                 limit?: components["parameters"]["Limit"];
                 /** @description The `next_cursor` of the previous page */
                 cursor?: components["parameters"]["Cursor"];
@@ -4115,6 +4145,8 @@ export interface operations {
                 /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
                 timezone?: components["parameters"]["Timezone"];
                 species_id?: components["parameters"]["SpeciesFilter"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
                 /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
@@ -4150,6 +4182,8 @@ export interface operations {
                 /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
                 timezone?: components["parameters"]["Timezone"];
                 species_id?: components["parameters"]["SpeciesFilter"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
                 analyzer?: components["parameters"]["AnalyzerFilter"];
                 microphone_id?: components["parameters"]["MicrophoneFilter"];
                 /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
@@ -4170,6 +4204,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DetectionHeatmap"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    getDetectionConfidence: {
+        parameters: {
+            query?: {
+                /** @description Start of the time range, inclusive */
+                from?: components["parameters"]["From"];
+                /** @description End of the time range, exclusive */
+                to?: components["parameters"]["To"];
+                species_id?: components["parameters"]["SpeciesFilter"];
+                /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
+                category?: components["parameters"]["CategoryFilter"];
+                analyzer?: components["parameters"]["AnalyzerFilter"];
+                microphone_id?: components["parameters"]["MicrophoneFilter"];
+                /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+                model_id?: components["parameters"]["ModelFilter"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectionConfidence"];
                 };
             };
             default: components["responses"]["Problem"];
