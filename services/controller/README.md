@@ -68,6 +68,7 @@
 | Podman socket                | Orchestrate Tier 2 containers             | `/var/run/container.sock` (with `podman` group)                   |
 | Controller workspace         | Read system config                        | `${SILVASONIC_WORKSPACE_PATH}/controller:/app/workspace:z`        |
 | Recorder workspace           | Read/provision recorder details           | `${SILVASONIC_WORKSPACE_PATH}/recorder:/app/recorder-workspace:z` |
+| Runtime directory            | Own status file; makes each Tier 2 container's subdirectory (ADR-0041 §5) | `${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z`, with `SILVASONIC_RUNTIME_PATH=/run/silvasonic` and `SILVASONIC_RUNTIME_HOST_PATH` the host path |
 
 ### Application Settings (Dynamic)
 
@@ -411,6 +412,8 @@ The Controller publishes its own heartbeat like every service (via `SilvaService
 This enables the Web-Interface dashboard to display system-wide resource gauges alongside per-service metrics. The Controller uses shared standard telemetry components from `silvasonic-core` for this.
 
 > **Note:** Each Tier 2 service publishes its own status independently via its own `SilvaService` heartbeat. The Controller does **not** publish on behalf of other services.
+
+**Status files (ADR-0041 §5, first stage):** Every heartbeat is also written to `<runtime>/<instance_id>/status.json`. Where the station has a runtime directory (`SILVASONIC_RUNTIME_PATH`, with `SILVASONIC_RUNTIME_HOST_PATH` for the host's view of it), each Recorder and worker gets its own subdirectory mounted at `/run/silvasonic/<instance_id>` and nothing else of it. The mount is optional: a subdirectory the Controller cannot make (the runtime directory not mounted, a full or read-only tmpfs) is left out and the container starts without it (`container_manager.optional_mount_skipped`), so a status file never keeps a Recorder from recording. The watchdog still reads the Redis key; what happens to a status file stops no Recorder (`tests/unit/test_reconciler_status_files.py`). Adding the mount changes `config_hash`, so a Controller with this stage recreates each running Recorder once.
 
 ---
 

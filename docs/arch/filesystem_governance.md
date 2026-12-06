@@ -27,6 +27,11 @@ The system makes a strict distinction between immutable code (Repository) and mu
     *   This is the **only** location where containers are permitted to persist data.
     *   Deleting this directory is equivalent to a "Factory Reset".
 
+### The Runtime Directory (Volatile State)
+*   **Path:** `SILVASONIC_RUNTIME_PATH` (Default: `$XDG_RUNTIME_DIR/silvasonic`, a tmpfs); `/run/silvasonic` inside a container.
+*   **Content:** One subdirectory per service instance with its `status.json` (ADR-0041 §5). Nothing in it reaches the storage medium or survives a reboot.
+*   **Access Rule:** `scripts/compose.py` creates it and the Tier 1 subdirectories before every compose command; the Controller creates the Tier 2 subdirectories. A service mounts only its own subdirectory read-write; the Controller mounts the whole directory read-write, the API reads it whole. It never holds data that must be kept.
+
 ---
 
 ## 2. Domain-Driven Workspace Structure
