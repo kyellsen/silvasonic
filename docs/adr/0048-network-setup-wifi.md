@@ -129,7 +129,7 @@ Not yet in `docs/api/openapi.yaml`. They go in with v0.10.0, as a contract chang
 | `DELETE /network/wifi/networks/{id}` | `admin` | Remove; `confirm` when it cuts the uplink |
 | `POST /network/wifi/networks/{id}/connect` | `admin` | Trial under a checkpoint (§2.4); `202`, the outcome in `GET /network` |
 
-Without the helper (a development machine, a station before its installation) the operations answer `503 network_unavailable`.
+`confirm` is a query parameter (`?confirm=true`), not a field of the body. Without the helper (a development machine, a station before its installation) the operations answer `503 network_unavailable`.
 
 ## 3. Options Considered
 
