@@ -281,3 +281,23 @@ class TestMicrophoneRepositoryCollisions:
 
         assert mic.workspace_name == "generic-usb-p1d1-2"
         collision_log.warning.assert_called_once()
+
+    async def test_an_exhausted_numbering_is_logged_once(
+        self, collision_log: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review L3: with -2 to -99 taken the row stays unclaimed, and says so."""
+        from silvasonic.controller import microphone_repository
+
+        monkeypatch.setattr(
+            microphone_repository, "_workspace_name_taken", AsyncMock(return_value=True)
+        )
+        device = _dummy_serial_device(3, "08bb", "2902", "1-1.3")
+        microphone = Microphone(hardware_id="08bb-2902-000000000000", profile_slug="generic_usb")
+        microphone.hardware = {}
+
+        for _ in range(2):  # the scan repeats every second
+            await microphone_repository._claim_workspace_name(MagicMock(), microphone, device)
+
+        assert microphone.workspace_name is None
+        collision_log.warning.assert_called_once()
+        assert collision_log.warning.call_args.args[0] == "device_scanner.workspace_name_exhausted"
