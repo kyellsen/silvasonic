@@ -82,7 +82,7 @@ class ContainerManager:
             # Ensure the owner label matches this manager's identity (test isolation).
             spec.labels["io.silvasonic.owner"] = self._owner_profile
             run_kwargs = self._build_run_kwargs(spec)
-            container = self._podman.containers.run(**run_kwargs)
+            container = self._podman.create_and_start(**run_kwargs)
 
             log.info(
                 "container_manager.started",
@@ -114,7 +114,7 @@ class ContainerManager:
 
     @staticmethod
     def _build_run_kwargs(spec: Tier2ServiceSpec) -> dict[str, object]:
-        """Build ``podman.containers.run()`` kwargs from a Tier2ServiceSpec."""
+        """Build ``podman.containers.create()`` kwargs from a Tier2ServiceSpec."""
         # Use 'volumes' instead of 'mounts' to pass SELinux/rootless ownership relabeling ('z')
         # podman-py API translates 'ro,z' strictly as a single invalid option to the backend.
         # For read_only mounts, the host directory should already be labeled appropriately

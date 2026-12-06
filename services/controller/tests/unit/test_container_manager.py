@@ -213,7 +213,9 @@ class TestContainerManager:
         assert result is None
 
     def test_start_creates_container(self) -> None:
-        """start() calls containers.run() with correct params."""
+        """start() calls create_and_start() with correct params."""
+        from podman.errors import NotFound
+
         mock_container = MagicMock()
         mock_container.id = "abc123"
         mock_container.name = "silvasonic-recorder-test"
@@ -222,17 +224,17 @@ class TestContainerManager:
 
         client = MagicMock()
         client.is_connected = True
-        client.containers.run.return_value = mock_container
-        client.containers.get.side_effect = Exception("not found")
+        client.create_and_start.return_value = mock_container
+        client.containers.get.side_effect = NotFound("not found")
 
         mgr = ContainerManager(client)
         result = mgr.start(_make_spec())
 
         assert result is not None
         assert result["name"] == "silvasonic-recorder-test"
-        client.containers.run.assert_called_once()
+        client.create_and_start.assert_called_once()
         # Verify networks dict is correctly passed (named network)
-        call_kwargs = client.containers.run.call_args.kwargs
+        call_kwargs = client.create_and_start.call_args.kwargs
         assert call_kwargs["network_mode"] == "bridge"
         assert call_kwargs["networks"] == {"silvasonic-net": {}}
 
@@ -253,7 +255,7 @@ class TestContainerManager:
 
         assert result is not None
         assert result["status"] == "running"
-        client.containers.run.assert_not_called()
+        client.create_and_start.assert_not_called()
 
     def test_start_replaces_exited_container(self) -> None:
         """start() removes an exited container and recreates it using stateful Fake."""
@@ -301,6 +303,7 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers = fake
+        client.create_and_start = fake.run
 
         mgr = ContainerManager(client)
         result = mgr.start(_make_spec())
@@ -315,10 +318,12 @@ class TestContainerManager:
 
     def test_start_exception_returns_none(self) -> None:
         """start() returns None on unexpected exceptions."""
+        from podman.errors import NotFound
+
         client = MagicMock()
         client.is_connected = True
-        client.containers.get.side_effect = Exception("not found")
-        client.containers.run.side_effect = RuntimeError("image not found")
+        client.containers.get.side_effect = NotFound("not found")
+        client.create_and_start.side_effect = RuntimeError("image not found")
         mgr = ContainerManager(client)
 
         result = mgr.start(_make_spec())
@@ -593,7 +598,7 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = get_side_effect
-        client.containers.run.return_value = mock_container
+        client.create_and_start.return_value = mock_container
 
         mgr = ContainerManager(client)
 
@@ -605,7 +610,7 @@ class TestContainerManager:
         mgr.sync_state(desired, actual)
 
         # Should start "new"
-        client.containers.run.assert_called_once()
+        client.create_and_start.assert_called_once()
         # Should stop+remove "orphan"
         orphan_container.stop.assert_called_once()
         orphan_container.remove.assert_called_once()
@@ -629,7 +634,7 @@ class TestContainerManager:
         mgr.sync_state(desired, actual)
 
         # Should NOT start or stop anything
-        client.containers.run.assert_not_called()
+        client.create_and_start.assert_not_called()
         client.containers.get.assert_not_called()
 
     def test_reconcile_only_orphaned(self) -> None:
@@ -651,7 +656,7 @@ class TestContainerManager:
         # Should stop+remove the orphan, should NOT start anything
         orphan_container.stop.assert_called_once()
         orphan_container.remove.assert_called_once()
-        client.containers.run.assert_not_called()
+        client.create_and_start.assert_not_called()
 
     def test_reconcile_only_missing(self) -> None:
         """reconcile() starts all missing when nothing is running."""
@@ -666,7 +671,7 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = NotFound("not found")
-        client.containers.run.return_value = mock_container
+        client.create_and_start.return_value = mock_container
         mgr = ContainerManager(client)
 
         desired = [_make_spec(name="silvasonic-recorder-new")]
@@ -675,7 +680,7 @@ class TestContainerManager:
         mgr.sync_state(desired, actual)
 
         # Should start "new", nothing to stop
-        client.containers.run.assert_called_once()
+        client.create_and_start.assert_called_once()
 
     def test_reconcile_restarts_on_config_drift(self) -> None:
         """reconcile() stops and restarts container passing identical name but mismatched config."""
@@ -697,7 +702,7 @@ class TestContainerManager:
             return mock_container
 
         client.containers.get.side_effect = mock_get
-        client.containers.run.return_value = mock_container
+        client.create_and_start.return_value = mock_container
         mgr = ContainerManager(client)
 
         from unittest.mock import PropertyMock, patch
@@ -725,7 +730,7 @@ class TestContainerManager:
 
         mock_container.stop.assert_called_once()
         mock_container.remove.assert_called_once()
-        client.containers.run.assert_called_once()
+        client.create_and_start.assert_called_once()
 
     def test_reconcile_empty_state(self) -> None:
         """reconcile() is a no-op when both desired and actual are empty."""
@@ -735,11 +740,11 @@ class TestContainerManager:
 
         mgr.sync_state([], [])
 
-        client.containers.run.assert_not_called()
+        client.create_and_start.assert_not_called()
         client.containers.get.assert_not_called()
 
     def test_start_passes_devices_and_group_add(self) -> None:
-        """start() passes devices and group_add to containers.run when non-empty."""
+        """start() passes devices and group_add to create_and_start when non-empty."""
         from podman.errors import NotFound
 
         mock_container = MagicMock()
@@ -751,7 +756,7 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = NotFound("not found")
-        client.containers.run.return_value = mock_container
+        client.create_and_start.return_value = mock_container
         mgr = ContainerManager(client)
 
         spec = _make_spec(
@@ -760,7 +765,7 @@ class TestContainerManager:
         )
         mgr.start(spec)
 
-        call_kwargs = client.containers.run.call_args.kwargs
+        call_kwargs = client.create_and_start.call_args.kwargs
         assert call_kwargs["devices"] == ["/dev/snd/pcmC2D0c"]
         assert call_kwargs["group_add"] == ["audio"]
         assert "annotations" not in call_kwargs
@@ -776,12 +781,12 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = NotFound("not found")
-        client.containers.run.return_value = MagicMock(id="grp123", status="running", labels={})
+        client.create_and_start.return_value = MagicMock(id="grp123", status="running", labels={})
         mgr = ContainerManager(client)
 
         mgr.start(_make_spec(devices=["/dev/snd:/dev/snd"], group_add=["keep-groups"]))
 
-        call_kwargs = client.containers.run.call_args.kwargs
+        call_kwargs = client.create_and_start.call_args.kwargs
         assert call_kwargs["annotations"] == {"run.oci.keep_original_groups": "1"}
         assert "group_add" not in call_kwargs
 
@@ -798,7 +803,7 @@ class TestContainerManager:
         client = MagicMock()
         client.is_connected = True
         client.containers.get.side_effect = NotFound("not found")
-        client.containers.run.return_value = mock_container
+        client.create_and_start.return_value = mock_container
         mgr = ContainerManager(client)
 
         mount_dir = tmp_path / "workspace" / "recorder" / "audio"

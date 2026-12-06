@@ -1,7 +1,7 @@
 """Pydantic models for Tier 2 container specifications (ADR-0013, ADR-0020).
 
 Defines the complete configuration needed to launch a Tier 2 container
-via ``podman.containers.run()``, including resource limits, labels,
+via ``podman.containers.create()``, including resource limits, labels,
 mounts, and restart policies.
 """
 
@@ -57,7 +57,7 @@ WORKER_RESTART_POLICY = RestartPolicy(name="no", max_retry_count=0)
 class Tier2ServiceSpec(BaseModel):
     """Complete specification for a Tier 2 container (ADR-0013, ADR-0020).
 
-    Every field maps directly to a ``podman.containers.run()`` parameter.
+    Every field maps directly to a ``podman.containers.create()`` parameter.
     Resource limits (``memory_limit``, ``cpu_limit``, ``oom_score_adj``)
     are **mandatory** per ADR-0020.
     """

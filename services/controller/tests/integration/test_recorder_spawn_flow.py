@@ -394,13 +394,13 @@ auth:
 
         mock_podman.containers.get.side_effect = NotFound("silvasonic-recorder-ultramic-384k-001")
 
-        # Mock containers.run to return a fake container
+        # Mock create_and_start to return a fake container
         mock_container = MagicMock()
         mock_container.id = "abc123"
         mock_container.name = "silvasonic-recorder-ultramic-384k-001"
         mock_container.status = "running"
         mock_container.labels = spec.labels
-        mock_podman.containers.run.return_value = mock_container
+        mock_podman.create_and_start.return_value = mock_container
 
         mgr = ContainerManager(mock_podman)
         actual = mgr.list_managed()
@@ -409,8 +409,8 @@ auth:
         mgr.sync_state(desired=specs, actual=actual)
 
         # Verify the container was started with correct parameters
-        mock_podman.containers.run.assert_called_once()
-        call_kwargs = mock_podman.containers.run.call_args
+        mock_podman.create_and_start.assert_called_once()
+        call_kwargs = mock_podman.create_and_start.call_args
         assert call_kwargs.kwargs["image"] == "localhost/silvasonic_recorder:latest"
         assert call_kwargs.kwargs["name"] == "silvasonic-recorder-ultramic-384k-001"
         assert (
@@ -785,12 +785,12 @@ class TestRecorderSpecIntegrity:
         mock_container.name = spec.name
         mock_container.status = "running"
         mock_container.labels = spec.labels
-        mock_podman.containers.run.return_value = mock_container
+        mock_podman.create_and_start.return_value = mock_container
 
         mgr = ContainerManager(mock_podman)
         mgr.start(spec)
 
-        call_kwargs = mock_podman.containers.run.call_args.kwargs
+        call_kwargs = mock_podman.create_and_start.call_args.kwargs
         assert call_kwargs["mem_limit"] == "512m"
         assert call_kwargs["cpu_quota"] == 100_000  # 1.0 * 100_000
         assert call_kwargs["oom_score_adj"] == -999
@@ -848,12 +848,12 @@ class TestRecorderSpecIntegrity:
         mock_container.name = spec.name
         mock_container.status = "running"
         mock_container.labels = spec.labels
-        mock_podman.containers.run.return_value = mock_container
+        mock_podman.create_and_start.return_value = mock_container
 
         mgr = ContainerManager(mock_podman)
         mgr.start(spec)
 
-        call_kwargs = mock_podman.containers.run.call_args.kwargs
+        call_kwargs = mock_podman.create_and_start.call_args.kwargs
         assert call_kwargs["restart_policy"] == {
             "Name": "on-failure",
             "MaximumRetryCount": 5,
