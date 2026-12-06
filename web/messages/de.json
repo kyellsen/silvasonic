@@ -420,7 +420,7 @@
   "settings_field_sync_archive_release_silent": "Stille Rohdateien ausgelassen für",
   "settings_field_sync_bandwidth_limit_bytes_per_s": "Bandbreitengrenze",
   "settings_field_sync_poll_interval_s": "Sucht neue Uploads alle",
-  "settings_field_sync_window": "Upload-Fenster (UTC)",
+  "settings_field_sync_window": "Upload-Fenster",
   "settings_invalid_text": "Sein Dienst nutzt den Bereich nicht so, wie er gespeichert ist. Die Station nennt die abgelehnten Felder, nicht ihre Werte:",
   "settings_invalid_whole": "Der Bereich als Ganzes",
   "settings_model_birdnet_2_4": "BirdNET 2.4",
