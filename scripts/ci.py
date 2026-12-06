@@ -1,22 +1,22 @@
 """Full CI pipeline.
 
-Lock → Audit → Containerfile → Lint → Tiers → Type → Web → Unit → Int → Clear → Build → System
-→ Smoke → E2E.
+Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Web → Unit → Int → Clear
+→ Build → System → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 15 stages in order and prints a unified final summary
+Orchestrates 16 stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
 may fail without aborting the pipeline; their results are still
 reported in the summary and affect the exit code.
 
-Ruff Lint, Type-ignore Syntax, Test Tiers and ty always all run so the developer
-gets full lint+type feedback in a single pass.  If any fails the
+Ruff Lint, Type-ignore Syntax, Test Tiers, Release Consistency and ty always all
+run so the developer gets full lint+type feedback in a single pass.  If any fails the
 pipeline aborts before moving on to the test stages.
 
 The Web Gate runs the Station app's own gate (``pnpm run gate`` in web/).
@@ -38,7 +38,12 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from check import check_test_tiers, check_type_ignores, exit_on_pytest_failure
+from check import (
+    check_release_consistency,
+    check_test_tiers,
+    check_type_ignores,
+    exit_on_pytest_failure,
+)
 from common import Colors, ensure_initialized
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
@@ -54,7 +59,13 @@ NON_CRITICAL_STAGES: set[str] = {"Lock-File Check", "Dep Audit", "Containerfile 
 # Stages that always run even if a sibling fails.
 # After all ALWAYS_RUN stages have executed, the pipeline aborts if
 # any of them failed.
-ALWAYS_RUN_STAGES: set[str] = {"Ruff Lint", "Type-ignore Syntax", "Test Tiers", "ty"}
+ALWAYS_RUN_STAGES: set[str] = {
+    "Ruff Lint",
+    "Type-ignore Syntax",
+    "Test Tiers",
+    "Release Consistency",
+    "ty",
+}
 
 # Stages that are skipped by default (dev convenience).
 # Remove a stage name from this set to re-enable it.
@@ -415,6 +426,7 @@ def main() -> None:
         ("Ruff Lint", _stage_ruff),
         ("Type-ignore Syntax", check_type_ignores),
         ("Test Tiers", check_test_tiers),
+        ("Release Consistency", check_release_consistency),
         ("ty", _stage_ty),
         ("Web Gate", _stage_web_gate),
         ("Unit Tests", _stage_unit_tests),

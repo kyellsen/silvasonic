@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🚧 In progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
+> **Status:** 🔨 In Progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) and status without Redis (ADR-0041) are not decided yet. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >

@@ -2,7 +2,7 @@
 
 > **Target:** v0.11.0 — The station's interface: a Svelte single-page app on the Station API, replacing `web-mock`
 >
-> **Status:** 🔨 In Progress (the app runs on `dev` since 2026-12-02 on the read-only slice of the Station API; login, settings and users wait for v0.10.0's writes; audited against `dev` f1266e5f on 2026-12-06)
+> **Status:** 🧩 Begun (the app runs on `dev` since 2026-12-02 on the read-only slice of the Station API; login, settings and users wait for v0.10.0's writes; audited against `dev` f1266e5f on 2026-12-06)
 >
 > **References:** [ADR-0036](../../adr/0036-svelte-spa-frontend.md), [ADR-0021](../../adr/0021-frontend-design-system.md), [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0017](../../adr/0017-service-state-management.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >

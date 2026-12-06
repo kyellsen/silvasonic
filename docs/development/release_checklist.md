@@ -50,12 +50,14 @@ Silvasonic has **one** central version file. All sub-packages (Controller, Recor
 | `pyproject.toml` (Root)                         | **YES**                          | `version = "X.Y.Z"`                                          |
 | `ROADMAP.md` Status-Block                       | **YES**                          | `> **Status:** vX.Y.Z — Milestone`                           |
 | `README.md` Status-Block                        | **YES**                          | `> **Status:** vX.Y.Z — Milestone`                           |
-| `ROADMAP.md` Milestone table                    | **YES**                          | Set version status to `✅ Current`, mark previous as `✅ Done`, the next milestone as `🔨 In Progress`; exactly one milestone is in progress |
+| `ROADMAP.md` Milestone table                    | **YES**                          | Set version status to `✅ Current`, mark previous as `✅ Done`, the next milestone as `🔨 In Progress`; more than one may be in progress |
 | The milestone document                          | **YES**                          | Status, the tasks ticked with their evidence, the tasks moved to a later milestone by name, and the release notes: what a station can do with this release and what it cannot |
 | Sub-package `pyproject.toml`                    | **NO**                           | Version is derived dynamically from `silvasonic-core`        |
 | `uv.lock`                                       | **YES — Indirectly**             | Run `uv lock` to sync the lockfile after `pyproject.toml` bump  |
 
 > [!IMPORTANT]
+> The gate's stage **Release Consistency** (`check_release_consistency` in `scripts/check.py`) checks these rows: one version in `__init__.py`, `pyproject.toml` and `uv.lock`, the status lines of `ROADMAP.md` and `README.md`, exactly one `✅ Current` row with every row before it `✅ Done`, and each milestone document's status opening with its row's emoji. From the release commit on, the current milestone's document says `✅`: the candidate and the final tag share that commit.
+
 > After bumping the versions in `pyproject.toml` and `__init__.py`, you **MUST** run `uv lock` to update the lockfile. Otherwise, the `uv lock --check` step will fail.
 
 ---

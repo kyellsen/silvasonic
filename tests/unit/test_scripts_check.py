@@ -215,3 +215,125 @@ class TestExitOnPytestFailure:
         assert ended.value.code == code
         empty = "E2E Tests: no test collected" in capsys.readouterr().out
         assert empty is (code == check.PYTEST_NO_TESTS_COLLECTED)
+
+
+_ROADMAP = """# Roadmap
+
+> **Status:** v0.2.0 — Two ✅ · in progress: v0.3.0 — Three
+
+## Milestone Roadmap
+
+| Version    | Milestone | Status         |
+| ---------- | --------- | -------------- |
+| **v0.1.0** | One       | ✅ Done        |
+| **v0.2.0** | Two       | ✅ Current     |
+| v0.3.0     | Three     | 🔨 In Progress |
+| *(next free)* | Fleet Stage 1 — side work | 🧩 Begun |
+| v0.4.0     | Four      | 🔨 In Progress |
+
+## Detailed Implementation Plans
+
+- **[Milestone v0.1.0](https://x/docs/development/milestones/milestone_0_1_0.md)** — one
+- **[Milestone v0.2.0](https://x/docs/development/milestones/milestone_0_2_0.md)** — two
+- **[Milestone Fleet Stage 1](https://x/docs/development/milestones/milestone_fleet.md)** — f
+
+## See Also
+"""
+_DOCUMENTS = {
+    "milestone_0_1_0.md": "✅ Done",
+    "milestone_0_2_0.md": "✅ Released as v0.2.0 (candidate; the final tag follows)",
+    "milestone_fleet.md": "🧩 Begun — phases 1 to 5",
+}
+
+
+def _release(tmp_path: Path, version: str = "0.2.0") -> Path:
+    """A project whose version, ROADMAP.md, README.md and milestones agree but for ``version``."""
+    files = {
+        "packages/core/src/silvasonic/core/__init__.py": f'__version__ = "{version}"\n',
+        "pyproject.toml": '[project]\nname = "silvasonic"\nversion = "0.2.0"\n',
+        "uv.lock": '[[package]]\nname = "other"\nversion = "9"\n\n'
+        '[[package]]\nname = "silvasonic"\nversion = "0.2.0"\n',
+        "README.md": "# S\n\n> **Status:** v0.2.0 — Two ✅\n",
+        "ROADMAP.md": _ROADMAP,
+        **{
+            f"docs/development/milestones/{name}": f"# M\n\n> **Status:** {status}\n"
+            for name, status in _DOCUMENTS.items()
+        },
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.unit
+class TestReleaseConsistency:
+    """The stage Release Consistency, R1 to R4."""
+
+    def test_an_agreeing_project_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Two In Progress rows are allowed; the candidate's document is worded freely."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", _release(tmp_path))
+        check.check_release_consistency()
+        assert "agree" in capsys.readouterr().out
+
+    def test_r1_a_version_that_differs(self, tmp_path: Path) -> None:
+        """The core package says one version, pyproject.toml and uv.lock another."""
+        found = check.release_findings(_release(tmp_path, version="0.3.0"))
+        assert len(found) == 1
+        assert found[0].startswith("R1: the version differs")
+
+    def test_r2_a_status_line_that_names_another_version(self, tmp_path: Path) -> None:
+        """ROADMAP.md's status line still names the previous release."""
+        root = _release(tmp_path)
+        roadmap = root / "ROADMAP.md"
+        roadmap.write_text(roadmap.read_text().replace("**Status:** v0.2.0", "**Status:** v0.1.0"))
+        assert check.release_findings(root) == [
+            "R2: ROADMAP.md's status line names v0.1.0, the version is 0.2.0"
+        ]
+
+    @pytest.mark.parametrize(
+        ("old", "new", "finding"),
+        [
+            ("| ✅ Current     |", "| 🔨 In Progress |", "R3: the milestone table has 0 rows"),
+            ("| ✅ Done        |", "| 🔨 In Progress |", "R3: v0.1.0 comes before the current one"),
+            ("| Four      | 🔨 In Progress |", "| Four | ✅ Done |", "R3: v0.4.0 comes after"),
+        ],
+    )
+    def test_r3_the_table(self, tmp_path: Path, old: str, new: str, finding: str) -> None:
+        """One Current row, Done before it, neither Done nor Current after it."""
+        root = _release(tmp_path)
+        roadmap = root / "ROADMAP.md"
+        text = roadmap.read_text()
+        assert old in text
+        roadmap.write_text(text.replace(old, new, 1))
+        assert any(line.startswith(finding) for line in check.release_findings(root))
+
+    def test_r4_a_document_whose_status_is_not_its_rows(self, tmp_path: Path) -> None:
+        """The fleet's document says In Progress, its row Begun; matched by its name."""
+        root = _release(tmp_path)
+        (root / "docs/development/milestones/milestone_fleet.md").write_text(
+            "> **Status:** 🚧 In progress\n"
+        )
+        assert check.release_findings(root) == [
+            "R4: docs/development/milestones/milestone_fleet.md says 🚧, "
+            "its row (next free) '🧩 Begun'"
+        ]
+
+    def test_r4_a_linked_document_that_is_missing(self, tmp_path: Path) -> None:
+        """A plan link that leads nowhere."""
+        root = _release(tmp_path)
+        (root / "docs/development/milestones/milestone_0_1_0.md").unlink()
+        assert check.release_findings(root) == [
+            "R4: docs/development/milestones/milestone_0_1_0.md does not exist"
+        ]
+
+    def test_the_stage_fails_on_a_finding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A finding fails the stage."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", _release(tmp_path, version="0.3.0"))
+        with pytest.raises(SystemExit, match="1"):
+            check.check_release_consistency()
