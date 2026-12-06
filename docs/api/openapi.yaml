@@ -387,7 +387,10 @@ paths:
       tags: [Station]
       operationId: updateStation
       summary: Rename the station or change its location, time zone or language
-      description: The location feeds the seasonal species filter of the analyzers.
+      description: |-
+        The location feeds the seasonal species filter of the analyzers. An analyzer reads the
+        change before it takes its next recording; nothing restarts. `location: null` removes
+        the location, and the filter with it. Send the `ETag` of `GET /station` in `If-Match`.
       x-maturity: core
       x-required-role: admin
       parameters: [{$ref: '#/components/parameters/IfMatch'}]
@@ -397,9 +400,11 @@ paths:
           description: Updated
           headers: {ETag: {$ref: '#/components/headers/ETag'}}
           content: {application/json: {schema: {$ref: '#/components/schemas/Station'}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/DatabaseBusy'}
         default: {$ref: '#/components/responses/Problem'}
   /station/status:
     get:
@@ -2027,11 +2032,16 @@ components:
         created_at: {$ref: '#/components/schemas/Timestamp', description: When the station was set up}
     StationUpdate:
       type: object
+      minProperties: 1
       properties:
-        name: {type: string, minLength: 1, maxLength: 100}
-        location: {anyOf: [{$ref: '#/components/schemas/Location'}, {type: 'null'}]}
-        timezone: {type: string}
-        language: {$ref: '#/components/schemas/LanguageTag'}
+        name: {type: string, minLength: 1, maxLength: 100, pattern: '\S', description: Not only white space}
+        location:
+          anyOf: [{$ref: '#/components/schemas/Location'}, {type: 'null'}]
+          description: '`null` removes the location. An object replaces latitude and longitude; `elevation_m` absent keeps the stored elevation (merge patch)'
+        timezone: {type: string, description: 'IANA time zone name the station''s time zone database knows (`unknown_timezone` otherwise)', examples: [Europe/Berlin]}
+        language:
+          $ref: '#/components/schemas/LanguageTag'
+          description: 'Only the station''s current language (`en`) until the station keeps a language of its own; another is `not_allowed`'
     StorageUsage:
       type: object
       required: [total_bytes, used_bytes, free_bytes, used_percent, retention_level]
