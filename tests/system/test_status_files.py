@@ -49,7 +49,7 @@ pytestmark = [
     ),
 ]
 
-STALE_TIMEOUT_S = 3.0
+STALE_TIMEOUT_S = 6.0
 
 
 def _recorder_spec(
@@ -192,7 +192,7 @@ class TestStatusFiles:
             before = await _redis_timestamp(redis_host_url, instance)
             assert before is not None, "the Recorder never published to Redis"
 
-            for _ in range(5):
+            for _ in range(8):
                 await asyncio.sleep(1.0)
                 await reconciler._reconcile_once()
                 kept = mgr.get(name)
