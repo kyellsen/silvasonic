@@ -175,6 +175,8 @@
   "error_unauthenticated": "Signing in is required.",
   "error_validation_failed": "The station did not accept the request.",
   "error_writes_disabled": "This station accepts no changes from here.",
+  "fleet_pending_text": "Its overview of the stations comes with a later version of the app.",
+  "fleet_pending_title": "This address is a fleet server",
   "identity_api": "API version",
   "identity_architecture": "Architecture",
   "identity_created": "Set up on",
