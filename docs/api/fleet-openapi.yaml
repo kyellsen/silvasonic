@@ -414,7 +414,7 @@ components:
           type: [number, 'null']
           description: Server time at arrival minus `sent_at` of the last report. Positive when the station clock is behind. It includes the time the report travelled.
         alerts: {$ref: '#/components/schemas/AlertCounts', description: Active alerts of this station}
-        report: {$ref: '#/components/schemas/StationReport', description: The last report, as received}
+        report: {$ref: '#/components/schemas/StationReport', description: 'The last report, as received'}
     FleetStationPage:
       type: object
       required: [items, next_cursor]
@@ -490,7 +490,7 @@ components:
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid'}
         name: {type: string, description: Chosen by the operator; the station it is meant for, examples: [Garten Nord]}
         token_prefix: {type: string, description: 'First characters of the secret, to recognise it', examples: [sft_9c1e]}
-        station_id: {anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}], description: The station the token is bound to, when it was created or by its first report; `null` until then}
+        station_id: {anyOf: [{$ref: 'openapi.yaml#/components/schemas/Uuid'}, {type: 'null'}], description: 'The station the token is bound to, when it was created or by its first report; `null` until then'}
         created_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp'}
         last_used_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp'}
     StationTokenCreate:
