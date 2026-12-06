@@ -795,6 +795,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description `X-Silvasonic-Csrf: 1` is missing, or the request comes from another origin (`csrf_rejected`) */
+        CsrfRejected: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
         /** @description Any error, as an RFC 9457 problem document. `401`, `403` and `429` can come from every authenticated operation. */
         Problem: {
             headers: {
@@ -1023,6 +1032,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            403: components["responses"]["CsrfRejected"];
             404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
@@ -1139,6 +1149,7 @@ export interface operations {
                     "application/json": components["schemas"]["FleetAlert"];
                 };
             };
+            403: components["responses"]["CsrfRejected"];
             404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
@@ -1190,6 +1201,7 @@ export interface operations {
                     "application/json": components["schemas"]["StationTokenCreated"];
                 };
             };
+            403: components["responses"]["CsrfRejected"];
             404: components["responses"]["NotFound"];
             422: components["responses"]["ValidationFailed"];
             default: components["responses"]["Problem"];
@@ -1213,6 +1225,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            403: components["responses"]["CsrfRejected"];
             404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
