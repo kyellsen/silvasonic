@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 2 to 5 are built: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The server has an image and a deployment template (Phase 7's part of it). ADR-0047 and its open questions wait for the decision, and each of them is a setting until then
+> **Status:** 🚧 In progress — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for ADR-0047: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b), the system test with two stations and the desk check (Phase 7). ADR-0047 is still *Proposed*; each of its open questions is a setting until Kyell decides it. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -36,12 +36,12 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [x] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
 - [x] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
-- [ ] `docs/api/index.md` and the service documents lose "proposal"
+- [ ] `docs/api/index.md` and the service documents lose "proposal" — waits for ADR-0047: while it is *Proposed*, `docs/api/index.md` rightly calls the contract a proposal
 
 ### Test
 
-- [ ] Unit: `packages/core/tests/unit/test_fleet_schemas.py` passes: the contract's example is a valid report on both sides, model and contract name the same fields, and the station's schemas are referenced, not copied
-- [ ] Unit: the recorded fixture passes `StationReport`
+- [x] Unit: `packages/core/tests/unit/test_fleet_schemas.py` passes: the contract's example is a valid report on both sides, model and contract name the same fields, and the station's schemas are referenced, not copied (d0420207; green in gate run 20)
+- [x] Integration, not unit, since it also stores the report and reads it back: every recorded fixture passes `StationReport` (`services/fleet/tests/integration/test_station_versions.py`, f66d13fb; green in gate run 20)
 
 ---
 
@@ -156,9 +156,11 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 **Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Proposed by the roadmap session in ADR-0047 §2.6, for Kyell to accept.
 
+**AS-IS (2026-12-06):** nothing of it is built. Its precondition is met: the Station API serves `GET /alerts` on `dev` (`services/api/src/silvasonic/api/routes/alerts.py`). The report carries counts of the server's own alerts only (`AlertCounts`), and the Fleet-Agent does not read the station's.
+
 ### Tasks
 
-- [ ] `alerts` as an optional part of the report, with the Station API's `Alert` documents, in contract and schema (needs `GET /alerts` on `dev`)
+- [ ] `alerts` as an optional part of the report, with the Station API's `Alert` documents, in contract and schema (`GET /alerts` is on `dev`)
 - [ ] The Fleet-Agent reads `GET /alerts` and sends the list
 - [ ] The judgement keeps a row per occurrence of a station alert with `severity: critical`, recognised across reports by `alert_id`; one message at its start and one at its end
 
@@ -175,16 +177,37 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] `deploy/fleet/`: compose file, Caddyfile, `.env.example`
-- [ ] `services/fleet/Containerfile` with its resource limits; the image serves the Console's build
+- [x] `deploy/fleet/`: compose file, Caddyfile, `.env.example` (424daf08; the admin listener's host names and the Console's origin in b0a04c4d)
+- [x] `services/fleet/Containerfile`; the image serves the Console's build (0c5e8e41 and 0ec7ae6a, merged in gate run 18). Its resource limits are set where the container runs, since a Containerfile cannot hold them: `mem_limit: 256m` and `cpus: 0.5` in `deploy/fleet/compose.yml`
 - [x] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
-- [ ] The documents ADR-0047 names under "On acceptance"
-- [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs
+- [ ] The documents ADR-0047 names under "On acceptance" — partly done: `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` carry the Fleet-Agent and the `fleet` profile. Waiting for acceptance: `VISION.md`, the glossary's entries (none of fleet server, Console, station report and station token exists yet), the sentences in ADR-0034 and ADR-0038, and the version in `ROADMAP.md`
+- [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs. Not started
 
 ### Test
 
-- [ ] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves
+- [ ] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves. So far `tests/system/test_fleet_reporting.py` runs one station against a fleet server container; the second station, its silence and the resolved alert are missing
 - [ ] The desk check, step by step
+
+---
+
+## Remaining Until Two Stations Report for 72 Hours (TO-BE)
+
+The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-06:
+
+**Code**
+
+- The system test with two simulated stations (Phase 7). It is the first proof that the silence alarm works end to end with more than one station.
+- The station's own critical alerts in the report (Phase 6b), once Kyell accepts ADR-0047 §2.6. A full disk or a lost clock alarms only through it; the silence alarm does not need it.
+- The Console's views (Phase 6, in the Station app's work). They do not block the run: messages are sent, and `GET /api/v1/stations` answers as JSON.
+
+**Operation (Kyell's decisions)**
+
+- Accept ADR-0047, or run on its recommendations: alarm channel, silence period, Console access and the rest of "Open: Kyell decides".
+- The server: a machine (a VM or a home machine), its DNS name and certificate, a backup of the database, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
+- Access to the listener for reading and administration: the tailnet only, or the proxy's login on the public name. That listener has no login of its own.
+- One message channel that reaches Kyell, as an Apprise URL in the server's environment, outside every repository.
+- A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with the token on both stations with the `fleet` profile.
+- The desk check with the two stations (Phase 7), which needs the approval for hardware work.
 
 ---
 
