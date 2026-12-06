@@ -1012,6 +1012,8 @@ class TestOneStationCannotSilenceTheFleet:
                 undelivered = await client.get(HEALTH)
                 broken = False
                 await _until(lambda: len(outbox.messages) == 2)
+                # The round clears the wait once it has marked what it sent.
+                await _until(lambda: not watch.undelivered())
                 delivered = await client.get(HEALTH)
             finally:
                 await watch.stop()
