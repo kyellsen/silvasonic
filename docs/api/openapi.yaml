@@ -2619,6 +2619,7 @@ components:
     SyncSettings:
       type: object
       properties:
+        poll_interval_s: {type: integer, minimum: 1, default: 30, readOnly: true, description: Seconds between upload batch checks; 0 or less would spin the worker}
         bandwidth_limit_bytes_per_s: {type: [integer, 'null'], minimum: 1024, default: 1048576, description: '`null` is unlimited'}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Upload only within this window; `null` is always}
         archive: {$ref: '#/components/schemas/ArchiveSettings'}
