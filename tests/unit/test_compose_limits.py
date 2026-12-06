@@ -12,10 +12,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
-from silvasonic.controller.container_spec import _RECORDER_OOM_SCORE_ADJ, RecorderEnvConfig
+from silvasonic.controller.container_spec import (
+    _RECORDER_OOM_SCORE_ADJ,
+    RecorderEnvConfig,
+    build_recorder_spec,
+)
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 _COMPOSE_FILE = Path(__file__).resolve().parents[2] / "compose.yml"
@@ -31,6 +36,15 @@ _RECORDERS_ON_A_DEFAULT_STATION = 2
 #: board shows about 4030 MiB (the 8 GB one shows 8062 MiB); about 1.4 GiB is
 #: left for the kernel, systemd, the Podman service, conmon and the page cache.
 _DEFAULT_STATION_BUDGET_MIB = 2560
+
+
+def _recorder_default(field: str) -> Any:
+    """The Recorder's default, whatever the environment or ``.env`` overrides.
+
+    A station's override (``SILVASONIC_RECORDER_MEMORY_LIMIT=512m``, the way
+    back from 256m) is its own decision and outside the default's budget.
+    """
+    return RecorderEnvConfig.model_fields[field].default
 
 
 def _services() -> dict[str, dict[str, Any]]:
@@ -73,10 +87,9 @@ class TestTemplatesSayWhatTheControllerRuns:
 
     def test_recorder_template_equals_recorder_defaults(self) -> None:
         template = _services()["recorder"]
-        defaults = RecorderEnvConfig()
         assert _managed(template)
-        assert _mib(template["mem_limit"]) == _mib(defaults.RECORDER_MEMORY_LIMIT)
-        assert float(template["cpus"]) == defaults.RECORDER_CPU_LIMIT
+        assert _mib(template["mem_limit"]) == _mib(_recorder_default("RECORDER_MEMORY_LIMIT"))
+        assert float(template["cpus"]) == _recorder_default("RECORDER_CPU_LIMIT")
         assert template["oom_score_adj"] == _RECORDER_OOM_SCORE_ADJ
 
     def test_every_managed_block_has_a_controller_source(self) -> None:
@@ -96,7 +109,7 @@ class TestDefaultStationFitsFourGigabytes:
             if not _managed(service) and name not in _DEV_TOOLS | _ONE_SHOTS
         }
         recorders = _RECORDERS_ON_A_DEFAULT_STATION * _mib(
-            RecorderEnvConfig().RECORDER_MEMORY_LIMIT
+            _recorder_default("RECORDER_MEMORY_LIMIT")
         )
         workers = sum(_mib(worker.memory_limit) for worker in SYSTEM_WORKERS)
 
@@ -106,3 +119,28 @@ class TestDefaultStationFitsFourGigabytes:
             f"{total} MiB of limits on a default station: Tier 1 {tier1}, "
             f"{_RECORDERS_ON_A_DEFAULT_STATION} Recorders {recorders}, workers {workers}"
         )
+
+
+@pytest.mark.unit
+class TestAStationOverride:
+    """``SILVASONIC_RECORDER_MEMORY_LIMIT`` takes a station back to 512m in one line."""
+
+    def test_the_override_reaches_the_recorder_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
+        microphone = MagicMock()
+        microphone.hardware_id = "0869-0389-00000000034F"
+        microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
+        profile = MagicMock()
+        profile.slug = "ultramic_384_evo"
+        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
+
+        spec = build_recorder_spec(microphone, profile)
+
+        assert spec.memory_limit == "512m"
+
+    def test_the_budget_judges_the_default_not_the_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
+
+        assert _recorder_default("RECORDER_MEMORY_LIMIT") == "256m"
