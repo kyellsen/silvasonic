@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import {
   categoryOf,
   type Filters,
   filtersKey,
+  groupOf,
   NO_FILTERS,
   narrows,
   parseFilters,
+  speciesCategories,
+  tabSearch,
   withFilters,
+  withGroup,
 } from "./filters.ts";
 
 const MICROPHONE = "01a24748-6e56-724d-ba76-b61faa8110ca";
@@ -91,5 +96,32 @@ describe("the filters as a whole", () => {
     expect(categoryOf("all")).toBeNull();
     expect(categoryOf("birds")).toBe("bird");
     expect(categoryOf("bats")).toBe("bat");
+  });
+});
+
+describe("the group across the tabs", () => {
+  it("asks for the species of a group, and for all of them the animal species", () => {
+    expect(speciesCategories("birds")).toEqual(["bird"]);
+    expect(speciesCategories("bats")).toEqual(["bat"]);
+    expect(speciesCategories("all")).toEqual([...ANIMAL_CATEGORIES]);
+    expect(speciesCategories("all")).not.toContain("environment");
+  });
+
+  it("reads the group, anything else as all", () => {
+    expect(groupOf(new URLSearchParams("group=bats"))).toBe("bats");
+    expect(groupOf(new URLSearchParams("group=fish"))).toBe("all");
+  });
+
+  it("changes the group, keeps the rest and drops the species", () => {
+    const params = new URLSearchParams("range=7d&species=bubo-bubo&order=name&q=eule");
+    expect(withGroup(params, "birds").toString()).toBe("range=7d&order=name&q=eule&group=birds");
+    expect(withGroup(new URLSearchParams("group=bats"), "all").toString()).toBe("");
+  });
+
+  it("carries the range and the group to another tab, nothing of this one", () => {
+    expect(tabSearch(new URLSearchParams("range=7d&group=bats&sort=oldest&q=x"))).toBe(
+      "?range=7d&group=bats",
+    );
+    expect(tabSearch(new URLSearchParams("species=bubo-bubo"))).toBe("");
   });
 });
