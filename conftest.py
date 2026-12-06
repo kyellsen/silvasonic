@@ -5,7 +5,9 @@ session-scoped fixtures available to every test in ``testpaths``
 (packages/*, services/*, tests/*) without explicit imports.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from silvasonic.test_utils.containers import (  # noqa: F401
@@ -27,3 +29,78 @@ async def _close_default_database_engine(request: pytest.FixtureRequest) -> Asyn
         from silvasonic.core.database.session import dispose_default_engine
 
         await dispose_default_engine()
+
+
+@dataclass
+class _DefaultDatabaseGuard:
+    """The database path no unit test may connect to, and how often one did."""
+
+    path: Path | None = None
+    connects: int = 0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _default_database_guard() -> Iterator[_DefaultDatabaseGuard]:
+    """Refuse every SQLAlchemy connection to the guarded path, and count it."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    guard = _DefaultDatabaseGuard()
+
+    def refuse(
+        _dialect: object, _record: object, cargs: list[object], cparams: dict[str, object]
+    ) -> None:
+        targets = [*cargs, cparams.get("database")]
+        if guard.path is not None and any(
+            isinstance(target, str) and Path(target) == guard.path for target in targets
+        ):
+            guard.connects += 1
+            msg = "a unit test must not connect to the station database of the environment"
+            raise RuntimeError(msg)
+
+    event.listen(Engine, "do_connect", refuse)
+    yield guard
+    event.remove(Engine, "do_connect", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _no_station_database_in_unit_tests(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    _default_database_guard: _DefaultDatabaseGuard,
+) -> Iterator[None]:
+    """Fail a unit test that connects to the database the environment names.
+
+    Code under test opens the default engine on ``SILVASONIC_DB_PATH``, or
+    on ``/data/database/silvasonic.db`` without it.  Where that file exists
+    (a station, a ``.env`` that names one) a unit test would read and write
+    a real database; where it does not, the code under test usually catches
+    the failed connection and the test stays green.  So every unit test gets
+    a path that cannot exist, and a connection to it fails the test at
+    teardown, whatever caught the error.  An engine a test builds on a file
+    of its own, or injects with ``override_engine``, is not affected.
+    """
+    if request.node.get_closest_marker("unit") is None:
+        yield
+        return
+
+    from silvasonic.core.database import session
+
+    guard = _default_database_guard
+    missing = tmp_path_factory.getbasetemp() / "no-database-in-unit-tests" / "silvasonic.db"
+    monkeypatch.setenv("SILVASONIC_DB_PATH", str(missing))
+    # The default engine is cached: one from an earlier test names another path.
+    session._get_engine.cache_clear()
+    session._get_session_factory.cache_clear()
+    guard.path, guard.connects = missing, 0
+    yield
+    guard.path = None
+    session._get_engine.cache_clear()
+    session._get_session_factory.cache_clear()
+    if guard.connects:
+        pytest.fail(
+            f"The test connected to the default database engine {guard.connects} time(s). "
+            "A unit test has no database: fake the call that opens the session, "
+            "or make it an integration test with a database of its own."
+        )
