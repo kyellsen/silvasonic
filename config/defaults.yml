@@ -78,7 +78,7 @@ storage:
 # They must be configured via Web-UI (v0.9.0) or direct DB insert.
 # The module stays switched off until remote_type is set.
 sync:
-  # Seconds between upload batch checks.  Range: 10-300.
+  # Seconds between upload batch checks.  At least 1.
   poll_interval_s: 30
   # Upload bandwidth limit in bytes per second (null = unlimited). 1048576 = 1 MiB/s.
   bandwidth_limit_bytes_per_s: 1048576
@@ -114,13 +114,14 @@ birdnet:
   # Acoustic model: birdnet-2.4 or birdnet-plus-3.0-10k-bnl (the 12K build waits
   # for a memory measurement on the Pi, silvasonic.birdnet.models)
   model: "birdnet-2.4"
-  # Minimum confidence score (0.0-1.0) to accept a species detection.
+  # Minimum confidence score (0.01-1.0) to accept a species detection.
   # Lower = more detections (but more false positives).
   # Higher = fewer detections (but higher accuracy).
   min_confidence: 0.65
   # Padding (seconds) around the detection window for clip extraction (0-10)
   clip_padding_s: 3.0
-  # Overlap between analysis windows (0.0-3.0 seconds)
+  # Overlap between analysis windows in seconds, from 0.0 up to but not
+  # including 3.0 (a 3 s window that overlaps itself fully never advances)
   overlap_s: 0.0
   # Model sensitivity (0.5-1.5)
   sensitivity: 1.0
