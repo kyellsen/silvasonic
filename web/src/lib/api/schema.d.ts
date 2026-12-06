@@ -676,7 +676,7 @@ export interface paths {
          *     The filters are those of `GET /detections`, so a file holds what that list shows; the order is
          *     always `started_at`, oldest first.
          *
-         *     **Limit.** A station exports at most 1 000 000 detections in one file unless it is configured
+         *     **Limit.** A station exports at most 250 000 detections in one file unless it is configured
          *     otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
          *     narrow the time range or the filters. Without filters the limit applies to the whole history.
          *
