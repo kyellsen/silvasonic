@@ -174,6 +174,14 @@ export function speciesPath(id: string): string {
   return `${SPECIES_PATH}/${encodeURIComponent(id)}`;
 }
 
+/** Where the page of a recording is: a place inside Timeline. */
+export const RECORDINGS_PATH = "/timeline/recordings";
+
+/** The address of a recording's page, without the time range. */
+export function recordingPath(id: string): string {
+  return `${RECORDINGS_PATH}/${encodeURIComponent(id)}`;
+}
+
 /** Where the statistics of Discover are. */
 export const DISCOVER_STATISTICS_PATH = "/discover/statistics";
 
@@ -203,6 +211,7 @@ export function selectables(pathname: string): string[] {
     return [m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
   }
   if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
+  if (pathname.startsWith(`${RECORDINGS_PATH}/`)) return [m.inspector_hint_stretch()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];
   if (pathname === "/station/storage") {
     return [m.inspector_hint_upload(), m.inspector_hint_deleted()];
