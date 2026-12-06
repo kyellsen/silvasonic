@@ -26,6 +26,10 @@ _UV_COPY = re.compile(r"COPY\s+--from=ghcr\.io/astral-sh/uv:(?P<tag>\S+)")
 _REDIS_IMAGE = re.compile(
     r"(?<![\w/-])(?:docker\.io/library/)?redis:(?P<tag>\d{1,2}(?:\.\d+)*(?:-[a-z][\w.-]*)?|latest|alpine)(?![\w.])"
 )
+_NODE_BASE = re.compile(
+    r"^FROM\s+(?:--platform=\S+\s+)?(?:docker\.io/library/)?node:(?P<tag>\S+)", re.MULTILINE
+)
+_PNPM = re.compile(r"npm install --global pnpm@(?P<tag>\S+)")
 _SCANNED_DIRS = ("packages", "services", "tests", "scripts", "deploy", ".github")
 _SCANNED_SUFFIXES = {".py", ".yml", ".yaml"}
 _SKIPPED_PARTS = {".venv", "node_modules", "__pycache__", ".tmp"}
@@ -83,6 +87,24 @@ class TestOneBase:
             and not _UV_COPY.search(path.read_text(encoding="utf-8"))
         ]
         assert not missing, f"Python images without the uv copy: {missing}"
+
+
+@pytest.mark.unit
+class TestOneAppBuild:
+    """The Gateway and the fleet server build the app (web/) the same way."""
+
+    def test_both_images_build_the_app(self) -> None:
+        builders = {
+            path.parent.name
+            for path in _containerfiles()
+            if _NODE_BASE.search(path.read_text(encoding="utf-8"))
+        }
+        assert {"gateway", "fleet"} <= builders
+
+    @pytest.mark.parametrize("pattern", [_NODE_BASE, _PNPM], ids=["node", "pnpm"])
+    def test_with_the_same_node_and_pnpm(self, pattern: re.Pattern[str]) -> None:
+        tags = _tags(pattern, _containerfiles())
+        assert len(tags) == 1, f"Containerfiles build the app with different versions: {tags}"
 
 
 @pytest.mark.unit
