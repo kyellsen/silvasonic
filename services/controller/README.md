@@ -306,6 +306,14 @@ io.silvasonic.profile: <profile_slug>
 
 On startup, the Controller queries all containers with `io.silvasonic.owner=controller` and adopts them without restarting — ensuring Data Capture Integrity across Controller restarts.
 
+#### Who restarts a container that ends
+
+*   **While the Controller runs, the reconciler does.** It lists running containers only, so a container that has ended is missing from the list; at the next cycle (`RECONCILE_INTERVAL_S`, 1 s) it removes the exited container and creates it again. The log line `container_manager.start.replacing_exited` names its `exit_code` and `oom_killed` where Podman reports them. Podman's `on-failure` policy does not get its turn then: the reconciler replaces the container first, and the new container starts Podman's count from zero.
+*   **While the Controller is down, Podman's `on-failure` policy does** (at most `RECORDER_RESTART_MAX_RETRIES` / `WORKER_RESTART_MAX_RETRIES` times). It stays as it is for that case.
+*   **A worker that keeps ending soon after its start waits** (`start_backoff.py`). One that is gone again within 120 s of its start (killed for memory while it loads its model, or removed for a lapsed watchdog) had a short run; its next start waits 10 s, twice as long after each further short run, at most 600 s. A run of 120 s or longer, or a changed config (another model, other settings, a new image), starts the count again. The wait is logged once per step (`reconciler.start_held`) and shows in the optional health component `start_backoff`. A container that runs is never stopped for it.
+*   **A Recorder is never held.** Its start is cheap, and any delay costs recording. Its short runs are only counted: logged as `reconciler.short_run` at 1, 2, 4, 8 … short runs, and shown in `start_backoff`. The exemption follows the spec's `io.silvasonic.service` label.
+*   The counts live in the Controller's memory: a restart of the Controller starts every count again.
+
 > See [Milestone v0.3.0](../../docs/development/milestone_0_3_0.md) for implementation details.
 
 ---
