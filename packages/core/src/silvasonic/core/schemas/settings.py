@@ -73,10 +73,15 @@ class StationSettings(BaseModel):
 
 
 class RecordingSettings(BaseModel):
-    """Recording behaviour (section: ``recording``)."""
+    """Recording behaviour (section: ``recording``).
+
+    No service enforces ``max_microphones`` today: a limit that refused or
+    stopped a Recorder would risk Data Capture Integrity.
+    """
 
     auto_enrollment: bool = True
-    max_microphones: int = 5
+    #: At least 1, as in the Station API contract (``RecordingSettings``).
+    max_microphones: int = Field(default=5, ge=1)
 
 
 class AuthDefaults(BaseModel):

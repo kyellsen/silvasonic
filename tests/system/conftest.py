@@ -532,13 +532,21 @@ async def seeded_db(
 def usb_devices() -> list[Any]:
     """Cached USB device scan result (module-scoped).
 
-    Calls ``DeviceScanner.scan_all()`` once per test module and caches
-    the result.  Do NOT use in hot-plug tests where device state changes
+    Calls ``DeviceScanner.scan()`` once per test module and caches the
+    devices.  A card list that cannot be read, or a USB-Audio card that
+    cannot be identified, skips with that reason instead of "not
+    connected".  Do NOT use in hot-plug tests where device state changes
     between tests.
     """
-    from silvasonic.controller.device_scanner import DeviceScanner
+    from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 
-    return DeviceScanner().scan_all()
+    try:
+        scan = DeviceScanner().scan()
+    except DeviceScanError as e:
+        pytest.skip(f"card list unreadable: {e}")
+    if scan.unknown_cards:
+        pytest.skip(f"USB-Audio cards not identified: {scan.errors}")
+    return scan.devices
 
 
 @pytest.fixture()
