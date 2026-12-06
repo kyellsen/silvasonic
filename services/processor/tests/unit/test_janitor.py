@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -232,14 +234,13 @@ class TestPanicFilesystemFallback:
         deleted = await panic_filesystem_fallback(tmp_path, batch_size=50)
         assert deleted == 0
 
-    async def test_getmtime_oserror_skips_file(self, tmp_path: Path) -> None:
-        """OSError during getmtime (race condition) gracefully skips the file."""
+    async def test_file_gone_before_unlink_is_not_counted(self, tmp_path: Path) -> None:
+        """A file that vanishes between the walk and the unlink (a race) is skipped."""
         sensor_dir = tmp_path / "sensor" / "data" / "processed"
         sensor_dir.mkdir(parents=True)
-        f = sensor_dir / "vanished.wav"
-        f.write_bytes(b"\x00" * 100)
+        (sensor_dir / "vanished.wav").write_bytes(b"\x00" * 100)
 
-        with patch("os.path.getmtime", side_effect=OSError("File vanished")):
+        with patch.object(Path, "lstat", side_effect=FileNotFoundError("File vanished")):
             deleted = await panic_filesystem_fallback(tmp_path, batch_size=10)
 
         assert deleted == 0
@@ -323,6 +324,7 @@ class TestRunCleanupSafe:
 
         with (
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
+            patch("shutil.disk_usage", return_value=_usage(1000, 950)),
             patch(
                 "silvasonic.core.database.session.get_session",
                 side_effect=ConnectionError("DB unreachable"),
@@ -424,12 +426,26 @@ class TestFilesystemFallbackReason:
     @pytest.mark.parametrize(
         ("result", "disk_after", "expected"),
         [
-            # A healthy database without one deletable row, disk still full
-            (JanitorResult(RetentionMode.PANIC, 95.0), 95.0, "no_deletable_rows"),
-            (JanitorResult(RetentionMode.PANIC, 95.0), 90.0, "no_deletable_rows"),
+            # The database pass ran out of rows, the disk is still full
+            (
+                JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True),
+                95.0,
+                "no_deletable_rows",
+            ),
+            (
+                JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True),
+                90.0,
+                "no_deletable_rows",
+            ),
+            # ... even after deleting the fresh rows of another microphone
+            (
+                JanitorResult(RetentionMode.PANIC, 95.0, 6, batches=1, rows_exhausted=True),
+                95.0,
+                "no_deletable_rows",
+            ),
             # Below emergency again by the time the cycle ended: no fallback
-            (JanitorResult(RetentionMode.PANIC, 95.0), 89.9, None),
-            # The database had rows: it deletes, the fallback is not needed
+            (JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True), 89.9, None),
+            # Rows left when the pass ended (its budget): the next cycle goes on
             (JanitorResult(RetentionMode.PANIC, 95.0, recordings_deleted=5, batches=1), 95.0, None),
             # Rows found but none removable (workspace not writable): no fallback
             (JanitorResult(RetentionMode.PANIC, 95.0, errors=2, batches=1), 95.0, None),
@@ -442,7 +458,7 @@ class TestFilesystemFallbackReason:
                 None,
             ),
             # Never outside Panic
-            (JanitorResult(RetentionMode.DEFENSIVE, 85.0), 95.0, None),
+            (JanitorResult(RetentionMode.DEFENSIVE, 85.0, rows_exhausted=True), 95.0, None),
             (JanitorResult(RetentionMode.DEFENSIVE, 85.0, errors=1, error="X"), 85.0, None),
             (JanitorResult(RetentionMode.HOUSEKEEPING, 75.0), 95.0, None),
         ],
@@ -452,6 +468,13 @@ class TestFilesystemFallbackReason:
         from silvasonic.processor.janitor import filesystem_fallback_reason
 
         assert filesystem_fallback_reason(result, StorageSettings(), disk_after) == expected
+
+
+def _usage(total: int, used: int) -> object:
+    """What ``shutil.disk_usage`` returns."""
+    from collections import namedtuple
+
+    return namedtuple("usage", "total used free")(total, used, total - used)
 
 
 def _cleanup_ctx() -> MagicMock:
@@ -472,9 +495,10 @@ class TestNoDeletableRowsFallback:
         data = tmp_path / "mic" / "data" / "raw"
         data.mkdir(parents=True)
         (data / "old.wav").write_bytes(b"\x00" * 10)
-        no_rows = JanitorResult(RetentionMode.PANIC, 95.0)
+        no_rows = JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True)
         with (
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
+            patch("shutil.disk_usage", return_value=_usage(1000, 905)),
             patch("silvasonic.core.database.session.get_session", return_value=_cleanup_ctx()),
             patch("silvasonic.processor.janitor.run_cleanup", return_value=no_rows),
             patch("silvasonic.processor.janitor.log") as mock_log,
@@ -483,6 +507,7 @@ class TestNoDeletableRowsFallback:
 
         assert result.filesystem_fallback == "no_deletable_rows"
         assert (result.recordings_deleted, result.errors, result.error) == (1, 0, None)
+        assert result.bytes_freed == 10
         assert not (data / "old.wav").exists()
         critical = mock_log.critical.call_args_list
         assert [c.args[0] for c in critical] == ["janitor.no_deletable_rows_panic_fallback"]
@@ -503,7 +528,27 @@ class TestNoDeletableRowsFallback:
             patch("silvasonic.core.database.session.get_session", return_value=_cleanup_ctx()),
             patch(
                 "silvasonic.processor.janitor.run_cleanup",
-                return_value=JanitorResult(RetentionMode.PANIC, 95.0),
+                return_value=JanitorResult(RetentionMode.PANIC, 95.0, rows_exhausted=True),
+            ),
+        ):
+            result = await run_cleanup_safe(tmp_path, StorageSettings())
+
+        assert result.filesystem_fallback is None
+        assert (data / "old.wav").exists()
+
+    async def test_rows_left_means_no_fallback(self, tmp_path: Path) -> None:
+        """The pass ended with rows left (budget) → no fallback, even at 95 %."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        data = tmp_path / "mic" / "data" / "raw"
+        data.mkdir(parents=True)
+        (data / "old.wav").write_bytes(b"\x00" * 10)
+        with (
+            patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
+            patch("silvasonic.core.database.session.get_session", return_value=_cleanup_ctx()),
+            patch(
+                "silvasonic.processor.janitor.run_cleanup",
+                return_value=JanitorResult(RetentionMode.PANIC, 95.0, 50, batches=1),
             ),
         ):
             result = await run_cleanup_safe(tmp_path, StorageSettings())
@@ -575,24 +620,122 @@ class TestFallbackTouchesOnlyFinishedSegments:
         assert await panic_filesystem_fallback(tmp_path, batch_size=1) == 1
         assert not list(tmp_path.glob("mic/data/*/*.wav"))
 
-    async def test_stops_when_the_budget_is_used(self, tmp_path: Path) -> None:
-        """No time left → nothing more is unlinked, and the budget is logged."""
+    @staticmethod
+    def _segments(tmp_path: Path, count: int) -> Path:
         data = tmp_path / "mic" / "data" / "raw"
         data.mkdir(parents=True)
-        for i in range(3):
-            (data / f"seg_{i}.wav").write_bytes(b"\x00" * 10)
+        for i in range(count):
+            path = data / f"seg_{i}.wav"
+            path.write_bytes(b"\x00" * 10)
+            os.utime(path, (1000 + i, 1000 + i))
+        return data
 
-        with patch("silvasonic.processor.janitor.log") as mock_log:
+    async def test_batch_after_batch_until_below_the_threshold(self, tmp_path: Path) -> None:
+        """Batches go on while the disk stays full and stop once it is below the threshold."""
+        data = self._segments(tmp_path, 6)
+        # 950 of 1000 used: 90 % needs 50 bytes, five segments of 10 bytes
+        with patch("shutil.disk_usage", return_value=_usage(1000, 950)):
             deleted = await panic_filesystem_fallback(
-                tmp_path, batch_size=3, reason="no_deletable_rows", time_budget_s=0.0
+                tmp_path, batch_size=2, stop_below_percent=90.0
             )
 
-        assert deleted == 0
-        assert len(list(data.glob("*.wav"))) == 3
+        # The estimate from the bytes freed: 930, 910, 890 → three batches
+        assert deleted == 6
+        assert not list(data.glob("*.wav"))
+
+    async def test_stops_below_the_threshold_leaving_the_rest(self, tmp_path: Path) -> None:
+        """Once below the threshold the newest segments stay."""
+        data = self._segments(tmp_path, 6)
+        with patch("shutil.disk_usage", return_value=_usage(1000, 925)):
+            deleted = await panic_filesystem_fallback(
+                tmp_path, batch_size=2, stop_below_percent=90.0
+            )
+
+        # 925 → 905 → 885: two batches, the two newest stay
+        assert deleted == 4
+        assert sorted(p.name for p in data.glob("*.wav")) == ["seg_4.wav", "seg_5.wav"]
+
+    async def test_first_batch_runs_even_without_budget(self, tmp_path: Path) -> None:
+        """No time left: the first batch is still deleted, then the budget is logged."""
+        data = self._segments(tmp_path, 3)
+
+        with (
+            patch("shutil.disk_usage", return_value=_usage(1000, 920)),
+            patch("silvasonic.processor.janitor.log") as mock_log,
+        ):
+            deleted = await panic_filesystem_fallback(
+                tmp_path,
+                batch_size=1,
+                reason="no_deletable_rows",
+                stop_below_percent=90.0,
+                time_budget_s=0.0,
+            )
+
+        assert deleted == 1
+        assert sorted(p.name for p in data.glob("*.wav")) == ["seg_1.wav", "seg_2.wav"]
         budget = [
             c for c in mock_log.warning.call_args_list if c.args[0] == "janitor.cycle_budget_used"
         ]
         assert budget[0].kwargs["filesystem_fallback"] == "no_deletable_rows"
+
+    async def test_slow_walk_does_not_use_the_budget(self, tmp_path: Path) -> None:
+        """A walk slower than the budget still deletes: the budget starts after it."""
+        import time as time_module
+
+        import silvasonic.processor.janitor as janitor
+
+        self._segments(tmp_path, 2)
+        walk = janitor._finished_segment_files
+
+        def slow_walk(
+            recordings_dir: Path, streams_of: dict[str, list[Path]], totals: list[int]
+        ) -> Iterator[Any]:
+            time_module.sleep(0.2)
+            yield from walk(recordings_dir, streams_of, totals)
+
+        with (
+            patch("shutil.disk_usage", return_value=_usage(1000, 915)),
+            patch.object(janitor, "_finished_segment_files", slow_walk),
+        ):
+            deleted = await panic_filesystem_fallback(
+                tmp_path, batch_size=2, stop_below_percent=90.0, time_budget_s=0.05
+            )
+
+        assert deleted == 2
+
+    async def test_disk_full_of_something_else_deletes_nothing(self, tmp_path: Path) -> None:
+        """All segments together cannot free enough: nothing is deleted, CRITICAL logged."""
+        data = self._segments(tmp_path, 3)
+        # 90 % needs 100 bytes, the segments hold 30
+        with (
+            patch("shutil.disk_usage", return_value=_usage(1000, 1000)),
+            patch("silvasonic.processor.janitor.log") as mock_log,
+        ):
+            deleted = await panic_filesystem_fallback(
+                tmp_path, batch_size=10, reason="no_deletable_rows", stop_below_percent=90.0
+            )
+
+        assert deleted == 0
+        assert len(list(data.glob("*.wav"))) == 3
+        critical = mock_log.critical.call_args_list
+        assert [c.args[0] for c in critical] == ["janitor.disk_full_not_by_recordings"]
+        assert (critical[0].kwargs["segment_bytes"], critical[0].kwargs["needed_bytes"]) == (
+            30,
+            100,
+        )
+
+    async def test_log_names_workspace_and_stream(self, tmp_path: Path) -> None:
+        """Each deleted file is logged with its path below recordings_dir."""
+        self._segments(tmp_path, 1)
+        with patch("silvasonic.processor.janitor.log") as mock_log:
+            await panic_filesystem_fallback(tmp_path, batch_size=1, reason="x")
+
+        files = [
+            c.kwargs["file"]
+            for c in mock_log.warning.call_args_list
+            if c.args[0] == "janitor.panic_fallback_deleted"
+        ]
+        assert files == ["mic/data/raw/seg_0.wav"]
 
 
 # ---------------------------------------------------------------------------

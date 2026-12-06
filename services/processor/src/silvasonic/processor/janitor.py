@@ -10,10 +10,10 @@ Three escalating modes:
   is finished with (``done`` or ``skipped``; ``failed`` and a missing entry wait).
 - **Defensive** (>80%): Delete uploaded recordings (analysis state ignored).
 - **Panic** (>90%): Delete oldest files regardless of any status.  Should
-  the database be unusable, or hold no recording left to delete while the
-  disk stays above the emergency threshold (the Indexer is behind), the
-  oldest segment files are deleted by their mtime instead (the Panic
-  filesystem fallback).
+  the database be unusable, or run out of deletable recordings while the
+  disk stays above the emergency threshold (files the Indexer has not
+  booked), the oldest segment files are deleted by their mtime instead,
+  down to below that threshold (the Panic filesystem fallback).
 
 **Cloud-Sync-Fallback:** When the ``cloud_sync`` module is switched off
 (``modules`` row disabled or absent) or no target is set (``sync.remote_type``
@@ -41,11 +41,12 @@ detections and the WAL checkpoint (ADR-0037), is in
 from __future__ import annotations
 
 import asyncio
+import heapq
 import os
 import shutil
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -126,6 +127,8 @@ class JanitorResult:
     #: Why the Panic filesystem fallback ran in this cycle
     #: (``FALLBACK_DB_UNAVAILABLE``, ``FALLBACK_NO_DELETABLE_ROWS``), or ``None``.
     filesystem_fallback: str | None = None
+    #: The database pass ended because no deletable recording was left.
+    rows_exhausted: bool = False
 
 
 async def get_disk_usage(path: Path) -> float:
@@ -492,100 +495,243 @@ async def soft_delete(
     )
 
 
-async def panic_filesystem_fallback(
+#: Most batches of ``cleanup_batch_files`` segments one filesystem fallback
+#: run picks from the oldest files, and so may delete.  The walk keeps only
+#: that many files in memory, whatever the size of the tree.
+FALLBACK_MAX_BATCHES = 20
+
+
+class _SegmentFile(NamedTuple):
+    """A finished segment file the filesystem fallback found."""
+
+    mtime: float
+    size: int
+    workspace: str
+    stem: str
+
+
+@dataclass
+class FallbackOutcome:
+    """What one run of the Panic filesystem fallback did."""
+
+    #: Segments deleted (raw and processed of one segment count once).
+    segments: int = 0
+    #: Bytes the deleted files took.
+    bytes_freed: int = 0
+
+
+def _finished_segment_files(
+    recordings_dir: Path,
+    streams_of: dict[str, list[Path]],
+    totals: list[int],
+) -> Iterator[_SegmentFile]:
+    """Yield every finished segment file, ``{workspace}/data/{stream}/*.wav``.
+
+    One ``scandir`` per directory, one ``lstat`` per file.  A stream
+    directory that resolves outside ``recordings_dir`` (a symlink) is
+    skipped once, as a whole; a file that is a symlink is skipped.  The
+    stream directories found are recorded in ``streams_of`` per workspace,
+    and the bytes of all files found are added to ``totals[0]``.
+    """
+    root = recordings_dir.resolve()
+    try:
+        with os.scandir(recordings_dir) as listing:
+            workspaces = [entry for entry in listing if entry.is_dir()]
+    except OSError:
+        return
+    for workspace in workspaces:
+        try:
+            with os.scandir(Path(workspace.path) / "data") as listing:
+                streams = [Path(entry.path) for entry in listing if entry.is_dir()]
+        except OSError:
+            continue
+        for stream_dir in streams:
+            try:
+                if not stream_dir.resolve().is_relative_to(root):
+                    log.warning(
+                        "janitor.path_outside_workspace",
+                        path=str(stream_dir.relative_to(recordings_dir)),
+                    )
+                    continue
+                entries = os.scandir(stream_dir)
+            except OSError:
+                continue
+            streams_of.setdefault(workspace.name, []).append(stream_dir)
+            with entries:
+                for entry in entries:
+                    if not entry.name.endswith(".wav"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    totals[0] += stat.st_size
+                    yield _SegmentFile(stat.st_mtime, stat.st_size, workspace.name, entry.name[:-4])
+
+
+def _unlink_segment(
+    recordings_dir: Path, stream_dirs: list[Path], stem: str, reason: str
+) -> tuple[bool, int]:
+    """Remove every stream file of one segment; return whether one went and the bytes freed."""
+    removed, freed = False, 0
+    for stream_dir in stream_dirs:
+        path = stream_dir / f"{stem}.wav"
+        try:
+            size = path.lstat().st_size
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            log.exception(
+                "janitor.panic_fallback_error", file=str(path.relative_to(recordings_dir))
+            )
+            continue
+        removed, freed = True, freed + size
+        log.warning(
+            "janitor.panic_fallback_deleted",
+            file=str(path.relative_to(recordings_dir)),
+            reason=reason,
+        )
+    return removed, freed
+
+
+def _filesystem_fallback_sync(
+    recordings_dir: Path,
+    batch_size: int,
+    *,
+    reason: str,
+    stop_below_percent: float | None,
+    time_budget_s: float,
+) -> FallbackOutcome:
+    """The Panic filesystem fallback, blocking; see :func:`filesystem_fallback`."""
+    streams_of: dict[str, list[Path]] = {}
+    totals = [0]
+    files = heapq.nsmallest(
+        batch_size * FALLBACK_MAX_BATCHES * 2,
+        _finished_segment_files(recordings_dir, streams_of, totals),
+        key=lambda f: f.mtime,
+    )
+    # One entry per segment, the oldest first by the older of its files
+    segments: dict[tuple[str, str], None] = {}
+    for f in files:
+        segments.setdefault((f.workspace, f.stem), None)
+    order = list(segments)
+
+    outcome = FallbackOutcome()
+    if not order:
+        return outcome
+    usage = shutil.disk_usage(recordings_dir)
+    if stop_below_percent is not None:
+        needed = usage.used - usage.total * stop_below_percent / 100
+        if totals[0] < needed:
+            # Deleting every segment would not get below the threshold: the
+            # disk is full of something else, and deleting the newest
+            # segments before they are indexed would lose them for nothing.
+            log.critical(
+                "janitor.disk_full_not_by_recordings",
+                reason=reason,
+                segment_bytes=totals[0],
+                needed_bytes=int(needed),
+                detail="Finished segments cannot free enough space; nothing deleted.",
+            )
+            return outcome
+
+    # The budget bounds deleting, not the walk, and the first batch always runs
+    deadline = time.monotonic() + time_budget_s
+    for first in range(0, len(order), batch_size):
+        for workspace, stem in order[first : first + batch_size]:
+            removed, freed = _unlink_segment(
+                recordings_dir, streams_of.get(workspace, []), stem, reason
+            )
+            outcome.segments += removed
+            outcome.bytes_freed += freed
+        if stop_below_percent is None:
+            break  # one batch
+        measured = shutil.disk_usage(recordings_dir)
+        estimated = (usage.used - outcome.bytes_freed) * 100.0 / max(usage.total, 1)
+        if min(measured.used * 100.0 / max(measured.total, 1), estimated) < stop_below_percent:
+            break
+        if time.monotonic() >= deadline:
+            log.warning(
+                "janitor.cycle_budget_used",
+                mode=RetentionMode.PANIC.value,
+                recordings_deleted=outcome.segments,
+                time_budget_s=time_budget_s,
+                filesystem_fallback=reason,
+            )
+            break
+    return outcome
+
+
+async def filesystem_fallback(
     recordings_dir: Path,
     batch_size: int,
     *,
     reason: str = FALLBACK_DB_UNAVAILABLE,
+    stop_below_percent: float | None = None,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
-) -> int:
+) -> FallbackOutcome:
     """Blind cleanup by mtime, past the database.
 
     Deletes the oldest finished segments across all microphone workspaces,
     sorted by modification time, raw and processed of one segment together.
     This is the last resort of Panic mode when the database is unusable
-    (``FALLBACK_DB_UNAVAILABLE``) or holds no recording left to delete while
+    (``FALLBACK_DB_UNAVAILABLE``) or has no deletable recording left while
     the disk stays full (``FALLBACK_NO_DELETABLE_ROWS``).
 
     Only ``{recordings_dir}/{workspace}/data/{stream}/*.wav`` is touched: a
     finished segment.  The segment FFmpeg is writing lies in
     ``{workspace}/.buffer/{stream}/`` until the Recorder's promoter moves it
     to ``data/`` complete (``silvasonic.recorder.ffmpeg_pipeline``), so it is
-    never a candidate.  A path that resolves outside ``recordings_dir`` (a
-    symlink) is skipped.  Deleting stops once ``time_budget_s`` has passed.
+    never a candidate.  A directory that resolves outside ``recordings_dir``
+    (a symlink) and a file that is a symlink are skipped.
+
+    The walk keeps the ``2 * batch_size * FALLBACK_MAX_BATCHES`` oldest
+    files.  Without ``stop_below_percent`` one batch is deleted.  With it,
+    batch after batch until the disk, measured and estimated from the bytes
+    freed, is below that threshold, the candidates are used up, or
+    ``time_budget_s`` has passed; the budget starts once the candidates are
+    chosen and is checked after each batch, so the first batch always runs.
+    Should all finished segments together be too few to get below the
+    threshold, the disk is full of something else: nothing is deleted, and
+    ``janitor.disk_full_not_by_recordings`` is logged.
 
     Args:
         recordings_dir: Root of the Recorder workspace.
-        batch_size: Maximum segments to delete.
+        batch_size: Segments per batch.
         reason: Why the fallback runs, logged with each deleted file.
-        time_budget_s: Longest the deleting may take.
-
-    Returns:
-        Number of segments deleted.
+        stop_below_percent: Disk usage to delete down to; ``None`` deletes one batch.
+        time_budget_s: Longest the deleting may take after the first batch.
     """
+    return await asyncio.to_thread(
+        _filesystem_fallback_sync,
+        recordings_dir,
+        batch_size,
+        reason=reason,
+        stop_below_percent=stop_below_percent,
+        time_budget_s=time_budget_s,
+    )
 
-    def _panic_sync() -> int:
-        import heapq
-        from collections.abc import Iterator
 
-        deadline = time.monotonic() + time_budget_s
-        root = recordings_dir.resolve()
-
-        def _generate_candidates() -> Iterator[tuple[float, list[Path]]]:
-            candidates: dict[str, list[Path]] = {}
-            for wav_path in recordings_dir.glob("*/data/*/*.wav"):
-                try:
-                    if not wav_path.resolve().is_relative_to(root):
-                        log.warning("janitor.path_outside_workspace", path=str(wav_path))
-                        continue
-                    workspace_name = wav_path.parts[-4]
-                    key = f"{workspace_name}/{wav_path.stem}"
-                    if key not in candidates:
-                        candidates[key] = []
-                    candidates[key].append(wav_path)
-                except IndexError, OSError:
-                    continue
-
-            for paths in candidates.values():
-                try:
-                    mtime = min(os.path.getmtime(p) for p in paths)
-                    yield (mtime, paths)
-                except OSError:
-                    continue
-
-        oldest_candidates = heapq.nsmallest(batch_size, _generate_candidates(), key=lambda x: x[0])
-
-        deleted = 0
-        for _, paths in oldest_candidates:
-            if time.monotonic() >= deadline:
-                log.warning(
-                    "janitor.cycle_budget_used",
-                    mode=RetentionMode.PANIC.value,
-                    recordings_deleted=deleted,
-                    time_budget_s=time_budget_s,
-                    filesystem_fallback=reason,
-                )
-                break
-            candidate_deleted = False
-            for wav_path in paths:
-                try:
-                    wav_path.unlink()
-                    candidate_deleted = True
-                    log.warning(
-                        "janitor.panic_fallback_deleted",
-                        file=str(wav_path.name),
-                        reason=reason,
-                    )
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    log.exception("janitor.panic_fallback_error", file=str(wav_path.name))
-            if candidate_deleted:
-                deleted += 1
-
-        return deleted
-
-    return await asyncio.to_thread(_panic_sync)
+async def panic_filesystem_fallback(
+    recordings_dir: Path,
+    batch_size: int,
+    *,
+    reason: str = FALLBACK_DB_UNAVAILABLE,
+    stop_below_percent: float | None = None,
+    time_budget_s: float = CYCLE_TIME_BUDGET_S,
+) -> int:
+    """Run :func:`filesystem_fallback` and return the number of segments deleted."""
+    outcome = await filesystem_fallback(
+        recordings_dir,
+        batch_size,
+        reason=reason,
+        stop_below_percent=stop_below_percent,
+        time_budget_s=time_budget_s,
+    )
+    return outcome.segments
 
 
 async def _delete_batch(
@@ -713,6 +859,7 @@ async def _delete_in_batches(
         # Nothing was written.
         await session.rollback()
         if not rows:
+            result.rows_exhausted = True
             return
         removed = await _delete_batch(session, recordings_dir, rows, result, stats)
         result.batches += 1
@@ -724,6 +871,7 @@ async def _delete_in_batches(
             return
 
         if len(rows) < limit:
+            result.rows_exhausted = True
             return  # nothing deletable left
         if result.mode == RetentionMode.HOUSEKEEPING:
             if result.recordings_deleted >= batch_size:
@@ -873,12 +1021,15 @@ def filesystem_fallback_reason(
 
     - ``FALLBACK_DB_UNAVAILABLE``: the cycle ended with a database error
       before one recording was deleted.
-    - ``FALLBACK_NO_DELETABLE_ROWS``: the database worked but held no
-      recording left to delete (not one batch), and the disk is still at or
-      above ``emergency_percent`` (``disk_pct_after``).  What fills it is not
-      indexed, so a stopped Indexer must not leave the Recorder a full disk.
+    - ``FALLBACK_NO_DELETABLE_ROWS``: the database worked, its pass deleted
+      what it could and ran out of deletable recordings
+      (``JanitorResult.rows_exhausted``), and the disk is still at or above
+      ``emergency_percent`` (``disk_pct_after``).  What fills it is not
+      indexed: a stopped Indexer, or one workspace it does not index, must
+      not leave the Recorder a full disk, however many recordings of the
+      other microphones it still indexes.
 
-    A cycle that deleted through the database, however little, needs no
+    A Panic pass that still had rows when its budget ran out needs no
     fallback: the next cycle comes back for more.
 
     Args:
@@ -890,7 +1041,7 @@ def filesystem_fallback_reason(
         return None
     if result.error is not None:
         return FALLBACK_DB_UNAVAILABLE if result.recordings_deleted == 0 else None
-    if result.batches == 0 and disk_pct_after >= settings.emergency_percent:
+    if result.rows_exhausted and disk_pct_after >= settings.emergency_percent:
         return FALLBACK_NO_DELETABLE_ROWS
     return None
 
@@ -916,8 +1067,8 @@ async def run_cleanup_safe(
         recordings_dir: Root directory path
         settings: Active configuration
         stats: Two-Phase Logging stats object.
-        time_budget_s: Longest a Defensive or Panic cycle, and the
-            filesystem fallback, keep deleting.
+        time_budget_s: Longest a Defensive or Panic cycle keeps deleting; the
+            filesystem fallback has a budget of its own of the same length.
 
     Returns:
         JanitorResult.
@@ -954,7 +1105,7 @@ async def run_cleanup_safe(
         )
 
     disk_pct_after = disk_pct
-    if mode == RetentionMode.PANIC and result.error is None and result.batches == 0:
+    if mode == RetentionMode.PANIC and result.error is None and result.rows_exhausted:
         disk_pct_after = await get_disk_usage(recordings_dir)
     reason = filesystem_fallback_reason(result, settings, disk_pct_after)
 
@@ -972,22 +1123,30 @@ async def run_cleanup_safe(
             reason=reason,
             disk_usage_percent=round(disk_pct_after, 1),
             emergency_percent=settings.emergency_percent,
+            recordings_deleted=result.recordings_deleted,
             detail=(
-                "The database holds no recording left to delete while the disk stays "
-                "above the emergency threshold (unindexed files: is the Indexer behind?) "
-                "— falling back to mtime cleanup."
+                "The database has no deletable recording left while the disk stays "
+                "above the emergency threshold (unindexed files: is the Indexer behind, "
+                "or a workspace not indexed?) — falling back to mtime cleanup."
             ),
         )
     if reason is not None:
         result.filesystem_fallback = reason
-        deleted = await panic_filesystem_fallback(
+        outcome = await filesystem_fallback(
             recordings_dir,
             settings.cleanup_batch_files,
             reason=reason,
+            stop_below_percent=settings.emergency_percent,
             time_budget_s=time_budget_s,
         )
-        result.recordings_deleted += deleted
-        log.info("janitor.panic_fallback_complete", reason=reason, segments_deleted=deleted)
+        result.recordings_deleted += outcome.segments
+        result.bytes_freed += outcome.bytes_freed
+        log.info(
+            "janitor.panic_fallback_complete",
+            reason=reason,
+            segments_deleted=outcome.segments,
+            bytes_freed=outcome.bytes_freed,
+        )
         return result
 
     if result.error is None:
