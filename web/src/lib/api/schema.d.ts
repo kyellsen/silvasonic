@@ -1045,7 +1045,16 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** All sections at once */
+        /**
+         * All sections at once
+         * @description Every section the station has, each with every field of the model its service
+         *     reads it with: a field the stored section leaves out has its default, and a
+         *     field the schema below does not list yet is served all the same (unknown fields
+         *     are allowed). Values that must not leave the station are left out: the upload
+         *     target of `sync` with its credentials is `GET /sync` (without its secret). A
+         *     stored section that does not validate is left out of its key and put under
+         *     `invalid_sections`, with the problem `GET /settings/{section}` answers for it.
+         */
         get: operations["getSettings"];
         put?: never;
         post?: never;
@@ -1064,7 +1073,14 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** One section */
+        /**
+         * One section
+         * @description As in `GET /settings`. A section this station has no settings for is `404
+         *     not_found`. A stored section that does not validate is `409 settings_invalid`,
+         *     with one `errors` entry per rejected field (a JSON Pointer into the stored
+         *     section; the stored value is not repeated); the service then runs on its own
+         *     fallback, its values in use or its defaults.
+         */
         get: operations["getSettingsSection"];
         put?: never;
         post?: never;
@@ -2378,6 +2394,10 @@ export interface components {
             bats?: components["schemas"]["BatsSettings"];
             weather?: components["schemas"]["WeatherSettings"];
             notifications?: components["schemas"]["NotificationSettings"];
+            /** @description The stored sections that do not validate, by name, each with the problem `GET /settings/{section}` answers for it (`settings_invalid`); empty when every section validates */
+            invalid_sections?: {
+                [key: string]: components["schemas"]["Problem"];
+            };
         };
         /** @description The schema named by the `section` path parameter */
         SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatsSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
@@ -4499,6 +4519,15 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description The stored section does not validate (`settings_invalid`); `errors` names each field */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
