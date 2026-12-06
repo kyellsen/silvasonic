@@ -131,6 +131,7 @@ that list, visible in review.
 | Test | Rule |
 |---|---|
 | `test_gate_orm_ddl.py` | The SQLAlchemy models of the station and the fleet database describe the tables their migrations build: columns in order, storage type, `NOT NULL`, primary, foreign and unique keys. It builds both databases in memory with the standard library's `sqlite3`, the one database a unit test may open. |
+| `test_gate_table_writers.py` | Each table is written only by the modules listed for it (`TABLE_WRITERS`), found statically in the production code: ORM statements, new rows, attribute writes on rows loaded in the same function, raw SQL. The number of raw SQL data statements may only fall. |
 
 ### Integration Tests
 
