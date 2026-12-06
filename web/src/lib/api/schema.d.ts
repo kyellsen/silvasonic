@@ -2074,7 +2074,7 @@ export interface components {
             analyzers?: components["schemas"]["Analyzer"][];
             /** @description In the requested language */
             description?: string | null;
-            /** @description Plain text */
+            /** @description Plain text, never HTML */
             descriptions?: components["schemas"]["LocalizedText"];
             /** @description Source and licence of the description in the requested language */
             description_attribution?: string | null;
@@ -2152,7 +2152,7 @@ export interface components {
             items: {
                 start: components["schemas"]["Timestamp"];
                 microphone_id: components["schemas"]["Uuid"];
-                /** @description Seconds of the bucket covered by recordings */
+                /** @description Seconds of the bucket covered by recordings, deleted audio included */
                 recorded_s: number;
                 /** @description Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`) */
                 expected_s: number;
