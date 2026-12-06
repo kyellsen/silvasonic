@@ -21,12 +21,16 @@ def model_registration() -> Iterator[AsyncMock]:
 def pull_session() -> Iterator[None]:
     """The Worker Pull statements open their sessions as the service module does.
 
-    Claim, finish and backlog count run in ``silvasonic.core.database.pull``;
+    Claim, finish, backlog count and the release of what another model gave
+    up run in ``silvasonic.core.database.pull``, reads and writes alike;
     a test fakes or fails the database by patching
     ``silvasonic.birdnet.service.get_session``, and the statements follow
     that patch, or the real function where there is none.
     """
     from silvasonic.birdnet import service
 
-    with patch("silvasonic.core.database.pull.get_session", new=lambda: service.get_session()):
+    with (
+        patch("silvasonic.core.database.pull.get_session", new=lambda: service.get_session()),
+        patch("silvasonic.core.database.pull.get_read_session", new=lambda: service.get_session()),
+    ):
         yield
