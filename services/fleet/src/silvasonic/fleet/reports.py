@@ -124,6 +124,31 @@ async def _store_daily_counts(
     )
 
 
+def too_soon(last_used_at: datetime | None, now: datetime) -> ApiError | None:
+    """The ``429`` for a token that reported less than ``MIN_REPORT_INTERVAL`` ago.
+
+    A negative age is a wall clock stepped back since the last report, not a
+    station that reports too fast: refusing it would refuse every report for
+    as long as the step.
+
+    Returns:
+        ``None`` if the token may report now.
+    """
+    if last_used_at is None or not timedelta(0) <= now - last_used_at < MIN_REPORT_INTERVAL:
+        return None
+    return rate_limited((MIN_REPORT_INTERVAL - (now - last_used_at)).total_seconds())
+
+
+def rate_limited(wait_s: float) -> ApiError:
+    """The ``429`` of the ten seconds, with the seconds left as ``Retry-After``."""
+    return ApiError(
+        429,
+        "rate_limited",
+        "One report in ten seconds is the most a station may send.",
+        headers={"Retry-After": str(max(1, math.ceil(wait_s)))},
+    )
+
+
 async def accept_report(
     session: AsyncSession,
     token: models.Token,
@@ -176,20 +201,8 @@ async def accept_report(
     )
     if replay.first() is not None:
         return False
-    # A negative age is a wall clock stepped back since the last report, not a
-    # station that reports too fast: refusing it would refuse every report
-    # for as long as the step.
-    if (
-        token.last_used_at is not None
-        and timedelta(0) <= now - token.last_used_at < MIN_REPORT_INTERVAL
-    ):
-        wait_s = (MIN_REPORT_INTERVAL - (now - token.last_used_at)).total_seconds()
-        raise ApiError(
-            429,
-            "rate_limited",
-            "One report in ten seconds is the most a station may send.",
-            headers={"Retry-After": str(max(1, math.ceil(wait_s)))},
-        )
+    if (refusal := too_soon(token.last_used_at, now)) is not None:
+        raise refusal
 
     clock_offset_s = (now - report.sent_at).total_seconds()
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)

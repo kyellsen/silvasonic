@@ -6,7 +6,7 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 
 ## 1. What this repository delivers
 
-*   **The image** `silvasonic-fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
+*   **The image** `localhost/silvasonic_fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
 *   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`. Both containers use the host's network, so the listener for reading and administration stays on the machine's loopback.
 *   **A command to create station tokens** inside the container: `podman exec silvasonic-fleet python -m silvasonic.fleet token create --name <station>`.
 
@@ -15,7 +15,7 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 | Kind | What | Notes |
 | --- | --- | --- |
 | Directory | One directory with `compose.yml`, `.env`, `data/` and, with the proxy, `Caddyfile` and `caddy/` | Everything the server keeps. Copied while stopped, it moves the server ([README, Moving](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine)) |
-| Image | `localhost/silvasonic-fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
+| Image | `localhost/silvasonic_fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
 | Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet. Without a proxy only where every device that reaches it is the operator's ([Before a public address](#before-the-server-goes-to-a-public-address)) |
 | Port 8001 | Reading and administration | `127.0.0.1` always, or a private address such as the tailnet's; never public |
 | Ports 80, 443 | Caddy, profile `proxy` | VM only. Rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` |
@@ -48,10 +48,10 @@ The second listener asks nobody for a password. It listens on loopback behind th
 
 ### Before the server goes to a public address
 
-**TO-BE.** The server is not ready for a public address. Before a VM, these are fixed or decided; the first four come from the second review of 2026-12-06, which read the limits below:
+**AS-IS, a rule.** Port 8000 sits behind a proxy with header and body timeouts, such as the Caddy of `deploy/fleet`, wherever a client the operator does not control can reach it, a home machine's guest network included. The server bounds the size of the headers per connection, but neither their time nor the number of connections: without a proxy, clients that never finish their headers hold the public listener's 64 connections and, by their number, exhaust the server's memory, without a token. A review measured 19.2 kB per such connection; about 11 000 fill the container's 256 MiB, and one host opens them in seconds. Behind the proxy, a sustained flood of requests is still not withstood: neither Caddy nor the server limits connections or requests per source.
 
-*   **One token holds every connection.** The public listener serves 64 connections at once, and a valid token may hold each of them for 15 seconds with a slow upload and open the next at once. Every other station then gets `503`, and after 15 minutes the whole fleet is reported silent. Planned: one upload at a time per token, the rate limit before the body, and `Connection: close` on an early refusal.
-*   **Without the proxy the public listener is open.** Uvicorn with httptools bounds neither the size nor the time of the headers: one client without a token can exhaust the server's memory with a single endless header, or hold the connections with unfinished ones. Until the listener uses h11, port 8000 sits behind a proxy with header and body timeouts wherever a client the operator does not control can reach it, a home machine's guest network included.
+**TO-BE.** The server is not ready for a public address. Before a VM, these are fixed or decided; the first two come from the second review of 2026-12-06, which read the limits below:
+
 *   **Update the server before its stations.** A server refuses the report of a newer station whose `status` holds a value it does not know yet, and that station falls silent. ADR-0047 §4 does not say so yet.
 *   **Resolved alerts are kept for good.** Names are kept short now, so a row is small; with full names the review counted about 72 MB a day per token within the stall budget. Deleting resolved alerts after a long horizon is open.
 *   Public `GET /health` tells anyone `watch_stalled` or `messages_undelivered`, that is when alarms do not leave, and `GET /info` shows the software version. A bare status on the public listener and the problem codes on the admin listener would say less.
@@ -66,12 +66,21 @@ Smaller, known and open: Uvicorn's `503` at the connection limit is plain text w
 
 | Fault | What it allowed | How the server holds now |
 | --- | --- | --- |
-| The body of a report was read before its token was looked up, without a time limit, and neither Uvicorn nor Caddy limited connections or bodies | A client without a token opened about a thousand slow uploads and the container ran out of memory; every restart started the listening anew, so no station was ever reported silent | Behind the proxy of `deploy/fleet` only: the token is looked up before the body; the body has 15 seconds (`408`); the public listener serves 64 connections at once (`503` beyond); the Caddyfile bounds the headers, limits a station's body to 256 KiB and gives 10 seconds for headers and 15 for a body. One token can still hold every connection (above) |
+| The body of a report was read before its token was looked up, without a time limit, and neither Uvicorn nor Caddy limited connections or bodies | A client without a token opened about a thousand slow uploads and the container ran out of memory; every restart started the listening anew, so no station was ever reported silent | Behind the proxy of `deploy/fleet` only: the token is looked up before the body; the body has 15 seconds (`408`); the public listener serves 64 connections at once (`503` beyond); the Caddyfile bounds the headers, limits a station's body to 256 KiB and gives 10 seconds for headers and 15 for a body. One token holding every connection is closed in the next table |
 | A time near year 1 with an offset was accepted and then broke the judging | One token stopped the judging of every station | Times outside 1970 to 2200 and documents nested deeper than 64 levels are refused (`422`), and each station is judged on its own |
 | `detection_timeline` had no limit on its days | One token filled the disk with daily counts, about 30 million rows a day | Only days that start at midnight in the timeline's zone, from nine days before the server's clock to one after, at most ten, each once |
 | No limit on microphones, names or new alerts, and a message every channel refused held up the ones after it | One token flooded the channels or blocked every message | The first 32 microphones that should record are judged, and a report with more is taken; names are kept and shown on one line, without control or format characters, at most 80 characters; twelve stalls a station an hour; the round goes on after a refusal and stops only when every channel rests |
 
-The six faults the review of 2026-12-05 found first. Each fix of both tables is covered by a test, except the Caddyfile's limits, which were tried by hand (`caddy validate` and `caddy adapt`); the healthcheck's test runs its shell command, and the container was also tried by hand:
+**AS-IS.** The faults the second review of 2026-12-06 found in those fixes, and one found while fixing them:
+
+| Fault | What it allowed | How the server holds now |
+| --- | --- | --- |
+| One token could hold all 64 connections of the public listener: the body was read before any check of the token's rate, and a slow upload took 15 seconds | Every other station got `503`, and after 15 minutes the whole fleet was reported silent | A token whose report is being read, or whose last body began less than ten seconds ago, taken or refused, is refused with `429` and `Retry-After` before its body; every refusal of a report closes the connection |
+| The public listener parsed with httptools, which bounds neither the request line nor the headers | Without the proxy, one client without a token filled the server's memory with a single endless header | The public listener parses with h11 and takes 16 KiB of request line and headers per connection; more get `400` and a closed connection. Many connections still exhaust the memory without the proxy (rule above) |
+| Depth was checked on the validated report only, and validation drops fields the models do not know | A document nested deeper than 1000 levels in such a field reached SQLite and was a `500` | The depth is counted on the bytes, before anything parses them, in linear time |
+| Validation listed every error of every invalid item, and a refused report did not count against the ten seconds (found in the fix of B1) | A quarter MiB of empty objects as `microphones` made 1.2 million errors and held the event loop for 5.7 seconds, again and again | A list of models stops at its first invalid item; a refused body counts like a taken one. The worst body measured costs about 50 ms, once in ten seconds per token |
+
+The six faults the review of 2026-12-05 found first. Each fix of these tables is covered by a test, except the Caddyfile's limits, which were tried by hand (`caddy validate` and `caddy adapt`); the healthcheck's test runs its shell command, and the container was also tried by hand:
 
 | Fault | What it allowed | How the server holds now |
 | --- | --- | --- |

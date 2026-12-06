@@ -19,6 +19,7 @@ from silvasonic.fleet.routes import reports as reports_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._support import PREFIX, Contract, FakeClock, bearer, build_report, iso, new_station_id
@@ -176,10 +177,11 @@ class TestAcceptingReports:
         example: dict[str, Any],
         contract: Contract,
     ) -> None:
+        """A station whose answer was lost sends it again at its next interval."""
         report = build_report(example, clock())
         await client.post(REPORTS, json=report, headers=bearer(secret))
         first = await _station(sessions)
-        clock.advance(seconds=1)
+        clock.advance(minutes=1)
         again = await client.post(REPORTS, json=report, headers=bearer(secret))
 
         assert again.status_code == 204
@@ -684,6 +686,173 @@ class TestClientsThatHoldTheServer:
 
         assert response.status_code == 408
 
+    async def test_a_token_that_reported_just_now_is_refused_before_its_body(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """The rate limit costs the server no body (review of 2026-12-06, B1)."""
+        await client.post(REPORTS, json=build_report(example, clock()), headers=bearer(secret))
+        clock.advance(seconds=4)
+        sent = asyncio.Event()
+
+        response = await asyncio.wait_for(
+            client.post(REPORTS, content=self._stalled_body(sent), headers=bearer(secret)), 5
+        )
+
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "6"
+        assert not sent.is_set()
+
+    async def test_one_token_sends_one_report_at_a_time(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One token cannot hold every connection with slow uploads (review B1).
+
+        The upload runs in real time: five seconds hold on a loaded runner.
+        """
+        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 5.0)
+        async with sessions() as session:
+            _, other_secret = await create_token(session, "Waldrand", now=clock())
+            await session.commit()
+        sent = asyncio.Event()
+        slow = asyncio.create_task(
+            client.post(REPORTS, content=self._stalled_body(sent), headers=bearer(secret))
+        )
+        await asyncio.wait_for(sent.wait(), 5)
+        # Past the ten seconds of the rate limit, the upload still running.
+        clock.advance(seconds=11)
+
+        second = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+        forest = build_report(example, clock(), station_id=new_station_id(), name="Waldrand")
+        other = await client.post(REPORTS, json=forest, headers=bearer(other_secret))
+        first = await asyncio.wait_for(slow, 10)
+        again = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert second.status_code == 429
+        assert second.json()["detail"] == "This token is sending a report already."
+        assert second.headers["retry-after"] == "5"
+        contract.assert_conforms(second)
+        assert other.status_code == 204, "another token is not held up"
+        assert first.status_code == 408
+        assert again.status_code == 204, "the token is free once its upload ended"
+
+    async def test_a_refused_body_counts_against_the_ten_seconds(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """Refused bodies back to back would cost the event loop what taken ones may not."""
+        refused = await _post_raw(client, secret, b"{}")
+        clock.advance(seconds=4)
+        too_soon = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+        clock.advance(seconds=6)
+        taken = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert refused.status_code == 422
+        assert too_soon.status_code == 429
+        assert too_soon.headers["retry-after"] == "6"
+        contract.assert_conforms(too_soon)
+        assert taken.status_code == 204, taken.text
+
+    @pytest.mark.parametrize("minutes", [-5, 5], ids=["back", "forward"])
+    async def test_a_wall_clock_stepped_does_not_shorten_the_ten_seconds(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        minutes: int,
+    ) -> None:
+        """The seconds between bodies run on the monotonic clock (review of B1, L1)."""
+        refused = await _post_raw(client, secret, b"{}")
+        clock.step(minutes=minutes)
+        too_soon = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+        clock.advance(seconds=10)
+        taken = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert refused.status_code == 422
+        assert too_soon.status_code == 429
+        assert too_soon.headers["retry-after"] == "10"
+        assert taken.status_code == 204, taken.text
+
+    @pytest.mark.parametrize("status", ["401", "413", "422", "429"])
+    async def test_every_refusal_closes_the_connection(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        status: str,
+    ) -> None:
+        """A refused client keeps nothing it could go on feeding (review B1, S1)."""
+        headers = bearer(secret)
+        content: bytes | None = None
+        body: dict[str, Any] | None = build_report(example, clock())
+        if status == "401":
+            headers = bearer("sft_" + "x" * 43)
+        elif status == "413":
+            headers = {**headers, "Content-Length": str(MAX_REPORT_BYTES + 1)}
+            body, content = None, b"{}"
+        elif status == "422":
+            body, content = None, b"[]"
+        else:
+            await client.post(REPORTS, json=build_report(example, clock()), headers=headers)
+
+        response = await client.post(REPORTS, json=body, content=content, headers=headers)
+
+        assert str(response.status_code) == status
+        assert response.headers["connection"] == "close"
+
+    async def test_a_database_that_cannot_be_used_closes_the_connection_too(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The token's lookup comes before the body, so its 503 is a refusal like the others."""
+
+        async def locked(*_: Any) -> None:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+        monkeypatch.setattr(reports_route, "find_token", locked)
+
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert response.status_code == 503
+        assert response.json()["code"] == "database_unavailable"
+        assert response.headers["connection"] == "close"
+        contract.assert_conforms(response)
+
 
 def _post_raw(client: httpx.AsyncClient, secret: str, body: str | bytes) -> Any:
     headers = {**bearer(secret), "content-type": "application/json"}
@@ -798,7 +967,11 @@ class TestWhatOneTokenMaySend:
         assert response.status_code == 204, response.text
 
     async def test_a_body_nested_too_deeply_never_reaches_the_parser(
-        self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The refusal does not depend on where the parser's stack ends."""
         parsed: list[bytes] = []
@@ -811,6 +984,7 @@ class TestWhatOneTokenMaySend:
         monkeypatch.setattr(reports_route, "load_json", load_json)
 
         deep = await _post_raw(client, secret, '{"a": ' + "[" * 65 + "]" * 65 + "}")
+        clock.advance(seconds=10)
         shallow = await _post_raw(client, secret, '{"a": ' + "[" * 63 + "]" * 63 + "}")
 
         assert deep.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
