@@ -17,6 +17,7 @@ from silvasonic.bats.spectrogram import (
     SAMPLE_RATE,
     STEP_FRAMES,
     WINDOW_FRAMES,
+    _mel_frames,
     frame_count,
     hz_to_mel,
     mel_filterbank,
@@ -168,6 +169,39 @@ class TestMelPowerStream:
         mel, n_samples = mel_power_stream(blocks)
         assert n_samples == len(samples)
         np.testing.assert_array_equal(mel, mel_power(samples))
+
+    @pytest.mark.parametrize(
+        "n_samples",
+        [
+            GROUP_SAMPLES - 257,
+            GROUP_SAMPLES - 256,
+            GROUP_SAMPLES - 255,
+            GROUP_SAMPLES - 1,
+            GROUP_SAMPLES,
+            GROUP_SAMPLES + 1,
+            2 * GROUP_SAMPLES - 200,
+            2 * GROUP_SAMPLES - 1,
+        ],
+    )
+    @pytest.mark.parametrize("block", [1000, 3 * GROUP_SAMPLES])
+    def test_every_length_near_a_group_border(self, n_samples: int, block: int) -> None:
+        """A recording ending just before a group border gives no empty last group.
+
+        Between 256 and 1 samples before the border the last full group holds
+        every frame; the spectrogram is still the one of the whole recording
+        transformed at once.
+        """
+        samples = (np.random.default_rng(n_samples).standard_normal(n_samples) * 0.01).astype(
+            np.float32
+        )
+        blocks = [samples[i : i + block] for i in range(0, n_samples, block)]
+        mel, _ = mel_power_stream(blocks)
+        half = np.zeros(N_FFT // 2, dtype=np.float32)
+        whole = _mel_frames(np.concatenate([half, samples, half]), frame_count(n_samples))
+        assert mel.shape == (frame_count(n_samples), N_MELS)
+        # One matrix product over the whole recording may round differently
+        # from one per group of 512 frames, in the last float32 digit.
+        np.testing.assert_allclose(mel, whole, rtol=1e-6, atol=0.0)
 
     def test_no_audio_is_one_empty_frame(self) -> None:
         mel, n_samples = mel_power_stream([])

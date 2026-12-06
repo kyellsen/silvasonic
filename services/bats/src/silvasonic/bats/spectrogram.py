@@ -149,8 +149,11 @@ def mel_power_stream(blocks: Iterable[FloatArray]) -> tuple[FloatArray, int]:
             parts.append(_mel_frames(pending[start : start + group_span], GROUP_FRAMES))
             start += GROUP_SAMPLES
         pending = pending[start:]
+    # The last frames, unless the last full group already holds them: then
+    # fewer than N_FFT padded samples are left, and none of them is a frame.
     rest = frame_count(n_samples) - len(parts) * GROUP_FRAMES
-    parts.append(_mel_frames(np.concatenate([pending, np.zeros(half, np.float32)]), rest))
+    if rest > 0:
+        parts.append(_mel_frames(np.concatenate([pending, np.zeros(half, np.float32)]), rest))
     return np.concatenate(parts), n_samples
 
 
