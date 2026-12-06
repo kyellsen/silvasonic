@@ -34,8 +34,8 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
-- [ ] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
+- [x] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
+- [x] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
 - [ ] `docs/api/index.md` and the service documents lose "proposal"
 
 ### Test

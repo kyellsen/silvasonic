@@ -8,6 +8,13 @@ texts are a catalogue in English and German; the operator picks one with
 Unlike the texts of the web interface, which the client owns and resolves
 from codes, these leave the server as finished sentences: a push message
 and an e-mail have no client that could look a code up.
+
+The time zone and the times in a message come from what a station
+reported, so a message never fails on them: a zone the server cannot load
+is UTC, and a time that lies outside the calendar in that zone is an
+unknown time.  Should building a message fail all the same, the alert
+leaves with the plain sentence every code has, its times in UTC: an alarm
+with fewer words is better than one that never leaves.
 """
 
 from collections.abc import Mapping
@@ -16,8 +23,11 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import structlog
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet.alerting import NOT_EXPECTED, RECORDING
+
+logger = structlog.get_logger()
 
 type Language = Literal["en", "de"]
 
@@ -146,7 +156,8 @@ class _Words:
         self.texts = CATALOGUE[language]
         try:
             self.zone: ZoneInfo | Any = ZoneInfo(timezone)
-        except ZoneInfoNotFoundError, ValueError:
+        except ZoneInfoNotFoundError, ValueError, OSError:
+            # OSError: a name too long for a file name (ZoneInfo reads a file).
             self.zone = UTC
 
     def time(self, value: Any) -> str:
@@ -158,7 +169,11 @@ class _Words:
                 value = None
         if not isinstance(value, datetime):
             return self.texts["unknown_time"]
-        return value.astimezone(self.zone).strftime(self.texts["time"])
+        try:
+            return value.astimezone(self.zone).strftime(self.texts["time"])
+        except OverflowError, ValueError:
+            # A time near year 1 or 9999 that leaves the calendar in this zone.
+            return self.texts["unknown_time"]
 
     def duration(self, seconds: Any) -> str:
         if isinstance(seconds, bool) or not isinstance(seconds, int | float):
@@ -233,9 +248,12 @@ def message_for(notice: Notice, *, language: Language, public_url: str | None = 
         language: The catalogue to take the sentences from.
         public_url: The address of the Console; it closes the message when given.
     """
-    words = _Words(language, notice.timezone)
     build = {_SILENT: _silent, _STALLED: _stalled}.get(notice.code, _other)
-    title, body = build(notice, words)
+    try:
+        title, body = build(notice, _Words(language, notice.timezone))
+    except Exception as exc:
+        logger.warning("fleet.message_plain", code=notice.code, error=type(exc).__name__)
+        title, body = _other(notice, _Words(language, "UTC"))
     if public_url:
         body += "\n" + public_url
     return Message(title=title, body=body, urgent=notice.resolved_at is None)
