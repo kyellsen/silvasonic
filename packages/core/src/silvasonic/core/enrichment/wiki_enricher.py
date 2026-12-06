@@ -1,4 +1,4 @@
-"""BirdNET — Wikipedia species enrichment.
+"""Wikipedia species enrichment.
 
 Fetches a description and a picture of a species from Wikipedia and stores
 them on its ``species`` row and in the workspace, so that the station can
@@ -22,19 +22,23 @@ Three rules shape this module:
     from outside can carry markup or script into the interface.
 
 Storage follows the Two-Worlds architecture (ADR-0005): pictures are runtime
-data under ``wiki/img/`` in the BirdNET workspace (ADR-0008), named after the
-species id.
+data under ``wiki/img/`` in the workspace of the analyzer that owns the
+species (ADR-0008), named after the species id.  The Station API reads them
+there, by the row's ``analyzer``.
 
-Enrichment is best effort.  It needs the ``species`` row that BirdNET
-registers with the first detection of a label (``silvasonic.birdnet.species``),
-skips sound classes that are not species, and asks Wikipedia about one species
-at most once per ``RETRY_INTERVAL_S`` until the row is complete.
+Enrichment is best effort.  It needs the ``species`` row that an analyzer
+registers with the first detection of a label (``silvasonic.birdnet.species``,
+``silvasonic.bats.species``), looks up only the rows of that analyzer, skips
+sound classes that are not species, and asks Wikipedia about one species at
+most once per ``RETRY_INTERVAL_S`` until the row is complete.  The article is
+found by the row's scientific name, so the format of an analyzer's labels does
+not matter here: the analyzer says which species a label stands for
+(``species_id_of``).
 
 Nothing here is called from the analysis loop: the lookups run in a task of
-their own (``silvasonic.birdnet.enrichment_task``).  When Wikipedia cannot be
-reached at all, ``WikiUnreachableError`` tells that task to back off; it is
-not counted as a lookup, so the species is asked about again as soon as the
-station is online.
+their own (``enrichment_task``).  When Wikipedia cannot be reached at all,
+``WikiUnreachableError`` tells that task to back off; it is not counted as a
+lookup, so the species is asked about again as soon as the station is online.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import html
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,7 +57,6 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 import structlog
-from silvasonic.birdnet.species import ANALYZER, label_species_id, split_label
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.species import NON_SPECIES_CATEGORIES, is_species
@@ -74,7 +78,7 @@ TEXT_LICENSE_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
 # User-Agent per Wikimedia policy
 _USER_AGENT = "Silvasonic/1.0 (https://github.com/kyellsen/silvasonic; bioacoustic monitoring)"
 
-# Cached species images, relative to the BirdNET workspace root.
+# Cached species images, relative to the analyzer's workspace root.
 # ``species.image_path`` holds this directory plus the file name.
 _WIKI_IMG_DIR = Path("wiki/img")
 
@@ -104,6 +108,9 @@ RETRY_INTERVAL_S = 6 * 3600.0
 
 # species id -> monotonic time of the earliest next lookup (per process)
 _next_attempt: dict[str, float] = {}
+
+#: How an analyzer names the ``species.id`` a label of its model stands for.
+SpeciesIdOf = Callable[[str], str]
 
 _TAG = re.compile(r"<[^>]+>")
 # A "<" that would open a tag, comment or declaration: before a letter, "/", "!" or "?"
@@ -140,7 +147,7 @@ class WikiEnrichmentResult:
 
     descriptions: dict[str, str] = field(default_factory=dict)
     description_sources: dict[str, dict[str, str]] = field(default_factory=dict)
-    # Relative to the BirdNET workspace; None if there is no picture on disk
+    # Relative to the analyzer's workspace; None if there is no picture on disk
     image_path: str | None = None
     image_source: str | None = None
     image_author: str | None = None
@@ -518,7 +525,7 @@ async def _fetch_picture(
     return image_path, attribution
 
 
-async def labels_to_enrich(analyzer: str = ANALYZER) -> list[str]:
+async def labels_to_enrich(analyzer: str) -> list[str]:
     """Labels of the analyzer's species that still lack a description or a picture.
 
     One short read.  Sound classes that are not species are left out.
@@ -551,14 +558,16 @@ async def enrich_if_needed(
     label: str,
     workspace_dir: Path,
     *,
-    analyzer: str = ANALYZER,
+    analyzer: str,
+    species_id_of: SpeciesIdOf,
     force: bool = False,
 ) -> WikiEnrichmentResult:
     """Fetch Wikipedia data for a species if not already cached.
 
     This is the main entry point. It:
     1. Reads the ``species`` row of the label in a short transaction; without
-       one there is nothing to enrich
+       one there is nothing to enrich.  The article is looked up by the row's
+       scientific name
     2. Returns what is cached if the row is complete, is a sound class that
        is not a species, or was looked up recently
     3. Otherwise (or with force=True), with no transaction open: fetches the
@@ -568,9 +577,11 @@ async def enrich_if_needed(
        attribution in a second short transaction
 
     Args:
-        label: Full detection label (e.g. 'Turdus merula_Eurasian Blackbird')
-        workspace_dir: Absolute path to the birdnet workspace (/data/birdnet)
-        analyzer: Analyzer the label belongs to (default: 'birdnet')
+        label: Detection label as the analyzer stores it (e.g.
+            'Turdus merula_Eurasian Blackbird', 'Pipistrellus pipistrellus')
+        workspace_dir: Absolute path to the analyzer's workspace (/data/birdnet)
+        analyzer: Analyzer the label belongs to ('birdnet', 'bats')
+        species_id_of: The analyzer's mapping of a label to its ``species.id``
         force: If True, re-fetch even if cached, skipped or looked up recently
 
     Returns:
@@ -583,9 +594,6 @@ async def enrich_if_needed(
             Commons or the picture failed, their descriptions are written
             first; otherwise nothing is written.
     """
-    # Parse label: "Turdus merula_Eurasian Blackbird" → scientific_name
-    scientific_name = split_label(label)[0].strip()
-
     # 1. Read the species row; the session closes before any network call
     async with get_session() as session:
         species = (
@@ -594,7 +602,7 @@ async def enrich_if_needed(
                     # By id, not by label: another label set may spell the
                     # common name of the same species differently
                     select(Species).where(
-                        Species.analyzer == analyzer, Species.id == label_species_id(label)
+                        Species.analyzer == analyzer, Species.id == species_id_of(label)
                     )
                 )
             )
@@ -606,6 +614,8 @@ async def enrich_if_needed(
         log.warning("wiki_no_species_record", label=label, analyzer=analyzer)
         return WikiEnrichmentResult()
 
+    # The article's title: the row's scientific name, whatever the label holds
+    scientific_name = str(species.scientific_name).strip()
     result = _cached(species, workspace_dir, scientific_name)
 
     if not force:

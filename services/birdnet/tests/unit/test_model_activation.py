@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,8 @@ from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+from silvasonic.test_utils.loops import budgeted
+from sqlalchemy.exc import OperationalError
 
 LABEL_FIXTURES = Path(__file__).parent.parent / "fixtures" / "labels"
 
@@ -70,6 +73,95 @@ def _inline_loop() -> MagicMock:
 
     loop.run_in_executor.side_effect = run_in_executor
     return loop
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestLivenessDuringAnalysis:
+    """The watchdog holds while windows return, and lapses when one never does."""
+
+    @staticmethod
+    def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        """The health monitor's monotonic clock, advanced by the test."""
+        now = [1000.0]
+        monkeypatch.setattr(
+            "silvasonic.core.health.time", SimpleNamespace(monotonic=lambda: now[0])
+        )
+        return now
+
+    async def test_an_analysis_longer_than_the_limit_stays_live(
+        self, service: BirdNETService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Four windows of 40 s each: 160 s in all, never 60 s without a touch."""
+        now = self._clock(monkeypatch)
+        path = tmp_path / "quiet.wav"
+        sf.write(str(path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
+        live: list[bool] = []
+
+        def scores(window: np.ndarray, sensitivity: float) -> np.ndarray:
+            now[0] += 40.0
+            live.append(service.health.is_live())
+            return np.zeros(1, dtype=np.float32)
+
+        engine = RecordingEngine(INPUT_SR)
+        engine.scores = scores
+        recording = MagicMock()
+        recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+
+        with patch(
+            "silvasonic.birdnet.service.asyncio.get_running_loop", return_value=_inline_loop()
+        ):
+            await service._process_recording(
+                recording, path, engine, ["A_a"], np.array([True]), False
+            )
+
+        assert live == [True] * 4
+        assert service.health.is_live()
+
+    async def test_each_model_load_touches_the_watchdog_first(
+        self, service: BirdNETService, model_runtime: SimpleNamespace
+    ) -> None:
+        """A switch loads up to two models in a row; each starts the interval afresh."""
+        order: list[str] = []
+        model_runtime.load_engine.side_effect = lambda *_a, **_k: order.append("load")
+
+        with patch.object(service.health, "touch", side_effect=lambda: order.append("touch")):
+            await service._activate_model("birdnet-2.4")
+            await service._activate_model("birdnet-plus-3.0-10k-bnl")
+
+        assert order == ["touch", "load", "touch", "load"]
+
+    async def test_an_inference_that_does_not_return_lapses_the_watchdog(
+        self, service: BirdNETService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No touch comes from the executor thread: the Controller sees the stuck worker."""
+        now = self._clock(monkeypatch)
+        path = tmp_path / "quiet.wav"
+        sf.write(str(path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
+        seen: dict[str, Any] = {}
+
+        def scores(window: np.ndarray, sensitivity: float) -> np.ndarray:
+            now[0] += 61.0  # still inside the first window
+            seen["status"] = service.health.get_status()
+            raise RuntimeError("stands for an inference that never returns")
+
+        engine = RecordingEngine(INPUT_SR)
+        engine.scores = scores
+        recording = MagicMock()
+        recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+
+        with (
+            patch(
+                "silvasonic.birdnet.service.asyncio.get_running_loop",
+                return_value=_inline_loop(),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            await service._process_recording(
+                recording, path, engine, ["A_a"], np.array([True]), False
+            )
+
+        assert (seen["status"]["live"], seen["status"]["status"]) == (False, "error")
 
 
 @pytest.mark.unit
@@ -172,6 +264,7 @@ async def _run_two_recordings(
     recording.id = "rec"
     recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
     recording.processed_path = "mic/data/processed/seg.wav"
+    recording.analysis_state = {}
     claims = 0
 
     async def claim() -> Any:
@@ -194,7 +287,8 @@ async def _run_two_recordings(
     with (
         patch("silvasonic.birdnet.service.get_session", return_value=FakeSessionCtx()),
         patch.object(service, "_refresh_config", side_effect=refresh),
-        patch.object(service, "_claim_next_recording", side_effect=claim),
+        # Budgeted: a loop that lost its sleep fails at once instead of spinning
+        patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted(claim))),
         patch.object(service, "_finish_recording", new=finish or AsyncMock()),
         patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
         patch.object(service, "_process_recording", new=process),
@@ -378,17 +472,49 @@ class TestFallbackAtStart:
 
         assert steps == ["load", "gc", "load"]
 
-    async def test_ends_only_when_v24_itself_does_not_load(
+    async def test_holds_only_when_v24_itself_does_not_load(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        """Without any model there is nothing to run: the worker holds and says why.
+
+        It does not end: the Controller would create the container again
+        within seconds, and every start reads and hashes the model files.
+        """
+        model_runtime.load_engine.side_effect = RuntimeError("no model files")
+        stop_soon(service)
+
+        await service.run()
+
+        assert service._shutdown_event.is_set(), "run() returned before it was stopped"
+        assert model_runtime.load_engine.call_count == 1
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "no model files"
+
+    async def test_ends_when_neither_the_new_nor_the_old_model_loads(
         self, service: BirdNETService, model_runtime: SimpleNamespace
     ) -> None:
-        """Without any model there is nothing to run: the worker ends and says why."""
-        model_runtime.load_engine.side_effect = RuntimeError("no model files")
+        """The old model ran minutes ago: end for a fresh process instead of holding for good.
 
-        with patch("silvasonic.birdnet.service.asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        The Controller starts the container again; its start falls back to
+        V2.4, or holds when even that does not load.
+        """
+        model_runtime.load_engine.side_effect = [
+            MagicMock(name="v24"),
+            RuntimeError("no such file"),
+            RuntimeError("out of memory"),
+        ]
 
-        assert model_runtime.load_engine.call_count == 1
-        assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
+        process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl", recordings=3)
+
+        assert not service._shutdown_event.is_set(), "run() should end on its own"
+        process.assert_awaited_once()
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "no model could be loaded"
 
 
 @pytest.mark.unit
@@ -495,3 +621,96 @@ class TestNonFiniteScores:
         process.assert_awaited_once()
         finish.assert_not_awaited()
         assert service.stats.total_errors == 1
+
+
+#: What aiosqlite raises through SQLAlchemy while another writer holds the lock.
+LOCKED = OperationalError("INSERT INTO analysis_models", {}, Exception("database is locked"))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestLockedDatabaseAtRegistration:
+    """A database that cannot take the model's row is waited out; the model is not failed."""
+
+    async def test_at_the_start_the_model_waits_for_the_database(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """No fallback, no hold: the same model is registered once the database answers."""
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        model_registration.side_effect = [LOCKED, None]
+
+        sleep = loop_sleep(service)
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
+            await service.run()
+
+        assert model_runtime.load_engine.call_count == 1
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+        assert service.failed_model is None
+        assert [c.args[0] for c in model_registration.await_args_list] == [
+            BIRDNET_PLUS_V3_0_10K_BNL,
+            BIRDNET_PLUS_V3_0_10K_BNL,
+        ]
+        assert sleep.await_args_list[0].args[0] == service.env_settings.DB_RETRY_INTERVAL_S
+
+    async def test_a_switch_is_not_failed_by_a_locked_database(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """The new model is registered after the wait and runs; nothing is marked failed."""
+        old, new = MagicMock(name="v24"), MagicMock(name="bnl")
+        model_runtime.load_engine.side_effect = [old, new]
+        model_registration.side_effect = [None, LOCKED, None]
+
+        # The second recording's claim ends the loop; the wait must not
+        sleep = loop_sleep(service, shutdown_after=2)
+        process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
+
+        assert [c.args[2] for c in process.call_args_list] == [old, new]
+        assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
+        assert service.failed_model is None
+        sleep.assert_awaited_once_with(service.env_settings.DB_RETRY_INTERVAL_S)
+
+    async def test_a_fault_of_the_code_is_not_retried(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+        loop_sleep: Callable[..., AsyncMock],
+    ) -> None:
+        """A TypeError is no locked database: the model counts as failed, V2.4 runs."""
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        model_registration.side_effect = [TypeError("model_row() got 3 arguments"), None]
+
+        loop_sleep(service)
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
+            await service.run()
+
+        assert service.model is BIRDNET_V2_4
+        assert [c.args[0] for c in model_registration.await_args_list] == [
+            BIRDNET_PLUS_V3_0_10K_BNL,
+            BIRDNET_V2_4,
+        ]
+
+    async def test_a_conflicting_row_is_still_final(
+        self,
+        service: BirdNETService,
+        model_registration: AsyncMock,
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        """A row that describes the model differently is not retried: the worker holds."""
+        from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+
+        model_registration.side_effect = AnalysisModelConflictError("different license")
+        stop_soon(service)
+
+        await service.run()
+
+        model_registration.assert_awaited_once()
+        assert service.health.get_status()["components"]["birdnet"]["healthy"] is False

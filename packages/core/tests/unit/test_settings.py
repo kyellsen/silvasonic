@@ -7,7 +7,13 @@ import pytest
 import yaml
 from pydantic import ValidationError
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
-from silvasonic.core.schemas.settings import BirdnetSettings, StorageSettings, SyncSettings
+from silvasonic.core.schemas.settings import (
+    BirdnetSettings,
+    RejectedField,
+    StorageSettings,
+    SyncSettings,
+    valid_section,
+)
 from silvasonic.core.settings import DEFAULT_DB_PATH, DatabaseSettings
 
 #: ``config/defaults.yml`` at the repository root.
@@ -202,3 +208,61 @@ class TestBirdnetSettingsBounds:
         """The interpreter cannot start without a thread."""
         with pytest.raises(ValidationError, match="thread_count"):
             BirdnetSettings(thread_count=value)
+
+
+@pytest.mark.unit
+class TestValidSection:
+    """A stored value the model rejects costs only its own field."""
+
+    def test_a_valid_row_is_taken_as_it_is(self) -> None:
+        value, rejected = valid_section(BirdnetSettings, {"min_confidence": 0.4}, None)
+        assert value == BirdnetSettings(min_confidence=0.4)
+        assert rejected == []
+
+    def test_a_rejected_field_takes_its_default_before_the_first_load(self) -> None:
+        """``thread_count`` above a bound tightened by a release keeps the rest."""
+        stored = {"min_confidence": 0.4, "thread_count": 8}
+        value, rejected = valid_section(BirdnetSettings, stored, None)
+        assert value == BirdnetSettings(min_confidence=0.4)
+        assert rejected == [
+            RejectedField("thread_count", "Input should be less than or equal to 4")
+        ]
+
+    def test_a_rejected_field_takes_its_value_in_use(self) -> None:
+        in_use = BirdnetSettings(thread_count=2, min_confidence=0.5)
+        value, _ = valid_section(BirdnetSettings, {"thread_count": 8, "overlap_s": 1.0}, in_use)
+        assert value == BirdnetSettings(thread_count=2, overlap_s=1.0)
+
+    def test_a_nested_field_is_named_by_its_path(self) -> None:
+        stored = {"poll_interval_s": 60, "window": {"start": "25:00", "end": "06:00"}}
+        value, rejected = valid_section(SyncSettings, stored, None)
+        assert [item.field for item in rejected] == ["window.start"]
+        assert value == SyncSettings(poll_interval_s=60)
+
+    def test_a_rule_across_fields_falls_back_for_the_whole_section(self) -> None:
+        """Each threshold alone is valid; together they break the order rule."""
+        in_use = StorageSettings(warning_percent=65.0, critical_percent=75.0)
+        stored = {"warning_percent": 85.0, "critical_percent": 80.0, "emergency_percent": 90.0}
+        value, rejected = valid_section(StorageSettings, stored, in_use)
+        assert value == in_use
+        [item] = rejected
+        assert item.field == ""
+        assert "must rise strictly" in item.error
+
+    def test_a_kept_value_that_breaks_a_rule_with_the_fallback_falls_back_whole(self) -> None:
+        """The field at fault is replaced, and the rest breaks the order rule."""
+        stored = {"warning_percent": 85.0, "critical_percent": 0.5}
+        value, rejected = valid_section(StorageSettings, stored, None)
+        assert value == StorageSettings()
+        assert [item.field for item in rejected] == ["critical_percent", ""]
+        assert "must rise strictly" in rejected[-1].error
+
+    def test_a_row_that_is_no_mapping_falls_back_whole(self) -> None:
+        value, rejected = valid_section(BirdnetSettings, ["thread_count", 2], None)
+        assert value == BirdnetSettings()
+        assert [item.field for item in rejected] == [""]
+
+    def test_the_stored_row_is_not_changed(self) -> None:
+        stored = {"min_confidence": 0.4, "thread_count": 8}
+        valid_section(BirdnetSettings, stored, None)
+        assert stored == {"min_confidence": 0.4, "thread_count": 8}
