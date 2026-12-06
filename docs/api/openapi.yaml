@@ -2412,6 +2412,8 @@ components:
         sensitivity: {type: number, minimum: 0.5, maximum: 1.5, default: 1.0}
         overlap_s: {type: number, minimum: 0, maximum: 2.9, default: 0}
         clip_padding_s: {type: number, minimum: 0, maximum: 10, default: 3}
+        model: {type: string, enum: [birdnet-2.4, birdnet-plus-3.0-10k-bnl], default: birdnet-2.4, description: Which model analyses; a change takes effect at the worker's next cycle}
+        thread_count: {type: integer, minimum: 1, maximum: 4, default: 1, description: "Inference threads of the model, read when a model loads; at most the reference station's four cores"}
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
         location_filter: {type: boolean, default: true, description: Report only species plausible at the station's location and season; needs a location}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Analyse only recordings made within this window}
