@@ -10,7 +10,7 @@ import MicrophoneCard from "#lib/station/MicrophoneCard.svelte";
 </script>
 
 <QueryView state={station.microphones.state} lines={4}>
-  {#snippet children(page)}
+  {#snippet children(page, stale)}
     {#if page.items.length === 0}
       <p class="text-muted-foreground">{m.microphones_none()}</p>
     {:else}
@@ -21,6 +21,7 @@ import MicrophoneCard from "#lib/station/MicrophoneCard.svelte";
               {microphone}
               now={range.now}
               selected={selection.key === `microphone:${microphone.id}`}
+              past={stale !== null}
               onselect={() => selection.select({ kind: "microphone", microphone })}
             />
           </li>

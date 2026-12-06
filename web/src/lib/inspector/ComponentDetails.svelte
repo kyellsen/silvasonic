@@ -1,13 +1,19 @@
 <script lang="ts">
 // A service of the station in the inspector: its state and what it reports,
-// as of the latest status. Load, restarts and log lines are not in the
-// status; restarting is a write and waits for the API's writes.
+// as of the latest status, and as last reported while the status could not
+// be read again. Load, restarts and log lines are not in the status;
+// restarting is a write and waits for the API's writes.
 import type { Schemas } from "#lib/api/client.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { componentKindLabel, componentMessage, componentStateLabel } from "#lib/labels.ts";
+import {
+  componentKindLabel,
+  componentMessage,
+  componentStateLabel,
+  reportedLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -19,6 +25,7 @@ let { component }: { component: Schemas["ComponentStatus"] } = $props();
 let shown = $derived(
   station.status.data?.components.find((item) => item.id === component.id) ?? component,
 );
+let past = $derived(station.status.stale !== null);
 </script>
 
 <div class="space-y-4" data-testid="component-details">
@@ -27,8 +34,8 @@ let shown = $derived(
       {componentName(shown, (id) => station.microphoneName(id))}
     </h3>
     <p class="flex items-center gap-2 text-muted-foreground">
-      <StateDot tone={componentTone(shown.state)} />
-      {componentStateLabel(shown.state)}
+      <StateDot tone={past ? "unknown" : componentTone(shown.state)} />
+      {reportedLabel(componentStateLabel(shown.state), past)}
     </p>
   </div>
   {#if shown.message}

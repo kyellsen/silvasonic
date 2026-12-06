@@ -18,8 +18,9 @@ class StationState {
   readonly sync = new Query<Schemas["SyncStatus"]>();
   #timer: ReturnType<typeof setInterval> | null = null;
 
+  /** Hollow while the live status could not be read again: an old green is never shown. */
   get dot(): Dot {
-    return dotOf(this.status.data);
+    return this.status.stale ? "stale" : dotOf(this.status.data);
   }
 
   /** A microphone's name for a detection or a recording, or null while unknown. */

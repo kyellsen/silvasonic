@@ -305,3 +305,11 @@ export function recordingTone(activity: Schemas["RecordingActivity"]): Tone {
       return "neutral";
   }
 }
+
+/**
+ * A state that no longer holds for sure, as what was last reported: a silent
+ * station's, or one the app could not read again (`Query.stale`).
+ */
+export function reportedLabel(text: string, past: boolean): string {
+  return past ? m.state_reported({ state: text }) : text;
+}

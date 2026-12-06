@@ -1,7 +1,9 @@
 <script lang="ts">
 // A microphone in the inspector (web_interface_shell.md §4): state, level,
 // profile, restarts, and what the station read from the device. Its settings
-// join once the API takes writes (`PATCH /microphones/{id}`).
+// join once the API takes writes (`PATCH /microphones/{id}`). It shows the
+// microphone as the newest list has it, and its state as last reported while
+// the list could not be read again: an old green is never shown.
 import type { Schemas } from "#lib/api/client.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
@@ -14,12 +16,19 @@ import {
   enrollmentLabel,
   recordingStateLabel,
   recordingTone,
+  reportedLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { station } from "#lib/shell/station.svelte.ts";
 
-let { microphone }: { microphone: Schemas["Microphone"] } = $props();
+let { microphone: selected }: { microphone: Schemas["Microphone"] } = $props();
 
+/** The microphone as the newest list has it; the selected one where it no longer does. */
+let microphone = $derived(
+  station.microphones.data?.items.find((item) => item.id === selected.id) ?? selected,
+);
+let past = $derived(station.microphones.stale !== null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
 
@@ -35,8 +44,8 @@ function time(value: string | null | undefined): string | null {
   </div>
 
   <p class="flex items-center gap-2 text-base">
-    <StateDot tone={activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
-    {recordingStateLabel(activity.state)}
+    <StateDot tone={past || activity.state === "unknown" ? "unknown" : recordingTone(activity)} />
+    {reportedLabel(recordingStateLabel(activity.state), past)}
   </p>
   {#if activity.failure_reason}
     <p class="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger-text">

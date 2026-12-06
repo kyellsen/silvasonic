@@ -8,6 +8,7 @@
 import X from "@lucide/svelte/icons/x";
 import { onMount, type Snippet } from "svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { setPageZone } from "#lib/components/zone.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import InspectorContent from "#lib/inspector/InspectorContent.svelte";
 import { inspectorTitle } from "#lib/inspector/title.ts";
@@ -36,6 +37,9 @@ let { children }: { children: Snippet } = $props();
 let entry = $derived(entryOf(page.url.pathname));
 let area = $derived(entry?.area ?? "silvasonic");
 let title = $derived(entry ? `${entry.label()} · Silvasonic` : "Silvasonic");
+
+// Times below are told in the range's zone, the station's (range.svelte.ts).
+setPageZone(() => range.zone);
 
 onMount(() => {
   const stop = station.start();
