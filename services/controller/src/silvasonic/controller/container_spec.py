@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -208,6 +209,44 @@ class RuntimeMountConfig(BaseSettings):
     RUNTIME_HOST_PATH: str | None = None
 
 
+@dataclass(frozen=True)
+class RuntimePaths:
+    """The runtime directory in the Controller's view and in the host's.
+
+    In ``compose.yml`` the Controller runs in a container and sees the
+    directory at ``/run/silvasonic`` (``SILVASONIC_RUNTIME_PATH``), while
+    Podman resolves a Tier 2 mount's source on the host
+    (``SILVASONIC_RUNTIME_HOST_PATH``, ``/run/user/<uid>/silvasonic`` on a
+    station).  A Controller on the host has one path for both.
+    """
+
+    #: The directory as the Controller sees it: where it makes subdirectories.
+    local: Path
+    #: The directory on the host: what Podman mounts and the label names.
+    host: Path
+
+    @classmethod
+    def of(cls, local: str | None, host: str | None) -> RuntimePaths | None:
+        """The pair from the two settings; one names both, none means no directory."""
+        local = local or host
+        host = host or local
+        if local is None or host is None:
+            return None
+        return cls(Path(local), Path(host))
+
+    def to_host(self, path: Path) -> Path:
+        """``path`` in the Controller's view, as the host names it."""
+        return self.host / path.relative_to(self.local)
+
+    def to_local(self, path: Path) -> Path:
+        """``path`` on the host, as the Controller sees it.
+
+        The way back from a container's ``io.silvasonic.runtime_source``
+        label to the directory the Controller can read (ADR-0041 §5 step 2).
+        """
+        return self.local / path.relative_to(self.host)
+
+
 def runtime_status_mount(instance_id: str) -> MountSpec | None:
     """The mount of ``instance_id``'s own runtime subdirectory, or ``None``.
 
@@ -217,16 +256,16 @@ def runtime_status_mount(instance_id: str) -> MountSpec | None:
     Recorder from starting (``ContainerManager`` starts it without).
     """
     env = RuntimeMountConfig()
-    local = env.RUNTIME_PATH or env.RUNTIME_HOST_PATH
-    host = env.RUNTIME_HOST_PATH or env.RUNTIME_PATH
+    paths = RuntimePaths.of(env.RUNTIME_PATH, env.RUNTIME_HOST_PATH)
     name = status_dir_name(instance_id)
-    if local is None or host is None or name is None:
+    if paths is None or name is None:
         return None
+    local = paths.local / name
     return MountSpec(
-        source=str(Path(host) / name),
+        source=str(paths.to_host(local)),
         target=str(CONTAINER_RUNTIME_PATH / name),
         read_only=False,
-        controller_source=str(Path(local) / name),
+        controller_source=str(local),
         optional=True,
     )
 
