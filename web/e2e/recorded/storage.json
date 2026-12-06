@@ -2,7 +2,7 @@
   "total_bytes": 2045613441024,
   "used_bytes": 1036816621568,
   "free_bytes": 1003361951744,
-  "used_percent": 50.68,
+  "used_percent": 50.82,
   "retention_level": "normal",
   "thresholds": {
     "warning_percent": 70,
