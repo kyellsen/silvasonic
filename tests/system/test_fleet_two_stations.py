@@ -41,10 +41,14 @@ from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 FLEET_IMAGE = image_of("fleet")
 
 #: Seconds without a report until a station is silent, on the test's server.
-SILENT_AFTER_S = 20
-#: Seconds between two reports of a station that reports: above the server's
-#: ten seconds a token must wait, well below the silence period.
-REPORT_EVERY_S = 11
+SILENT_AFTER_S = 30
+#: Seconds between two reports of a station that reports, well below the
+#: silence period. The server makes a token wait ten seconds between reports,
+#: counted from when each arrives; the test counts from when it starts each
+#: ``podman exec``, whose start may take a second or more on a loaded host.
+#: Three seconds above the ten keep that margin, and a report the server still
+#: turns away is sent once more after its ``Retry-After``, as the agent does.
+REPORT_EVERY_S = 13
 
 #: The same name on both stations.
 STATION_NAME = "Fleet Station"
@@ -54,6 +58,7 @@ _REPORT = (
     / "services/fleet/tests/fixtures/reports/report_dev_1a16ccb_least.json"
 )
 _TIMESTAMP = re.compile(r'"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z"')
+_RETRY_AFTER = re.compile(r"^retry-after:\s*(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 pytestmark = [
     pytest.mark.system,
@@ -124,16 +129,28 @@ class _Station:
             self.report(fleet)
 
     def report(self, fleet: str) -> None:
-        status = _exec(
+        """Post one report; a ``429`` is retried once, after its ``Retry-After``."""
+        status, retry_after = self._post(fleet)
+        if status == "429" and retry_after is not None:
+            time.sleep(retry_after)
+            self.last_report = time.monotonic()
+            status, _ = self._post(fleet)
+        assert status == "204", f"station {self.id}: report answered {status}"
+
+    def _post(self, fleet: str) -> tuple[str, int | None]:
+        """The status of one report, and the seconds of its ``Retry-After`` if any."""
+        answer = _exec(
             fleet,
-            "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+            "curl", "-s", "-o", "/dev/null", "-D", "-", "-w", "\n%{http_code}",
             "-X", "POST", "http://127.0.0.1:8000/api/v1/reports",
             "-H", f"authorization: Bearer {self.token}",
             "-H", "content-type: application/json",
             "--data-binary", "@-",
             stdin=_report_document(self.id),
         )  # fmt: skip
-        assert status == "204", f"station {self.id}: report answered {status}"
+        headers, _, status = answer.rpartition("\n")
+        retry_after = _RETRY_AFTER.search(headers)
+        return status.strip(), int(retry_after.group(1)) if retry_after else None
 
 
 def _report_until[T](
