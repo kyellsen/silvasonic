@@ -53,7 +53,7 @@ from silvasonic.api.params import (
     split_list,
 )
 from silvasonic.api.problems import invalid_parameter
-from silvasonic.api.routes.station import station_timezone
+from silvasonic.api.station_settings import station_timezone
 from silvasonic.core.database.models import AnalysisModel, DetectionRollup, Recording, Species
 from silvasonic.core.database.rollups import CONFIDENCE_BANDS, HOUR_US
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us

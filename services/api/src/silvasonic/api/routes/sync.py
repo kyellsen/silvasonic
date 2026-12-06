@@ -54,6 +54,7 @@ from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
 from silvasonic.api.redaction import is_encrypted, is_secret_key
+from silvasonic.api.station_settings import station_timezone
 from silvasonic.core.archive import (
     archived_bytes,
     budget_state,
@@ -251,10 +252,8 @@ async def sync_settings(session: AsyncSession) -> SyncSettings:
 
 
 async def station_window_zone(session: AsyncSession) -> tzinfo:
-    """The time zone of the upload window: ``station.timezone``, else UTC."""
-    row = await session.get(SettingsSection, "station")
-    name = row.value.get("timezone") if row is not None and isinstance(row.value, Mapping) else None
-    zone, _ = station_zone(name if isinstance(name, str) else None)
+    """The time zone of the upload window: the one of local days and hours."""
+    zone, _ = station_zone(await station_timezone(session))
     return zone
 
 
