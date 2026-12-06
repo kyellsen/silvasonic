@@ -224,6 +224,26 @@ test("a password goes into the request's body and nowhere else", async ({ page }
   for (const request of requests) expect(request.query).not.toContain(SECRET);
 });
 
+test("adding while a trial runs is a calm notice, and the form stays as typed", async ({
+  page,
+}) => {
+  await serve(page, {
+    handle: (asked) => (asked.method === "POST" ? problem(409, "conflict") : undefined),
+  });
+  await page.goto("/settings/network");
+  await page.getByTestId("network-add").click();
+  const form = page.getByTestId("network-form");
+  await form.getByTestId("network-ssid").fill("Neighbour");
+  await form.getByTestId("network-password").fill(SECRET);
+  await form.getByTestId("network-form-submit").click();
+  await expect(form.getByTestId("network-form-notice")).toHaveText(
+    "A trial is already running; its outcome follows shortly.",
+  );
+  await expect(form.getByTestId("network-form-error")).toHaveCount(0);
+  await expect(page.locator('[role="alert"]')).toHaveCount(0);
+  await expect(form.getByTestId("network-ssid")).toHaveValue("Neighbour");
+});
+
 test("connecting asks first, then the page follows the trial to its outcome", async ({ page }) => {
   let trial: Schemas["WifiTrial"] | null = null;
   const requests = await serve(page, {
