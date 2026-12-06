@@ -8,6 +8,7 @@ from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
+from silvasonic.api.network_helper import NetworkHelper
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.spectrogram import SpectrogramRenderer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -69,6 +70,12 @@ def get_log_hub(request: Request) -> LogHub:
     return hub
 
 
+def get_network_helper(request: Request) -> NetworkHelper:
+    """The client of the network helper's socket."""
+    helper: NetworkHelper = request.app.state.network_helper
+    return helper
+
+
 def vary_on_language(response: Response) -> None:
     """Mark a response whose content depends on ``Accept-Language``."""
     response.headers.add_vary_header("Accept-Language")
@@ -91,6 +98,7 @@ Renderer = Annotated[SpectrogramRenderer, Depends(get_renderer)]
 AlertsSeen = Annotated[FirstSeen, Depends(get_first_seen)]
 Outcomes = Annotated[OutcomeCache, Depends(get_outcome_cache)]
 LogLines = Annotated[LogHub, Depends(get_log_hub)]
+Helper = Annotated[NetworkHelper, Depends(get_network_helper)]
 
 
 def recording_audio_url(recording_id: object, stream: str) -> str:
