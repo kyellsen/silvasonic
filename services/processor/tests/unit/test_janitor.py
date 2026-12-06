@@ -512,8 +512,13 @@ class TestNoDeletableRowsFallback:
         critical = mock_log.critical.call_args_list
         assert [c.args[0] for c in critical] == ["janitor.no_deletable_rows_panic_fallback"]
         assert critical[0].kwargs["reason"] == "no_deletable_rows"
-        deleted = [c for c in mock_log.warning.call_args_list if c.args[0].endswith("_deleted")]
-        assert [c.kwargs["reason"] for c in deleted] == ["no_deletable_rows"]
+        complete = [
+            c
+            for c in mock_log.warning.call_args_list
+            if c.args[0] == "janitor.panic_fallback_complete"
+        ]
+        assert [c.kwargs["reason"] for c in complete] == ["no_deletable_rows"]
+        assert complete[0].kwargs["oldest_file"] == "mic/data/raw/old.wav"
         assert "janitor.db_unavailable_skipped" not in str(mock_log.warning.call_args_list)
 
     async def test_disk_below_emergency_after_the_cycle_keeps_files(self, tmp_path: Path) -> None:
@@ -555,6 +560,35 @@ class TestNoDeletableRowsFallback:
 
         assert result.filesystem_fallback is None
         assert (data / "old.wav").exists()
+
+    async def test_booking_failure_is_logged_not_raised(self, tmp_path: Path) -> None:
+        """The database is down: files go, booking them fails, the cycle still reports."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        data = tmp_path / "mic" / "data" / "raw"
+        data.mkdir(parents=True)
+        (data / "old.wav").write_bytes(b"\x00" * 10)
+        with (
+            patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
+            patch("shutil.disk_usage", return_value=_usage(1000, 905)),
+            patch(
+                "silvasonic.core.database.session.get_session",
+                side_effect=ConnectionError("DB unreachable"),
+            ),
+            patch("silvasonic.processor.janitor.log") as mock_log,
+        ):
+            result = await run_cleanup_safe(tmp_path, StorageSettings())
+
+        assert (result.filesystem_fallback, result.recordings_deleted) == ("db_unavailable", 1)
+        assert not (data / "old.wav").exists()
+        errors = [c.args[0] for c in mock_log.error.call_args_list]
+        assert "janitor.fallback_booking_failed" in errors
+        complete = [
+            c
+            for c in mock_log.warning.call_args_list
+            if c.args[0] == "janitor.panic_fallback_complete"
+        ]
+        assert complete[0].kwargs["rows_booked"] is None
 
     async def test_db_error_reason_is_db_unavailable(self, tmp_path: Path) -> None:
         """The database-error fallback keeps its own reason."""
@@ -724,18 +758,41 @@ class TestFallbackTouchesOnlyFinishedSegments:
             100,
         )
 
-    async def test_log_names_workspace_and_stream(self, tmp_path: Path) -> None:
-        """Each deleted file is logged with its path below recordings_dir."""
-        self._segments(tmp_path, 1)
-        with patch("silvasonic.processor.janitor.log") as mock_log:
-            await panic_filesystem_fallback(tmp_path, batch_size=1, reason="x")
+    async def test_outcome_names_workspace_and_stream(self, tmp_path: Path) -> None:
+        """Each deleted file is recorded with its path below recordings_dir, oldest first."""
+        from silvasonic.processor.janitor import filesystem_fallback
 
-        files = [
-            c.kwargs["file"]
-            for c in mock_log.warning.call_args_list
-            if c.args[0] == "janitor.panic_fallback_deleted"
-        ]
-        assert files == ["mic/data/raw/seg_0.wav"]
+        self._segments(tmp_path, 2)
+        outcome = await filesystem_fallback(tmp_path, batch_size=2)
+
+        assert outcome.deleted_paths == ["mic/data/raw/seg_0.wav", "mic/data/raw/seg_1.wav"]
+        assert (outcome.segments, outcome.bytes_freed) == (2, 20)
+
+    async def test_file_symlink_is_skipped(self, tmp_path: Path) -> None:
+        """A file that is a symlink is never a candidate, nor is its target touched."""
+        data = self._segments(tmp_path, 1)
+        target = tmp_path / "elsewhere.wav"
+        target.write_bytes(b"\x00" * 10)
+        link = data / "linked.wav"
+        link.symlink_to(target)
+        os.utime(link, (1, 1), follow_symlinks=False)
+
+        deleted = await panic_filesystem_fallback(tmp_path, batch_size=50)
+
+        assert deleted == 1  # seg_0 only
+        assert link.is_symlink()
+        assert target.exists()
+
+    async def test_below_the_threshold_by_now_deletes_nothing(self, tmp_path: Path) -> None:
+        """The disk fell below the threshold before the thread measured: no batch."""
+        data = self._segments(tmp_path, 3)
+        with patch("shutil.disk_usage", return_value=_usage(1000, 899)):
+            deleted = await panic_filesystem_fallback(
+                tmp_path, batch_size=2, stop_below_percent=90.0
+            )
+
+        assert deleted == 0
+        assert len(list(data.glob("*.wav"))) == 3
 
 
 # ---------------------------------------------------------------------------
