@@ -116,6 +116,73 @@ class TestClassification:
 
 
 @pytest.mark.unit
+class TestKnownWarnings:
+    """The input's guessed channel layout is no finding (gate run 35, rc.2: warnings=1)."""
+
+    # Printed by the FFmpeg 7.1.6 of the Recorder image for the mock's WAV file;
+    # an ALSA input prints the same with its own codec, e.g. pcm_s24le.
+    REAL = "[aist#0:0/pcm_s16le @ 0x55d63e0c4ec0] [warning] Guessed Channel Layout: mono"
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            REAL,
+            "[aist#0:0/pcm_s24le @ 0x5f1a] [warning] Guessed Channel Layout: stereo",
+            "[aist#1:0/pcm_s32le] [warning] Guessed Channel Layout: 5.1(side)",
+        ],
+    )
+    def test_it_is_logged_at_info_and_not_counted(self, line: str) -> None:
+        seen = FFmpegLog(now=lambda: _AT)
+        with patch.object(ffmpeg_log, "log") as log:
+            seen.feed(line)
+            seen.feed("Last message repeated 3 times")  # repeats the known line
+
+        log.warning.assert_not_called()
+        assert log.info.call_args.args[0] == "ffmpeg.known_warning"
+        assert seen.snapshot() == {
+            "warnings": 0,
+            "errors": 0,
+            "overruns": 0,
+            "last_level": None,
+            "last_line": None,
+            "last_at": None,
+        }
+        assert seen.recent() == []
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            # An output stream's, not the input's
+            "[aost#0:0/pcm_s16le @ 0x55d6] [warning] Guessed Channel Layout: mono",
+            # Another component
+            "[alsa @ 0x55d6] [warning] Guessed Channel Layout: mono",
+            # The same words with more after them
+            "[aist#0:0/pcm_s16le @ 0x55d6] [warning] Guessed Channel Layout: mono; corrupt",
+            # The same line at error level
+            "[aist#0:0/pcm_s16le @ 0x55d6] [error] Guessed Channel Layout: mono",
+            # Another warning of the input
+            "[aist#0:0/pcm_s16le @ 0x55d6] [warning] Guessed Channel Layout for input failed",
+        ],
+    )
+    def test_a_similar_line_still_counts(self, line: str) -> None:
+        seen = FFmpegLog()
+        with patch.object(ffmpeg_log, "log") as log:
+            seen.feed(line)
+
+        assert seen.snapshot()["warnings"] + seen.snapshot()["errors"] == 1
+        assert log.warning.called
+
+    def test_a_repeat_after_it_does_not_count_the_line_before(self) -> None:
+        seen = FFmpegLog()
+        with patch.object(ffmpeg_log, "log"):
+            seen.feed("[alsa @ 0x1] [warning] ALSA buffer xrun.")
+            seen.feed(self.REAL)
+            seen.feed("Last message repeated 2 times")
+        assert (seen.snapshot()["warnings"], seen.snapshot()["overruns"]) == (1, 1)
+        assert seen.snapshot()["last_line"] == "[alsa @ 0x1] ALSA buffer xrun."
+
+
+@pytest.mark.unit
 class TestThrottle:
     """A flood is counted in full and logged in bursts."""
 

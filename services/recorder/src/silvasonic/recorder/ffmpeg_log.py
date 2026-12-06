@@ -13,6 +13,12 @@ lines per ``LOG_WINDOW_S`` (the rest are counted and the next logged line
 says how many), and into the state the heartbeat and the health detail
 show: counts, the last line and its time.  An overrun (``xrun``/``overrun``)
 is lost input audio and is counted on its own as well.
+
+One warning says nothing about the recording and is logged at info level
+only, neither counted nor kept as the last line: the input's
+``Guessed Channel Layout``.  FFmpeg 7.1 prints it once per start for every
+input that names its channel count but not their layout, which every ALSA
+device does (``libavdevice/alsa_dec.c``) and so does a WAV file.
 """
 
 from __future__ import annotations
@@ -38,6 +44,11 @@ _LEVEL = re.compile(
 _REPEATED = re.compile(r"^Last message repeated (?P<times>\d+) times?$")
 _ERROR_LEVELS = frozenset({"error", "fatal", "panic"})
 _QUIET_LEVELS = frozenset({"trace", "debug", "verbose", "info"})
+#: Warnings that say nothing about the recording, matched on the text
+#: without its level tag: ``[aist#0:0/pcm_s16le @ 0x55d6] Guessed Channel Layout: mono``.
+_KNOWN_WARNINGS = (
+    re.compile(r"^\[aist#\d+:\d+/[\w-]+(?: @ 0x[0-9a-f]+)?\] Guessed Channel Layout: [\w. ()+-]+$"),
+)
 
 #: Lines of warning level or worse logged per window; the rest are counted.
 LOG_BURST = 10
@@ -82,6 +93,9 @@ class FFmpegLog:
         self._last_line: str | None = None
         self._last_at: datetime.datetime | None = None
         self._last_overrun = False
+        # "Last message repeated" repeats the line printed before it, which
+        # may be one that is not counted.
+        self._last_counted = False
         self._recent: deque[str] = deque(maxlen=RECENT_LINES)
         self._window_start = float("-inf")
         self._logged_in_window = 0
@@ -106,10 +120,17 @@ class FFmpegLog:
         # flag; at the default `-loglevel warning` it is a warning or worse.
         level = match["level"] if match else "warning"
         if level in _QUIET_LEVELS:
+            with self._lock:
+                self._last_counted = False
             log.debug("ffmpeg.stderr", level=level, line=line)
             return
         # Without the level tag: "[alsa @ 0x55d0] ALSA buffer xrun."
         text = line[: match.start("level") - 1] + line[match.end() :] if match else line
+        if level == "warning" and any(known.match(text) for known in _KNOWN_WARNINGS):
+            with self._lock:
+                self._last_counted = False
+            log.info("ffmpeg.known_warning", level=level, line=text)
+            return
         lowered = text.lower()
         overrun = "xrun" in lowered or "overrun" in lowered
         with self._lock:
@@ -122,6 +143,7 @@ class FFmpegLog:
             self._last_level = level
             self._last_line = text
             self._last_overrun = overrun
+            self._last_counted = True
             self._last_at = self._now()
             self._recent.append(text)
             suppressed = self._take_log_slot()
@@ -137,7 +159,7 @@ class FFmpegLog:
         """Count ``times`` more of the last line, which FFmpeg did not print again."""
         with self._lock:
             level, text, overrun = self._last_level, self._last_line, self._last_overrun
-            if level is None or text is None:
+            if level is None or text is None or not self._last_counted:
                 return
             if level in _ERROR_LEVELS:
                 self._errors += times
