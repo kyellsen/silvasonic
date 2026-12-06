@@ -41,7 +41,7 @@ The API is also the new reader of service status and logs. Before it is built on
 ### Tasks
 
 - [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md) (630b1820)
-- [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(the document is still hand-written. Contract tests cover the service: `test_contract_coverage.py` pins which operations it serves and their query parameters, `tests/integration/test_contract.py` validates responses against the document, `test_contract_settings_bounds.py` holds the settings schemas to the core models, and `test_contract_vocabulary.py` refuses stray keys. Missing per ADR-0032: generating the document from the service, and a gate step that refuses a generated document that differs from the committed one or breaks compatibility with `main`)*
+- [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(the document is kept by hand and comes first, ADR-0032 as amended on 2026-12-06. Contract tests cover the service: `test_contract_coverage.py` pins which operations it serves and their query parameters, `tests/integration/test_contract.py` validates responses against the document, `test_contract_settings_bounds.py` holds the settings schemas to the core models, and `test_contract_vocabulary.py` refuses stray keys, and `packages/core/tests/unit/test_api_contract_models.py` holds the station and fleet models to the documents field by field, today's differences listed as exceptions. Missing: closed schemas in the response check, and a gate step that refuses a change breaking compatibility with `main`)*
 - [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(42 of 94 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus one write, `PATCH /modules/{module_id}`, and the eight network operations of ADR-0048, five of them writes. Still missing: 31 core operations (setup, auth, users, the audit log, events, and the writes on station, settings, microphones, profiles, recordings, detections and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
 - [x] Gateway routes `/api/` to the service (2440ea8c)
 
@@ -107,7 +107,7 @@ Not started: ADR-0041 is still `Proposed`, and `redis` is still in `compose.yml`
 **The rest:**
 
 - ADR-0041 decided, and Phase 4 if accepted: Redis is still the status, log and nudge channel.
-- The document generated from the service and gate-checked (ADR-0032).
+- Closed schemas in the response check and the compatibility check against `main` (ADR-0032).
 - The remaining core writes: `PATCH /station`, `PATCH /settings/{section}`, `PATCH /microphones/{id}`, the profile writes, `DELETE /recordings/{id}`, `PATCH /detections/{id}` (review) and `/sync/target` with its test. `GET /events` and its stream.
 - The 21 planned operations.
 

@@ -1,6 +1,6 @@
 # ADR-0032: API-First Station Contract
 
-> **Status:** Accepted (accepted by Kyell on 2026-12-02) • **Date:** 2026-11-10
+> **Status:** Accepted (accepted by Kyell on 2026-12-02), amended by Kyell on 2026-12-06: the document is kept by hand and bound to the models by tests, not generated from the service • **Date:** 2026-11-10
 
 ## 1. Context & Problem
 
@@ -20,7 +20,7 @@ The product goal is a station that a hobby user runs alone, that a fleet server 
 
 *   **One contract, every client.** The dashboard ([ADR-0036](0036-svelte-spa-frontend.md)), the fleet, scripts and third-party tools use the same API. No client reads the database, Redis or the filesystem. The DB-Viewer stays a development tool.
 *   **Domain terms, not storage.** Resources are what a user means — recording, detection, species, microphone, module — never a table, a Redis key or a path. Media is a URL. A storage engine or a service can then be replaced behind the API, one part at a time, without a client noticing.
-*   **The document is the contract.** [`docs/api/openapi.yaml`](../api/openapi.yaml) is a hand-written draft today. Once the `api` service exists, the file is generated from it and committed; the Pydantic schemas in `silvasonic.core.schemas` stay the owner of every shape (AGENTS.md §8). The gate rejects a commit whose generated document differs from the committed one, and one that breaks compatibility with `main`. Contract tests run the document against a running implementation — the Python one now, any later one unchanged.
+*   **The document is the contract, written first.** [`docs/api/openapi.yaml`](../api/openapi.yaml) is kept by hand and is the source of the wire format. The Pydantic models in `silvasonic.core.schemas` mirror it, and tests bind the two field by field: names, required fields, enum values and bounds; a deliberate omission is a named exception in the test. The TypeScript client is generated from the document. The gate rejects a change that breaks compatibility with `main`. Contract tests run the document against a running implementation — the Python one now, any later one unchanged. Contract first, because the document plans ahead: it describes operations no code serves yet, and the dashboard and the fleet are built against them. A document generated from the service can only describe what is already built.
 *   **Additive within a major version.** `/api/v1` gains operations, optional fields and enum values; nothing is renamed or removed without `/api/v2`. Clients tolerate unknown fields and enum values.
 *   **Reserved shapes.** The draft is larger than the first implementation. Each operation is marked `core` or `planned`; planned operations fix the name and shape of features whose backend does not exist yet (weather, live audio, bat detection, updates), so they fit when they arrive. `GET /info` tells a client what a station supports.
 *   **Server-Sent Events for live data.** Status, new detections and alerts flow one way. SSE reconnects by itself, resumes with `Last-Event-ID`, passes every proxy and carries the session cookie.
@@ -34,7 +34,7 @@ The API is a new Tier 1 service, `api` ([planned service](../services/api.md)). 
 *   **HTML fragments next to a JSON API:** Rejected. Two interfaces to the same data, of which only one is tested by other clients.
 *   **GraphQL:** Rejected. A client can compose queries of unbounded cost, which a Raspberry Pi cannot afford; media and event streams need plain HTTP anyway; the clients and their queries are known.
 *   **gRPC / Connect:** Rejected. Browsers need a translating proxy, and a hobby user cannot explore it with `curl`.
-*   **Hand-written OpenAPI as the permanent source:** Rejected. It would duplicate the Pydantic schemas; a generated, committed and gate-checked file gives the same review visibility without the second owner.
+*   **The document generated from the service, committed and gate-checked:** Rejected on 2026-12-06, after it had been the decision since 2026-11-10. A generated document cannot hold the operations no code serves yet, which the dashboard and the fleet plan against. Carrying the descriptions and examples of more than a hundred schemas into Python would have cost several days and would pay off at the earliest once every core operation is served. The price of the hand-kept document is a second copy of each shape; the field-by-field test makes that copy fail the gate when it drifts.
 *   **Generated documentation without a committed file:** Rejected. A breaking change would not show in a diff, and a rewrite in another language would have no artifact to be measured against.
 *   **WebSocket for live data:** Rejected. Nothing flows from the browser to the station over it; reconnection and resumption would be ours to write.
 
