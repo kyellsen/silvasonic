@@ -194,6 +194,52 @@ class TestReconcilerBackoff:
             WORKER.name
         ]
 
+    async def test_a_hung_worker_whose_config_drifted_leaves_its_successor_running(
+        self,
+    ) -> None:
+        """The sync replaces it by name; step 6 removes only the container seen hung."""
+        old = {**_running(WORKER), "id": "id-hung"}
+        old["labels"] = {**WORKER.labels, "io.silvasonic.config_hash": "an-old-config"}
+        containers = {"id-hung": old}
+        podman = MagicMock()
+        podman.is_connected = True
+        for listing in (podman.list_containers_or_raise, podman.list_managed_containers):
+            listing.side_effect = lambda *_a, **_k: list(containers.values())
+        mgr = ContainerManager(podman)
+        removed: list[str] = []
+
+        def start(spec: Tier2ServiceSpec) -> dict[str, object]:
+            containers["id-new"] = {**_running(spec), "id": "id-new"}
+            return containers["id-new"]
+
+        def stop_and_remove(name_or_id: str, timeout: int = 10) -> bool:
+            removed.append(name_or_id)
+            for key, c in list(containers.items()):
+                if name_or_id in (key, c["name"]):
+                    del containers[key]
+            return True
+
+        loop = _loop([WORKER], mgr, redis_url="redis://unused", stale_timeout_s=0.0)
+        heartbeat = json.dumps({"timestamp": 1.0, "health": {"status": "error", "live": False}})
+        redis = AsyncMock()
+        redis.get = AsyncMock(return_value=heartbeat.encode())
+        redis.aclose = AsyncMock()
+
+        with (
+            _no_database(),
+            patch(
+                "silvasonic.core.redis.get_redis_connection",
+                new_callable=AsyncMock,
+                return_value=redis,
+            ),
+            patch.object(mgr, "start", side_effect=start),
+            patch.object(mgr, "stop_and_remove", side_effect=stop_and_remove),
+        ):
+            await loop._reconcile_once()
+
+        assert removed == [WORKER.name, "id-hung"], "drift by name, then step 6 by id"
+        assert list(containers) == ["id-new"], "the successor runs"
+
     async def test_switching_a_module_off_and_on_clears_its_hold(self) -> None:
         """Off for one cycle, then on: the worker starts at once, from a count of zero."""
         mgr = MagicMock()

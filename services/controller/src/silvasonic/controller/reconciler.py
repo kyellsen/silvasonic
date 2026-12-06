@@ -233,8 +233,9 @@ class ReconciliationLoop:
         self._cycle_stuck_reported = False
         # Cycles in a row whose backoff step raised
         self._backoff_failures = 0
-        # Unhealthy workers found by ``_filter_healthy``, removed after the sync
-        self._worker_removals: list[str] = []
+        # Unhealthy workers found by ``_filter_healthy``, removed after the
+        # sync: (name, the container id seen, or the name if none was listed)
+        self._worker_removals: list[tuple[str, str]] = []
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
@@ -472,12 +473,13 @@ class ReconciliationLoop:
             raise CycleAbortedError from None
 
         # Step 3.5: Health Evaluation (Issue 006)
-        # Verify heartbeat freshness via Redis. A container whose heartbeat has
+        # Verify heartbeat freshness via Redis. A Recorder whose heartbeat has
         # not changed for `stale_timeout_s` (measured on the Controller's
         # monotonic clock) is stopped at once and excluded from `actual`, so
-        # `sync_state` recreates it. A missing or error heartbeat is tolerated
-        # for `stale_timeout_s`: a container that is still booting has not
-        # published yet, and Redis keeps no keys across a restart.
+        # `sync_state` recreates it in this cycle; such a worker is noted and
+        # removed after the sync (step 6). A missing or error heartbeat is
+        # tolerated for `stale_timeout_s`: a container that is still booting
+        # has not published yet, and Redis keeps no keys across a restart.
         if self._redis_url:
             from silvasonic.core.redis import get_redis_connection
 
@@ -550,8 +552,11 @@ class ReconciliationLoop:
 
         # Step 6: The unhealthy workers, now that the Recorders are started.
         # Each is gone in the next cycle's listing and started again then.
-        for name in worker_removals:
-            await asyncio.to_thread(self._manager.stop_and_remove, name)
+        # Removed by the id seen hung: a container the sync has just put in
+        # its place (a drifted config) has the same name and is left alone.
+        for name, container_id in worker_removals:
+            log.info("reconciler.worker_removed", container=name, container_id=container_id)
+            await asyncio.to_thread(self._manager.stop_and_remove, container_id)
 
     def _admit(
         self, desired: list[Tier2ServiceSpec], actual: list[dict[str, object]]
@@ -724,7 +729,7 @@ class ReconciliationLoop:
                     unhealthy_for_s=round(unhealthy_for, 1),
                 )
                 if service in WORKER_SERVICES:
-                    self._worker_removals.append(name)
+                    self._worker_removals.append((name, str(c.get("id") or name)))
                     healthy.append(c)
                 else:
                     await asyncio.to_thread(self._manager.stop_and_remove, name)
@@ -764,16 +769,15 @@ class ReconciliationLoop:
         devices = scan.devices
         if scan.unknown_cards != self._unknown_cards:
             self._unknown_cards = list(scan.unknown_cards)
-            if not self._log_scan_change():
-                pass
-            elif scan.unknown_cards:
+            logged = self._log_scan_change()  # counts the change either way
+            if logged and scan.unknown_cards:
                 log.warning(
                     "reconciler.cards_unknown",
                     unknown_cards=scan.unknown_cards,
                     errors=scan.errors,
                     changes=self._scan_changes,
                 )
-            else:
+            elif logged:
                 log.info("reconciler.cards_known_again", changes=self._scan_changes)
             self._report_scan()
 
