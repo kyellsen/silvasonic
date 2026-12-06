@@ -556,24 +556,47 @@ paths:
       x-maturity: core
       x-required-role: viewer
       responses:
-        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}}
+        '200':
+          description: OK
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}
         '404': {$ref: '#/components/responses/NotFound'}
         default: {$ref: '#/components/responses/Problem'}
     patch:
       tags: [Microphones]
       operationId: updateMicrophone
       summary: Rename, switch on or off, enrol, or assign a profile
-      description: |
-        Writes the desired state; recording follows within seconds. Setting
-        `enabled: false` stops recording at once. Changing `profile_slug`
-        restarts the recording of this microphone only.
+      description: |-
+        Writes the desired state; recording follows within seconds, and no other
+        microphone's recording is touched. Setting `enabled: false` stops recording at
+        once. A microphone records once it is enabled, enrolled and has a profile, so
+        `enrollment_state: enrolled` without a profile, stored or sent, is `422`
+        (`profile_required`), and a profile the station does not have is `422`
+        (`unknown_profile`). A microphone without a profile takes one; one that has a
+        profile keeps it, since its recordings are filed under it: changing or removing
+        it is `409` (`profile_assigned`). Send the `ETag` of `GET /microphones/{microphone_id}`
+        in `If-Match`; it changes with the name, the switch, the enrolment and the profile.
       x-maturity: core
       x-required-role: operator
+      parameters: [{$ref: '#/components/parameters/IfMatch'}]
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/MicrophoneUpdate'}}}}
       responses:
-        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}}
+        '200':
+          description: Updated
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The microphone keeps the profile it has (`profile_assigned`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503':
+          description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
     delete:
       tags: [Microphones]
@@ -2322,11 +2345,13 @@ components:
         hardware: {type: object, additionalProperties: true, description: 'Facts the station read from the device, e.g. USB IDs and the ALSA name'}
     MicrophoneUpdate:
       type: object
+      additionalProperties: false
+      minProperties: 1
       properties:
-        name: {type: string, minLength: 1, maxLength: 100}
+        name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
-        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}]}
+        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Taken only while the microphone has no profile; `null` there changes nothing'}
     MicrophonePage:
       type: object
       required: [items, next_cursor]
