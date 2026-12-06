@@ -231,6 +231,27 @@ class TestMicrophoneStateEvaluator:
         ]
         assert len(released) == 1
 
+    async def test_a_profile_changed_during_the_hold_keeps_the_hold(self) -> None:
+        """Review L1: a second profile change before the claim is the same hold."""
+        from silvasonic.controller.reconciler import HELD_WARN_CYCLES
+
+        profile = MagicMock()
+        device = MagicMock()
+        device.hardware_id = "mic-01"
+        device.workspace_name = None
+        evaluator = MicrophoneStateEvaluator()
+
+        with patch("silvasonic.controller.reconciler.log") as log:
+            for slug in ["p", "q"] + ["q"] * (HELD_WARN_CYCLES - 2):
+                device.profile_slug = profile.slug = slug
+                session = FakeSession(microphones=[device], profile=profile)
+                await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        unclaimed = "reconciler.workspace_name_unclaimed"
+        assert [c.kwargs["cycles"] for c in log.warning.call_args_list] == [HELD_WARN_CYCLES]
+        assert log.warning.call_args.kwargs["profile_slug"] == "q"
+        assert [c.args[0] for c in log.info.call_args_list] == [unclaimed]
+
     async def test_two_specs_of_one_name_are_never_merged(self) -> None:
         """A name claimed twice holds both microphones; neither replaces the other."""
         first, second = MagicMock(), MagicMock()
