@@ -142,6 +142,43 @@ def container_info(c: Any) -> dict[str, object]:
     return {"id": c.id, "name": name, "status": status, "labels": c.labels}
 
 
+def _after_refused_start(container: Any, error: Exception) -> Any:
+    """Remove a container whose start Podman refused, unless it runs after all.
+
+    An earlier start whose answer timed out may complete while this one
+    waits for the container's lock; Podman then refuses this one because
+    the container already runs.  Removing it with force would kill a
+    Recorder that has just started, without a graceful stop.  So the
+    container is inspected again first: running, it is returned as
+    started; of unknown state, it is left and the outcome is unknown.
+
+    Returns:
+        The container, reloaded, if it runs.
+
+    Raises:
+        PodmanUnavailableError: its state could not be read; nothing removed.
+        Exception: ``error`` again, after the container was removed.
+    """
+    try:
+        container.reload()
+    except Exception as inspect_error:
+        log.warning(
+            "podman.refused_start_state_unknown",
+            error=str(error)[:200],
+            inspect_error=str(inspect_error)[:200],
+        )
+        msg = "start refused and the container's state cannot be read"
+        raise PodmanUnavailableError(msg) from error
+    if container_info(container)["status"] == "running":
+        log.info("podman.refused_start_already_running", error=str(error)[:200])
+        return container
+    try:
+        container.remove(force=True)
+    except Exception:
+        log.debug("podman.remove_after_failed_start_failed", exc_info=True)
+    raise error
+
+
 def exit_reason(c: Any) -> dict[str, object]:
     """Why a container ended: ``exit_code`` and ``oom_killed``, where readable.
 
@@ -476,12 +513,9 @@ class SilvasonicPodmanClient:
             try:
                 container.start()
             except Exception as e:
-                if not is_timeout(e):
-                    try:
-                        container.remove(force=True)
-                    except Exception:
-                        log.debug("podman.remove_after_failed_start_failed", exc_info=True)
-                raise
+                if is_timeout(e):
+                    raise
+                return _after_refused_start(container, e)
             container.reload()
             return container
 
@@ -491,8 +525,9 @@ class SilvasonicPodmanClient:
         For a container left in ``created`` by a create whose answer timed
         out, or by podman-py's follow-up request that failed: nobody else
         would send its start.  The request may take ``START_TIMEOUT``.  A
-        start that Podman refuses removes the container, as after a create;
-        one that times out leaves it.
+        start that Podman refuses removes the container, as after a create,
+        unless it runs meanwhile (``_after_refused_start``); one that times
+        out leaves it.
 
         Returns:
             The started container, reloaded.
@@ -505,13 +540,10 @@ class SilvasonicPodmanClient:
             try:
                 container.start()
             except Exception as e:
-                if not is_timeout(e):
-                    # Refused: created afresh in the next cycle, as after a create
-                    try:
-                        container.remove(force=True)
-                    except Exception:
-                        log.debug("podman.remove_after_failed_start_failed", exc_info=True)
-                raise
+                if is_timeout(e):
+                    raise
+                # Refused: created afresh in the next cycle, as after a create
+                return _after_refused_start(container, e)
             container.reload()
             return container
 
