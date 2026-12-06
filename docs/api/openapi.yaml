@@ -2265,7 +2265,7 @@ components:
             type: object
             required: [confidence_from, confidence_to, detection_count]
             properties:
-              confidence_from: {type: number, minimum: 0, maximum: 1, description: Lower edge, inclusive}
+              confidence_from: {type: number, minimum: 0, maximum: 1, description: 'Lower edge, inclusive'}
               confidence_to: {type: number, minimum: 0, maximum: 1, description: 'Upper edge, exclusive; the last band holds a confidence of 1.0 as well'}
               detection_count: {type: integer}
     RecordingCoverage:
