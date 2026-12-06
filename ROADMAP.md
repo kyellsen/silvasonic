@@ -56,7 +56,7 @@ When time is short the order is data before interface before fleet: identifiers,
 | The storage rule: every stream of every microphone is archived in full, the budget only raises an alarm (ADR-0040); the archive target is connected before any run of more than two or three days | beside v0.10.0 | ADR accepted; the Janitor's stages run, the archive target is not connected |
 | The API a person and the fleet need: login, sessions and the writes                                                                | v0.10.0        | 45 of 94 operations served, nine writes among them, no login  |
 | The interface: view and listen first, then settings and review                                                                     | v0.11.0        | 21 of 34 tasks; plays in the gate and in CI against the built stack, not yet on a deployed station; no login, settings read-only |
-| Fleet stage 1: both stations report, a silence reaches a person                                                                    | Fleet Stage 1  | 52 of 64 tasks; no server deployed, it goes onto `brain`     |
+| Fleet stage 1: both stations report, a silence reaches a person                                                                    | Fleet Stage 1  | 53 of 65 tasks; no server deployed, it goes onto `brain`     |
 | Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips                               | v0.15.0        | 8 of 14 tasks; the module is off on every station            |
 | The second station (Raspberry Pi 5, 4 GB)                                                                                          | —              | Expected in mid-December 2026                                |
 
