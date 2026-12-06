@@ -2412,7 +2412,7 @@ components:
                 recordings_processed_bytes: {type: integer, format: int64}
                 clips_bytes: {type: integer, format: int64}
                 other_bytes: {type: integer, format: int64}
-            growth_bytes_per_day: {type: [number, 'null'], description: Average over the last days}
+            growth_bytes_per_day: {type: [number, 'null'], description: Bytes a day at the rate the microphones recorded at in the last 24 hours; pauses and a young station's first hours do not lower it}
             days_until_cleanup: {type: [number, 'null'], description: Until the warning threshold at the current growth; `null` when unknown or already cleaning}
             oldest_recording_at: {$ref: '#/components/schemas/NullableTimestamp'}
             held_for_archive_bytes:
