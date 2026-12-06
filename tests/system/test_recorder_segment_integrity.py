@@ -14,6 +14,9 @@ Ultramic's 384 kHz and its 12 dB gain, and stops it the way Podman does
     both 16-bit mono PCM in a finalised WAV header, the last segment too.
 *   Both streams name a segment alike, the sequence has no hole, and the
     names' start times follow each other by the segment length.
+*   The image's FFmpeg takes the Recorder's command line as it is: the
+    packet filter, the output queues and the log flags (overrun finding,
+    2026-12-06), with one run, no FFmpeg error and no restart.
 """
 
 from __future__ import annotations
@@ -54,10 +57,10 @@ SEGMENTS_BEFORE_STOP = 4
 # The source the Recorder's mock mode reads, as built by FFmpegConfig.
 SINE = f"sine=frequency=440:sample_rate={CAPTURE_RATE}:duration=86400"
 
-# A segment ends at the first packet past its boundary; lavfi's sine source
-# delivers 1024 samples per packet at the capture rate.
-RAW_TOLERANCE_FRAMES = 1024
-PROCESSED_TOLERANCE_FRAMES = 1024 * PROCESSED_RATE // CAPTURE_RATE + 1
+# A segment ends at the first packet past its boundary; the Recorder regroups
+# its input into packets of 10 ms (``PACKET_S``) before the outputs.
+RAW_TOLERANCE_FRAMES = CAPTURE_RATE // 100
+PROCESSED_TOLERANCE_FRAMES = PROCESSED_RATE // 100 + 1
 # The resampler holds a few samples back until the stream ends; at the stop
 # they close the last processed segment, in the uncut rendering they follow
 # later audio.  Compared up to that tail only.
@@ -212,6 +215,12 @@ class TestRecorderSegmentIntegrity:
             podman_stop_rm(name)
 
         assert exit_code == 0, f"Recorder did not shut down cleanly ({exit_code}):\n{logs}"
+        # FFmpeg 7.1 of the image takes the overrun options (one run, no error).
+        starts = [line for line in logs.splitlines() if "pipeline.starting" in line]
+        assert len(starts) == 1, f"FFmpeg started {len(starts)} times:\n{logs}"
+        for option in ("asetnsamples=n=3840:p=0", "-thread_queue_size 2000", "repeat+level+"):
+            assert option in starts[0], f"{option!r} not in the command line: {starts[0]}"
+        assert "ffmpeg.error" not in logs, logs
         for stream in ("raw", "processed"):
             left = list((workspace / ".buffer" / stream).glob("*"))
             assert left == [], f".buffer/{stream} not emptied at the stop: {left}"

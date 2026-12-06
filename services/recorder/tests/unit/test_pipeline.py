@@ -1115,6 +1115,28 @@ class TestShortSegments:
         # The last file is the stop's; nothing else is reported as short.
         stats.record_short.assert_not_called()
 
+    @pytest.mark.parametrize(("step_s", "spared"), [(0.3, True), (0.04, False)])
+    def test_a_clock_step_below_the_old_threshold_is_spared(
+        self, tmp_path: Path, step_s: float, spared: bool
+    ) -> None:
+        """Review M2: a 0.3 s step once raised a false loss; 0.04 s cannot reach 0.1 s."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq, duration in enumerate([10.0, 9.7, 10.0]):
+            _write_wav(buffer_dir / f"1a2b3c4d_{seq:08d}.wav", duration)
+        stats = MagicMock()
+        promoter = SegmentPromoter(
+            buffer_dir, data_dir, segment_duration_s=10, stats=stats, run_id="1a2b3c4d"
+        )
+        wall = iter([1000.0, 1000.0 + step_s, 1000.0 + step_s])
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.time", side_effect=lambda: next(wall)),
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.monotonic", return_value=0.0),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log"),
+        ):
+            promoter._promote_all()
+
+        assert stats.record_short.called is not spared
+
 
 # ===================================================================
 # FFmpegPipeline
