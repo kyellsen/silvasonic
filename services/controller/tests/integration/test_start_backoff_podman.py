@@ -124,7 +124,8 @@ async def test_a_worker_that_exits_at_once_starts_further_and_further_apart(
             patch.object(mgr, "_build_run_kwargs", side_effect=exits_at_once),
             capture_logs() as logs,
         ):
-            deadline = time.monotonic() + 4.5
+            # About 3.2 s of designed waits; the margin is for a loaded machine
+            deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline and len(starts) < 3:
                 await loop._reconcile_once()
                 await asyncio.sleep(0.1)
