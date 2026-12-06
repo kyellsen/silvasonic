@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { NO_CHOICE, ORDER_PARAM, ORDERS, parseGrid, SEARCH_MAX, withGrid } from "./grid.ts";
+import {
+  NO_CHOICE,
+  ORDER_PARAM,
+  ORDERS,
+  oncePerSpecies,
+  parseGrid,
+  SEARCH_MAX,
+  withGrid,
+} from "./grid.ts";
 
 describe("the species grid in the address", () => {
   it("reads the default from an address without a choice", () => {
@@ -41,5 +49,22 @@ describe("the species grid in the address", () => {
       recent: "-last_detected_at",
       name: "name",
     });
+  });
+});
+
+describe("oncePerSpecies", () => {
+  it("keeps the first card of a species that a later page brings again", () => {
+    const pages = [
+      { id: "a", n: 9 },
+      { id: "b", n: 5 },
+      { id: "b", n: 4 },
+      { id: "c", n: 3 },
+    ];
+    expect(oncePerSpecies(pages)).toEqual([
+      { id: "a", n: 9 },
+      { id: "b", n: 5 },
+      { id: "c", n: 3 },
+    ]);
+    expect(oncePerSpecies([])).toEqual([]);
   });
 });

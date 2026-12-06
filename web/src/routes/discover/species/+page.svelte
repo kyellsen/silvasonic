@@ -24,6 +24,7 @@ import {
   ORDER_PARAM,
   ORDERS,
   type Order,
+  oncePerSpecies,
   parseGrid,
   SEARCH_MAX,
   withGrid,
@@ -164,7 +165,9 @@ let orderOptions = $derived(
 
 <Panel title={m.discover_species_title()} follows="range">
   <QueryView state={listing.state} lines={8}>
-    {#snippet children(shown)}
+    {#snippet children(answer)}
+      {@const shown = { ...answer, items: oncePerSpecies(answer.items) }}
+      <!-- Counts can change between two pages: a species comes once (grid.ts). -->
       {#if shown.items.length === 0}
         <p class="text-sm text-muted-foreground" data-testid="species-none">
           {choice.search === "" ? m.overview_top_species_none() : m.discover_species_none_search()}
