@@ -31,6 +31,11 @@ jobs:
     # machine. fleet-agent only when SILVASONIC_FLEET_URL is set, which CI
     # does not, and the fleet server image not at all.
     timeout-minutes: 40
+    env:
+      # The job `web` below runs the same web gate in parallel, and the
+      # auto-merge waits for the whole workflow, both jobs, to succeed.
+      # Locally the variable is unset and `just ci` runs the web gate itself.
+      SILVASONIC_WEB_GATE: skip
 
     steps:
       - name: Checkout repository
@@ -127,8 +132,9 @@ jobs:
 
   web:
     name: Station app (web gate)
-    # The Station app (web/, ADR-0036) is outside `just ci`: its gate is
-    # pnpm's, the one `pnpm run gate` runs on the developer machines.
+    # The Station app's gate (web/, ADR-0036), the one `just ci` runs as its
+    # stage Web Gate on the developer machines. Here it runs as a job of its
+    # own, in parallel to `ci`, which skips that stage.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:

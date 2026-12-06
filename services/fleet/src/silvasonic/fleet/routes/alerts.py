@@ -20,7 +20,7 @@ from silvasonic.api.params import (
 from silvasonic.api.problems import ApiError
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.fleet import FleetAlert, ResourceRef
+from silvasonic.core.schemas.fleet import FleetAlert
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Session
 from sqlalchemy import ColumnElement, Integer, false, or_, select, type_coerce
@@ -44,7 +44,7 @@ def alert_of(alert: models.Alert) -> FleetAlert:
     """The contract's ``FleetAlert`` of a stored alert."""
     subject = None
     if alert.subject_type is not None and alert.subject_id is not None:
-        subject = ResourceRef(type=alert.subject_type, id=alert.subject_id)
+        subject = v1.ResourceRef(type=alert.subject_type, id=alert.subject_id)
     return FleetAlert(
         id=alert.id,
         station_id=alert.station_id,
