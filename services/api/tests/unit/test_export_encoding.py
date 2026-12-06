@@ -67,7 +67,7 @@ def _detection(**values: Any) -> v1.Detection:
         state=values.pop("review_state", "unreviewed"),
         corrected_species_id=values.pop("corrected_species_id", None),
         note=values.pop("review_note", None),
-        reviewed_at=None,
+        reviewed_at=values.pop("reviewed_at", None),
         reviewed_by=None,
     )
     defaults: dict[str, Any] = {
@@ -139,7 +139,16 @@ class TestEncoding:
         assert record["clip_url"] == "/api/v1/detections/1/clip"
         assert record["review_state"] == "unreviewed"
         assert record["corrected_species_id"] == ""
+        assert record["reviewed_at"] == ""
         assert "details" not in record
+        assert "reviewed_by" not in record
+
+    def test_csv_review_time(self) -> None:
+        """When a detection was reviewed, in UTC as every other timestamp."""
+        reviewed = datetime(2026, 11, 10, 9, 30, tzinfo=UTC)
+        rows = _rows(encode_csv([_detection(reviewed_at=reviewed)], header=True))
+        record = dict(zip(rows[0], rows[1], strict=True))
+        assert record["reviewed_at"] == "2026-11-10T09:30:00Z"
 
     def test_csv_lines_end_with_crlf(self) -> None:
         """RFC 4180: every record ends with CRLF."""
