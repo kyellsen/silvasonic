@@ -623,6 +623,11 @@ class TestHandle:
         start = round(details.clip_start_s * SAMPLE_RATE)
         stop = round(details.clip_end_s * SAMPLE_RATE)
         assert np.array_equal(clip, source[start:stop])
+        # ... and its name carries that span, not the pass's
+        assert detection.clip_path == (
+            f"clips/{recording.id}_{round(details.clip_start_s * 1000)}"
+            f"_{round(details.clip_end_s * 1000)}_Pipistrelluspipistrellus.wav"
+        )
 
     async def test_a_long_pass_gets_the_clip_of_one_window(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

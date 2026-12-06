@@ -2,7 +2,8 @@
 
 A bat detection is checked by eye on its spectrogram, so the clip keeps the
 recording's own samples: same rate, same sample format, nothing resampled or
-rescaled. It outlives the raw recording, which the Janitor deletes first.
+rescaled. It lives as long as its recording: the Janitor removes it with the
+recording's audio, or with its detection row, whichever goes first.
 """
 
 from __future__ import annotations
@@ -22,10 +23,12 @@ CLIPS_DIR = "clips"
 
 
 def clip_filename(recording_id: uuid.UUID, start_s: float, end_s: float, label: str) -> str:
-    """Name the clip of a detection: recording, span in milliseconds, species.
+    """Name the clip of a detection: recording, the clip's span in milliseconds, species.
 
-    The name follows from the detection alone, so analysing a recording again
-    (a claim taken over) overwrites its clips instead of adding new ones.
+    The span is the clip's own, in seconds from the recording's start, not
+    the pass's. It follows from the detection and ``clip_padding_s``, so
+    analysing a recording again (a claim taken over) overwrites its clips
+    instead of adding new ones.
     """
     species = re.sub(r"[^a-zA-Z0-9]", "", label)
     return f"{recording_id}_{round(start_s * 1000)}_{round(end_s * 1000)}_{species}.wav"
