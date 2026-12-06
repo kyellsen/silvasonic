@@ -303,8 +303,15 @@ class TestReconcilerHeartbeatHealth:
         assert len(actual) == 0
         mgr.stop_and_remove.assert_called_once_with(name)
 
-    async def test_a_recorder_reporting_an_error_is_removed_after_grace(self) -> None:
-        """The Recorder path is unchanged: its error heartbeat still removes it."""
+    @pytest.mark.parametrize("live", [True, False, None])
+    async def test_a_recorder_reporting_an_error_is_removed_after_grace(
+        self, live: bool | None
+    ) -> None:
+        """The Recorder path is unchanged: its error heartbeat removes it, live or not.
+
+        A real Recorder heartbeat carries ``live: true``; only analysis
+        workers are kept on it.
+        """
         name = "silvasonic-recorder-mic6"
         container = {
             "name": name,
@@ -312,7 +319,7 @@ class TestReconcilerHeartbeatHealth:
         }
         loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
         loop._unhealthy_since[name] = time.monotonic() - 46.0
-        redis_data = {"silvasonic:status:mic6": _make_heartbeat(health_status="error")}
+        redis_data = {"silvasonic:status:mic6": _make_heartbeat(health_status="error", live=live)}
 
         mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
 
@@ -366,6 +373,26 @@ class TestReconcilerHeartbeatHealth:
 
         assert actual == [], case
         mgr.stop_and_remove.assert_called_once_with(name)
+
+    async def test_a_kept_error_is_forgotten_with_its_container(self) -> None:
+        """A recreated worker held again is logged again."""
+        name = "silvasonic-birdnet"
+        container = {
+            "name": name,
+            "labels": {"io.silvasonic.service": "birdnet", "io.silvasonic.device_id": "birdnet"},
+        }
+        loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
+        redis_data = {
+            "silvasonic:status:birdnet": _make_heartbeat(health_status="error", live=True)
+        }
+        await self._run_with_redis(loop, redis_data)
+        assert loop._kept_errors == {name}
+
+        mgr: Any = loop._manager
+        mgr.list_managed.return_value = []  # the container is gone
+        await self._run_with_redis(loop, redis_data)
+
+        assert loop._kept_errors == set()
 
     async def test_a_worker_with_a_stale_heartbeat_is_still_removed(self) -> None:
         """A worker that stopped publishing is hung, error or not: it is replaced."""
