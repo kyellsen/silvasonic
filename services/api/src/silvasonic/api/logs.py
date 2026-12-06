@@ -43,6 +43,8 @@ object or list keeps its first
 ``MAX_FIELD_ENTRIES`` entries, and below ``MAX_FIELD_DEPTH`` levels a value
 becomes its text.  ``exception`` keeps longer texts (``MAX_EXCEPTION_CHARS``).
 A logged key that the API sets itself (``service``, ``raw`` …) gives way.
+The forwarder's notes (``truncated_fields``, ``dropped_fields``,
+``truncated_line``) come first, ahead of the cap.
 
 **Levels.**  A structlog JSON line has its level.  A line the forwarder
 marks ``raw`` (not JSON) is read for the console renderer's ``[level]``
@@ -75,7 +77,7 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from silvasonic.api.redaction import is_secret_key
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.logs import LOGS_CHANNEL, RAW_LEVEL, LogPayload
+from silvasonic.core.schemas.logs import FORWARDER_NOTES, LOGS_CHANNEL, RAW_LEVEL, LogPayload
 
 logger = structlog.get_logger()
 
@@ -255,8 +257,14 @@ def clean_value(value: object, limit: int, depth: int = 0) -> object:
 
 
 def logged_fields(fields: Mapping[str, object]) -> dict[str, object]:
-    """The forwarder's ``fields`` for ``LogLine.fields``, cleaned; see the module docstring."""
-    cleaned = clean_value(dict(fields), MAX_FIELD_CHARS)
+    """The forwarder's ``fields`` for ``LogLine.fields``, cleaned; see the module docstring.
+
+    The forwarder's notes (``FORWARDER_NOTES``) go first, so the cap of
+    ``MAX_FIELD_ENTRIES`` never cuts the notes that explain its own cuts.
+    """
+    notes = {key: fields[key] for key in FORWARDER_NOTES if key in fields}
+    ordered = {**notes, **{key: value for key, value in fields.items() if key not in notes}}
+    cleaned = clean_value(ordered, MAX_FIELD_CHARS)
     if not isinstance(cleaned, dict):
         return {}
     if "exception" in fields and isinstance(cleaned.get("exception"), str | list | dict):

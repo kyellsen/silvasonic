@@ -25,6 +25,14 @@ LOGS_CHANNEL = "silvasonic:logs"
 #: every line of a service that logs with the console renderer).
 RAW_LEVEL = "raw"
 
+#: Keys of :attr:`LogPayload.fields` that are the forwarder's notes about the
+#: line, never keys a service logged: ``truncated_fields`` and
+#: ``dropped_fields`` name the values it cut or dropped, ``truncated_line``
+#: holds the bytes of a line too long to put together whole.  A logged key of
+#: one of these names reaches ``fields`` as ``logged_<name>``.
+FORWARDER_NOTES = ("truncated_fields", "dropped_fields", "truncated_line")
+LOGGED_NOTE_PREFIX = "logged_"
+
 
 class LogPayload(BaseModel):
     """One forwarded log line (ADR-0022 log payload).
@@ -46,7 +54,9 @@ class LogPayload(BaseModel):
             them), as the service logged it.  The forwarder cuts a value
             whose JSON is above 8 KiB to text and names it in
             ``truncated_fields``, and drops the largest entries of a
-            payload above 32 KiB, naming them in ``dropped_fields``.
+            payload above 32 KiB, naming them in ``dropped_fields``.  A line
+            longer than the forwarder puts together goes out raw and cut, with
+            its length in ``truncated_line`` (:data:`FORWARDER_NOTES`).
     """
 
     model_config = ConfigDict(extra="ignore")

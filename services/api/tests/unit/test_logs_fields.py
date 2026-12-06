@@ -166,3 +166,24 @@ class TestKeptBytes:
         hub = LogHub("redis://fake", capacity=10, max_bytes=100)
         hub.accept(_message(0, {"blob": "x" * 5000}))
         assert [entry.line.message for entry in hub._lines] == ["m0"]
+
+
+@pytest.mark.unit
+class TestForwarderNotes:
+    def test_the_cap_never_cuts_the_forwarders_notes(self) -> None:
+        """The forwarder appends its notes last; the API lifts them ahead of the cap."""
+        logged = {f"k{i:03d}": i for i in range(MAX_FIELD_ENTRIES + 10)}
+        notes = {
+            "truncated_fields": ["pad"],
+            "dropped_fields": ["blob"],
+            "truncated_line": 200_000,
+        }
+        line = _line({**logged, **notes})
+        assert line.fields["truncated_fields"] == ["pad"]
+        assert line.fields["dropped_fields"] == ["blob"]
+        assert line.fields["truncated_line"] == 200_000
+        assert line.fields["…"] == "13 more"
+
+    def test_without_notes_the_order_is_kept(self) -> None:
+        line = _line({"b": 1, "a": 2})
+        assert [key for key in line.fields if key in ("a", "b")] == ["b", "a"]
