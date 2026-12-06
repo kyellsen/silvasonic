@@ -125,6 +125,32 @@ class TestRuntimeDirectory:
         assert path == tmp_path / "checkout" / ".tmp" / "runtime"
         assert (path / "api").is_dir()
 
+    def test_an_existing_directory_is_closed_to_others(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L-c: a directory made earlier with a permissive mode is made private."""
+        runtime = tmp_path / "rt"
+        runtime.mkdir(mode=0o777)
+        runtime.chmod(0o777)
+        monkeypatch.setenv(RUNTIME_VAR, str(runtime))
+        assert prepare_runtime_dir() == runtime
+        assert runtime.stat().st_mode & 0o777 == 0o700
+
+    def test_a_linked_subdirectory_is_not_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L-c: Podman's bind would follow a link in place of a Tier 1 subdirectory."""
+        runtime = tmp_path / "rt"
+        runtime.mkdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (runtime / "api").symlink_to(elsewhere)
+        monkeypatch.setenv(RUNTIME_VAR, str(runtime))
+        with patch("compose.tempfile.gettempdir", return_value=str(tmp_path / "tmp")):
+            path = prepare_runtime_dir()
+        assert path == tmp_path / "tmp" / f"silvasonic-runtime-{os.getuid()}"
+        assert not (path / "api").is_symlink()
+
     def test_with_no_directory_at_all_the_configured_path_is_exported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
