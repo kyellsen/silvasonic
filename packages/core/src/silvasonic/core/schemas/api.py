@@ -153,9 +153,24 @@ def _timezones() -> frozenset[str]:
     return frozenset(available_timezones())
 
 
-#: Characters a station name refuses: control (``Cc``) and invisible format
+#: Characters a name refuses: control (``Cc``) and invisible format
 #: characters (``Cf``: zero-width spaces, bidirectional overrides).
 _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf"})
+
+#: A slug as the contract writes it (``Slug``).
+SLUG_PATTERN = r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+
+
+def _tidied_name(value: object) -> object:
+    """A name as stored: NFC, no white space at either end, no hidden character."""
+    if not isinstance(value, str):
+        return value
+    value = unicodedata.normalize("NFC", value).strip()
+    if any(unicodedata.category(character) in _HIDDEN_CATEGORIES for character in value):
+        raise PydanticCustomError(
+            "hidden_character", "A name holds no control or invisible characters"
+        )
+    return value
 
 
 class LocationUpdate(BaseModel):
@@ -201,14 +216,7 @@ class StationUpdate(BaseModel):
     @field_validator("name", mode="before")
     @classmethod
     def _tidy_name(cls, value: object) -> object:
-        if not isinstance(value, str):
-            return value
-        value = unicodedata.normalize("NFC", value).strip()
-        if any(unicodedata.category(character) in _HIDDEN_CATEGORIES for character in value):
-            raise PydanticCustomError(
-                "hidden_character", "A name holds no control or invisible characters"
-            )
-        return value
+        return _tidied_name(value)
 
     @field_validator("timezone")
     @classmethod
@@ -374,6 +382,44 @@ class Microphone(BaseModel):
     capture: CaptureConfig | None
     recording: RecordingActivity
     hardware: dict[str, Any]
+
+
+class MicrophoneUpdate(BaseModel):
+    """Rename a microphone, switch it, enrol it or assign its profile (``MicrophoneUpdate``).
+
+    A merge patch: at least one field; only ``profile_slug`` may be ``null``.
+    Strict, as ``StationUpdate``: no string or number read as a boolean, no
+    key the contract does not name, and the name tidied the same way.
+    Whether the profile exists, and whether the microphone may take it, is
+    the API's to judge against what is stored.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    _nullable: ClassVar[frozenset[str]] = frozenset({"profile_slug"})
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    enabled: bool | None = None
+    enrollment_state: EnrollmentState | None = None
+    profile_slug: str | None = Field(default=None, max_length=100, pattern=SLUG_PATTERN)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _no_stray_null(cls, value: object, info: ValidationInfo) -> object:
+        if value is None and info.field_name not in cls._nullable:
+            raise PydanticCustomError("null_not_allowed", "This field cannot be null")
+        return value
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _tidy_name(cls, value: object) -> object:
+        return _tidied_name(value)
+
+    @model_validator(mode="after")
+    def _one_field(self) -> MicrophoneUpdate:
+        if not self.model_fields_set:
+            raise PydanticCustomError("missing", "Name at least one field to change")
+        return self
 
 
 class MicrophoneProfile(ProfileConfig):
