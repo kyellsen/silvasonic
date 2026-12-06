@@ -175,6 +175,65 @@
         enabled: true
         state: started
 
+    # --- Journal ------------------------------------------------------------
+
+    # Raspberry Pi OS keeps the journal in RAM (40-rpi-volatile-storage.conf
+    # of raspberrypi-sys-mods), so a station that loses power loses every log
+    # line of the boot before, the containers' included: they log through
+    # journald. Drop-ins sort by name and the last one wins (journald.conf(5)).
+    - name: Create the directory of journald's drop-ins
+      become: true
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [journal]
+
+    - name: Keep the journal on disk across boots
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/60-silvasonic-persistent.conf
+        content: |
+          # Written by deploy/prototype/station.yml of Silvasonic (README).
+          [Journal]
+          Storage=persistent
+          SystemMaxUse=500M
+          SyncIntervalSec=30s
+        owner: root
+        group: root
+        mode: "0644"
+      register: silvasonic_journal_conf
+      tags: [journal]
+
+    - name: Check whether the journal is written to disk
+      ansible.builtin.stat:
+        path: /var/log/journal/{{ ansible_facts['machine_id'] }}/system.journal
+      register: silvasonic_journal_on_disk
+      tags: [journal]
+
+    # journald reads its configuration when it starts. A restart keeps the
+    # services' log streams, which the service manager holds for it
+    # (systemd-journald(8)), and the socket conmon sends the containers' log
+    # lines to belongs to systemd-journald.socket, not to the service: the
+    # Recorders keep recording. The flush moves this boot's lines to disk.
+    - name: Restart the journal with the new setting
+      become: true
+      ansible.builtin.systemd_service:
+        name: systemd-journald.service
+        state: restarted
+      when: silvasonic_journal_conf is changed or not silvasonic_journal_on_disk.stat.exists
+      tags: [journal]
+
+    - name: Move this boot's journal to disk
+      become: true
+      ansible.builtin.command:
+        argv: [journalctl, --flush]
+      when: silvasonic_journal_conf is changed or not silvasonic_journal_on_disk.stat.exists
+      changed_when: true
+      tags: [journal]
+
     # --- Wi-Fi --------------------------------------------------------------
 
     # The radio and the country are the station's; the network it joins is
@@ -837,6 +896,19 @@
                  ~ silvasonic_wifi_ifname]
                 if silvasonic_wifi | bool and not silvasonic_wifi_profiles else []) }}
       tags: [wifi]
+
+    - name: Read how much of the disk the journal takes
+      ansible.builtin.command:
+        argv: [journalctl, --disk-usage]
+      register: silvasonic_journal_usage
+      changed_when: false
+      check_mode: false
+      tags: [journal]
+
+    - name: Show the journal
+      ansible.builtin.debug:
+        msg: "{{ silvasonic_journal_usage.stdout }} The boot before this one: journalctl -b -1"
+      tags: [journal]
 
   handlers:
     - name: Reboot the station
