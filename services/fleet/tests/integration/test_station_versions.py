@@ -6,8 +6,9 @@ the report of every station version before its own.  The documents in
 full one, built by the Fleet-Agent's own collector from the contract's
 example, and the least one, which leaves out every field that had a default
 that day.  They are never changed and never removed; a later version adds
-its own pair.  A field added to a station schema as required turns this
-test red: on the server it would refuse every station not yet updated.
+its own pair and names it in ``KNOWN``.  A field added to a station schema
+as required turns this test red: on the server it would refuse every
+station not yet updated.
 
 The first pair was frozen on 2026-12-06 from dev 1a16ccb.
 """
@@ -30,6 +31,12 @@ from ._support import PREFIX, FakeClock, bearer
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "reports"
 FROZEN = sorted(FIXTURES.glob("report_*.json"))
 
+#: Every frozen report so far.  The list only grows (``fixtures/reports/README.md``).
+KNOWN = (
+    "report_dev_1a16ccb_full.json",
+    "report_dev_1a16ccb_least.json",
+)
+
 type Sessions = async_sessionmaker[AsyncSession]
 
 
@@ -40,10 +47,13 @@ def _frozen(path: Path) -> dict[str, Any]:
 
 @pytest.mark.integration
 class TestEarlierStationVersions:
-    def test_every_version_so_far_has_its_pair(self) -> None:
-        names = [path.name for path in FROZEN]
-        assert "report_dev_1a16ccb_full.json" in names
-        assert "report_dev_1a16ccb_least.json" in names
+    def test_every_report_ever_frozen_is_still_here(self) -> None:
+        names = {path.name for path in FROZEN}
+        assert [name for name in KNOWN if name not in names] == []
+
+    def test_every_frozen_report_is_known(self) -> None:
+        """A new pair is named in ``KNOWN``, so removing it later turns this test red."""
+        assert sorted({path.name for path in FROZEN} - set(KNOWN)) == []
 
     @pytest.mark.parametrize("path", FROZEN, ids=[path.stem for path in FROZEN])
     async def test_the_report_is_taken_and_read_again(

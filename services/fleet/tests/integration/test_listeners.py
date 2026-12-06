@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from silvasonic.fleet import listeners as listeners_module
 from silvasonic.fleet.app import FleetServer, public_app
 from silvasonic.fleet.listeners import Listeners
 from silvasonic.fleet.settings import FleetServerSettings
@@ -143,6 +144,44 @@ class TestTwoSockets:
         finally:
             listeners.stop()
             await task
+
+    async def test_the_public_listener_holds_a_bounded_number_of_connections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Slow clients cannot pile up until the container runs out of memory (review P1)."""
+        monkeypatch.setattr(listeners_module, "PUBLIC_CONCURRENCY", 2)
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+        held: list[asyncio.StreamWriter] = []
+        try:
+            host, port = Listeners.address(listeners.public)
+            admin_host, admin_port = Listeners.address(listeners.admin)
+            for _ in range(2):
+                _, writer = await asyncio.open_connection(host, port)
+                # Headers that never end: a client that sends slowly.
+                writer.write(b"POST /api/v1/reports HTTP/1.1\r\nHost: fleet\r\n")
+                await writer.drain()
+                held.append(writer)
+            await asyncio.sleep(0.1)
+            async with httpx.AsyncClient() as http:
+                refused = await http.get(f"http://{host}:{port}{PREFIX}/health")
+                admin = await http.get(f"http://{admin_host}:{admin_port}{PREFIX}/stations")
+                for writer in held:
+                    writer.close()
+                    await writer.wait_closed()
+                held.clear()
+                await asyncio.sleep(0.1)
+                served = await http.get(f"http://{host}:{port}{PREFIX}/health")
+        finally:
+            for writer in held:
+                writer.close()
+            listeners.stop()
+            await task
+
+        assert refused.status_code == 503
+        assert admin.status_code == 200, "the admin listener has no such limit"
+        assert served.status_code == 200
 
     async def test_when_one_listener_ends_the_other_ends_too(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
