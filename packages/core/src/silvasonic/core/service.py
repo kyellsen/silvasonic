@@ -203,7 +203,10 @@ class SilvaService:
         call instead of being skipped until restart.
 
         Called by workers at the top of each outer-loop iteration,
-        *before* claiming the next work item (ADR-0031).
+        *before* claiming the next work item (ADR-0031).  The revisions are
+        read in a snapshot (:func:`~silvasonic.core.database.session.get_read_session`),
+        so that the check of an idle worker waits for no writer and holds
+        none up; ``load_config()`` runs after that read has ended.
 
         Best-effort: failures are logged and swallowed — the service
         continues with the previously loaded configuration.  A failure is
@@ -215,10 +218,10 @@ class SilvaService:
 
         try:
             from silvasonic.core.database.models.system import SettingsSection
-            from silvasonic.core.database.session import get_session
+            from silvasonic.core.database.session import get_read_session
             from sqlalchemy import select
 
-            async with get_session() as session:
+            async with get_read_session() as session:
                 stmt = select(SettingsSection.section, SettingsSection.revision).where(
                     SettingsSection.section.in_(self._config_sections)
                 )
