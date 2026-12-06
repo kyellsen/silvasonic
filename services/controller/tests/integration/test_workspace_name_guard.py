@@ -292,7 +292,10 @@ class TestAProfileChange:
 
         assert await station.workspace_name(FIRST) == "guard-test-tea"
         assert station.started_for(FIRST) == [FIRST_RECORDER, FIRST_RECORDER]
-        assert segment.exists()  # still under the name the Indexer resolves
+        # The name above carries the weight; nothing in the Controller deletes
+        # files, so this only states the intent: the segment stays where the
+        # Indexer resolves it.
+        assert segment.exists()
 
     async def test_while_recording(self, station: Station) -> None:
         """The race the API cannot see: the Recorder restarts with the new config."""
@@ -307,6 +310,11 @@ class TestAProfileChange:
         assert FIRST_RECORDER in station.running
 
     async def test_a_removed_profile_keeps_the_name(self, station: Station) -> None:
+        """A removed profile frees no name.
+
+        The claim never freed one, so this does not tell the identity change
+        from the code before it; it guards against a design that would.
+        """
         await station.write(FIRST, enabled=False)
         await station.cycle()
         await station.write(FIRST, profile_slug=None, enrollment_state="pending")
