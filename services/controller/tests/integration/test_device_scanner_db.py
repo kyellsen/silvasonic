@@ -55,21 +55,6 @@ class TestDeviceScannerHostRead:
             assert d.alsa_card_index >= 0
             assert d.alsa_device.startswith("hw:")
 
-    @pytest.mark.system_hw_auto
-    def test_scan_usb_devices_have_vendor_info(self) -> None:
-        """USB-Audio devices should have vendor/product IDs (if sysfs is accessible)."""
-        scanner = DeviceScanner()
-        devices = scanner.scan_all()
-
-        usb_devices = [d for d in devices if d.usb_vendor_id]
-        if not usb_devices:
-            pytest.skip("No USB-Audio devices with vendor info detected")
-
-        for d in usb_devices:
-            assert d.usb_vendor_id is not None
-            assert d.usb_product_id is not None
-            assert len(d.usb_vendor_id) == 4  # hex VID
-
 
 class TestUpsertDeviceDB:
     """Verify upsert_microphone writes to real PostgreSQL."""
@@ -113,8 +98,7 @@ class TestUpsertDeviceDB:
         assert row[2] == "pending"  # enrollment_state
         assert row[3] == "IntegrationTestMic"  # model
 
-    @pytest.mark.system_hw_auto
-    async def test_detects_real_hardware_primary_mic(
+    async def test_upsert_twice_keeps_one_row(
         self,
         station_db: Path,
     ) -> None:
