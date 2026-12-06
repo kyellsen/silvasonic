@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+  "ok": true,
+  "result": {
+    "uplink": null,
+    "wifi": {
+      "enabled": true,
+      "country": null,
+      "access_point_open": true,
+      "link": null
+    },
+    "last_trial": null
+  }
+}

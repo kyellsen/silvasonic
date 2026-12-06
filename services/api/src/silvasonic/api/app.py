@@ -27,6 +27,7 @@ from silvasonic.api.export import ExportSlot
 from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
+from silvasonic.api.network_helper import NetworkHelper
 from silvasonic.api.problems import register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.api.routes import router
@@ -132,6 +133,7 @@ def create_app(
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
     app.state.export_slot = ExportSlot()
+    app.state.network_helper = NetworkHelper(settings.NETWORK_HELPER_SOCKET)
     app.state.first_seen = FirstSeen()
     app.state.outcomes = OutcomeCache(settings.API_ANALYSIS_REFRESH_S)
     app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
