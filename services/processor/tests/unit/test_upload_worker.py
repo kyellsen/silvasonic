@@ -11,6 +11,7 @@ import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import SyncSettings
+from silvasonic.processor.modules.path_builder import build_remote_path
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.modules.work_poller import PendingRecording
 from silvasonic.processor.upload_worker import UploadWorker
@@ -384,13 +385,13 @@ async def test_process_batch_handles_encoding_oserror_gracefully(
 async def test_fetch_config_defaults_when_no_db_entry(
     worker: UploadWorker,
 ) -> None:
-    """_fetch_config returns default station name when DB has no entry."""
+    """Without a ``station`` row there is no station ID, and so no archive folder."""
     session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
     session.get = AsyncMock(return_value=None)
 
     station, settings, enabled = await worker._fetch_config()
 
-    assert station == "silvasonic"
+    assert station is None
     assert settings is None
     assert enabled is False  # no cloud_sync module row → switched off
 
@@ -429,9 +430,9 @@ async def test_fetch_config_takes_the_station_time_zone(worker: UploadWorker) ->
 async def test_fetch_config_extracts_station_name(
     worker: UploadWorker,
 ) -> None:
-    """_fetch_config reads the station name, sync settings and the module switch."""
+    """_fetch_config reads the station's folder, sync settings and the module switch."""
     station_conf = MagicMock()
-    station_conf.value = {"name": "waldstation-01"}
+    station_conf.value = {"name": "waldstation-01", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}
 
     module = MagicMock(spec=Module)
     module.enabled = True
@@ -463,7 +464,7 @@ async def test_fetch_config_extracts_station_name(
 
     station, settings, enabled = await worker._fetch_config()
 
-    assert station == "waldstation-01"
+    assert station == "0123456789ab"
     assert settings is not None
     assert settings.remote_type == "s3"
     assert enabled is True
@@ -489,8 +490,91 @@ async def test_fetch_config_returns_none_for_invalid_cloud_sync(
 
     station, settings, _enabled = await worker._fetch_config()
 
-    assert station == "silvasonic"
+    assert station is None
     assert settings is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"name": "Garten", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
+        ({"id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
+        ({"name": "!!!", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
+        ({"name": "Garten"}, None),
+        ({"name": "Garten", "id": None}, None),
+        ({"name": "Garten", "id": "not-a-uuid"}, None),
+    ],
+)
+async def test_fetch_config_names_the_folder_only_with_an_id(
+    worker: UploadWorker, value: object, expected: str | None
+) -> None:
+    """The station's folder is its ID; a name alone is no folder (ADR-0040 §2.7)."""
+    station_conf = MagicMock()
+    station_conf.value = value
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(
+        side_effect=lambda model, key: station_conf if key == "station" else None
+    )
+
+    station, _settings, _enabled = await worker._fetch_config()
+
+    assert station == expected
+
+
+@pytest.mark.unit
+async def test_rename_keeps_the_archive_folder(worker: UploadWorker) -> None:
+    """Renaming the station does not move its uploads into another folder."""
+    station_conf = MagicMock()
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(
+        side_effect=lambda model, key: station_conf if key == "station" else None
+    )
+    started = datetime(2027, 1, 1, 3, 0, tzinfo=UTC)
+    paths = []
+
+    for name in ("Silvasonic MVP", "Garten Nord", "!!!"):
+        station_conf.value = {"name": name, "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}
+        station, _settings, _enabled = await worker._fetch_config()
+        assert station is not None
+        paths.append(build_remote_path(station, "rode_nt_usb", "mic_1", started, "a.wav", "raw"))
+
+    assert paths == ["silvasonic/0123456789ab/rode-nt-usb-mic_1/raw/2027-01-01/a.flac"] * 3
+
+
+@pytest.mark.unit
+async def test_no_upload_without_a_station_id(worker: UploadWorker) -> None:
+    """While the station has no ID nothing goes up, and the health says why."""
+    batches: list[str] = []
+
+    async def fake_batch(station: str, _settings: SyncSettings, _key: bytes) -> bool:
+        batches.append(station)
+        return True
+
+    async def stop_after_sleep(_seconds: int) -> None:
+        worker._shutdown_event.set()
+
+    with (
+        patch.object(
+            worker,
+            "_fetch_config",
+            new_callable=AsyncMock,
+            return_value=(None, SyncSettings(remote_type="s3"), True),
+        ),
+        patch.object(worker, "_process_batch", side_effect=fake_batch),
+        patch.object(worker, "_sleep", side_effect=stop_after_sleep),
+        capture_logs() as logs,
+    ):
+        await worker.run()
+
+    assert batches == []
+    health = cast("MagicMock", worker.health)
+    health.update_status.assert_called_with(
+        "upload_worker", False, "error: no_station_id", required=False
+    )
+    assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
+        "upload_worker.no_station_id"
+    ]
 
 
 # ────────────────────────────────────────────────────
