@@ -7,30 +7,37 @@ test asks the gateway itself for what the seed promises, so a failing spec
 points at the app, not at a stack that was never there.
 """
 
+import shutil
 from pathlib import Path
 
 import httpx
 import pytest
 
-from ._browser import installed_playwright, playwright_image, run_playwright
+from ._browser import missing_prerequisite, run_playwright
 from .conftest import Stack
 
 #: How long the browser run may take; the session's stack is up by then.
 BROWSER_TIMEOUT_S = 480
 
 
+@pytest.fixture(scope="session")
+def _browser_ready() -> None:
+    """Fail before the stack starts if the browser run cannot happen here."""
+    missing = missing_prerequisite()
+    if missing is not None:
+        pytest.fail(f"E2E browser run impossible: {missing}")
+
+
 @pytest.mark.e2e
 @pytest.mark.timeout(600)
 def test_station_app_on_the_stack(
-    stack: Stack, gateway_credentials: tuple[str, str], tmp_path: Path
+    _browser_ready: None, stack: Stack, gateway_credentials: tuple[str, str], tmp_path: Path
 ) -> None:
-    """The stack answers as seeded; then every spec of ``web/e2e-stack/`` passes."""
-    pinned = playwright_image().split(":v", 1)[1].split("-", 1)[0]
-    installed = installed_playwright()
-    if installed is None:
-        pytest.fail("web/node_modules is missing: the Web Gate's `pnpm install` must run first")
-    assert installed == pinned, f"web/node_modules has Playwright {installed}, the image {pinned}"
+    """The stack answers as seeded; then every spec of ``web/e2e-stack/`` passes.
 
+    Playwright's results stay in ``tmp_path`` only when it fails; a passing
+    run leaves no directory behind.
+    """
     seeded = stack.station
     with httpx.Client(base_url=stack.host_url, auth=gateway_credentials, timeout=10) as http:
         assert http.get("/api/v1/station").status_code == 200
@@ -60,3 +67,4 @@ def test_station_app_on_the_stack(
         BROWSER_TIMEOUT_S,
     )
     assert run.exit_code == 0, f"Playwright failed (traces in {tmp_path}):\n{run.output}"
+    shutil.rmtree(tmp_path)

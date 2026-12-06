@@ -13,7 +13,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from docker.errors import ImageNotFound
 from testcontainers.core.container import DockerContainer
+from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.network import Network
 
 WEB = Path(__file__).resolve().parents[2] / "web"
@@ -32,6 +34,31 @@ def playwright_image() -> str:
         msg = f"{PINNING_SCRIPT}: no VERSION or IMAGE constant to read the pinned image from"
         raise ValueError(msg)
     return image.group(1).replace("${VERSION}", version.group(1))
+
+
+def missing_prerequisite() -> str | None:
+    """What the browser run lacks on this machine, with the command that fixes it.
+
+    Nothing is fetched here: a missing ``node_modules`` or image fails the test
+    instead of skipping it (a skip would be a hole in the gate) or pulling
+    2.6 GB unasked.  Docker's API would pull a missing image on start, so the
+    image is looked up first, in the store the containers start from.
+    """
+    pinned = playwright_image()
+    installed = installed_playwright()
+    if installed is None:
+        return "web/node_modules is missing; run `pnpm install --frozen-lockfile` in web/"
+    version = pinned.split(":v", 1)[1].split("-", 1)[0]
+    if installed != version:
+        return (
+            f"web/node_modules has Playwright {installed}, the pinned image {version}; "
+            "run `pnpm install --frozen-lockfile` in web/"
+        )
+    try:
+        DockerClient().client.images.get(pinned)
+    except ImageNotFound:
+        return f"the pinned Playwright image is missing; run `podman pull {pinned}`"
+    return None
 
 
 def installed_playwright() -> str | None:
@@ -99,3 +126,8 @@ def run_playwright(
         return BrowserRun(exit_code=int(ended["StatusCode"]), output=output)
     finally:
         browser.stop()
+
+
+if __name__ == "__main__":
+    # The CI job pulls the image this prints, so the pin has one place.
+    print(playwright_image())
