@@ -67,8 +67,7 @@ def _fallback_runtime_paths() -> list[Path]:
 
     First the temporary directory (a tmpfs on Debian and Fedora), under a
     name of this user; then the checkout's own ``.tmp/``, which exists
-    wherever compose runs. Both lose the directory's guarantee of memory
-    only, never a start.
+    wherever compose runs. Both lose the directory's guarantee of memory.
     """
     return [
         Path(tempfile.gettempdir()) / f"silvasonic-runtime-{os.getuid()}",
@@ -79,15 +78,26 @@ def _fallback_runtime_paths() -> list[Path]:
 def _make_runtime_dir(path: Path) -> None:
     """Make ``path`` and the Tier 1 subdirectories; refuse a path not this user's own.
 
+    A directory that exists already, as one in the shared temporary
+    directory may, is closed to other users, and none of its subdirectories
+    may be a link: Podman's bind mount would follow it.
+
     Raises:
-        OSError: the directory cannot be made, or is a link or another user's.
+        OSError: a directory cannot be made, or is a link or another user's.
     """
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _require_own_directory(path)
+    path.chmod(0o700)
+    for name in RUNTIME_SUBDIRS:
+        (path / name).mkdir(exist_ok=True)
+        _require_own_directory(path / name)
+
+
+def _require_own_directory(path: Path) -> None:
+    """Raise unless ``path`` itself, not followed, is a directory of this user."""
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise PermissionError(f"{path} is not a directory of this user")
-    for name in RUNTIME_SUBDIRS:
-        (path / name).mkdir(exist_ok=True)
 
 
 def prepare_runtime_dir() -> Path:
@@ -95,10 +105,12 @@ def prepare_runtime_dir() -> Path:
 
     compose.yml mounts the path from the environment, and Podman refuses a
     mount whose source is missing. So a runtime directory that cannot be
-    made must never keep the stack from starting: the status files go to a
+    made must not keep the stack from starting: the status files go to a
     fallback directory instead (``_fallback_runtime_paths``), and that is
-    reported. Only if none can be made is the configured path exported
-    anyway, so that a command that mounts nothing (``down``, ``logs``) runs.
+    reported. Only if no candidate can be made is the configured path
+    exported anyway, so that a command that mounts nothing (``down``,
+    ``logs``) runs; a start then fails on the Tier 1 mounts as without the
+    fallback.
     """
     configured = runtime_path()
     for path in [configured, *_fallback_runtime_paths()]:
