@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import soundfile as sf
 from silvasonic.bats import service as service_module
-from silvasonic.bats.pull import claim_attempt, claim_next
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
 from silvasonic.core.database.analysis_models import model_row
@@ -28,6 +27,7 @@ from silvasonic.core.database.models.detections import Detection, DetectionRollu
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import SettingsSection
+from silvasonic.core.database.pull import claim_attempt, claim_next
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsDetectionDetails, BatsSettings

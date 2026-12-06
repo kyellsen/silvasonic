@@ -144,7 +144,7 @@ The hash proves the file, not the arithmetic that runs it: under arm64 emulation
 
 ### Worker Pull
 
-The statements are in [`pull.py`](src/silvasonic/bats/pull.py), written for any analyzer key:
+The statements are in core, [`silvasonic.core.database.pull`](../../packages/core/src/silvasonic/core/database/pull.py), written for any analyzer key:
 
 1. **Claim:** one `UPDATE … RETURNING` writes a claim (`{"state": "running", "claimed_at": …}`) into the `bats` entry of the next 384 kHz recording on disk that has none, and commits. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever.
 2. **Analyse:** no transaction is open while spectrogram, trigger and model run.
@@ -162,6 +162,7 @@ Marking the recordings of other sample rates and counting the backlog both read 
 | The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |
 | The model cannot be opened (file missing, another SHA-256), or misses the golden values in the self-test | None | The worker reports unhealthy and ends, the Controller starts it again. No recording is marked and the backlog grows |
+| An orderly stop in the middle of a recording (a deploy, `SIGTERM`) | The claim is given back (`pull.release` in core) | Claimed again at once. The first release of a recording does not count as an attempt, every later one does; a worker killed hard cannot release, and its claim runs out and counts |
 | The database cannot be reached | None | The loop retries; health state `database_unavailable` |
 | The database refuses the result (locked beyond its busy timeout, disk full) | The `running` claim stays, with its `attempt` | The loop retries as above; the recording is analysed again after ten minutes, and that counts as an attempt. The clips of the same passes are written again under the same names; a clip of another pass (the settings changed meanwhile) stays without a row ([Clips without a row](#clips-without-a-row)) |
 
