@@ -283,6 +283,10 @@ class TestMicrophoneProfiles:
         assert list(items) == ["rode_nt_usb", "ultramic_384_evo"]
         ultramic = items["ultramic_384_evo"]
         assert (ultramic["built_in"], ultramic["in_use"]) == (True, True)
+        assert (ultramic["name"], ultramic["description"]) == (
+            "UltraMic 384K EVO",
+            "A built-in profile",
+        )
         assert ultramic["audio"]["sample_rate_hz"] == 384000
         assert ultramic["processing"]["gain_db"] == 0.0
         assert ultramic["stream"]["segment_duration_s"] == 10

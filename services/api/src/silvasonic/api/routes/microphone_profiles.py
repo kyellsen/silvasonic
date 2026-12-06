@@ -1,9 +1,11 @@
 """Microphone profiles: ``GET /microphone-profiles`` — reading only.
 
-A profile is a row of ``microphone_profiles`` whose ``config`` holds the
-whole profile (ADR-0016), validated with the model the Recorder runs on.  A
-profile that no longer validates is logged and left out of the list, as a
-microphone's ``capture`` is then ``null``.  Adding, replacing and deleting a
+A profile is a row of ``microphone_profiles`` (ADR-0016): the Controller
+keeps ``slug``, ``name`` and ``description`` in columns and the sections
+(``audio``, ``processing``, ``stream``) in ``config``.  Put back together,
+the row is validated with the model the Recorder runs on.  A profile that no
+longer validates is logged and left out of the list, as a microphone's
+``capture`` is then ``null``.  Adding, replacing and deleting a
 profile restart recordings and wait for their own decision.
 """
 
@@ -22,21 +24,38 @@ logger = structlog.get_logger()
 router = APIRouter(tags=["Microphone Profiles"])
 
 
+def profile_document(profile: MicrophoneProfile) -> dict[str, Any]:
+    """The stored profile as one document: its sections and the columns beside them."""
+    config = profile.config if isinstance(profile.config, dict) else {}
+    return {
+        **config,
+        "slug": profile.slug,
+        "name": profile.name,
+        "description": profile.description,
+    }
+
+
+def log_unreadable(slug: str, exc: ValidationError) -> None:
+    """Log a profile that does not validate.
+
+    The fields at fault, not the message: it may quote the stored values.
+    """
+    logger.warning(
+        "api.profile_unreadable",
+        profile_slug=slug,
+        fields=[".".join(str(part) for part in error["loc"]) for error in exc.errors()],
+    )
+
+
 def profile_of(row: Any) -> v1.MicrophoneProfile | None:
     """One row as the contract shows it, or ``None`` if its profile does not validate."""
     profile: MicrophoneProfile = row.MicrophoneProfile
-    config = profile.config if isinstance(profile.config, dict) else {}
     try:
         return v1.MicrophoneProfile.model_validate(
-            {**config, "slug": profile.slug, "built_in": profile.built_in, "in_use": row.in_use}
+            {**profile_document(profile), "built_in": profile.built_in, "in_use": row.in_use}
         )
     except ValidationError as exc:
-        # The fields at fault, not the message: it may quote the stored values.
-        logger.warning(
-            "api.profile_unreadable",
-            profile_slug=profile.slug,
-            fields=[".".join(str(part) for part in error["loc"]) for error in exc.errors()],
-        )
+        log_unreadable(profile.slug, exc)
         return None
 
 

@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+import structlog
 from silvasonic.api.pagination import SortOrder, decode_cursor, encode_cursor
 from silvasonic.api.problems import ApiError
 from silvasonic.api.routes import detections, microphones, recordings, species, station, stats
 from silvasonic.api.routes import storage as storage_route
-from silvasonic.core.database.models import Detection, Recording
+from silvasonic.core.database.models import Detection, MicrophoneProfile, Recording
 from silvasonic.core.database.rollups import HOUR_US
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
@@ -421,14 +422,19 @@ class TestStationAndMicrophones:
 
     def test_capture_from_the_profile(self) -> None:
         """The profile's audio and stream settings; an unreadable profile gives none."""
-        config = {
-            "slug": "ultramic_384_evo",
-            "name": "UltraMic",
-            "audio": {"sample_rate_hz": 384000},
-            "stream": {"segment_duration_s": 15},
-        }
-        capture = microphones.capture_of(config, "ultramic_384_evo")
+        stored = MicrophoneProfile(
+            slug="ultramic_384_evo",
+            name="UltraMic",
+            config={"audio": {"sample_rate_hz": 384000}, "stream": {"segment_duration_s": 15}},
+        )
+        capture = microphones.capture_of(stored)
         assert capture is not None
         assert (capture.sample_rate_hz, capture.segment_duration_s) == (384000, 15)
-        assert microphones.capture_of(None, None) is None
-        assert microphones.capture_of({"slug": "x"}, "x") is None
+        assert microphones.capture_of(None) is None
+        broken = MicrophoneProfile(slug="x", name="X", config={"audio": {"sample_rate_hz": -1}})
+        with structlog.testing.capture_logs() as logs:
+            assert microphones.capture_of(broken) is None
+        assert [(entry["event"], entry["fields"]) for entry in logs] == [
+            ("api.profile_unreadable", ["audio.sample_rate_hz"])
+        ]
+        assert "-1" not in str(logs)
