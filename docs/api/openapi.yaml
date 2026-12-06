@@ -804,7 +804,44 @@ paths:
       tags: [Detections]
       operationId: exportDetections
       summary: Download detections as a file
-      description: Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+      description: |
+        Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+        The filters are those of `GET /detections`, so a file holds what that list shows; the order is
+        always `started_at`, oldest first.
+
+        **Limit.** A station exports at most 250 000 detections in one file unless it is configured
+        otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
+        narrow the time range or the filters. Without filters the limit applies to the whole history.
+
+        **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it, every value as
+        stored: the format for scripts, without the spreadsheet escaping of `csv`.
+
+        **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
+        and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
+        `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
+        `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+        `review_state`, `corrected_species_id`, `review_note`, `reviewed_at` (the fields of `review`
+        without `reviewed_by`). Timestamps are RFC 3339 in UTC; an absent
+        value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
+        `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
+        a formula.
+
+        **What the file holds.** Every detection that matched when the request arrived, except one deleted
+        while the file streams. A detection written after the request arrived is not in it (rarely, after
+        a deletion or database maintenance, one may be). The file is read in chunks, not as one snapshot:
+        a detection changed while it streams is in it as it was when its chunk was read. Should more
+        detections than the limit turn up while it streams, because changes made more of them match, the
+        server breaks the connection instead of finishing the file; a client then reports a failed
+        download, never a complete-looking short file.
+
+        **One at a time.** A station streams one export at a time. While one streams, another request is
+        answered `429` (`rate_limited`) with `Retry-After`; the slot is free again when the transfer ends,
+        also when its client goes away.
+
+        **Deadline.** A transfer may take ten minutes unless the station is configured otherwise. One that
+        takes longer, because the client paused or stopped reading or the selection is very slow to read,
+        is aborted like an overflow: the connection breaks before the file ends and the client reports a
+        failed download. Narrow the time range or the filters.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -815,8 +852,13 @@ paths:
         - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
+        - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ReviewStateFilter'}
+        - name: lang
+          in: query
+          description: 'One language tag for `common_name`, as `Accept-Language` names it; wins over that header. A plain link cannot set the header, so a client passes the language of its own interface here. Then English, then the scientific name (see Localisation)'
+          schema: {type: string, pattern: '^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$', examples: [de]}
         - {$ref: '#/components/parameters/AcceptLanguage'}
       responses:
         '200':
@@ -825,6 +867,10 @@ paths:
           content:
             text/csv: {schema: {type: string}}
             application/x-ndjson: {schema: {type: string}}
+        '422':
+          description: A parameter is invalid (`validation_failed`), or more detections match than the station exports in one file (`export_too_large`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '429': {$ref: '#/components/responses/RateLimited'}
         default: {$ref: '#/components/responses/Problem'}
   /detections/{detection_id}:
     parameters: [{$ref: '#/components/parameters/DetectionId'}]
@@ -1613,7 +1659,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, log_source_unavailable, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, export_too_large, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, log_source_unavailable, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}

@@ -17,6 +17,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
+import ExportMenu from "#lib/discover/ExportMenu.svelte";
 import {
   CONFIDENCE_STEPS,
   categoryOf,
@@ -211,6 +212,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
         {m.discover_reset()}
       </Button>
     {/if}
+    <ExportMenu {filters} />
   {/snippet}
   <QueryView state={listing.state} lines={8}>
     {#snippet children(shown)}

@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
+from silvasonic.api.export import ExportSlot
 from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
@@ -130,6 +131,7 @@ def create_app(
     app.state.log_hub = log_hub
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
+    app.state.export_slot = ExportSlot()
     app.state.first_seen = FirstSeen()
     app.state.outcomes = OutcomeCache(settings.API_ANALYSIS_REFRESH_S)
     app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
