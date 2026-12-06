@@ -37,7 +37,7 @@ from silvasonic.core.database.pull import (
     release,
 )
 from silvasonic.core.database.schema import SchemaVersionError
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
     CLAIM_LEASE,
@@ -176,8 +176,9 @@ class BatsService(SilvaService):
         on the defaults of ``BatsSettings``.  A stored value the model
         rejects costs only its own field, which keeps its value in use
         (core's ``valid_section``); the worker logs ``bats.settings_invalid``.
+        It reads in a snapshot, without the write lock, once per loop.
         """
-        async with get_session() as session:
+        async with get_read_session() as session:
             value = (
                 await session.execute(
                     select(SettingsSection.value).where(SettingsSection.section == SETTINGS_SECTION)
