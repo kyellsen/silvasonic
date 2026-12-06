@@ -38,16 +38,13 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from typing import Any
 from zoneinfo import ZoneInfo
 
 from silvasonic.core.database.models import Microphone, Recording
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import ColumnElement, Integer, case, cast, func, or_, select, type_coerce
+from sqlalchemy import Integer, case, cast, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import UnaryExpression
 
 #: A pause between two segments longer than this is a gap.
 GAP_TOLERANCE = timedelta(seconds=2)
@@ -63,20 +60,6 @@ MAX_BUCKETS = 366 * 24
 
 _US = 1_000_000
 _TOLERANCE_US = int(GAP_TOLERANCE.total_seconds() * _US)
-
-
-def _without_index(column: ColumnElement[Any]) -> ColumnElement[Any]:
-    """``+column``: the same value, but SQLite will not use an index on it.
-
-    How SQLite lets a query choose between ``ix_recordings_started_at`` and
-    ``ix_recordings_microphone_id``; SQLAlchemy renders no ``INDEXED BY``.
-
-    Only while the schema has no ``(microphone_id, started_at)`` index.
-    Migration 0002 adds ``ix_recordings_microphone_id_started_at``; this
-    helper and its uses must go with it, or that index is not used (a
-    microphone's first recording turns from a seek into a walk).
-    """
-    return UnaryExpression(column, operator=operators.custom_op("+"), type_=column.type)
 
 
 @dataclass(frozen=True)
@@ -197,10 +180,8 @@ async def islands_by_microphone(
         started >= start_us - int(MAX_SEGMENT.total_seconds() * _US),
     ]
     if microphones:
-        # Walk the window's start times: on ix_recordings_microphone_id SQLite
-        # would read every recording of those microphones.  This reads every
-        # microphone's recordings in the window.  See _without_index (0002).
-        conditions.append(_without_index(Recording.microphone_id.expression).in_(microphones))
+        # A range per microphone on ix_recordings_microphone_id_started_at.
+        conditions.append(Recording.microphone_id.in_(microphones))
     ordering = (started, Recording.id)
     window = select(
         Recording.microphone_id.label("microphone_id"),
@@ -265,27 +246,31 @@ async def first_recorded(
 ) -> int | None:
     """The first recording before ``end_us`` (epoch µs) of any microphone in ``microphones``.
 
-    One step down ``ix_recordings_started_at`` without a filter.  With one,
-    the index is walked from the oldest recording until one of the
-    microphones turns up: every older recording of the others is read.
+    Without a filter one seek on ``ix_recordings_started_at``; with one, a
+    seek per microphone on ``ix_recordings_microphone_id_started_at``.  A
+    single ``IN`` query would read every recording of those microphones
+    before ``end_us`` and sort them.
     """
     started = type_coerce(Recording.started_at, Integer())
-    query = select(started).where(started < end_us).order_by(started).limit(1)
-    if microphones:
-        # See _without_index: with 0002, one min(started_at) seek per microphone.
-        query = query.where(_without_index(Recording.microphone_id.expression).in_(microphones))
-    first = (await session.execute(query)).scalar_one_or_none()
-    return int(first) if first is not None else None
+    if not microphones:
+        first = (
+            await session.execute(select(func.min(started)).where(started < end_us))
+        ).scalar_one_or_none()
+        return int(first) if first is not None else None
+    firsts: list[int] = []
+    for microphone_id in microphones:
+        query = select(func.min(started)).where(
+            Recording.microphone_id == microphone_id, started < end_us
+        )
+        if (first := (await session.execute(query)).scalar_one_or_none()) is not None:
+            firsts.append(int(first))
+    return min(firsts, default=None)
 
 
 async def recorded_before(session: AsyncSession, microphone_id: uuid.UUID, moment_us: int) -> bool:
     """Whether the microphone has a recording that started before ``moment_us``.
 
-    Walks the microphone's entries of ``ix_recordings_microphone_id``, which
-    are in insertion order, roughly the order of time: one with a recording
-    before ``moment_us`` answers at its first entries.  One without reads
-    all of its entries, i.e. every recording it made since ``moment_us``.
-    With 0002's ``ix_recordings_microphone_id_started_at`` it is one seek.
+    One seek on ``ix_recordings_microphone_id_started_at``.
     """
     started = type_coerce(Recording.started_at, Integer())
     query = (
