@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -12,14 +13,6 @@ from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateErr
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
 from silvasonic.bats.detections import build_detection, clip_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
-from silvasonic.bats.pull import (
-    MAX_ATTEMPTS,
-    claim_attempt,
-    claim_next,
-    count_pending,
-    finish,
-    mark_skipped,
-)
 from silvasonic.bats.selftest import self_test
 from silvasonic.bats.settings import BatsEnvSettings
 from silvasonic.bats.species import ANALYZER, label_species_id, register_species
@@ -29,6 +22,15 @@ from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
+from silvasonic.core.database.pull import (
+    MAX_ATTEMPTS,
+    claim_attempt,
+    claim_next,
+    count_pending,
+    finish,
+    mark_skipped,
+    release,
+)
 from silvasonic.core.database.session import get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
@@ -346,6 +348,18 @@ class BatsService(SilvaService):
         # Handing over returns at once: no I/O, and nothing from the lookup comes back here
         self.enrichment.enqueue(detection.label for detection in detections)
 
+    async def _release_claim(self, recording_id: uuid.UUID) -> None:
+        """Give the claim back, uncounted the first time (core ``pull.release``).
+
+        Shielded, so that the stop that cancelled the analysis does not
+        cancel this short transaction too. When it fails, the claim stays,
+        runs out and counts as an attempt.
+        """
+        try:
+            await asyncio.shield(release(ANALYZER, recording_id))
+        except Exception as exc:
+            log.warning("bats.claim_release_failed", recording_id=recording_id, error=str(exc))
+
     async def _teardown(self) -> None:
         """Stop the enrichment task, then the shared infrastructure."""
         try:
@@ -397,7 +411,14 @@ class BatsService(SilvaService):
                     await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
                     continue
 
-                await self._handle(recording, model)
+                try:
+                    await self._handle(recording, model)
+                except asyncio.CancelledError:
+                    # An orderly stop (SIGTERM cancels run()): the claim goes
+                    # back uncounted. A hard kill leaves it to run out and
+                    # count, which gives up a recording workers die on.
+                    await self._release_claim(recording.id)
+                    raise
 
             except Exception as exc:
                 # Soft-fail transient database errors (ADR-0030)

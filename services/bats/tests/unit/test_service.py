@@ -17,11 +17,11 @@ import numpy as np
 import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
-from silvasonic.bats.pull import MAX_ATTEMPTS
 from silvasonic.bats.selftest import SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
+from silvasonic.core.database.pull import MAX_ATTEMPTS
 from silvasonic.core.schemas.analysis import CLAIM_LEASE
 from silvasonic.core.schemas.bats import BatsDetectionDetails, BatsSettings
 from sqlalchemy.exc import OperationalError
@@ -814,6 +814,54 @@ class TestRunHandlesRecordings:
 
         assert pull.finish.await_count == 1
         assert pull.finish.await_args.args[2].state == "done"
+
+    async def test_an_orderly_stop_gives_the_claim_back(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """SIGTERM cancels run() mid-analysis: the claim goes back uncounted (core ``release``)."""
+        service = _service(tmp_path, model=fake_classifier())
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(service, "_handle", side_effect=hang),
+            patch.object(service_module, "release", new=AsyncMock()) as release,
+        ):
+            task = asyncio.create_task(service.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.assert_awaited_once_with("bats", uuid.UUID(int=42))
+        pull.finish.assert_not_called()
+
+    async def test_a_failed_release_leaves_the_claim_to_run_out(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """The stop goes on; the claim runs out and counts as an attempt."""
+        service = _service(tmp_path, model=fake_classifier())
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        locked = OperationalError("UPDATE recordings", {}, Exception("database is locked"))
+        with (
+            patch.object(service, "_handle", side_effect=hang),
+            patch.object(service_module, "release", new=AsyncMock(side_effect=locked)) as release,
+        ):
+            task = asyncio.create_task(service.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.assert_awaited_once()
 
     async def test_a_database_error_on_the_result_is_retried_soft(
         self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, synth: Any

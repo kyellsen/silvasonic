@@ -9,7 +9,11 @@ from typing import Any
 
 import pytest
 from silvasonic.bats.model import MODEL_INFO
-from silvasonic.bats.pull import (
+from silvasonic.bats.service import register_model
+from silvasonic.bats.species import label_species_id, register_species
+from silvasonic.core.database.models.detections import Detection, DetectionRollup
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.pull import (
     MAX_ATTEMPTS,
     claim_attempt,
     claim_next,
@@ -17,10 +21,6 @@ from silvasonic.bats.pull import (
     finish,
     mark_skipped,
 )
-from silvasonic.bats.service import register_model
-from silvasonic.bats.species import label_species_id, register_species
-from silvasonic.core.database.models.detections import Detection, DetectionRollup
-from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
 from sqlalchemy import func, select
