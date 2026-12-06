@@ -53,21 +53,52 @@ function details(page: Page, phone: boolean) {
   return page.getByTestId(phone ? "inspector-sheet" : "inspector");
 }
 
+/**
+ * How the audio is answered. The waveform reads the whole file (a `fetch`),
+ * the player's element asks as `media`: `whole` answers the waveform's read,
+ * `delay` holds back every answer to the player.
+ */
+interface Audio {
+  whole?: "file" | "gone" | "garbage" | "never";
+  delay?: number;
+}
+
 /** Serves the recording, its detections and its audio; returns the audio requests seen. */
 async function serve(
   page: Page,
   recording: Schemas["Recording"] = RECORDING,
   detections: Schemas["Detection"][] = [FIRST, SECOND],
+  { whole = "file", delay = 0 }: Audio = {},
+  { ticking = false }: { ticking?: boolean } = {},
 ): Promise<URL[]> {
   const asked: URL[] = [];
-  await playBack(page, {
-    [`/recordings/${recording.id}`]: recording,
-    "/detections": { items: detections, next_cursor: null },
-  });
+  await playBack(
+    page,
+    {
+      [`/recordings/${recording.id}`]: recording,
+      "/detections": { items: detections, next_cursor: null },
+    },
+    { ticking },
+  );
   await page.route("**/api/v1/recordings/*/audio*", async (route) => {
     asked.push(new URL(route.request().url()));
     // As the station does: a byte range where one is asked for, which seeking needs.
     const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
+    const read = route.request().resourceType() !== "media";
+    if (read && whole === "never") return;
+    if (read && whole === "gone") {
+      await route.fulfill({
+        status: 410,
+        contentType: "application/problem+json",
+        body: JSON.stringify({ title: "Gone", status: 410, code: "media_unavailable" }),
+      });
+      return;
+    }
+    if (read && whole === "garbage") {
+      await route.fulfill({ status: 200, contentType: "audio/wav", body: Buffer.alloc(4_096, 7) });
+      return;
+    }
+    if (!read && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     if (!range) {
       await route.fulfill({
         status: 200,
@@ -104,6 +135,14 @@ test("the waveform marks every detection, and a marked stretch opens it", async 
   expect(asked.map((url) => url.searchParams.get("stream"))).toEqual(["processed"]);
   const stretches = waveform.locator('[part~="region"]');
   await expect(stretches).toHaveCount(2);
+  // Each lies where its detection lies in the recording: 3 s and 6.5 s of 10.
+  const drawn = await waveform.getByRole("img").boundingBox();
+  const first = await stretches.nth(0).boundingBox();
+  const second = await stretches.nth(1).boundingBox();
+  if (!drawn || !first || !second) throw new Error("the waveform has no box");
+  const share = (x: number) => (x - drawn.x) / drawn.width;
+  expect(share(first.x)).toBeCloseTo(FIRST.offset_s / RECORDING.duration_s, 1);
+  expect(share(second.x)).toBeCloseTo(SECOND.offset_s / RECORDING.duration_s, 1);
   await expect(page.getByTestId("recording-page-detections").getByRole("button")).toHaveCount(2);
   await expect(page.getByTestId("spectrogram")).toHaveAttribute("data-state", "ok");
 
@@ -166,4 +205,74 @@ test("an address of no recording says so", async ({ page }) => {
   await playBack(page);
   await page.goto("/timeline/recordings/01a24749-0000-7000-8000-000000000000");
   await expect(page.getByText("Recording not found")).toBeVisible();
+});
+
+test("a second click before the file arrives moves the start, and it plays", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "the phone's player bar has no position slider");
+  // A slow station: the player's first range arrives after both clicks.
+  await serve(page, RECORDING, [FIRST, SECOND], { delay: 1_500 });
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const waveform = page.getByTestId("waveform");
+  await expect(waveform).toHaveAttribute("data-state", "ok");
+  const box = await waveform.getByRole("img").boundingBox();
+  if (!box) throw new Error("the waveform has no box");
+  // At 1.5 s, then at 9 s: both outside the marked stretches.
+  await page.mouse.click(box.x + box.width * 0.15, box.y + box.height / 2);
+  await page.mouse.click(box.x + box.width * 0.9, box.y + box.height / 2);
+  const bar = page.getByTestId("player-bar");
+  await expect(bar.getByRole("button", { name: "Pause" })).toBeVisible();
+  const position = bar.getByTestId("player-position");
+  await expect.poll(async () => Number(await position.inputValue())).toBeGreaterThanOrEqual(0.85);
+});
+
+test("a file gone from the station is named at the waveform", async ({ page }) => {
+  await serve(page, RECORDING, [FIRST, SECOND], { whole: "gone" });
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const waveform = page.getByTestId("waveform");
+  await expect(waveform).toHaveAttribute("data-state", "gone");
+  await expect(waveform).toContainText("The audio of this recording was deleted.");
+});
+
+test("a file that cannot be read is said so at the waveform", async ({ page }) => {
+  await serve(page, RECORDING, [FIRST, SECOND], { whole: "garbage" });
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const waveform = page.getByTestId("waveform");
+  await expect(waveform).toHaveAttribute("data-state", "failed");
+  await expect(waveform).toContainText("The waveform could not be drawn.");
+});
+
+test("a file that does not arrive ends the waiting after a while", async ({ page }) => {
+  await serve(page, RECORDING, [FIRST, SECOND], { whole: "never" }, { ticking: true });
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const waveform = page.getByTestId("waveform");
+  await expect(waveform).toHaveAttribute("data-state", "loading");
+  await page.clock.runFor(31_000);
+  await expect(waveform).toHaveAttribute("data-state", "failed");
+  await expect(page.getByTestId("recording-page-detections").getByRole("button")).toHaveCount(2);
+});
+
+test("a file too large to read has no waveform, and says why", async ({ page }) => {
+  const large: Schemas["Recording"] = {
+    ...RECORDING,
+    processed: RECORDING.processed
+      ? { ...RECORDING.processed, size_bytes: 20_000_000 }
+      : RECORDING.processed,
+  };
+  const asked = await serve(page, large);
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  await expect(page.getByTestId("waveform-skipped")).toContainText(/larger than 16\.0\sMB/);
+  await expect(page.getByTestId("waveform")).toHaveCount(0);
+  await expect(page.getByTestId("spectrogram")).toHaveAttribute("data-state", "ok");
+  expect(asked).toEqual([]);
+});
+
+test("a recording of no length has no waveform", async ({ page }) => {
+  const asked = await serve(page, { ...RECORDING, duration_s: 0 }, []);
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  // The page stands; the spectrogram's time axis has three equal ticks then.
+  await expect(page.getByTestId("recording-page")).toBeVisible();
+  await expect(page.getByTestId("waveform-skipped")).toContainText("has no length");
+  expect(asked).toEqual([]);
 });

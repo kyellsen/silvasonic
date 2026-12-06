@@ -17,7 +17,7 @@ export interface Track {
   recording?: Schemas["Recording"] | null;
 }
 
-class Player {
+export class Player {
   track = $state<Track | null>(null);
   playing = $state(false);
   /** 0 to 1. */
@@ -25,6 +25,11 @@ class Player {
   /** The station did not deliver what plays now. */
   failed = $state(false);
   #audio: HTMLAudioElement | null = null;
+  /**
+   * Where the file starts once its length is known, in seconds: a position
+   * set before that is lost. One at a time; a later start overwrites it.
+   */
+  #start: number | null = null;
 
   #element(): HTMLAudioElement {
     if (this.#audio) return this.#audio;
@@ -38,6 +43,11 @@ class Player {
     audio.addEventListener("ended", () => {
       this.playing = false;
       this.progress = 1;
+    });
+    audio.addEventListener("loadedmetadata", () => {
+      const start = this.#start;
+      this.#start = null;
+      if (start !== null) audio.currentTime = Math.min(start, audio.duration);
     });
     audio.addEventListener("timeupdate", () => {
       this.progress = audio.duration > 0 ? audio.currentTime / audio.duration : 0;
@@ -56,17 +66,8 @@ class Player {
     this.track = track;
     this.failed = false;
     this.progress = 0;
+    this.#start = from > 0 ? from : null;
     audio.src = track.src;
-    // A position set before the file is read is lost: it moves there once its length is known.
-    if (from > 0) {
-      audio.addEventListener(
-        "loadedmetadata",
-        () => {
-          if (this.track?.src === track.src) audio.currentTime = from;
-        },
-        { once: true },
-      );
-    }
     // A refused or failed start arrives as the element's `error` event too.
     audio.play().catch(() => {});
   }
@@ -77,6 +78,19 @@ class Player {
     if (!audio || this.failed) return;
     if (audio.paused) audio.play().catch(() => {});
     else audio.pause();
+  }
+
+  /** Whether the element is paused; a file asked to play is not, even while it still loads. */
+  get paused(): boolean {
+    return this.#audio?.paused ?? true;
+  }
+
+  /** Moves to a place in what plays, in seconds; before its length is known, it starts there. */
+  seekTo(seconds: number): void {
+    const audio = this.#audio;
+    if (!audio || this.failed || !Number.isFinite(seconds)) return;
+    if (audio.duration > 0) audio.currentTime = Math.min(audio.duration, Math.max(0, seconds));
+    else this.#start = Math.max(0, seconds);
   }
 
   /** Moves to a place in what plays, 0 to 1. */
@@ -95,6 +109,7 @@ class Player {
   stop(): void {
     this.#audio?.pause();
     this.#audio?.removeAttribute("src");
+    this.#start = null;
     this.track = null;
     this.playing = false;
     this.failed = false;

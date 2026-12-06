@@ -814,5 +814,8 @@
   "uploads_title": "Upload-Versuche",
   "waveform_failed": "Die Wellenform konnte nicht gezeichnet werden.",
   "waveform_hint": "Ein Klick spielt ab dieser Stelle; ein markierter Abschnitt öffnet seine Erkennung.",
-  "waveform_label": "Wellenform: Zeit nach rechts, Lautstärke nach oben und unten, Erkennungen als markierte Abschnitte"
+  "waveform_label": "Wellenform: Zeit nach rechts, Lautstärke nach oben und unten, Erkennungen als markierte Abschnitte",
+  "waveform_no_length": "Diese Aufnahme hat keine Länge, also gibt es keine Wellenform.",
+  "waveform_too_large": "Keine Wellenform: Die Datei ist größer als {size}, mehr als diese Seite für eine Wellenform liest. Das Spektrogramm zeigt die Aufnahme.",
+  "waveform_ultrasound": "Ultraschall erscheint nicht in der Wellenform; das Spektrogramm zeigt ihn."
 }
