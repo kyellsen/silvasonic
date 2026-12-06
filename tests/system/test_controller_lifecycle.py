@@ -206,6 +206,7 @@ class TestSeedingAndDevicePipeline:
     not SOCKET_AVAILABLE,
     reason=f"Podman socket not found at {PODMAN_SOCKET}",
 )
+@pytest.mark.timeout(60)
 class TestContainerLifecycle:
     """Verify real Podman container start/stop/reconcile."""
 
@@ -387,6 +388,7 @@ class TestContainerLifecycle:
     not SOCKET_AVAILABLE,
     reason=f"Podman socket not found at {PODMAN_SOCKET}",
 )
+@pytest.mark.timeout(60)
 class TestRecorderMockCapture:
     """Verify Recorder container produces WAV files using mock audio source.
 
