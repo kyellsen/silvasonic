@@ -345,6 +345,7 @@ async def export_detections(
         media_type=file_format.media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
             "Vary": "Accept-Language",
         },
     )

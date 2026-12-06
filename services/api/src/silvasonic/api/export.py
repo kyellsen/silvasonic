@@ -4,7 +4,9 @@
 as ``GET /detections`` lists it.  CSV is RFC 4180 (comma, ``"`` quoting,
 CRLF), UTF-8 without a byte order mark, with a header row; its columns are
 :data:`CSV_COLUMNS`, the contract's field names, the review flattened to
-``review_*`` and the analyzer-specific ``details`` left out.
+``review_state``, ``corrected_species_id``, ``review_note`` and
+``reviewed_at`` (not who reviewed: a user id means nothing in a table),
+and the analyzer-specific ``details`` left out.
 
 **Spreadsheets.**  A spreadsheet runs a cell that starts with ``=``, ``+``,
 ``-`` or ``@`` (or a tab or carriage return before one) as a formula.  A text
@@ -85,6 +87,7 @@ CSV_COLUMNS: tuple[str, ...] = (
     "review_state",
     "corrected_species_id",
     "review_note",
+    "reviewed_at",
 )
 
 #: First characters that make a spreadsheet read a cell as a formula.
@@ -105,10 +108,11 @@ def csv_cell(value: Any) -> Any:
 def csv_record(detection: v1.Detection) -> list[Any]:
     """The CSV cells of one detection, in :data:`CSV_COLUMNS` order."""
     fields = detection.model_dump(mode="json", exclude={"details", "review"})
-    review = detection.review
-    fields["review_state"] = review.state
-    fields["corrected_species_id"] = review.corrected_species_id
-    fields["review_note"] = review.note
+    review = detection.review.model_dump(mode="json")
+    fields["review_state"] = review["state"]
+    fields["corrected_species_id"] = review["corrected_species_id"]
+    fields["review_note"] = review["note"]
+    fields["reviewed_at"] = review["reviewed_at"]
     return [csv_cell(fields[column]) for column in CSV_COLUMNS]
 
 

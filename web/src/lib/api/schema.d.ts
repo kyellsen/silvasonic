@@ -680,13 +680,15 @@ export interface paths {
          *     otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
          *     narrow the time range or the filters. Without filters the limit applies to the whole history.
          *
-         *     **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it.
+         *     **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it, every value as
+         *     stored: the format for scripts, without the spreadsheet escaping of `csv`.
          *
          *     **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
          *     and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
          *     `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
          *     `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
-         *     `review_state`, `corrected_species_id`, `review_note`. Timestamps are RFC 3339 in UTC; an absent
+         *     `review_state`, `corrected_species_id`, `review_note`, `reviewed_at` (the fields of `review`
+         *     without `reviewed_by`). Timestamps are RFC 3339 in UTC; an absent
          *     value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
          *     `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
          *     a formula.

@@ -214,6 +214,7 @@ class TestDetectionsExport:
         disposition = response.headers["content-disposition"]
         assert disposition.startswith('attachment; filename="silvasonic-detections-')
         assert disposition.endswith('.csv"')
+        assert response.headers["cache-control"] == "no-store"
         assert _csv(response) == []
         ndjson = await client.get(EXPORT, params={"format": "ndjson"})
         assert (ndjson.status_code, ndjson.content) == (200, b"")
