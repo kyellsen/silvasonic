@@ -20,7 +20,7 @@ The ref is resolved to a commit and pushed from this checkout straight to the st
 
 Instead the control machine builds them for `linux/arm64` under emulation and sends them to the station one at a time (`transfer_image.sh`). On the laptop all images of `884a607` build in a few minutes; a Pi 4 with 4 GB would take much longer and risk swapping, and the build would write to the card under test beyond the images themselves. Everything of the build lives in `/var/tmp/silvasonic-pi4/` on the control machine: the commit's tree under `src/`, the log `build-<commit>.log`, and a Podman storage of its own, so the `localhost/silvasonic_*` images that every checkout there shares stay untouched. The storage holds files owned by sub-UIDs; remove it with `podman unshare rm -rf /var/tmp/silvasonic-pi4/storage`.
 
-The transfer is built around the Recorders, which keep writing while it runs. On 2026-12-05 one `podman load` of all nine images wrote about 9 GB to the measurement device's SD card in three and a half minutes, and the two Recorders lost 14 s and 43 s of audio ([hardware](https://github.com/kyellsen/silvasonic/blob/main/docs/hardware.md#runs-from-an-sd-card)). Now each image is loaded by itself, the copies `podman load` keeps of its input lie in RAM (`/dev/shm/silvasonic-load`; twice the largest image plus 512 MB must be available, about 2 GB for the images of 2026-12), the load runs at idle I/O priority, and the next image waits until the kernel has written the dirty pages back. The unpacking itself is not throttled. Whether that is enough is not measured: the play's last task counts it on every run.
+The transfer is built around the Recorders, which keep writing while it runs. On 2026-12-05 one `podman load` of all nine images wrote about 9 GB to the measurement device's SD card in three and a half minutes, and the two Recorders lost 16 s and 45 s of audio ([hardware](https://github.com/kyellsen/silvasonic/blob/main/docs/hardware.md#runs-from-an-sd-card)). Now each image is loaded by itself, the copies `podman load` keeps of its input lie in RAM (`/dev/shm/silvasonic-load`; twice the largest image plus 512 MB must be available, about 2 GB for the images of 2026-12), the load is the first process the kernel would kill if memory ran out, and the next image waits until the kernel has written the dirty pages back; the play shows how long each wait took. The load also runs at idle I/O priority, which has little effect on the layers themselves, because they are buffered writes. The unpacking itself is not throttled. Whether that is enough is not measured: the play's last task counts it on every run.
 
 Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything.
 
@@ -29,10 +29,10 @@ Every image is tagged with its commit, and `latest` is pointed at it on the stat
 The play ends with one line per Recorder stream, read from the segments written since it began:
 
 ```text
-Stream ultramic-384-evo-034f/raw: 0.0 s of audio lost in 0 short segments · 81.2 s without audio across 1 restarts · 0 missing · 37 segments
+Stream ultramic-384-evo-034f/raw: 0.00 s of audio lost in 0 short and 0 missing segments · 0.0 s without audio across 0 restarts · 37 segments
 ```
 
-Audio lost in short segments is what the rollout cost while the Recorders ran; the time across the restart is the stop the rollout had to make. `measure_station.py --audio-loss-since <Unix time>` prints the same for any moment.
+Audio lost in short and missing segments is what the rollout cost while the Recorders ran, exact to the sample. The stop the rollout had to make is not in that line yet: a segment shows once its successor exists, about twenty seconds after a Recorder started. The play prints the command that shows it a minute later, `measure_station.py --audio-loss-since <Unix time>`, which works for any moment.
 
 To measure another ref, run the playbook again with that ref. Recordings in `~/silvasonic-data` stay. The stack of the earlier ref keeps recording until the new one is ready to take over:
 

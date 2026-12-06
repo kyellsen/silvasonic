@@ -172,7 +172,7 @@ class TestLostAudio:
         assert (report.short, report.lost_s, report.restart_gap_s) == (0, 0.0, 0.0)
 
     def test_short_segments_inside_a_run_are_lost_audio(self) -> None:
-        """The pattern of a rollout that loaded images: cut segments, late successors."""
+        """The pattern of a rollout that loaded images: late starts, cut segments."""
         segments = [
             _segment(0, audio_s=10.0),
             _segment(1, shift=3.0, audio_s=7.0),  # starts 3 s late, ends on the grid
@@ -184,6 +184,25 @@ class TestLostAudio:
         assert report.short == 2
         assert report.lost_s == pytest.approx(3.0 + 5.6)
         assert report.missing == 0
+
+    def test_losses_under_a_second_are_counted(self) -> None:
+        """Ten dropouts of 0.3 s each, with names rounded to the second as the Recorder's."""
+        segments = [_segment(i, audio_s=9.7) for i in range(10)] + [_segment(10, audio_s=10.0)]
+        report = analyse_stream(segments, elapsed_s=110)
+        assert report.short == 10
+        assert report.lost_s == pytest.approx(3.0)
+        assert report.irregular == 0
+
+    def test_a_segment_a_few_milliseconds_short_is_whole(self) -> None:
+        """Below the threshold nothing counts, so jitter adds up to no loss."""
+        report = analyse_stream([_segment(i, audio_s=9.98) for i in range(6)], elapsed_s=60)
+        assert (report.short, report.lost_s) == (0, 0.0)
+
+    def test_a_missing_segment_is_lost_in_full(self) -> None:
+        """A sequence number without a file costs its nominal duration."""
+        segments = [_segment(0, audio_s=10.0), _segment(2, audio_s=10.0), _segment(3, audio_s=10.0)]
+        report = analyse_stream(segments, elapsed_s=40)
+        assert (report.missing, report.short, report.lost_s) == (1, 0, 10.0)
 
     def test_the_cut_segment_of_a_stop_is_not_lost_audio(self) -> None:
         """A run's last segment is short because the run ended; that is a restart gap."""
@@ -214,6 +233,32 @@ class TestLostAudio:
 
         assert (report.short, report.lost_s) == (1, 5.0)
 
+    def test_raw_and_processed_of_one_microphone_are_two_streams(self, tmp_path: Path) -> None:
+        """Both streams of a microphone lose the same seconds and are reported apart."""
+        for stream_name, rate in (("raw", 3840), ("processed", 480)):
+            stream = tmp_path / "recorder" / "ultramic" / "data" / stream_name
+            stream.mkdir(parents=True)
+            (stream / "2027-01-15T08-00-00Z_10s_r_00000001.wav").write_bytes(_wav(9.5, rate=rate))
+            (stream / "2027-01-15T08-00-10Z_10s_r_00000002.wav").write_bytes(_wav(10.0, rate=rate))
+
+        reports = scan_streams(tmp_path, since=RUN_START, elapsed_s=20)
+
+        assert list(reports) == ["ultramic/processed", "ultramic/raw"]
+        assert [r.lost_s for r in reports.values()] == [0.5, 0.5]
+
+    def test_a_tag_that_contains_the_word_data_does_not_move_the_samples(
+        self, tmp_path: Path
+    ) -> None:
+        """The chunks are walked, so bytes spelling ``data`` in a tag are not the data chunk."""
+        tag = b"INFOICMT" + struct.pack("<I", 8) + b"metadata"
+        fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 1000, 2000, 2, 16)
+        samples = b"\0" * 2000 * 3
+        body = b"WAVE" + fmt + b"LIST" + struct.pack("<I", len(tag)) + tag
+        body += b"data" + struct.pack("<I", len(samples)) + samples
+        path = tmp_path / "tagged.wav"
+        path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+        assert wav_audio_seconds(path, path.stat().st_size) == 3.0
+
     def test_audio_loss_mode_prints_one_line_per_stream(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -226,7 +271,24 @@ class TestLostAudio:
         code = main(["--workspace", str(tmp_path), "--audio-loss-since", str(RUN_START)])
 
         assert code == 0
-        assert "Stream rode/raw: 6.0 s of audio lost in 1 short segments" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Stream rode/raw: 6.00 s of audio lost in 1 short and 0 missing segments" in out
+
+    def test_audio_loss_mode_without_segments_says_so(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A workspace without a segment since the moment is no error."""
+        code = main(["--workspace", str(tmp_path), "--audio-loss-since", str(RUN_START)])
+        assert code == 0
+        assert capsys.readouterr().out == "No segment was written since then.\n"
+
+    def test_audio_loss_mode_needs_a_workspace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Without ``--workspace`` and without ``.env`` beside it the mode ends with 2."""
+        monkeypatch.chdir(tmp_path)
+        assert main(["--audio-loss-since", str(RUN_START)]) == 2
+        assert "No workspace" in capsys.readouterr().err
 
 
 @pytest.mark.unit

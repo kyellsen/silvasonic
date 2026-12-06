@@ -49,8 +49,11 @@ GB = 1000**3
 # A segment's start may differ from its nominal start by this many seconds
 # before it counts as irregular.
 SEGMENT_TOLERANCE_S = 1.5
-# Bytes of a WAV file read to find its format and where its samples begin.
-WAV_HEADER_BYTES = 4096
+# A segment that holds this much less audio than its nominal duration counts
+# as short. Whole segments run a few milliseconds long, never short.
+SHORT_SEGMENT_S = 0.05
+# Chunks walked in a WAV file before giving up on finding its samples.
+WAV_MAX_CHUNKS = 32
 
 # {start}_{duration}s_{run_id}_{sequence}[_unsynced].wav, written by the Recorder.
 SEGMENT_RE = re.compile(
@@ -310,10 +313,12 @@ class StreamReport:
     missing: int = 0
     restarts: int = 0
     irregular: int = 0
-    # Segments inside a run that hold less audio than their nominal duration,
-    # and the seconds without audio between consecutive segments of a run.
-    # The Recorder cuts segments by the clock: after samples it could not
-    # take in time, the next segment starts late and ends on the grid.
+    # Audio missing inside a run: for every segment that has a successor in
+    # its own run, the nominal duration minus the audio the file holds, plus
+    # the nominal duration of every segment whose sequence number is missing.
+    # Read from the file sizes, so exact to the sample; the starts in the
+    # file names are rounded to the second and serve only the gap counts.
+    # ``short`` counts the segments that hold less than nominal.
     short: int = 0
     lost_s: float = 0.0
     # Seconds without audio where one run ends and the next begins.
@@ -341,22 +346,40 @@ def parse_segment(name: str, size: int) -> Segment | None:
 def wav_audio_seconds(path: Path, size: int) -> float | None:
     """Return the seconds of audio in a WAV file, from its header and its size.
 
-    The length comes from the file's size, not from the header's own length
+    Walks the RIFF chunks to the format and to where the samples begin. The
+    length comes from the file's size, not from the header's own length
     field, which a file still being written does not carry yet. ``None`` for a
     file that is no PCM WAV or cannot be read.
     """
+    frame_bytes = rate = 0
     try:
         with path.open("rb") as handle:
-            head = handle.read(WAV_HEADER_BYTES)
+            riff = handle.read(12)
+            if riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+                return None
+            offset = 12
+            for _ in range(WAV_MAX_CHUNKS):
+                handle.seek(offset)
+                head = handle.read(8)
+                if len(head) < 8:
+                    return None
+                chunk, length = struct.unpack("<4sI", head)
+                if chunk == b"fmt ":
+                    fmt = handle.read(16)
+                    if len(fmt) < 16:
+                        return None
+                    _tag, _channels, rate, _byte_rate, frame_bytes = struct.unpack_from(
+                        "<HHIIH", fmt
+                    )
+                elif chunk == b"data":
+                    if rate == 0 or frame_bytes == 0:
+                        return None
+                    return max(size - (offset + 8), 0) / frame_bytes / rate
+                # Chunks are padded to an even length.
+                offset += 8 + length + (length & 1)
     except OSError:
         return None
-    fmt, data = head.find(b"fmt "), head.find(b"data")
-    if head[:4] != b"RIFF" or fmt < 0 or data < 0 or fmt + 24 > len(head):
-        return None
-    _channels, rate, _byte_rate, frame_bytes = struct.unpack_from("<HIIH", head, fmt + 10)
-    if rate == 0 or frame_bytes == 0:
-        return None
-    return max(size - (data + 8), 0) / frame_bytes / rate
+    return None
 
 
 def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
@@ -367,22 +390,23 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
         gap = current.start - previous.start - previous.duration_s
         report.max_gap_s = max(report.max_gap_s, gap)
         held = previous.duration_s if previous.audio_s is None else previous.audio_s
-        silent = current.start - previous.start - held
         if current.run != previous.run:
             report.restarts += 1
-            report.restart_gap_s += max(silent, 0.0)
+            report.restart_gap_s += max(current.start - previous.start - held, 0.0)
             continue
         # The last segment of a run is cut short by the stop itself, so only
-        # a segment with a successor in its own run counts as short.
-        if held < previous.duration_s - SEGMENT_TOLERANCE_S:
+        # a segment with a successor in its own run is judged.
+        deficit = previous.duration_s - held
+        if deficit >= SHORT_SEGMENT_S:
             report.short += 1
-        if silent > SEGMENT_TOLERANCE_S:
-            report.lost_s += silent
+            report.lost_s += deficit
         if current.seq != previous.seq + 1:
-            report.missing += current.seq - previous.seq - 1
+            skipped = current.seq - previous.seq - 1
+            report.missing += skipped
+            report.lost_s += skipped * previous.duration_s
         elif abs(gap) > SEGMENT_TOLERANCE_S:
             report.irregular += 1
-    report.lost_s = round(report.lost_s, 1)
+    report.lost_s = round(report.lost_s, 2)
     report.restart_gap_s = round(report.restart_gap_s, 1)
     report.bytes_written = sum(s.size for s in ordered)
     if elapsed_s > 0:
@@ -566,20 +590,26 @@ def print_summary(result: dict[str, Any]) -> None:
         print(
             f"Stream {key}: {s['segments']} segments · {s['missing']} missing"
             f" · {s['restarts']} restarts · {s['irregular']} irregular"
-            f" · {s['lost_s']:.1f} s of audio lost in {s['short']} short segments"
+            f" · {s['lost_s']:.2f} s of audio lost in {s['short']} short segments"
             f" · largest gap {s['max_gap_s']:.1f} s · {s['gb_per_day']:.1f} GB/day"
         )
 
 
 def print_audio_loss(streams: dict[str, StreamReport]) -> None:
-    """Print for each stream the audio missing since a given moment."""
+    """Print for each stream the audio missing since a given moment.
+
+    The lost seconds are those of short segments and of whole missing ones.
+    A segment appears once its successor exists, so the newest run shows
+    about twenty seconds after its Recorder started.
+    """
     if not streams:
         print("No segment was written since then.")
     for key, s in streams.items():
         print(
-            f"Stream {key}: {s.lost_s:.1f} s of audio lost in {s.short} short segments"
+            f"Stream {key}: {s.lost_s:.2f} s of audio lost in {s.short} short"
+            f" and {s.missing} missing segments"
             f" · {s.restart_gap_s:.1f} s without audio across {s.restarts} restarts"
-            f" · {s.missing} missing · {s.segments} segments"
+            f" · {s.segments} segments"
         )
 
 
