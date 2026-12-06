@@ -4,9 +4,11 @@ info:
   version: 1.0.0-draft.1
   summary: The one contract through which any client reads or changes a Silvasonic station.
   description: |
-    **Status: TO-BE — design draft.** No service implements this contract yet
-    (ADR-0032, Proposed). Once the `api` service exists, this file is generated
-    from it and the gate rejects drift and breaking changes.
+    **Status: partly AS-IS.** The `api` service serves the operations it has
+    built; the others are the plan they are built against (`x-maturity`
+    below). This file is kept by hand and comes first (ADR-0032): the models
+    in `silvasonic.core.schemas.api` mirror it, tests hold them to it field by
+    field, and the TypeScript client is generated from it.
 
     The dashboard, the fleet server, scripts and third-party tools all use this
     API and nothing else: no client reads the database, Redis or the filesystem.
