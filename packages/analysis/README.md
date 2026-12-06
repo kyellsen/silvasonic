@@ -1,6 +1,6 @@
 # silvasonic-analysis
 
-> **Status:** partial. The skeleton exists; no worker runs on it yet. The bat worker moves onto it next, BirdNET after that.
+> **Status:** partial. The bat worker runs on it; BirdNET does not yet.
 
 The loop every analysis worker shares, written once (architecture review R2, 2026-12-06). Only analysis workers import it.
 
@@ -46,6 +46,6 @@ An error of the database or a lost claim is never a fault of the recording; it g
 
 ## TO-BE
 
-- The bat worker on the skeleton, then BirdNET.
+- BirdNET on the skeleton.
 - With BirdNET, the helpers both workers write twice move here: model registration with retry, clips, species rows, statistics, settings loading.
 - The species enrichment moves from `core` after that (architecture review R2, step 5).

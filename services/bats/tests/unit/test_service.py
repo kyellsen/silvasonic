@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
+from silvasonic.analysis import worker as worker_module
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
 from silvasonic.bats.selftest import SelfTestError, SelfTestResult
@@ -68,8 +69,8 @@ def _recording(raw_path: str = "mic/data/raw/seg.wav", attempt: int = 1) -> Any:
 def pull() -> Iterator[SimpleNamespace]:
     """The database statements of the worker, faked."""
     with (
-        patch.object(service_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
-        patch.object(service_module, "finish", new=AsyncMock()) as finish,
+        patch.object(worker_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
+        patch.object(worker_module, "finish", new=AsyncMock()) as finish,
         patch.object(service_module, "mark_skipped", new=AsyncMock(return_value=0)) as skip,
         patch.object(service_module, "count_pending", new=AsyncMock(return_value=0)) as count,
         patch.object(service_module, "register_species", new=AsyncMock()) as species,
@@ -1021,7 +1022,7 @@ class TestRunHandlesRecordings:
 
         with (
             patch.object(service, "_handle", side_effect=hang),
-            patch.object(service_module, "release", new=AsyncMock()) as release,
+            patch.object(worker_module, "release", new=AsyncMock()) as release,
         ):
             task = asyncio.create_task(service.run())
             await asyncio.wait_for(started.wait(), 5)
@@ -1048,7 +1049,7 @@ class TestRunHandlesRecordings:
         locked = OperationalError("UPDATE recordings", {}, Exception("database is locked"))
         with (
             patch.object(service, "_handle", side_effect=hang),
-            patch.object(service_module, "release", new=AsyncMock(side_effect=locked)) as release,
+            patch.object(worker_module, "release", new=AsyncMock(side_effect=locked)) as release,
         ):
             task = asyncio.create_task(service.run())
             await asyncio.wait_for(started.wait(), 5)
@@ -1072,8 +1073,8 @@ class TestRunHandlesRecordings:
         lost = ClaimLostError("bats", uuid.UUID(int=42))
         with (
             patch.object(service, "_handle", side_effect=hang),
-            patch.object(service_module, "release", new=AsyncMock(side_effect=lost)) as release,
-            patch.object(service_module, "log") as log,
+            patch.object(worker_module, "release", new=AsyncMock(side_effect=lost)) as release,
+            patch.object(worker_module, "log") as log,
         ):
             task = asyncio.create_task(service.run())
             await asyncio.wait_for(started.wait(), 5)
@@ -1106,7 +1107,7 @@ class TestRunHandlesRecordings:
             return None
 
         _stop_after(service, pull.claim, 2, result=claim)
-        with patch.object(service_module, "log") as log:
+        with patch.object(worker_module, "log") as log:
             await service.run()
 
         assert pull.finish.await_count == 1

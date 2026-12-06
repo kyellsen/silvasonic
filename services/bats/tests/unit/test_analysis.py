@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from silvasonic.analysis import errors
+from silvasonic.analysis.errors import AudioUnreadableError
 from silvasonic.bats import analysis as analysis_module
 from silvasonic.bats.analysis import (
     CHUNK_WINDOWS,
@@ -361,3 +363,21 @@ class TestAnalysisSteps:
         assert len(windows_by_step) == blocks + 1 + batches
         added = np.diff([0, *windows_by_step])
         assert added.max() <= CHUNK_WINDOWS
+
+
+@pytest.mark.unit
+class TestUnreadableFile:
+    """A file without audio is named as such, so the skeleton's policy can tell it apart."""
+
+    @pytest.mark.parametrize("content", [b"", b"RIFF", b"not audio at all" * 64])
+    def test_a_file_without_audio_is_unreadable(self, tmp_path: Path, content: bytes) -> None:
+        path = tmp_path / "seg.wav"
+        path.write_bytes(content)
+        with pytest.raises(AudioUnreadableError):
+            read_spectrogram(path)
+        with pytest.raises(AudioUnreadableError):
+            read_mono(path)
+
+    def test_another_sample_rate_is_still_the_analyzer_s_error(self) -> None:
+        """The skeleton classifies the bat worker's own error by its base class."""
+        assert issubclass(UnsupportedSampleRateError, errors.UnsupportedSampleRateError)

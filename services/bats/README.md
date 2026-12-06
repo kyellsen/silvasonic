@@ -103,7 +103,7 @@
 *   **ML runtime:** `onnxruntime` (CPU), one session, no spinning between runs.
 *   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045).
 *   **Audio I/O:** `soundfile` (read recordings, cut clips).
-*   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database).
+*   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database), `silvasonic-analysis` (the loop the analysis workers share).
 *   **HTTP:** `httpx`, through `silvasonic-core`'s extra `enrichment` (Wikipedia lookups of the species enrichment).
 *   **Model:** BSG-BAT v0.21, checkpoint `r1`, in the ONNX conversion [`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT) — see [Model](#model).
 *   **Base image:** `python:3.14-slim-trixie` (Containerfile).
@@ -144,7 +144,7 @@ The hash proves the file, not the arithmetic that runs it: under arm64 emulation
 
 ### Worker Pull
 
-The statements are in core, [`silvasonic.core.database.pull`](../../packages/core/src/silvasonic/core/database/pull.py), written for any analyzer key:
+The statements are in core, [`silvasonic.core.database.pull`](../../packages/core/src/silvasonic/core/database/pull.py), written for any analyzer key. The loop around them is the analysis workers' shared skeleton, [`silvasonic.analysis`](../../packages/analysis/README.md): claiming, giving up, the check for a missing file, storing under the claim, giving the claim back, the soft fail. Its policy module decides the entry of every recording that ends without a result (the table below). The worker adds what is its own: the model, the 384 kHz condition, the Raw path, the analysis and the housekeeping.
 
 1. **Claim:** the next 384 kHz recording on disk without a `bats` entry is looked for in a snapshot, without the write lock, so an idle poll writes nothing. One `UPDATE … RETURNING` then writes a claim (`{"state": "running", "claimed_at": …}`) into its entry, by its id and under the same condition, and commits; a recording claimed since the snapshot is left, and the next one is looked for. A claim older than ten minutes belongs to a worker that died and is taken over. The claim counts its attempts (`"attempt": 2` after one takeover); the claim after the third takeover writes `failed` with `attempts_exhausted` instead of analysing, so a recording a worker keeps dying on (killed for memory, a crash in native code) is given up and not taken up every ten minutes for ever. The bat worker runs one model, so what it gave up stays given up; the BirdNET worker, which can change its model, lets the new one try again (`release_exhausted`), and a second bat model would do the same.
 2. **Analyse:** no transaction is open while spectrogram, trigger and model run. They run in a thread in short steps: one block of about a second, the trigger, one batch of four windows for the model, one clip. Before each step the event loop touches the liveness watchdog, so a long recording does not make the Controller take the worker for hung.
@@ -158,6 +158,7 @@ Marking the recordings of other sample rates and counting the backlog both read 
 | --- | --- | --- |
 | The recording's file is not where its row says, or is deleted while it is read | `failed`, `file_missing` | Final: never claimed again |
 | The analysis raises | `failed`, `error` | Final |
+| The file is there but holds no audio (0 bytes, no header: what a power cut leaves of a segment) | `failed`, `error` | Final (`AudioUnreadableError`). The skeleton's policy names the case apart, so a change to it is made in one place |
 | The spectrogram or the model output holds NaN or infinity (a float file with NaN samples, wrong arithmetic) | `failed`, `error` | Final. Never `done`: a NaN level would read as silent, a NaN probability as a detection (`NonFiniteValuesError`) |
 | The file is not at 384 kHz although its row says so | `skipped`, `sample_rate_unsupported` | Final |
 | The worker dies in the middle of a recording | The `running` claim stays, with its `attempt` | Claimed again after ten minutes; after the third takeover `failed`, `attempts_exhausted` (final) |

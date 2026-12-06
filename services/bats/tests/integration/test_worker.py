@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import soundfile as sf
+from silvasonic.analysis import worker as worker_module
 from silvasonic.bats import service as service_module
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
@@ -212,7 +213,7 @@ class TestIdleRound:
                 await asyncio.sleep(0.01)
 
         writer: sqlite3.Connection | None = None
-        with patch.object(service_module, "claim_next", new=counted_claim):
+        with patch.object(worker_module, "claim_next", new=counted_claim):
             task = asyncio.create_task(service.run())
             try:
                 # The model is registered and the settings loaded: both write or may
@@ -434,7 +435,7 @@ class TestWorker:
         )
         model = fake_classifier({PIPISTRELLE: 0.9})
         refused: list[object] = []
-        real_finish = service_module.finish
+        real_finish = worker_module.finish
 
         async def locked(
             analyzer: str, recording_id: Any, state: Any, *rest: Any, **claim: Any
@@ -449,7 +450,7 @@ class TestWorker:
             return bool(refused)
 
         service = _service(tmp_path, model)
-        with patch.object(service_module, "finish", new=locked):
+        with patch.object(worker_module, "finish", new=locked):
             await _run_until([service], was_refused)
 
         entry = (await station.state(calls))["bats"]

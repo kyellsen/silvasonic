@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from silvasonic.analysis import worker as worker_module
 from silvasonic.bats import service as service_module
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import label_species_id
@@ -69,8 +70,8 @@ def _recording(number: int = 42) -> Any:
 def pull() -> Iterator[SimpleNamespace]:
     """The database statements of the worker, faked."""
     with (
-        patch.object(service_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
-        patch.object(service_module, "finish", new=AsyncMock()) as finish,
+        patch.object(worker_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
+        patch.object(worker_module, "finish", new=AsyncMock()) as finish,
         patch.object(service_module, "mark_skipped", new=AsyncMock(return_value=0)),
         patch.object(service_module, "count_pending", new=AsyncMock(return_value=0)),
         patch.object(service_module, "register_species", new=AsyncMock()) as species,
