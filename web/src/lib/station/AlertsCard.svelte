@@ -15,7 +15,10 @@ const alerts = new Query<Schemas["AlertPage"]>();
 
 function load(): void {
   if (alerts.state.kind === "unavailable") return;
-  void alerts.load(() => call(api.GET("/alerts", { params: { query: { state: ["active"] } } })));
+  // Skipped while the last read is still on its way.
+  void alerts.refresh((signal) =>
+    call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+  );
 }
 
 onMount(() => {
@@ -23,7 +26,10 @@ onMount(() => {
   const timer = setInterval(() => {
     if (document.visibilityState === "visible") load();
   }, REFRESH_MS);
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    alerts.abort();
+  };
 });
 </script>
 
