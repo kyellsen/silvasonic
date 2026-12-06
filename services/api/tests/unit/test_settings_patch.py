@@ -137,7 +137,11 @@ class TestBoundToTheContract:
         for field, (low, high) in API_STORAGE_THRESHOLD_BOUNDS.items():
             assert (storage[field]["minimum"], storage[field]["maximum"]) == (low, high)
         horizon = storage["detection_max_age_days"]["anyOf"]
-        assert {"type": "integer", "minimum": API_DETECTION_MIN_AGE_DAYS} in horizon
+        assert {
+            "type": "integer",
+            "minimum": API_DETECTION_MIN_AGE_DAYS,
+            "maximum": _maximum(StorageSettings, "detection_max_age_days"),
+        } in horizon
 
     @pytest.mark.parametrize(
         ("schema", "model", "field"),
@@ -145,6 +149,7 @@ class TestBoundToTheContract:
             ("RecordingSettings", SECTIONS["recording"], "max_microphones"),
             ("SyncSettings", SECTIONS["sync"], "bandwidth_limit_bytes_per_s"),
             ("ArchiveSettings", ArchiveSettings, "budget_bytes"),
+            ("StorageSettings", StorageSettings, "detection_max_age_days"),
         ],
     )
     def test_integer_caps_match(self, schema: str, model: type[BaseModel], field: str) -> None:
@@ -337,28 +342,38 @@ class TestWhatWouldBeDeleted:
         [
             ({"warning_percent": 60.0}, 65.0, ["warning_percent"]),
             ({"warning_percent": 60.0}, 59.0, []),
-            ({"warning_percent": 60.0}, 72.0, []),
+            ({"warning_percent": 60.0}, 72.0, ["warning_percent"]),
+            ({"critical_percent": 75.0}, 82.0, ["critical_percent"]),
+            ({"emergency_percent": 85.0}, 92.0, ["emergency_percent"]),
             (
                 {"warning_percent": 60.0, "critical_percent": 65.0},
                 66.0,
                 ["warning_percent", "critical_percent"],
             ),
             ({"warning_percent": 75.0}, 72.0, []),
+            ({"warning_percent": 75.0}, 80.0, []),
             ({"emergency_percent": 85.0}, 85.0, ["emergency_percent"]),
         ],
         ids=[
             "now-reached",
             "still-below",
-            "already-above",
+            "warning-already-above",
+            "critical-already-above",
+            "emergency-already-above",
             "two-reached",
             "raised",
+            "raised-while-above",
             "at-threshold",
         ],
     )
     def test_lowered_thresholds(
         self, after: dict[str, float], used: float, reached: list[str]
     ) -> None:
-        """A threshold counts only where the disk reaches it now and stayed below it before."""
+        """A lowered threshold counts where the disk stands at or above its new value.
+
+        The Janitor deletes down to the threshold, so a disk already above
+        the old value loses recordings too: down to the new one.
+        """
         assert lowered_thresholds(SEEDED, {**SEEDED, **after}, used) == reached
 
     @pytest.mark.parametrize(

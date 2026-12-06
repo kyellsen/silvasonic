@@ -539,9 +539,13 @@ class TestProcessorDatabaseMaintenance:
 
     @pytest.mark.parametrize("days", [800_000, 10**9, 10**30])
     async def test_retention_with_a_huge_horizon_deletes_nothing(self, days: int) -> None:
-        """A horizon past any representable date is off: no crash, no deletion."""
+        """A horizon past any representable date is off: no crash, no deletion.
+
+        The model caps the horizon at 36500 days, so the value is set past
+        its validation: the guard stays for a value that never was validated.
+        """
         svc = _make_bare_service()
-        svc._settings = StorageSettings(detection_max_age_days=days)
+        svc._settings = StorageSettings.model_construct(detection_max_age_days=days)
         stats = MagicMock()
         with patch(
             "silvasonic.processor.__main__.database_maintenance.delete_expired_detections",

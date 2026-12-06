@@ -213,8 +213,18 @@ def merged_errors(
 def lowered_thresholds(
     before: Mapping[str, Any], after: Mapping[str, Any], used_percent: float
 ) -> list[str]:
-    """The thresholds the disk now reaches that it stayed below before the change."""
-    return [field for field in THRESHOLDS if after[field] <= used_percent < before[field]]
+    """The thresholds lowered to or below the disk's use.
+
+    The Janitor deletes down to the threshold, not only from it: Defensive
+    and Panic delete batch after batch until the disk is below the new
+    value, Housekeeping one batch a cycle.  So a lowered threshold the disk
+    already stood above deletes too, down to the new value.
+    """
+    return [
+        field
+        for field in THRESHOLDS
+        if after[field] < before[field] and after[field] <= used_percent
+    ]
 
 
 def _horizon(days: int | None) -> float:

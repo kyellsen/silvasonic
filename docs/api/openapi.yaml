@@ -1366,10 +1366,13 @@ paths:
         nullable field to `null` and removes nothing. Then the whole section is
         validated, and an invalid combination, such as a window without its end, changes
         nothing. A valid change that would delete stored data at once is `409` unless
-        `confirm=true`: a lowered storage threshold the disk already reaches
-        (`would_delete_recordings`, each such threshold named with the disk's use) or a
-        shorter detection horizon (`would_delete_detections`); a disk that cannot be
-        measured for that check is `503` (`storage_unavailable`). The response is the
+        `confirm=true`: a storage threshold lowered to or below the disk's use
+        (`would_delete_recordings`, each such threshold named with the disk's use), since
+        retention deletes down to the new value even where the disk already stood above
+        the old one, or a shorter detection horizon (`would_delete_detections`). A disk
+        that cannot be measured for that check is `503` (`storage_unavailable`) without
+        `confirm`; with it, every lowered threshold counts. A confirmed deletion is logged
+        with the disk's use it was judged at. The response is the
         section as stored, every field present, read in the same transaction. Send the
         `ETag` of `GET /settings/{section}` in `If-Match`, or `*` for any version; the
         tag of a stored section that does not validate lets a patch repair it, if the
@@ -1391,7 +1394,13 @@ paths:
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
-        '503': {$ref: '#/components/responses/DatabaseBusy'}
+        '503':
+          description: >-
+            The station database stayed locked (`database_busy`; retry after `Retry-After`
+            seconds), or the recordings' filesystem cannot be measured for a lowered
+            storage threshold (`storage_unavailable`; no `Retry-After`)
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Logs ───────────────────────────────
@@ -2875,11 +2884,13 @@ components:
         detection_max_age_days:
           type: [integer, 'null']
           minimum: 0
+          maximum: 36500
           default: null
           description: >-
             Detections older than this many days are deleted in batches, with their clips;
             the hourly rollups stay (ADR-0037). 0 means never delete: every detection is
-            kept, as with `null`. A negative number of days is refused.
+            kept, as with `null`. A negative number of days is refused, and so is one past
+            36500 (a hundred years).
         cleanup_interval_s: {type: integer, minimum: 1, default: 60, readOnly: true, description: Seconds between the starts of two Janitor cycles}
         cleanup_batch_files: {type: integer, minimum: 1, default: 50, readOnly: true, description: Recordings per deletion batch; one short transaction}
         index_interval_s: {type: number, exclusiveMinimum: 0, default: 2.0, readOnly: true, description: Seconds the Indexer waits between two scans for new recordings}
@@ -3016,11 +3027,11 @@ components:
         critical_percent: {type: number, minimum: 60, maximum: 94, description: Disk use at which Defensive starts}
         emergency_percent: {type: number, minimum: 70, maximum: 95, description: Disk use at which Panic starts}
         detection_max_age_days:
-          description: '`0` or `null` keeps every detection; otherwise at least 30 days'
+          description: '`0` or `null` keeps every detection; otherwise 30 to 36500 days'
           anyOf:
             - {type: 'null'}
             - {type: integer, const: 0}
-            - {type: integer, minimum: 30}
+            - {type: integer, minimum: 30, maximum: 36500}
       additionalProperties: false
     SyncSettingsPatch:
       type: object
