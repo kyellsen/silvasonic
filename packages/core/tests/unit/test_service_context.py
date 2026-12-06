@@ -34,10 +34,15 @@ class TestServiceContextInit:
     def test_defaults(self) -> None:
         """Default values for optional parameters."""
         ctx = ServiceContext(service_name="svc", service_port=8000)
-        assert ctx.instance_id == "default"
+        assert ctx.instance_id == "svc"  # "default" names the service (one instance)
         assert ctx.workspace_path is None
         assert ctx.heartbeat_interval == DEFAULT_HEARTBEAT_INTERVAL_S
         assert ctx.skip_health_server is False
+
+    def test_explicit_default_instance_names_the_service(self) -> None:
+        """Two single-instance services never share the id "default" (one status key, one file)."""
+        ctx = ServiceContext(service_name="api", service_port=9100, instance_id="default")
+        assert ctx.instance_id == "api"
 
     def test_heartbeat_initially_none(self) -> None:
         """Heartbeat is None before setup() is called."""
@@ -92,13 +97,14 @@ class TestServiceContextSetup:
         mock_logging: MagicMock,
         mock_health_srv: MagicMock,
     ) -> None:
-        """Setup degrades gracefully when Redis is unavailable."""
+        """Without Redis the heartbeat still runs; it writes only its status file."""
         mock_redis.return_value = None
 
         ctx = ServiceContext(service_name="test", service_port=9999)
         await ctx.setup()
 
-        assert ctx.heartbeat is None
+        assert ctx.heartbeat is not None
+        assert ctx.heartbeat.redis is None
         assert ctx.resource_collector is not None
 
         await ctx.teardown()
@@ -291,7 +297,7 @@ class TestServiceContextRedisRetry:
         mock_logging: MagicMock,
         mock_health_srv: MagicMock,
     ) -> None:
-        """Redis fails at start and twice more, then answers: the heartbeat starts."""
+        """Redis fails at start and twice more, then answers: the heartbeat publishes there."""
         mock_redis.return_value = None
         mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
         redis_cls = _fake_redis_class([ConnectionError("down"), OSError("dns"), True])
@@ -302,13 +308,14 @@ class TestServiceContextRedisRetry:
             meta = {"recording": True}
             ctx.set_meta_provider(lambda: meta)  # registered while still deferred
 
-            assert ctx.heartbeat is None  # not started while Redis is down
+            assert ctx.heartbeat is not None  # runs from setup on, file only
+            assert ctx.heartbeat.redis is None  # no Redis while it is down
             assert ctx._redis_retry_task is not None
             await asyncio.wait_for(ctx._redis_retry_task, timeout=2.0)
 
             client = redis_cls.from_url.return_value
             assert client.ping.await_count == 3
-            assert ctx.heartbeat is not None  # started after Redis answered
+            assert ctx.heartbeat.redis is client  # attached after Redis answered
             assert ctx.heartbeat._task is not None
             # The loop publishes with the meta provider registered before.
             for _ in range(100):
@@ -346,10 +353,14 @@ class TestServiceContextRedisRetry:
             with patch(
                 "silvasonic.core.service_context.asyncio.sleep", new_callable=AsyncMock
             ) as mock_sleep:
-                await ctx._start_heartbeat_when_reachable(redis_cls.from_url.return_value)
+                assert ctx.heartbeat is not None
+                await ctx._attach_redis_when_reachable(
+                    ctx.heartbeat, redis_cls.from_url.return_value
+                )
             delays = [call.args[0] for call in mock_sleep.await_args_list]
             assert delays == [1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0]
             assert ctx.heartbeat is not None
+            assert ctx.heartbeat.redis is redis_cls.from_url.return_value
             assert ctx.heartbeat._task is not None
 
             await ctx.teardown()
@@ -380,7 +391,8 @@ class TestServiceContextRedisRetry:
             await ctx.teardown()
 
             assert task.done()
-            assert ctx.heartbeat is None
+            assert ctx.heartbeat is not None
+            assert ctx.heartbeat.redis is None
 
     @pytest.mark.asyncio
     @patch("silvasonic.core.service_context.start_health_server")
@@ -394,12 +406,13 @@ class TestServiceContextRedisRetry:
         mock_logging: MagicMock,
         mock_health_srv: MagicMock,
     ) -> None:
-        """A URL no client can be built from leaves the heartbeat off, no retry."""
+        """A URL no client can be built from leaves Redis off, no retry; the file stays."""
         mock_redis.return_value = None
 
         ctx = ServiceContext(service_name="test", service_port=9999, redis_url="not-a-url")
         await ctx.setup()
 
-        assert ctx.heartbeat is None
+        assert ctx.heartbeat is not None
+        assert ctx.heartbeat.redis is None
         assert ctx._redis_retry_task is None
         await ctx.teardown()

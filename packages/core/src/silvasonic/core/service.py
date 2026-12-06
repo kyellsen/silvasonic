@@ -71,7 +71,7 @@ class SilvaService:
         service_port: TCP port for the ``/healthy`` endpoint.
 
     Args:
-        instance_id: Unique instance identifier (default: ``"default"``).
+        instance_id: Unique instance identifier; ``"default"`` names the service.
         workspace_path: Optional path for storage monitoring.
         redis_url: Redis connection URL.
         heartbeat_interval: Seconds between heartbeat publishes.
