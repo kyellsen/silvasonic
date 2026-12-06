@@ -121,6 +121,17 @@ systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 
 - No network calls, no containers, no filesystem side-effects.
 - Each test should run in < 1 second.
 
+### Architecture Rules
+
+Unit tests in `tests/unit/test_gate_*.py` hold module boundaries that no
+single service's tests see, so `just c` fails when one is crossed. Each lists
+today's deviations by name with the reason; a new deviation is an edit to
+that list, visible in review.
+
+| Test | Rule |
+|---|---|
+| `test_gate_orm_ddl.py` | The SQLAlchemy models of the station and the fleet database describe the tables their migrations build: columns in order, storage type, `NOT NULL`, primary, foreign and unique keys. It builds both databases in memory with the standard library's `sqlite3`, the one database a unit test may open. |
+
 ### Integration Tests
 
 - Use the `station_db` fixture (a SQLite file per test process) for the database and `testcontainers` for Redis.
