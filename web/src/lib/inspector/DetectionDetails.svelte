@@ -56,7 +56,7 @@ function play(): void {
     </div>
   </div>
 
-  {#if detection.clip_url && !player.mediaUnavailable}
+  {#if detection.clip_url && !player.failedOn(detection.clip_url)}
     <Button class="w-full" onclick={play}>
       <Play aria-hidden="true" />{m.detection_play()}
     </Button>

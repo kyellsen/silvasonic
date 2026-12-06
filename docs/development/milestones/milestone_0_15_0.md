@@ -62,7 +62,7 @@ The milestone needs v0.9.0 (data model with taxon groups and model provenance) a
 
 - [x] Discover › Bats in the web interface shows bat detections ([Shell and Interaction Model](../../arch/web_interface_shell.md)) (the group switch All · Birds · Bats filters by taxon group, `10deb1ab`, `web/src/lib/discover/filters.test.ts`; Timeline marks and filters recordings with ultrasonic activity, `b9707aa0`, `9ce3fe92`)
 - [ ] Spectrogram of an ultrasonic detection, drawn on the station (first candidate of ADR-0045). Built: the station draws a recording's spectrogram from the Raw stream, ultrasound included, in NumPy (`GET /recordings/{id}/spectrogram`, `b46db726`); Timeline and a recording's inspector show it up to 150 kHz (`271a0508`). Left: a detection's inspector plays the clip but shows no spectrogram of it. Whether the drawing needs a Rust kernel (ADR-0045) is not measured
-- [ ] Bats made audible for listening (heterodyne or time expansion), computed on the station. Not built
+- [ ] Bats made audible for listening by time expansion, in the app: the raw samples played at a tenth of their rate, for clips and short windows (decided 2026-12-06 after a probe in Chromium and Firefox, [Listening to bats](../../arch/frontend_features.md#listening-to-bats-time-expansion)). Not built
 
 ---
 
