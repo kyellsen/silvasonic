@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.schemas.settings import (
     BirdnetSettings,
+    RecordingSettings,
     RejectedField,
     StorageSettings,
     SyncSettings,
@@ -160,6 +161,23 @@ class TestStorageThresholdOrder:
         """Raising only ``warning_percent`` above the default critical fails."""
         with pytest.raises(ValidationError, match="must rise strictly"):
             StorageSettings(warning_percent=85.0)
+
+
+@pytest.mark.unit
+class TestRecordingSettingsBounds:
+    """Bounds of ``RecordingSettings.max_microphones``, as the Station API contract says."""
+
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_max_microphones_below_one_rejected(self, value: int) -> None:
+        """A station that may record from no microphone is a typo, not a setting."""
+        with pytest.raises(ValidationError, match="max_microphones"):
+            RecordingSettings(max_microphones=value)
+
+    @pytest.mark.parametrize("value", [1, 5, 16])
+    def test_max_microphones_from_one_accepted(self, value: int) -> None:
+        """One microphone and up is valid; the default is 5."""
+        assert RecordingSettings(max_microphones=value).max_microphones == value
+        assert RecordingSettings().max_microphones == 5
 
 
 @pytest.mark.unit
