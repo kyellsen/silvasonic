@@ -40,3 +40,15 @@ test("a server whose /info does not answer is taken for a station", async ({ pag
   await expect(page.getByTestId("fleet-pending")).toHaveCount(0);
   await expect(page.getByTestId("station-identity-line")).toContainText(recorded.station.name);
 });
+
+test("a slow /info gets a quiet loading state until it answers", async ({ page }) => {
+  await playBack(page);
+  await page.route("**/api/v1/info", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await route.fulfill({ json: { ...recorded.info, capabilities: ["fleet"] } });
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("start-loading")).toContainText("Loading");
+  await expect(page.getByTestId("fleet-pending")).toBeVisible();
+  await expect(page.getByTestId("start-loading")).toHaveCount(0);
+});
