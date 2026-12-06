@@ -137,18 +137,18 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Tasks
 
-- [ ] A second generated client from `docs/api/fleet-openapi.yaml`, checked by the gate like the first
-- [ ] The app asks `GET /info` at start and shows the Console's navigation when `capabilities` contains `fleet`
-- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today
-- [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens
-- [ ] Interface text in the message catalogues (English, German)
+- [x] A second generated client from `docs/api/fleet-openapi.yaml`, checked by the gate like the first (ef0826fa; `gen:api:check` in `pnpm run gate` compares `web/src/lib/api/fleet-schema.d.ts`)
+- [x] The app asks `GET /info` at start and shows the Console's navigation when `capabilities` contains `fleet` (3136491c; `web/e2e/mode.spec.ts`)
+- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today (built in 3e6bdd51 with state, last contact, microphones, storage use, cleanup forecast, waiting uploads, software version and open alerts, `web/e2e/fleet.spec.ts`; the clock and today's detections are not on the card yet)
+- [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens (not started)
+- [x] Interface text in the message catalogues (English, German) (3e6bdd51; the `fleet_*` messages of `web/messages/en.json` and `de.json`, the German page in `web/e2e/fleet.spec.ts`; the detail page brings its own with its route)
 - [x] The static build is copied into the fleet server's image and served by it
 
 ### Test
 
-- [ ] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows
-- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport
-- [ ] End-to-end: the same build in front of a station still shows the Station app
+- [x] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows (3e6bdd51, 9f31ed40; `web/src/lib/fleet/stations.test.ts`, `words.test.ts` in `pnpm run gate`)
+- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport (`web/e2e/fleet.spec.ts` shows both states of the list on a desktop and a phone viewport, against answers in the contract's shapes played back in the browser, not a running fleet server; the detail page is not built)
+- [x] End-to-end: the same build in front of a station still shows the Station app (3136491c; `web/e2e/mode.spec.ts`, `web/e2e/fleet.spec.ts`)
 
 ---
 
