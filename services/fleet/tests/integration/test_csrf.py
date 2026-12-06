@@ -17,7 +17,7 @@ from silvasonic.fleet.settings import FleetServerSettings
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._support import PREFIX, Contract, FakeClock, Fleet, bearer, build_report
+from ._support import CONSOLE, PREFIX, Contract, FakeClock, Fleet, bearer, build_report
 
 #: Every operation of the admin listener that changes something.  ``{station}``
 #: and ``{token}`` are replaced by ids that exist; the alert id is any.
@@ -124,11 +124,79 @@ class TestTheAdminListener:
 
         assert response.status_code == 204
 
+    @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+    async def test_only_a_post_of_a_report_is_exempt(
+        self, browser: httpx.AsyncClient, method: str
+    ) -> None:
+        """A route added later on the path with another method is not exempt by accident."""
+        response = await browser.request(method, PREFIX + "/reports")
+
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize("path", ["/reports/", "/Reports"])
+    async def test_the_exemption_is_the_exact_path(
+        self, browser: httpx.AsyncClient, path: str
+    ) -> None:
+        response = await browser.post(PREFIX + path)
+
+        assert response.status_code == 403
+
     async def test_an_unknown_path_is_refused_as_well(self, browser: httpx.AsyncClient) -> None:
         """The check knows no routes, so a route added later is covered by it."""
         response = await browser.post(PREFIX + "/nowhere")
 
         assert response.status_code == 403
+
+
+@pytest.mark.integration
+class TestTheOrigin:
+    """With the header, the browser must still say the request is the Console's own."""
+
+    @pytest.mark.parametrize("site", ["cross-site", "same-site", "CROSS-SITE"])
+    async def test_a_request_from_another_site_is_refused(self, app: FastAPI, site: str) -> None:
+        async with _client(app, **CONSOLE, **{"Sec-Fetch-Site": site}) as http:
+            response = await http.post(PREFIX + "/station-tokens", json={"name": "Garten Süd"})
+
+        assert response.status_code == 403
+        assert response.json()["code"] == "csrf_rejected"
+
+    @pytest.mark.parametrize("site", ["same-origin", "none"])
+    async def test_the_own_origin_and_the_user_pass(self, app: FastAPI, site: str) -> None:
+        async with _client(app, **CONSOLE, **{"Sec-Fetch-Site": site}) as http:
+            response = await http.post(PREFIX + "/station-tokens", json={"name": "Garten Süd"})
+
+        assert response.status_code == 201
+
+    @pytest.mark.parametrize(
+        ("origin", "status"),
+        [("http://fleet", 201), ("http://attacker.example", 403), ("null", 403)],
+    )
+    async def test_without_sec_fetch_site_the_origin_decides(
+        self, app: FastAPI, origin: str, status: int
+    ) -> None:
+        """An older browser sends ``Origin`` alone; it must name the host asked."""
+        async with _client(app, **CONSOLE, Origin=origin) as http:
+            response = await http.post(PREFIX + "/station-tokens", json={"name": "Garten Süd"})
+
+        assert response.status_code == status
+
+    async def test_sec_fetch_site_outranks_the_origin(self, app: FastAPI) -> None:
+        headers = {**CONSOLE, "Sec-Fetch-Site": "cross-site", "Origin": "http://fleet"}
+        async with _client(app, **headers) as http:
+            response = await http.post(PREFIX + "/station-tokens", json={"name": "Garten Süd"})
+
+        assert response.status_code == 403
+
+    async def test_a_report_from_another_site_is_taken(
+        self, app: FastAPI, secret: str, clock: FakeClock, example: dict[str, Any]
+    ) -> None:
+        """The station's token is its proof; the origin headers are a browser's."""
+        async with _client(app, **{"Sec-Fetch-Site": "cross-site"}) as http:
+            response = await http.post(
+                PREFIX + "/reports", json=build_report(example, clock()), headers=bearer(secret)
+            )
+
+        assert response.status_code == 204
 
 
 @pytest.mark.integration

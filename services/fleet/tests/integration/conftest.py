@@ -19,7 +19,7 @@ from silvasonic.fleet.tokens import create_token
 from silvasonic.fleet.watch import Watch
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from ._support import CONSOLE, Contract, FakeClock, Fleet, Outbox
+from ._support import CONSOLE, HOST, Contract, FakeClock, Fleet, Outbox
 
 
 @pytest.fixture
@@ -30,8 +30,8 @@ def clock() -> FakeClock:
 
 @pytest.fixture
 def settings(tmp_path: Path) -> FleetServerSettings:
-    """The defaults, on a database file of the test."""
-    return FleetServerSettings(DB_PATH=tmp_path / "fleet.db")
+    """The defaults, on a database file of the test, answering to the test clients' host."""
+    return FleetServerSettings(DB_PATH=tmp_path / "fleet.db", ADMIN_HOSTNAMES=f"{HOST},localhost")
 
 
 @pytest.fixture

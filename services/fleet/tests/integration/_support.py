@@ -29,6 +29,9 @@ FLEET_URI = "fleet-openapi.yaml"
 #: The header the Console sends with every request (ADR-0034, :mod:`silvasonic.fleet.csrf`).
 CONSOLE = {"X-Silvasonic-Csrf": "1"}
 
+#: The host name of the test clients (``http://fleet``), which ``settings`` lets in.
+HOST = "fleet"
+
 #: The moment the tests start at: the contract's example report was just sent.
 T0 = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
 

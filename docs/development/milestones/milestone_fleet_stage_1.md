@@ -142,7 +142,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 - [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today
 - [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens
 - [ ] Interface text in the message catalogues (English, German)
-- [ ] The static build is copied into the fleet server's image and served by it
+- [x] The static build is copied into the fleet server's image and served by it
 
 ### Test
 

@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.routing import APIRoute
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
 from silvasonic.fleet.app import create_app
+from silvasonic.fleet.csrf import SAFE_METHODS, TOKEN_REQUESTS
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import API_PREFIX
 from silvasonic.fleet.settings import FleetServerSettings
@@ -112,3 +114,57 @@ class TestContractCoverage:
     def test_contract_version_matches_the_schemas(self, fleet_contract: dict[str, Any]) -> None:
         """The shapes in silvasonic.core.schemas.fleet name the contract version they follow."""
         assert fleet_contract["info"]["version"] == FLEET_API_VERSION
+
+
+#: The contract's answer to a write that does not prove the Console sent it.
+CSRF_REJECTED = {"$ref": "#/components/responses/CsrfRejected"}
+
+
+def _server_writes(tmp_path: Path) -> set[Operation]:
+    """Every route that changes something, the reserved ones included."""
+    settings = FleetServerSettings(DB_PATH=tmp_path / "unused.db")
+    engine = create_fleet_engine(settings.DB_PATH)
+    app = create_app(settings, engine=engine, reader=engine)
+    return {
+        (method, route.path.removeprefix(API_PREFIX))
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path.startswith(API_PREFIX + "/")
+        for method in set(route.methods or ()) - SAFE_METHODS
+    }
+
+
+@pytest.mark.unit
+class TestTheCsrfRefusalIsDeclared:
+    """The contract's 403 entries follow the CSRF check, which knows no routes."""
+
+    def test_every_write_of_the_contract_declares_the_refusal_but_the_report(
+        self, fleet_contract: dict[str, Any]
+    ) -> None:
+        writes = {
+            (method, path)
+            for method, path in _contract_operations(fleet_contract)
+            if method not in SAFE_METHODS
+        }
+        declaring = {
+            (method, path)
+            for method, path in writes
+            if fleet_contract["paths"][path][method.lower()]["responses"].get("403")
+            == CSRF_REJECTED
+        }
+        exempt = {(method, path.removeprefix(API_PREFIX)) for method, path in TOKEN_REQUESTS}
+
+        assert declaring == writes - exempt
+        assert exempt <= writes, "the exemption names an operation of the contract"
+
+    def test_every_write_route_of_the_server_is_in_the_contract_with_its_refusal(
+        self, fleet_contract: dict[str, Any], tmp_path: Path
+    ) -> None:
+        """A write route added to the server and the contract gets its 403 entry, too.
+
+        The catch-all of station resources answers ``module_unavailable`` and is
+        no operation of the contract.
+        """
+        contract = _contract_operations(fleet_contract)
+        for method, path in (_server_writes(tmp_path) & contract) - {("POST", "/reports")}:
+            responses = fleet_contract["paths"][path][method.lower()]["responses"]
+            assert responses.get("403") == CSRF_REJECTED, f"{method} {path}"
