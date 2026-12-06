@@ -18,7 +18,9 @@ One warning says nothing about the recording and is logged at info level
 only, neither counted nor kept as the last line: the input's
 ``Guessed Channel Layout``.  FFmpeg 7.1 prints it once per start for every
 input that names its channel count but not their layout, which every ALSA
-device does (``libavdevice/alsa_dec.c``) and so does a WAV file.
+device does (``libavdevice/alsa_dec.c``) and so does a WAV file.  Only
+7.1's wording is matched, the FFmpeg of the Recorder image; 6.1 words it
+``Guessed Channel Layout for Input Stream #0.0 : mono`` and still counts.
 """
 
 from __future__ import annotations
