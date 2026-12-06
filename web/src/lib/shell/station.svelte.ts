@@ -5,26 +5,10 @@
 // yet is asked for once and then left alone.
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { type Dot, dotOf } from "./dot.ts";
 
 /** How often the present state is read again. */
 export const REFRESH_MS = 30_000;
-
-/** The status dot of the header (web_interface_shell.md §2). `unknown`: the station does not report live status. */
-export type Dot = "ok" | "degraded" | "error" | "unknown";
-
-/**
- * The dot for a live status: green while every expected microphone records
- * and the clock is synchronised, amber when a microphone does not record or
- * the clock is not synchronised, red when no microphone records. A station
- * that expects no microphone records nothing either: red, never green.
- */
-export function dotOf(status: Schemas["StationStatus"] | null): Dot {
-  if (!status) return "unknown";
-  const { recording_count, expected_count } = status.recording;
-  if (recording_count === 0) return "error";
-  if (recording_count < expected_count || status.clock.synced === false) return "degraded";
-  return "ok";
-}
 
 class StationState {
   readonly info = new Query<Schemas["Info"]>();

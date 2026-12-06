@@ -8,8 +8,10 @@ import { Query } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "#lib/shell/AlertList.svelte";
-import { REFRESH_MS } from "#lib/shell/station.svelte.ts";
+import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
+import { stationAlertHref } from "#lib/shell/station-alerts.ts";
 
 const alerts = new Query<Schemas["AlertPage"]>();
 
@@ -45,7 +47,12 @@ onMount(() => {
           {m.notifications_none()}
         </p>
       {:else}
-        <AlertList alerts={page.items} />
+        <AlertList
+          alerts={page.items}
+          now={range.now}
+          microphoneName={(id) => station.microphoneName(id)}
+          href={stationAlertHref}
+        />
       {/if}
     {/snippet}
   </QueryView>
