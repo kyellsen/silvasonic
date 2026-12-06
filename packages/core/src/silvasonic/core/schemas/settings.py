@@ -242,7 +242,10 @@ class BirdnetSettings(BaseModel):
     #: Below the 3 s analysis window, or the window step would be 0 or less.
     overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
     sensitivity: float = 1.0
-    thread_count: int = Field(1, ge=1)
+    #: Inference threads of the model, read when a model loads. At most the
+    #: reference station's four cores; above the worker's CPU limit
+    #: (ADR-0020) more threads are only throttled.
+    thread_count: int = Field(1, ge=1, le=4)
     processing_order: Literal["oldest_first", "newest_first"] = "oldest_first"
 
 

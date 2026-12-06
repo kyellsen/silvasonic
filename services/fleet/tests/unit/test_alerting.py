@@ -50,8 +50,8 @@ def _verdict(
     """The verdict ``age`` after the report arrived."""
     arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
     station = _station(document, last_report_at=arrived)
-    started_at = arrived - timedelta(days=1) if listened else arrived + age
-    rule = SilenceRule.at(arrived + age, started_at=started_at, silent_after=PERIOD)
+    since = arrived - timedelta(days=1) if listened else arrived + age
+    rule = SilenceRule.at(arrived + age, listening_since=since, silent_after=PERIOD)
     return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD)
 
 
