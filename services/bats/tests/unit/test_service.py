@@ -7,6 +7,7 @@ import itertools
 import os
 import time
 import uuid
+import weakref
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ import numpy as np
 import pytest
 from silvasonic.bats import service as service_module
 from silvasonic.bats.model import ModelFileError
-from silvasonic.bats.selftest import SelfTestResult
+from silvasonic.bats.selftest import SelfTestError, SelfTestResult
 from silvasonic.bats.service import HOUSEKEEPING_INTERVAL_S, SKIP_BATCH, BatsService
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
@@ -292,6 +293,42 @@ class TestModelStart:
         assert status["components"]["bats"]["healthy"] is False
         assert "different license" in status["components"]["bats"]["details"]
         assert service.get_extra_meta()["model"] is None
+
+    @pytest.mark.parametrize("cause", ["self-test", "model row"])
+    async def test_a_held_worker_keeps_no_reference_to_the_failed_model(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, cause: str
+    ) -> None:
+        """Its ONNX session would take up to 300 MB of the 512 MB for as long as it holds."""
+        refs: list[weakref.ref[Any]] = []
+
+        def open_model(*_: Any) -> Any:
+            model = fake_classifier()
+            refs.append(weakref.ref(model))
+            return model
+
+        def check(model: Any) -> SelfTestResult:
+            if cause == "self-test":
+                raise SelfTestError("the logits miss the golden values")
+            return PASSED
+
+        alive: list[bool] = []
+
+        async def hold(component: str, details: str) -> None:
+            alive.append(any(ref() is not None for ref in refs))
+
+        if cause == "model row":
+            pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
+        service = _service(tmp_path)
+        # Plain functions, not mocks: a mock would keep the model in its call list
+        with (
+            patch.object(service_module, "BsgBatModel", new=open_model),
+            patch.object(service_module, "self_test", new=check),
+            patch.object(service, "hold_unhealthy", new=hold),
+        ):
+            await service.run()
+        assert len(refs) == 1
+        assert alive == [False]
+        pull.claim.assert_not_called()
 
     async def test_a_held_worker_stays_until_it_is_stopped(
         self, tmp_path: Path, pull: SimpleNamespace

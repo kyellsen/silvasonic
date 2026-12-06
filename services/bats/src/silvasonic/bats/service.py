@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import traceback
 import uuid
 from pathlib import Path
 from typing import Any
@@ -400,20 +401,40 @@ class BatsService(SilvaService):
         finally:
             await super()._teardown()
 
-    async def run(self) -> None:
-        """Open the model, then analyse recordings until shutdown."""
-        self.health.update_status("bats", True, "loading model")
+    async def _ready_model(self) -> Classifier | None:
+        """Open the model and register its row; ``None`` once a held worker is stopped.
+
+        Weights that are not the pinned file, arithmetic that misses the
+        golden values, a row that describes the model differently: a restart
+        fails the same way, so the worker holds instead of ending
+        (``hold_unhealthy``), and the next start of its container tries again.
+
+        It lets go of the failed model before it holds, so that a held worker
+        keeps no ONNX session in its memory limit. The exception's frames
+        (the self-test's in the executor among them) hold the model as a
+        local, and the event loop and the executor's future keep the
+        exception after the ``except`` clause: their locals are cleared.
+        """
+        model: Classifier | None = None
         try:
             model = await self._open_model()
             # Results are stored only under a row that describes this model (ADR-0046)
             await self._register_model(model.provenance)
+            return model
         except Exception as e:
-            # Weights that are not the pinned file, arithmetic that misses the
-            # golden values, a row that describes the model differently: a
-            # restart fails the same way, so the worker holds instead of
-            # ending, and the next start of its container tries again.
-            log.error("bats.init_failed", error=str(e))
-            await self.hold_unhealthy("bats", str(e))
+            reason = str(e)
+            log.error("bats.init_failed", error=reason)
+            traceback.clear_frames(e.__traceback__)
+        del model
+        self._model = None
+        await self.hold_unhealthy("bats", reason)
+        return None
+
+    async def run(self) -> None:
+        """Open the model, then analyse recordings until shutdown."""
+        self.health.update_status("bats", True, "loading model")
+        model = await self._ready_model()
+        if model is None:
             return
 
         self._provenance = model.provenance
