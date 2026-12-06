@@ -93,7 +93,8 @@ onMount(() => {
             <section data-section={section.name}>
               <h3 class="mb-1 text-sm font-medium">{section.title}</h3>
               {#if section.problem}
-                <div class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm" role="alert">
+                <!-- No live region: the page reads this once, nothing arrives later. -->
+                <div class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm" data-testid="settings-invalid">
                   <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
                   <div class="min-w-0">
                     <p class="text-danger-text">{problemText(section.problem)}</p>

@@ -56,6 +56,19 @@ describe("settings fields", () => {
     expect(formatSetting("sync.archive.release_silent", ["a", "b"], "en")).toBe("a, b");
   });
 
+  it("words an empty text, a zero that means never, and a day", () => {
+    expect(formatSetting("station.name", "", "en")).toBe("Not set");
+    expect(formatSetting("storage.wal_checkpoint_interval_s", 0, "en")).toBe("Never");
+    expect(formatSetting("storage.cleanup_interval_s", 0, "en")).toBe("0 sec");
+    expect(formatSetting("sync.archive.budget_start", "2026-12-06", "en")).toBe("Dec 6, 2026");
+    expect(formatSetting("sync.archive.budget_end", "2026-02-30", "en")).toBe("2026-02-30");
+  });
+
+  it("takes no word from Object.prototype", () => {
+    expect(formatSetting("birdnet.model", "constructor", "en")).toBe("constructor");
+    expect(formatSetting("storage.toString", null, "en")).toBe("Not set");
+  });
+
   it("gives a nested object rows of its own and keeps a window whole", () => {
     const rows = settingRows(
       "sync",
@@ -95,12 +108,16 @@ describe("settings fields", () => {
       problem([
         { pointer: "/overlap_s", code: "out_of_range", detail: "Input should be less than 3" },
         { pointer: "/overlap_s", code: "invalid" },
-        { pointer: "", code: "invalid", detail: "thresholds must rise" },
+        { pointer: "", code: "invalid" },
+        { pointer: "/sensitivity", code: "a_later_code", detail: "Words of the station" },
+        { pointer: "/thread_count", code: "a_later_code" },
       ]),
     );
     expect(rows.map((row) => [row.term, row.value])).toEqual([
-      ["Window overlap", "Input should be less than 3; invalid"],
-      ["The section as a whole", "thresholds must rise"],
+      ["Window overlap", "Out of the allowed range; Not accepted"],
+      ["The section as a whole", "Not accepted"],
+      ["Sensitivity", "Words of the station"],
+      ["Threads", "a_later_code"],
     ]);
     expect(pointerLabel("sync", "/archive/budget_bytes")).toBe("Upload budget");
   });
