@@ -317,11 +317,25 @@ class TestModelStart:
 
         alive: dict[str, bool] = {}
 
+        async def still_alive() -> bool:
+            """Whether a model outlives the first turns of the wait.
+
+            The executor thread drops its finished task, which holds the
+            model, only after it has woken the event loop, and the loop lets
+            go of the failed future only once the step that raised has ended.
+            """
+            deadline = time.monotonic() + 2.0
+            while any(ref() is not None for ref in refs):
+                if time.monotonic() > deadline:
+                    return True
+                await asyncio.sleep(0.001)
+            return False
+
         async def hold(component: str, details: str) -> None:
-            alive["hold"] = any(ref() is not None for ref in refs)
+            alive["hold"] = await still_alive()
 
         async def wait(seconds: float) -> None:
-            alive["retry"] = any(ref() is not None for ref in refs)
+            alive["retry"] = await still_alive()
             service._shutdown_event.set()
 
         if cause == "model row":
