@@ -1,0 +1,186 @@
+<script lang="ts">
+// Discover › Species: the species of the group heard in the time range, as
+// cards with picture, names, detections and the last time heard. A card
+// leads to the species' page. The order and a search by name are in the
+// address (lib/discover/grid.ts) beside the range and the group.
+//
+// A few hundred species stay usable on a phone: the cards come 48 at a time
+// with *Show more*, the search narrows them on the station (`q`), and a
+// picture is read only once its card comes near the screen.
+//
+// "All" means the animal species: sound classes such as engines or speech
+// are no species and stay in the list of detections (filters.ts).
+import { untrack } from "svelte";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Listing } from "#lib/api/listing.svelte.ts";
+import ListFooter from "#lib/components/ListFooter.svelte";
+import Panel from "#lib/components/Panel.svelte";
+import QueryView from "#lib/components/QueryView.svelte";
+import SelectField from "#lib/components/SelectField.svelte";
+import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
+import { type Group, groupOf, speciesCategories, withGroup } from "#lib/discover/filters.ts";
+import {
+  type GridChoice,
+  ORDER_PARAM,
+  ORDERS,
+  type Order,
+  parseGrid,
+  SEARCH_MAX,
+  withGrid,
+} from "#lib/discover/grid.ts";
+import SpeciesCard from "#lib/discover/SpeciesCard.svelte";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { speciesPath } from "#lib/shell/nav.ts";
+import { goto } from "$app/navigation";
+import { page } from "$app/state";
+
+/** Cards per request: a whole number of rows at two, three, four and six across. */
+const PAGE_SIZE = 48;
+/** How long typing rests before the search is asked for. */
+const SEARCH_PAUSE_MS = 300;
+
+const ORDER_LABELS: Record<Order, () => string> = {
+  count: () => m.discover_order_count(),
+  recent: () => m.discover_order_recent(),
+  name: () => m.discover_order_name(),
+};
+
+const listing = new Listing<Schemas["Species"]>();
+
+let group = $derived(groupOf(page.url.searchParams));
+let choice = $derived(parseGrid(page.url.searchParams));
+let key = $derived(`${group}|${choice.order}|${choice.search}`);
+
+function load(): void {
+  const from = range.window.from.toISOString();
+  const to = range.window.to.toISOString();
+  const category = speciesCategories(group);
+  const { order, search } = choice;
+  void listing.load((cursor) =>
+    call(
+      api.GET("/species", {
+        params: {
+          query: {
+            from,
+            to,
+            category,
+            q: search === "" ? undefined : search,
+            sort: ORDER_PARAM[order],
+            limit: PAGE_SIZE,
+            cursor,
+          },
+        },
+      }),
+    ),
+  );
+}
+
+// Reads again when the range, the group, the order or the search changes;
+// the clock alone does not, so that the cards do not move under the reader.
+$effect(() => {
+  void range.key;
+  void key;
+  untrack(load);
+});
+
+function hrefOf(chosen: Group): string {
+  return addressOf(withGroup(page.url.searchParams, chosen));
+}
+
+function addressOf(params: URLSearchParams): string {
+  const search = params.toString();
+  return `${page.url.pathname}${search === "" ? "" : `?${search}`}`;
+}
+
+function set(change: Partial<GridChoice>, replace = false): void {
+  const params = withGrid(page.url.searchParams, { ...choice, ...change });
+  // The page stays the same: scroll position and focus stay where they are.
+  void goto(addressOf(params), { replace, reset: false });
+}
+
+// The search field: what is typed, and the address once typing rests. Typing
+// replaces the address rather than adding a step to the history per letter.
+let typed = $state(untrack(() => choice.search));
+let pause: ReturnType<typeof setTimeout> | null = null;
+
+$effect(() => {
+  // Back and forward change the search under the field: follow it.
+  const search = choice.search;
+  untrack(() => {
+    if (pause === null && typed.trim() !== search) typed = search;
+  });
+});
+
+function oninput(): void {
+  if (pause !== null) clearTimeout(pause);
+  pause = setTimeout(() => {
+    pause = null;
+    set({ search: typed }, true);
+  }, SEARCH_PAUSE_MS);
+}
+
+$effect(() => () => {
+  if (pause !== null) clearTimeout(pause);
+});
+
+let orderOptions = $derived(
+  ORDERS.map((order) => ({ value: order, label: ORDER_LABELS[order]() })),
+);
+</script>
+
+<DiscoverHead {hrefOf} />
+
+<form
+  aria-label={m.discover_filters()}
+  class="mb-5 grid grid-cols-2 items-end gap-3 lg:grid-cols-4"
+  onsubmit={(event) => event.preventDefault()}
+  role="search"
+  data-testid="species-filters"
+>
+  <label class="col-span-2 block min-w-0 text-sm">
+    <span class="text-muted-foreground">{m.discover_species_search()}</span>
+    <input
+      type="search"
+      class="mt-1 block h-11 w-full min-w-0 rounded-md border border-input bg-background px-3 text-base"
+      placeholder={m.discover_species_search_hint()}
+      maxlength={SEARCH_MAX}
+      autocomplete="off"
+      bind:value={typed}
+      {oninput}
+      data-testid="species-search"
+    />
+  </label>
+  <div class="col-span-2 lg:col-span-1">
+    <SelectField
+      label={m.list_sort()}
+      value={choice.order}
+      options={orderOptions}
+      onchange={(value) => set({ order: value as Order })}
+      testid="species-order"
+    />
+  </div>
+</form>
+
+<Panel title={m.discover_species_title()} follows="range">
+  <QueryView state={listing.state} lines={8}>
+    {#snippet children(shown)}
+      {#if shown.items.length === 0}
+        <p class="text-sm text-muted-foreground" data-testid="species-none">
+          {choice.search === "" ? m.overview_top_species_none() : m.discover_species_none_search()}
+        </p>
+      {:else}
+        <ul
+          class="grid grid-cols-2 gap-3 transition-opacity aria-busy:opacity-60 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-6"
+          aria-busy={listing.busy}
+          data-testid="species-grid"
+        >
+          {#each shown.items as species (species.id)}
+            <li><SpeciesCard {species} href={range.href(speciesPath(species.id))} /></li>
+          {/each}
+        </ul>
+        <ListFooter {listing} {shown} failed={m.discover_species_more_failed()} />
+      {/if}
+    {/snippet}
+  </QueryView>
+</Panel>
