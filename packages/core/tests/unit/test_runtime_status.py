@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from silvasonic.core.runtime_status import (
+    MAX_STATUS_BYTES,
     STATUS_FILE,
     Freshness,
     RuntimeSettings,
@@ -206,14 +207,46 @@ class TestFreshness:
         mono.now += 5.0
         assert freshness.ages([status]) == {"api": pytest.approx(5.0)}
 
-    def test_changed_file_is_fresh(self) -> None:
-        """A new mtime resets the age, whatever its value."""
+    def test_changed_file_is_as_old_as_its_mtime(self) -> None:
+        """A file written just before this look is fresh."""
         mono, wall = _Clock(100.0), _Clock(1_000.0)
         freshness = Freshness(monotonic=mono, wall=wall)
-        freshness.ages([StatusFile("api", b"", int(900e9))])
+        freshness.ages([StatusFile("api", b"", int(990e9))])
         mono.now += 60.0
-        # Even an mtime that went backwards (wall clock set back) counts as a change.
-        assert freshness.ages([StatusFile("api", b"", int(10e9))]) == {"api": 0.0}
+        wall.now += 60.0
+        assert freshness.ages([StatusFile("api", b"", int(1_058e9))]) == {"api": pytest.approx(2.0)}
+
+    def test_after_a_long_gap_a_dead_writer_is_stale(self) -> None:
+        """Written once after the last look, then dead: a look 300 s later sees it old.
+
+        The API looks only when asked; a Recorder that wrote a last beat
+        just after one request and then died must not look alive at the next.
+        """
+        mono, wall = _Clock(100.0), _Clock(1_000.0)
+        freshness = Freshness(monotonic=mono, wall=wall)
+        freshness.ages([StatusFile("mic", b"", int(995e9))])
+        mono.now += 300.0
+        wall.now += 300.0
+        ages = freshness.ages([StatusFile("mic", b"", int(1_005e9))])  # last beat, then dead
+        assert ages["mic"] == pytest.approx(295.0)
+
+    def test_a_wall_clock_jump_ages_a_change_no_more_than_the_gap(self) -> None:
+        """A first time sync puts the clock a day ahead: a change is at most as old as the gap."""
+        mono, wall = _Clock(100.0), _Clock(1_000.0)
+        freshness = Freshness(monotonic=mono, wall=wall)
+        freshness.ages([StatusFile("api", b"", int(999e9))])
+        mono.now += 5.0
+        wall.now += 86_400.0
+        ages = freshness.ages([StatusFile("api", b"", int(1_004e9))])  # before the jump
+        assert ages["api"] == pytest.approx(5.0)
+
+    def test_an_mtime_in_the_future_is_fresh(self) -> None:
+        """A wall clock set back makes a new mtime look ahead: age 0, never negative."""
+        mono, wall = _Clock(100.0), _Clock(1_000.0)
+        freshness = Freshness(monotonic=mono, wall=wall)
+        freshness.ages([StatusFile("api", b"", int(990e9))])
+        mono.now += 10.0
+        assert freshness.ages([StatusFile("api", b"", int(5_000e9))]) == {"api": 0.0}
 
     def test_gone_instance_is_forgotten(self) -> None:
         """An instance that reappears is aged as first seen again."""
@@ -225,3 +258,30 @@ class TestFreshness:
         mono.now += 40.0
         wall.now += 40.0
         assert freshness.ages([status]) == {"api": pytest.approx(40.0)}
+
+
+@pytest.mark.unit
+class TestReaderTrustsNoFileType:
+    """Another container writes these directories: only plain, small files are read."""
+
+    def test_symlinked_status_is_not_followed(self, tmp_path: Path) -> None:
+        """A link to anything in the reader's view is left out."""
+        secret = tmp_path / "secret"
+        secret.write_text("{}")
+        (tmp_path / "rt" / "mic").mkdir(parents=True)
+        (tmp_path / "rt" / "mic" / STATUS_FILE).symlink_to(secret)
+        assert read_status_files(tmp_path / "rt") == []
+
+    def test_fifo_is_not_waited_on(self, tmp_path: Path) -> None:
+        """A FIFO without a writer would block a read forever."""
+        (tmp_path / "mic").mkdir()
+        os.mkfifo(tmp_path / "mic" / STATUS_FILE)
+        assert read_status_files(tmp_path) == []
+
+    def test_oversized_file_is_left_out(self, tmp_path: Path) -> None:
+        """A file past the limit is not read into memory."""
+        (tmp_path / "mic").mkdir()
+        (tmp_path / "mic" / STATUS_FILE).write_bytes(b"x" * (MAX_STATUS_BYTES + 1))
+        (tmp_path / "api").mkdir()
+        (tmp_path / "api" / STATUS_FILE).write_bytes(b"x" * MAX_STATUS_BYTES)
+        assert [s.instance for s in read_status_files(tmp_path)] == ["api"]

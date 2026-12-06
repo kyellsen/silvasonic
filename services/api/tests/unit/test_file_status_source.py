@@ -84,6 +84,18 @@ class TestFileStatusSource:
         _write(tmp_path, "api", _beat("api", "api").model_dump_json(), mtime_s=1_001.0)
         assert "api" in (await source.read()).by_instance
 
+    async def test_after_an_idle_hour_a_dead_recorder_is_not_reported(self, tmp_path: Path) -> None:
+        """The GUI was closed for an hour; the Recorder wrote on for 5 minutes, then died."""
+        _write(tmp_path, "mic-1", _beat("recorder", "mic-1").model_dump_json(), mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        source = _source(tmp_path, mono, wall)
+        assert "mic-1" in (await source.read()).by_instance
+
+        _write(tmp_path, "mic-1", _beat("recorder", "mic-1").model_dump_json(), mtime_s=1_300.0)
+        mono.now += 3_600.0
+        wall.now += 3_600.0
+        assert (await source.read()).by_instance == {}
+
     async def test_a_slow_writer_is_judged_by_its_own_interval(self, tmp_path: Path) -> None:
         """A 20 s heartbeat counts as gone after 60 s, not 30 s."""
         _write(tmp_path, "bats", _beat("bats", "bats", interval_s=20.0).model_dump_json())
