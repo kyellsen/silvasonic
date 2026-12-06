@@ -67,8 +67,6 @@ class StationSettings(BaseModel):
     latitude: float | None = Field(default=None, ge=-90, le=90)
     #: Degrees east, WGS 84.
     longitude: float | None = Field(default=None, ge=-180, le=180)
-    #: Metres above sea level; ``Location.elevation_m``.
-    elevation_m: float | None = None
     #: IANA time zone name (e.g. ``Europe/Berlin``) for local days and hours;
     #: ``None`` until set.  Every stored time stays UTC.
     timezone: str | None = None

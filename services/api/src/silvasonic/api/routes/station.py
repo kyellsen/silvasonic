@@ -134,9 +134,8 @@ def _identity(row: SettingsSection | None) -> StationSettings:
 def _location(settings: StationSettings) -> v1.Location | None:
     if settings.latitude is None or settings.longitude is None:
         return None
-    return v1.Location(
-        latitude=settings.latitude, longitude=settings.longitude, elevation_m=settings.elevation_m
-    )
+    # The station keeps no elevation yet (the contract's ``LocationUpdate``).
+    return v1.Location(latitude=settings.latitude, longitude=settings.longitude)
 
 
 @router.get("/station", response_model=v1.Station)
@@ -169,11 +168,9 @@ def _changes(update: v1.StationUpdate, stored: StationSettings) -> dict[str, Any
     if "location" in update.model_fields_set:
         location = update.location
         if location is None:
-            new |= {"latitude": None, "longitude": None, "elevation_m": None}
+            new |= {"latitude": None, "longitude": None}
         else:
             new |= {"latitude": location.latitude, "longitude": location.longitude}
-            if "elevation_m" in location.model_fields_set:
-                new["elevation_m"] = location.elevation_m
     return {field: value for field, value in new.items() if getattr(stored, field) != value}
 
 
@@ -186,7 +183,7 @@ async def update_station(
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> v1.Station:
     """Rename the station or change its location or time zone."""
-    if if_match is None:
+    if if_match is None or not if_match.strip():
         raise precondition_required()
     if "language" in update.model_fields_set and update.language != STATION_LANGUAGE:
         raise invalid_parameter(
