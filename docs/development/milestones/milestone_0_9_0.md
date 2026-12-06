@@ -177,7 +177,7 @@ v0.9.0 is the first tag since v0.8.0 (2026-04-12). It carries the fixes of [v0.8
 - **Station API** ([v0.10.0](milestone_0_10_0.md)): 34 of the contract's 86 operations. There is no login of its own: the Gateway's basic auth guards every path, and the seeded `admin` user with a default password has no consumer yet. The one write, switching a module, is off unless `SILVASONIC_API_WRITES_ENABLED` is set.
 - **Station app** ([v0.11.0](milestone_0_11_0.md)): read-only. Settings cannot be edited, and nothing plays on a real station, because the API serves no audio route yet. `web-mock` and `db-viewer` are still part of the stack.
 - **Bats** ([v0.15.0](milestone_0_15_0.md)): the worker is in the image and its module is seeded switched off. It stays off: its trigger fires in a quiet room, and clips have no budget yet.
-- **Fleet** ([Fleet Stage 1](milestone_fleet_stage_1.md)): fleet server, Fleet-Agent and the Console's list of stations. No server is deployed, and ADR-0047 is *Proposed*.
+- **Fleet** ([Fleet Stage 1](milestone_fleet_stage_1.md)): fleet server, Fleet-Agent and the Console's list of stations. No server is deployed; ADR-0047 was accepted on 2026-12-06, after this release's candidate.
 - **BirdNET+ V3.0**: built into the worker and selectable by a setting on a development machine; the image still installs V2.4 only.
 
 ### Known gaps
