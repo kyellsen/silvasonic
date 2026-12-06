@@ -237,6 +237,12 @@ class TestEnsureGatewayCredentials:
 
     _HASH = "$2a$14$wWbsSaEpl6JMkDEtqNLdOOaJbkc3WKOt/InAQO7X9X1nzpu2YuSh."
 
+    @pytest.fixture(autouse=True)
+    def _not_on_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """These tests run on CI too; what they say holds for an installation."""
+        for var in ("CI", "GITHUB_ACTIONS"):
+            monkeypatch.delenv(var, raising=False)
+
     def _hashed(self) -> MagicMock:
         result = MagicMock()
         result.stdout = self._HASH + "\n"
@@ -262,6 +268,32 @@ class TestEnsureGatewayCredentials:
         assert password not in " ".join(run.call_args.args[0])
         assert password not in content
         assert f"admin / {password}" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("var", ["CI", "GITHUB_ACTIONS"])
+    def test_the_password_is_not_printed_on_ci(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        var: str,
+    ) -> None:
+        """A CI log is no place for a login; the hash is stored all the same."""
+        monkeypatch.setenv(var, "true")
+        env = tmp_path / ".env"
+        env.write_text("SILVASONIC_GATEWAY_USER=admin\n# SILVASONIC_GATEWAY_PASSWORD_HASH=\n")
+
+        with patch("setup.subprocess.run", return_value=self._hashed()) as run:
+            ensure_gateway_credentials(env)
+
+        password = run.call_args.kwargs["input"].strip()
+        assert len(password) >= 16
+        shown = capsys.readouterr()
+        assert password not in shown.out + shown.err
+        assert "admin / (not shown on CI)" in shown.out
+        assert f"SILVASONIC_GATEWAY_PASSWORD_HASH='{self._HASH}'" in env.read_text()
+        # Written nowhere else either: the .env is all this left behind
+        assert [p.name for p in tmp_path.iterdir()] == [".env"]
+        assert password not in env.read_text()
 
     def test_appends_when_no_placeholder(self, tmp_path: Path) -> None:
         """An older .env without the variable gets it appended."""
