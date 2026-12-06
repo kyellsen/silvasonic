@@ -96,7 +96,10 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-const messages = (logs: LiveLogs) => logs.lines.map((item) => item.message);
+const messages = (logs: LiveLogs) => logs.lines.map((item) => item.line.message);
+
+/** Shows at once: the tests below are about what is shown, not when. */
+const atOnce = (show: () => void) => show();
 
 describe("LiveLogs", () => {
   let source: FakeSource;
@@ -105,12 +108,43 @@ describe("LiveLogs", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     source = new FakeSource();
-    logs = new LiveLogs(source, 5);
+    logs = new LiveLogs(source, { capacity: 5, schedule: atOnce });
   });
 
   afterEach(() => {
     logs.stop();
     vi.useRealTimers();
+  });
+
+  it("shows what arrives within one frame in one update, each line with an id of its own", async () => {
+    const frames: (() => void)[] = [];
+    logs = new LiveLogs(source, { capacity: 5, schedule: (show) => frames.push(show) });
+    logs.start({});
+    await settle();
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    source.pipe.send(sse(line(1)));
+    source.pipe.send(sse(line(2)));
+    source.pipe.send(sse(line(3, "recorder:0869-0389-1")));
+    await settle();
+    expect(frames).toHaveLength(1);
+    expect(messages(logs)).toEqual([]);
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(logs)).toEqual(["line 1", "line 2", "line 3"]);
+    const before = logs.lines;
+    source.pipe.send(sse(line(4), line(5), line(6)));
+    await settle();
+    frames.splice(0).forEach((show) => {
+      show();
+    });
+    // The rows that stay keep their objects and ids; the oldest one is dropped.
+    expect(logs.lines.slice(0, 2)).toEqual(before.slice(1, 3));
+    expect(logs.lines[0]).toBe(before[1]);
+    expect(new Set(logs.lines.map((item) => item.id)).size).toBe(5);
+    expect(logs.services).toEqual(["birdnet", "recorder"]);
   });
 
   it("shows the recent lines oldest first, then each new line of the stream", async () => {
