@@ -38,7 +38,8 @@ from pydantic import ValidationError
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
-from silvasonic.fleet.judgement import SilenceRule, dig, expected_to_record, stalled_microphones
+from silvasonic.fleet.judgement import SilenceRule, dig, judged_microphones, stalled_microphones
+from silvasonic.fleet.names import short_name
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -140,7 +141,7 @@ def verdict_of(
             # stalled_microphones() only returns microphones that recorded once
             assert microphone.recording.last_segment_at is not None
             params = {
-                "microphone_name": microphone.name,
+                "microphone_name": short_name(microphone.name),
                 "last_segment_at": timestamp(microphone.recording.last_segment_at),
             }
             conditions.append(Condition(AlertCode.RECORDING_STALLED, str(microphone.id), params))
@@ -182,12 +183,12 @@ def resolution_of(
     microphone = next(
         (
             item
-            for item in (report.microphones if report else None) or []
+            for item in (judged_microphones(report) if report else [])
             if str(item.id) == alert.subject_id
         ),
         None,
     )
-    if microphone is None or not expected_to_record(microphone):
+    if microphone is None:
         return {"resolution": NOT_EXPECTED}
     last_segment_at = microphone.recording.last_segment_at
     duration_s = (
