@@ -8,7 +8,7 @@ Installs one git ref of this repository on a Raspberry Pi and measures what it c
 
 *   **Operating system:** `scripts/flash_station.py` writes *Raspberry Pi OS Lite (64-bit)*, the Debian 13 release, to a Raspberry Pi 5's NVMe over USB and gives the device a hostname, a user and your SSH public key. Its docstring lists the steps; it needs `rpiboot` on the control machine and no SD card. For a station that boots from a card, flash the card with Raspberry Pi Imager and enter the same three settings there.
 *   **Control machine:** this checkout, Ansible, Podman with arm64 emulation (`qemu-user-static`), and SSH access to the station with that key. Key, port and host aliases come from the control machine's `~/.ssh/config`; the playbook's own `git push` and image transfer call `ssh` directly.
-*   **Inventory:** copy `inventory.example.yml` to `inventory.yml` and enter the station's address and user.
+*   **Inventory:** copy `inventory.example.yml` to `inventory.yml` and enter the station's address and user, and the country it runs in for Wi-Fi.
 
 ## Install a Ref
 
@@ -59,6 +59,18 @@ ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=<ref> -e silvaso
 ```
 
 The stack is stopped, the database file and its `-wal` and `-shm` files are renamed to `silvasonic-replaced-<UTC time>.db…` in the same directory, and the new stack creates an empty database. The playbook never moves a database file without this switch. The recordings stay on disk, but the new database does not know them.
+
+### Wi-Fi
+
+Wi-Fi is the station's network by default. The playbook switches the radio on, keeps the country of `silvasonic_wifi_country` on the kernel's command line and sets it in the running kernel, and leaves the Wi-Fi device to NetworkManager; it refuses to run without a country, because the channels a station may use depend on it. `silvasonic_wifi: false` switches the radio off instead, and the playbook refuses that while its own connection to the station runs over Wi-Fi. None of this stops a service or touches the wired connection. The steps need NetworkManager, which Raspberry Pi OS brings. Switching the radio on from off has not run on a device yet; the measurement device's radio was switched on by hand before.
+
+The network itself is the operator's: the playbook takes no network name or password and creates no profile, so the password never passes through the control machine or this repository. Once, on the station:
+
+```bash
+sudo nmcli --ask device wifi connect <network> ifname wlan0
+```
+
+`--ask` asks for the password without echoing it. The profile is saved system-wide under `/etc/NetworkManager/system-connections/`, readable by root only, and connects after every boot without a login. The playbook's last lines say whether the radio is on, which country is set and whether a Wi-Fi profile exists and is connected, and repeat the command while there is none. Recording never depends on a network: a station without one records with the clock it kept.
 
 ## Measure
 
