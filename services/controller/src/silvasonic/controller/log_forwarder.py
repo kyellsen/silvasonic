@@ -35,6 +35,14 @@ How a container's log is followed:
   fails.  An empty listing therefore cancels no follow task (a stream ends
   by itself when its container stops), and resume points outlive a
   container's absence from the listing for ``RESUME_GRACE_S``.
+- A line longer than conmon's buffer (8 KiB) arrives in pieces, each a
+  frame of its own with a timestamp of its own; every piece but the last
+  lacks the final newline.  The reader puts the pieces together into one
+  line, with the first piece's timestamp, up to ``MAX_LINE_BYTES``; the rest
+  of a longer line is dropped, and the line goes out raw with its length in
+  ``fields.truncated_line``.  A JSON traceback longer than 8 KiB thus arrives
+  as one structured line, never as JSON pieces passed off as lines
+  (measured with k8s-file and journald, 2026-12-06).
 - Cancelling a follow task shuts the request's socket down, which wakes the
   blocked reader; the reader thread then closes the response and ends.
 - The request waits for its response headers at most ``_REQUEST_TIMEOUT_S``;
@@ -74,13 +82,14 @@ import re
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 import structlog
 from podman import api as podman_api
 from silvasonic.core.constants import RECONNECT_DELAY_S
-from silvasonic.core.schemas.logs import RAW_LEVEL
+from silvasonic.core.schemas.logs import FORWARDER_NOTES, LOGGED_NOTE_PREFIX, RAW_LEVEL
 
 log = structlog.get_logger()
 
@@ -101,6 +110,10 @@ RESUME_GRACE_S: float = 600.0
 
 # Lines buffered between a reader thread and its follow task.
 _QUEUE_MAX_LINES: int = 1000
+
+# Longest line put together from the pieces Podman delivers a long line in;
+# the rest of a longer line is dropped and the line goes out raw, cut.
+MAX_LINE_BYTES: int = 128 * 1024
 
 # (connect, response headers) bound of a logs request, in seconds.
 _REQUEST_TIMEOUT_S: tuple[float, float] = (5.0, 10.0)
@@ -152,7 +165,9 @@ def _parse_log_line(
     fallback structure with ``level: "raw"``.  The keys of a structlog
     line beside event, level, timestamp, service, logger, exc_info and
     stack_info go into ``fields`` (``exception`` among them), unbounded
-    here: :func:`encode_payload` applies the limits.
+    here: :func:`encode_payload` applies the limits.  A logged key named
+    like one of the forwarder's notes (``FORWARDER_NOTES``) is renamed
+    ``logged_<name>``.
 
     Returns:
         Dict matching the ADR-0022 log payload schema.
@@ -174,7 +189,8 @@ def _parse_log_line(
                 if key in parsed:
                     base[key] = parsed[key]
             fields = {
-                key: value
+                # A logged key may not pose as one of the forwarder's notes
+                (LOGGED_NOTE_PREFIX + key if key in FORWARDER_NOTES else key): value
                 for key, value in parsed.items()
                 if key not in _PAYLOAD_KEYS and key != message_key
             }
@@ -190,6 +206,27 @@ def _parse_log_line(
     base["message"] = raw_line
     base["timestamp"] = _iso_now()
     return base
+
+
+def encode_cut_line(
+    raw_line: str, line_bytes: int, *, service: str, instance_id: str, container_name: str
+) -> str:
+    """The start of a line the reader had to cut, as the JSON text to publish.
+
+    Never parsed: it goes out raw, with its full length in bytes in
+    ``fields.truncated_line``.
+    """
+    return encode_payload(
+        {
+            "service": service,
+            "instance_id": instance_id,
+            "container_name": container_name,
+            "level": RAW_LEVEL,
+            "message": raw_line,
+            "timestamp": _iso_now(),
+            "fields": {"truncated_line": line_bytes},
+        }
+    )
 
 
 def encode_line(raw_line: str, *, service: str, instance_id: str, container_name: str) -> str:
@@ -416,7 +453,9 @@ class _LogStream:
         name: str,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
-        self.queue: asyncio.Queue[str | _StreamEnd] = asyncio.Queue(maxsize=_QUEUE_MAX_LINES)
+        self.queue: asyncio.Queue[str | _CutLine | _StreamEnd] = asyncio.Queue(
+            maxsize=_QUEUE_MAX_LINES
+        )
         self.dropped = 0
         self._container = container
         self._params = params
@@ -476,12 +515,16 @@ class _LogStream:
             if not closed:
                 response.raise_for_status()
                 self._lift_read_timeout(response)
+                joiner = _LineJoiner()
                 for frame in podman_api.stream_frames(response):
                     if self._closed:
                         break
                     if not isinstance(frame, bytes):  # only with demux=True
                         continue
-                    for line in _frame_lines(frame):
+                    for line in joiner.feed(frame):
+                        self._hand_over(line)
+                if not self._closed:
+                    for line in joiner.flush():
                         self._hand_over(line)
         except Exception as exc:
             if not self._closed:
@@ -506,12 +549,12 @@ class _LogStream:
                 read_timeout_s=_REQUEST_TIMEOUT_S[1],
             )
 
-    def _hand_over(self, item: str | _StreamEnd) -> None:
+    def _hand_over(self, item: str | _CutLine | _StreamEnd) -> None:
         """Pass an item to the event loop (from the reader thread)."""
         with contextlib.suppress(RuntimeError):  # loop already closed
             self._loop.call_soon_threadsafe(self._offer, item)
 
-    def _offer(self, item: str | _StreamEnd) -> None:
+    def _offer(self, item: str | _CutLine | _StreamEnd) -> None:
         """Queue an item (in the event loop); drop a line when full."""
         if self.queue.full():
             if not isinstance(item, _StreamEnd):
@@ -521,6 +564,72 @@ class _LogStream:
             self.queue.get_nowait()
             self.dropped += 1
         self.queue.put_nowait(item)
+
+
+@dataclass(frozen=True)
+class _CutLine:
+    """A line longer than ``MAX_LINE_BYTES``: its start, and its full length."""
+
+    text: str
+    line_bytes: int
+
+
+class _LineJoiner:
+    r"""Put a long line together from the frames Podman delivers it in.
+
+    conmon writes a line longer than its buffer as several entries; libpod
+    sends each as a frame of its own, with its own timestamp prefix, and
+    every one but the last without the final ``\n``.  A frame without it
+    leaves its last line open; the next frame's first line continues it,
+    without its own timestamp.  At most ``max_bytes`` of a line are kept.
+    """
+
+    def __init__(self, max_bytes: int = MAX_LINE_BYTES) -> None:
+        """Start with no open line."""
+        self._max_bytes = max_bytes
+        self._pieces: list[str] = []
+        self._kept = 0
+        self._total = 0
+        self._open = False
+
+    def feed(self, frame: bytes) -> list[str | _CutLine]:
+        """The lines this frame completes."""
+        lines = _frame_lines(frame)
+        complete = frame.endswith(b"\n")
+        done: list[str | _CutLine] = []
+        for index, line in enumerate(lines):
+            if index == 0 and self._open:
+                line = _split_timestamp(line)[1]
+            self._add(line)
+            if index < len(lines) - 1 or complete:
+                done.append(self._take())
+        return done
+
+    def flush(self) -> list[str | _CutLine]:
+        """The open line, if any, at the end of the stream."""
+        return [self._take()] if self._open else []
+
+    def _add(self, piece: str) -> None:
+        self._open = True
+        encoded = piece.encode("utf-8", errors="replace")
+        self._total += len(encoded)
+        room = self._max_bytes - self._kept
+        if room <= 0:
+            return
+        if len(encoded) > room:
+            piece = encoded[:room].decode("utf-8", errors="ignore")
+            encoded = encoded[:room]
+        self._pieces.append(piece)
+        self._kept += len(encoded)
+
+    def _take(self) -> str | _CutLine:
+        text = "".join(self._pieces)
+        cut = self._total > self._kept
+        line: str | _CutLine = _CutLine(text, self._total) if cut else text
+        self._pieces = []
+        self._kept = self._total = 0
+        self._open = False
+        return line
 
 
 def _frame_lines(frame: bytes) -> list[str]:
@@ -794,7 +903,10 @@ class LogForwarder:
                             )
                         return
 
-                    line_ns, raw_line = _split_timestamp(item)
+                    line_bytes = item.line_bytes if isinstance(item, _CutLine) else None
+                    line_ns, raw_line = _split_timestamp(
+                        item.text if isinstance(item, _CutLine) else item
+                    )
                     if overlap.drop(line_ns):
                         continue  # forwarded before the re-attach
                     if line_ns is not None:
@@ -805,11 +917,11 @@ class LogForwarder:
                     if not raw_line:
                         continue
 
-                    message = encode_line(
-                        raw_line,
-                        service=service,
-                        instance_id=instance_id,
-                        container_name=name,
+                    route = {"service": service, "instance_id": instance_id, "container_name": name}
+                    message = (
+                        encode_line(raw_line, **route)
+                        if line_bytes is None
+                        else encode_cut_line(raw_line, line_bytes, **route)
                     )
                     try:
                         await redis.publish(LOGS_CHANNEL, message)
