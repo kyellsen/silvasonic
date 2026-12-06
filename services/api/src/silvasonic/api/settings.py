@@ -56,7 +56,8 @@ class ApiSettings(BaseSettings):
     API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT
 
     #: Live log lines kept in memory for ``GET /logs`` (the newest; ADR-0022).
-    API_LOG_BUFFER_LINES: int = Field(default=1000, ge=1, le=10_000)
+    #: A line can hold several KB, so at most 2000 in the API's 256 MB.
+    API_LOG_BUFFER_LINES: int = Field(default=1000, ge=1, le=2_000)
 
     #: Live log streams (``GET /logs/stream``) open at once; one more is ``429``.
     API_LOG_STREAMS_MAX: int = Field(default=4, ge=1, le=32)

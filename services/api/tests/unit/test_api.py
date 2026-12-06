@@ -121,14 +121,37 @@ class TestMain:
         assert config.app is app
         assert config.port == 8124
         assert config.host == "0.0.0.0"
-        assert config.timeout_graceful_shutdown == entry.GRACEFUL_SHUTDOWN_S
+        # Uvicorn's own wait for open responses: no limit that would cut a
+        # download or a write short on SIGTERM.
+        assert config.timeout_graceful_shutdown is None
         assert server.call_args.kwargs["before_shutdown"] == app.state.log_hub.end_streams
         server.return_value.run.assert_called_once()
 
+    def test_a_failed_startup_exits_with_uvicorns_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A lifespan or bind that failed exits 3, as ``uvicorn.run`` does, never 0."""
+        from silvasonic.api import __main__ as entry
+
+        monkeypatch.setenv("SILVASONIC_API_PORT", "8124")
+        with (
+            patch.object(entry, "StationServer") as server,
+            patch.object(entry, "create_app", return_value=MagicMock()),
+        ):
+            server.return_value.started = False
+            with pytest.raises(SystemExit) as exited:
+                entry.main()
+        assert exited.value.code == entry.STARTUP_FAILURE == 3
+
     def test_main_guard(self) -> None:
         """``python -m silvasonic.api`` calls ``main()``."""
+        import uvicorn
+
+        def started(server: uvicorn.Server) -> None:
+            server.started = True
+
         with (
-            patch("uvicorn.Server.run") as run,
+            patch("uvicorn.Server.run", autospec=True, side_effect=started) as run,
             patch("silvasonic.api.app.create_station_engine"),
         ):
             runpy.run_module("silvasonic.api", run_name="__main__")
