@@ -25,6 +25,7 @@ it raises and resolves alerts and sends their messages.
 """
 
 import time
+import uuid
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
@@ -71,7 +72,8 @@ async def _database_unavailable(request: Request, exc: OperationalError) -> JSON
         503,
         "database_unavailable",
         "The fleet database cannot be used right now.",
-        headers={"Retry-After": str(RETRY_AFTER_S)},
+        # Closed like every refusal of a report: it can come before the body.
+        headers={"Retry-After": str(RETRY_AFTER_S), "Connection": "close"},
     )
     return problem_response(request, problem)
 
@@ -97,7 +99,8 @@ class FleetServer:
             reader: The read-only engine on the same file; created if omitted.
             clock: Returns the server's time.  Tests pass one they can set.
             monotonic: Seconds on a clock that is never stepped, for the time
-                listened (:mod:`~silvasonic.fleet.listening`).  ``time.monotonic``
+                listened (:mod:`~silvasonic.fleet.listening`) and a token's ten
+                seconds between bodies.  ``time.monotonic``
                 with the real clock; with a clock a test sets, it follows that
                 clock unless the test passes one of its own.
             notifier: Sends the messages; the channels of ``NOTIFY_URLS`` if omitted.
@@ -106,6 +109,15 @@ class FleetServer:
             ValueError: If ``NOTIFY_URLS`` holds a URL that names no channel.
         """
         self.settings = settings or FleetServerSettings()
+        #: Tokens whose report is being read and taken: one at a time each, so
+        #: one token cannot hold every connection of the public listener
+        #: (review of 2026-12-06, B1).  The server is a single process.
+        self.uploads: set[uuid.UUID] = set()
+        #: When each token's last body began to be read, taken or refused, in
+        #: seconds of :attr:`monotonic`: one body in ten seconds each, so
+        #: refused reports cost the event loop no more than taken ones
+        #: (2026-12-06).  A wall clock stepped back would let bodies through.
+        self.report_attempts: dict[uuid.UUID, float] = {}
         self.notifier = notifier or notifier_from(self.settings.NOTIFY_URLS)
         self._owned = [candidate is None for candidate in (engine, reader)]
         self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
@@ -113,6 +125,7 @@ class FleetServer:
         self.clock = clock
         if monotonic is None:
             monotonic = time.monotonic if clock is utc_now else lambda: clock().timestamp()
+        self.monotonic = monotonic
         self.listening = Listening(clock, monotonic)
         self.write_sessions = async_sessionmaker(
             self._engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
@@ -184,6 +197,9 @@ def _application(
     app.state.write_sessions = server.write_sessions
     app.state.sessions = server.read_sessions
     app.state.watch = server.watch
+    app.state.uploads = server.uploads
+    app.state.report_attempts = server.report_attempts
+    app.state.monotonic = server.monotonic
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
     app.exception_handler(OperationalError)(_database_unavailable)
