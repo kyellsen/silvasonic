@@ -28,7 +28,10 @@ from cryptography.fernet import Fernet
 
 log = structlog.get_logger()
 
-_ENC_PREFIX = "enc:"
+#: Prefix of a value encrypted at rest; a reader that must never pass such a
+#: value on (the Station API) tells it by this.
+ENCRYPTED_PREFIX = "enc:"
+_ENC_PREFIX = ENCRYPTED_PREFIX
 _ENV_VAR = "SILVASONIC_ENCRYPTION_KEY"
 
 

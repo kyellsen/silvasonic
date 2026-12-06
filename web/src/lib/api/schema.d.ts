@@ -1101,7 +1101,16 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** All sections at once */
+        /**
+         * All sections at once
+         * @description Every section the station has, each with every field of the model its service
+         *     reads it with: a field the stored section leaves out has its default, and a
+         *     field the schema below does not list yet is served all the same (unknown fields
+         *     are allowed). Values that must not leave the station are left out: the upload
+         *     target of `sync` with its credentials is `GET /sync` (without its secret). A
+         *     stored section that does not validate is left out of its key and put under
+         *     `invalid_sections`, with the problem `GET /settings/{section}` answers for it.
+         */
         get: operations["getSettings"];
         put?: never;
         post?: never;
@@ -1120,7 +1129,15 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** One section */
+        /**
+         * One section
+         * @description As in `GET /settings`. A section this station serves no settings for is `404
+         *     not_found`. A stored section that does not validate is `409 settings_invalid`:
+         *     the section as stored is invalid, and no service uses it as stored. It has one
+         *     `errors` entry per rejected field, a JSON Pointer into the stored section and a
+         *     code; no entry repeats a stored value. The `409` carries an `ETag` too, so a
+         *     change can name exactly the version it repairs.
+         */
         get: operations["getSettingsSection"];
         put?: never;
         post?: never;
@@ -1143,7 +1160,13 @@ export interface paths {
         };
         /**
          * Live log lines as Server-Sent Events
-         * @description Each SSE message carries one `LogLine` as JSON. Nothing is replayed on reconnect.
+         * @description Each SSE message carries one `LogLine` as JSON. Nothing is replayed on
+         *     reconnect. A comment line every 15 s keeps the connection open. A
+         *     client that reads too slowly loses lines rather than delaying the
+         *     station. A station allows a few streams at once and answers one more
+         *     with `429` (`rate_limited`); while its log lines cannot be read it
+         *     answers `503` (`log_source_unavailable`) with `Retry-After`, and an
+         *     open stream ends. Reconnect with backoff.
          */
         get: operations["streamLogs"];
         put?: never;
@@ -1161,7 +1184,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Stored log lines */
+        /**
+         * Recent log lines, newest first
+         * @description The lines the station keeps in memory: what `/logs/stream` carried since the API started, up to a fixed number of the newest. They do not survive a restart of the API. While the station's log lines cannot be read, or it cannot confirm that their source is live, it answers `503` (`log_source_unavailable`) with `Retry-After` rather than lines that may be stale.
+         */
         get: operations["listLogs"];
         put?: never;
         post?: never;
@@ -1474,6 +1500,7 @@ export interface components {
              * @example database_busy
              * @example database_unavailable
              * @example database_schema_mismatch
+             * @example log_source_unavailable
              * @example internal_error
              */
             code: string;
@@ -2111,7 +2138,7 @@ export interface components {
             analyzers?: components["schemas"]["Analyzer"][];
             /** @description In the requested language */
             description?: string | null;
-            /** @description Plain text */
+            /** @description Plain text, never HTML */
             descriptions?: components["schemas"]["LocalizedText"];
             /** @description Source and licence of the description in the requested language */
             description_attribution?: string | null;
@@ -2189,7 +2216,7 @@ export interface components {
             items: {
                 start: components["schemas"]["Timestamp"];
                 microphone_id: components["schemas"]["Uuid"];
-                /** @description Seconds of the bucket covered by recordings */
+                /** @description Seconds of the bucket covered by recordings, deleted audio included */
                 recorded_s: number;
                 /** @description Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`) */
                 expected_s: number;
@@ -2456,14 +2483,22 @@ export interface components {
             bats?: components["schemas"]["BatsSettings"];
             weather?: components["schemas"]["WeatherSettings"];
             notifications?: components["schemas"]["NotificationSettings"];
+            /** @description The stored sections that do not validate, by name, each with the problem `GET /settings/{section}` answers for it (`settings_invalid`); empty when every section validates */
+            invalid_sections?: {
+                [key: string]: components["schemas"]["Problem"];
+            };
         };
         /** @description The schema named by the `section` path parameter */
         SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatsSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
+        /** @description A log line is data, never markup; a client shows it as plain text. */
         LogLine: {
             time: components["schemas"]["Timestamp"];
+            /** @description The service, and after a colon the instance where it runs more than once, e.g. `birdnet`, `recorder:<hardware id>` */
             component_id: string;
             level: components["schemas"]["LogLevel"];
+            /** @description Without control characters, cut to a fixed length */
             message: string;
+            /** @description Context, e.g. `service`, `instance_id`, `container_name`; `raw` for a line that was not structured, `truncated` for a message that was cut */
             fields?: {
                 [key: string]: unknown;
             };
@@ -2660,6 +2695,16 @@ export interface components {
         };
         /** @description Too many requests or too many failed sign-ins (`rate_limited`) */
         RateLimited: {
+            headers: {
+                "Retry-After": components["headers"]["RetryAfter"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The station cannot read its log lines now, or cannot confirm that its source is live (`log_source_unavailable`); retry after `Retry-After` seconds */
+        LogSourceUnavailable: {
             headers: {
                 "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
@@ -4627,6 +4672,16 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description The stored section does not validate (`settings_invalid`); `errors` names each field */
+            409: {
+                headers: {
+                    ETag: components["headers"]["ETag"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
@@ -4668,6 +4723,7 @@ export interface operations {
     streamLogs: {
         parameters: {
             query?: {
+                /** @description Components to receive; a value also matches every id that starts with it and a colon (`recorder` matches `recorder:<hardware id>`). All when absent. At most 20 values of at most 200 characters each. */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
             };
@@ -4686,14 +4742,19 @@ export interface operations {
                     "text/event-stream": components["schemas"]["LogLine"];
                 };
             };
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["LogSourceUnavailable"];
             default: components["responses"]["Problem"];
         };
     };
     listLogs: {
         parameters: {
             query?: {
+                /** @description As for `/logs/stream` */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
+                /** @description Text the message contains, ignoring case */
                 q?: string;
                 /** @description Start of the time range, inclusive */
                 from?: components["parameters"]["From"];
@@ -4718,6 +4779,8 @@ export interface operations {
                     "application/json": components["schemas"]["LogLinePage"];
                 };
             };
+            422: components["responses"]["ValidationFailed"];
+            503: components["responses"]["LogSourceUnavailable"];
             default: components["responses"]["Problem"];
         };
     };
