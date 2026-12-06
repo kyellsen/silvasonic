@@ -5,6 +5,7 @@ and error handling.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -49,6 +50,7 @@ class TestResourceCollector:
         mock_disk.return_value = MagicMock(
             used=100 * 1024**3,
             total=500 * 1024**3,
+            free=400 * 1024**3,
         )
 
         rc = ResourceCollector(workspace_path=tmp_path)
@@ -171,3 +173,11 @@ class TestCollectDiskUsage:
 
         result = _collect_disk_usage(Path("/nonexistent/path/should/not/exist"))
         assert result is None
+
+    def test_percent_leaves_out_the_root_reserve(self, tmp_path: Path) -> None:
+        """5 % reserved: the share of the writable space, as the Janitor measures it."""
+        from silvasonic.core.resources import _collect_disk_usage
+
+        usage = SimpleNamespace(total=1000 * 1024**3, used=500 * 1024**3, free=450 * 1024**3)
+        with patch("silvasonic.core.resources.shutil.disk_usage", return_value=usage):
+            assert _collect_disk_usage(tmp_path) == (500.0, 1000.0, 52.6)

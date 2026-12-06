@@ -1468,7 +1468,7 @@ class TestNoDeletableRowsFallback:
         with (
             patch("shutil.disk_usage", disk),
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
-            patch("silvasonic.processor.janitor.get_disk_total", return_value=10_000_000),
+            patch("silvasonic.processor.janitor.get_disk_writable", return_value=10_000_000),
         ):
             result = await run_cleanup_safe(recordings_dir, StorageSettings(cleanup_batch_files=1))
 

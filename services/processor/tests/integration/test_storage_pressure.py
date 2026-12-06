@@ -208,7 +208,7 @@ class _FakeDisk:
     async def usage(self, _path: Path) -> float:
         return self.percent()
 
-    async def total_bytes(self, _path: Path) -> int:
+    async def writable_bytes(self, _path: Path) -> int:
         return self.total
 
 
@@ -245,7 +245,7 @@ class TestJanitorUnderPressure:
         started = time.perf_counter()
         with (
             patch.object(janitor, "get_disk_usage", disk.usage),
-            patch.object(janitor, "get_disk_total", disk.total_bytes),
+            patch.object(janitor, "get_disk_writable", disk.writable_bytes),
         ):
             async with factory() as session:
                 result = await run_cleanup(session, recordings_dir, settings)
