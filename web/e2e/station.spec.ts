@@ -1,7 +1,7 @@
 // The Station pages: identity, microphones, storage with its forecast, from
 // the recorded answers of a real station.
 import { expect, type Page, test } from "@playwright/test";
-import { asked, onPhone, playBack, recorded } from "./api.ts";
+import { asked, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 import { deleted, reported, syncOff, uploads } from "./reported.ts";
 
 function details(page: Page, phone: boolean) {
@@ -55,6 +55,37 @@ test("a microphone opens in the details", async ({ page }, testInfo) => {
     .getByTestId("microphone-details");
   await expect(shown).toBeVisible();
   await expect(shown).toContainText(recorded.microphones.items[0]?.name ?? "");
+});
+
+test("a microphone's capture settings show on its card and in the details", async ({
+  page,
+}, testInfo) => {
+  const [first, ...rest] = recorded.microphones.items;
+  if (!first) throw new Error("the recording holds no microphone");
+  const capture: Schemas["CaptureConfig"] = {
+    sample_rate_hz: 384_000,
+    channels: 1,
+    sample_format: "S16LE",
+    segment_duration_s: 15,
+    raw_enabled: true,
+    processed_enabled: true,
+    gain_db: 6,
+  };
+  await playBack(page, {
+    "/microphones": { ...recorded.microphones, items: [{ ...first, capture }, ...rest] },
+  });
+  await page.goto("/station");
+  const card = page.getByTestId("microphone-card").first();
+  await expect(card).toContainText("384\u00a0kHz");
+  await card.click();
+  const shown = details(page, onPhone(testInfo.project.name)).getByTestId("microphone-details");
+  const value = (term: string) =>
+    shown.locator("dt", { hasText: term }).locator("xpath=following-sibling::dd[1]");
+  await expect(value("Sample rate")).toHaveText("384\u00a0kHz");
+  await expect(value("Channels")).toHaveText("1");
+  await expect(value("Sample format")).toHaveText("S16LE");
+  await expect(value("Segment length")).not.toBeEmpty();
+  await expect(value("Gain")).toHaveText("6.0 dB");
 });
 
 test("storage shows usage, thresholds and the forecast", async ({ page }) => {
