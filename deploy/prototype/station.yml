@@ -415,6 +415,47 @@
       when: silvasonic_installed.stat.exists
       changed_when: false
 
+    # Whether the stack must stop is read from the station, not from this
+    # run's push: a run that was stopped after its push leaves the commit on
+    # the station, the next push reports nothing new, and the old containers
+    # kept running on the migrated database (2026-12-06). The stack stops
+    # when the checkout is not at the commit, or when a running container of
+    # the project runs an image other than the commit's image of its service;
+    # the second catches a run stopped after the checkout and an image the
+    # commit no longer builds. A station that already runs the commit
+    # completely is not stopped, so a repeated run leaves the Recorders alone.
+    - name: Read the commit the station's checkout is at
+      ansible.builtin.command:
+        argv: [git, rev-parse, HEAD]
+        chdir: "{{ silvasonic_dir }}"
+      register: silvasonic_head
+      when: silvasonic_installed.stat.exists
+      changed_when: false
+      check_mode: false
+
+    - name: Find running containers that do not run the commit's images
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          podman ps --no-trunc \
+            --format '{{ '{{' }}.Names{{ '}}' }} {{ '{{' }}.Image{{ '}}' }} {{ '{{' }}.ImageID{{ '}}' }}' |
+          while read -r name image id; do
+            case "$image" in
+              localhost/{{ silvasonic_project }}_*) ;;
+              *) continue ;;
+            esac
+            want=$(podman image inspect --format '{{ '{{' }}.Id{{ '}}' }}' \
+              "${image%:*}:{{ silvasonic_commit }}" 2>/dev/null || true)
+            if [ "$want" != "$id" ]; then
+              echo "$name"
+            fi
+          done
+      register: silvasonic_stale
+      when: silvasonic_installed.stat.exists
+      changed_when: false
+      check_mode: false
+
     # The old ref's own scripts know how to stop what they started.
     - name: Stop the running stack before the code under it changes
       ansible.builtin.command:
@@ -422,7 +463,9 @@
         chdir: "{{ silvasonic_dir }}"
       when: >-
         silvasonic_installed.stat.exists
-        and (silvasonic_push is changed or silvasonic_fresh_database | bool)
+        and (silvasonic_head.stdout != silvasonic_commit
+             or silvasonic_stale.stdout_lines | length > 0
+             or silvasonic_fresh_database | bool)
       changed_when: true
       failed_when: false
 
