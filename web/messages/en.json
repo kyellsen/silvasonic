@@ -236,6 +236,7 @@
   "logs_title": "Logs",
   "logs_unavailable_text": "Its software is older than this view.",
   "logs_unavailable_title": "The station does not serve its logs",
+  "logs_windows_note": "Each visible window with this panel keeps one connection to the station open. With several of them open at once, the app can answer slowly in all of them; close the ones not needed.",
   "microphone_capture": "Capture",
   "microphone_channels": "Channels",
   "microphone_connection": "Connection",

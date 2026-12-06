@@ -236,6 +236,7 @@
   "logs_title": "Protokolle",
   "logs_unavailable_text": "Ihre Software ist älter als diese Ansicht.",
   "logs_unavailable_title": "Die Station liefert ihre Protokolle nicht",
+  "logs_windows_note": "Jedes sichtbare Fenster mit diesem Bereich hält eine Verbindung zur Station offen. Sind mehrere davon gleichzeitig offen, kann die App in allen langsam antworten; nicht benötigte bitte schließen.",
   "microphone_capture": "Aufnahmeformat",
   "microphone_channels": "Kanäle",
   "microphone_connection": "Verbindung",
