@@ -22,12 +22,11 @@ from silvasonic.core.database.schema import (
 
 # SHA-256 of every migration file that was released.  A released file is
 # never edited: a change is a new file with the next number, and a new line
-# here.  0001 freezes with the v0.9.0 tag (ADR-0039 §2).  Until then whoever
-# changes the baseline puts its new checksum here, adds what changed to
-# tests/fixtures/database/v0001.sql and regenerates schema.sql
-# (services/database/README.md, Schema Management); afterwards never again.
+# here (services/database/README.md, Schema Management).  0001 is frozen
+# since 0002 was added.
 RELEASED_SHA256 = {
     1: "9ac07054fcbb3b81ce510efc40473c13438512456c1d21409cd15c59fcb49f77",
+    2: "cf1c0ffc828f9a34b025a7bf827eafd355d26e7e1ac205eec728ec08222a442d",
 }
 
 

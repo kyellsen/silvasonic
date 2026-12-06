@@ -7,9 +7,9 @@
 -- runs the migration step and compares what arrives at the newest version
 -- (packages/core/tests/integration/test_schema_upgrade.py).
 --
--- FROZEN with the v0.9.0 tag, like the baseline it fits: until then it
--- follows the baseline, afterwards it is never edited. A release that adds
--- a migration adds v<NNNN>.sql for its own version beside this file.
+-- FROZEN since 0002 was added (2026-12-06), like the baseline it fits: it
+-- is never edited. A release that adds a migration adds v<NNNN>.sql for its
+-- own version beside this file.
 
 INSERT INTO microphone_profiles (slug, name, description, config, built_in) VALUES
     ('fixture_profile', 'Fixture Profile', 'A profile only the fixture has',
