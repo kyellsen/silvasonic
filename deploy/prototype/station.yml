@@ -255,6 +255,37 @@
       check_mode: false
       tags: [wifi]
 
+    # Switching the radio off under the play's own connection would leave a
+    # station without a cable unreachable. The connection runs over the
+    # device that holds the address the play connected to, or that the
+    # station would answer the control machine through.
+    - name: Read which devices the play's connection runs over
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          read -r client _ server _ <<< "$SSH_CONNECTION"
+          ip route get "$client" | grep -o 'dev [^ ]*' | head -1 | cut -d' ' -f2
+          ip -o address show | awk -v a="$server" '{split($4, p, "/"); if (p[1] == a) print $2}'
+      register: silvasonic_wifi_path
+      when: not silvasonic_wifi | bool
+      changed_when: false
+      check_mode: false
+      tags: [wifi]
+
+    - name: Refuse to switch the Wi-Fi off under the play's own connection
+      ansible.builtin.assert:
+        that: silvasonic_wifi_device.stdout.split(':')[0] not in silvasonic_wifi_path.stdout_lines
+        fail_msg: >-
+          The play reaches the station over
+          {{ silvasonic_wifi_device.stdout.split(':')[0] }}; switching the
+          Wi-Fi off would cut it off. Connect the station by cable and run
+          the play over that connection first.
+      when:
+        - not silvasonic_wifi | bool
+        - silvasonic_wifi_device.stdout | length > 0
+      tags: [wifi]
+
     # NetworkManager keeps this in its state file across boots and lifts or
     # sets the soft block of rfkill with it.
     - name: Switch the Wi-Fi radio on or off
