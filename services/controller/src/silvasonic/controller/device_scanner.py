@@ -176,8 +176,20 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
                         # Every USB device has both ids; one missing, or the
                         # device gone now, means it went away while being
                         # read, and a missing serial may be part of that.
-                        if not (result.vendor_id and result.product_id) or not current.exists():
+                        # The card's own directory goes first when it is
+                        # unplugged (sysfs removes children before parents):
+                        # once it is gone, the walk may have climbed past
+                        # the vanished device to its hub.
+                        if (
+                            not (result.vendor_id and result.product_id)
+                            or not current.exists()
+                            or not real_path.exists()
+                        ):
                             msg = f"card{card_index}: USB device went away while being read"
+                            raise CardUnreadableError(msg)
+                        # A sound card is never a root hub's own function
+                        if current.name.startswith("usb"):
+                            msg = f"card{card_index}: walk reached the root hub {current.name}"
                             raise CardUnreadableError(msg)
                         return result
             current = current.parent

@@ -190,6 +190,9 @@ class StartBackoff:
                     track.started_at = now
                 elif now - track.started_at >= self._short_run_s:
                     track.short_runs = 0
+                # Seen running: a start deferred before was done after all,
+                # and its next end is a run like any other
+                self._tracks[name].deferred = False
                 admitted.append(spec)
                 continue
 

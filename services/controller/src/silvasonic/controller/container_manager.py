@@ -9,7 +9,9 @@ and should be called via ``asyncio.to_thread()`` from async code.
 instead of creating over a container that may run.  A container that a
 timed-out create may have left behind in ``created`` (or ``configured``)
 with its current config is started, unless this process is sending it a
-create or start right now: nobody else would.  One in ``initialized`` or
+create or start right now: nobody else would.  If that start timed out
+and the container is older than ``IN_PROGRESS_S``, the next cycle replaces
+it instead of trying the same start again.  One in ``initialized`` or
 ``stopping`` is left alone for ``IN_PROGRESS_S`` after its creation, so it
 is not killed in the middle of its start; after that it counts as stuck and
 is replaced.
@@ -76,6 +78,8 @@ class ContainerManager:
         self._owner_profile = owner_profile
         # Names whose start was deferred during the current ``sync_state``
         self._deferred_starts: set[str] = set()
+        # Names whose start of a container left in ``created`` timed out
+        self._timed_out_starts: set[str] = set()
 
     def start(self, spec: Tier2ServiceSpec) -> dict[str, object] | None:
         """Start a Tier 2 container from a spec.
@@ -122,14 +126,18 @@ class ContainerManager:
             current = isinstance(labels, dict) and (
                 labels.get("io.silvasonic.config_hash") == spec.config_hash
             )
-            # A start in flight from this process waits like any start in progress
+            young = age_s is not None and 0 <= age_s < IN_PROGRESS_S
+            # A start in flight from this process waits like any start in
+            # progress; an old one whose start timed out before is replaced
+            # below instead of being sent the same start again.
             if (
                 status in _NEVER_STARTED_STATES
                 and current
                 and not self._podman.is_starting(spec.name)
+                and (spec.name not in self._timed_out_starts or young)
             ):
                 return self._start_created(spec, age_s)
-            if status in _IN_PROGRESS_STATES and age_s is not None and 0 <= age_s < IN_PROGRESS_S:
+            if status in _IN_PROGRESS_STATES and young and age_s is not None:
                 log.info(
                     "container_manager.start.in_progress",
                     name=spec.name,
@@ -147,6 +155,7 @@ class ContainerManager:
                 status=status,
                 **ended,
             )
+            self._timed_out_starts.discard(spec.name)
             self.stop_and_remove(spec.name)
 
         try:
@@ -183,13 +192,17 @@ class ContainerManager:
         try:
             container = self._podman.start_existing(spec.name)
         except Exception as e:
+            timed_out = is_timeout(e)
+            if timed_out:
+                self._timed_out_starts.add(spec.name)
             log.warning(
                 "container_manager.start.failed",
                 name=spec.name,
                 error_type=type(e).__name__,
-                timed_out=is_timeout(e),
+                timed_out=timed_out,
             )
             return None, _unknown_outcome(e)
+        self._timed_out_starts.discard(spec.name)
         log.info("container_manager.started", name=spec.name, image=spec.image, created=True)
         return container_info(container), False
 
