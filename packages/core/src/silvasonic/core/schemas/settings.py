@@ -14,13 +14,37 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from silvasonic.core.schemas.bats import BatsSettings
 
 #: Wall-clock time ``HH:MM`` (24 h).
 LOCAL_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class StationOnly:
+    """Marks a settings field whose value never leaves the station.
+
+    ``Annotated[<type>, STATION_ONLY]`` on a field keeps it out of every
+    representation of the section the Station API serves (``GET /settings``):
+    credentials, and whatever has a resource of its own with stricter access,
+    such as the upload target (``GET /sync/target``, admin only).  The field
+    is stored, validated and dumped as any other.
+    """
+
+
+#: The one marker instance; see :class:`StationOnly`.
+STATION_ONLY = StationOnly()
+
+
+def station_only_fields(model: type[BaseModel]) -> frozenset[str]:
+    """The fields of ``model`` marked :data:`STATION_ONLY`."""
+    return frozenset(
+        name
+        for name, field in model.model_fields.items()
+        if any(isinstance(meta, StationOnly) for meta in field.metadata)
+    )
 
 
 class TimeWindow(BaseModel):
@@ -180,13 +204,15 @@ class SyncSettings(BaseModel):
     archive: ArchiveSettings = ArchiveSettings()
 
     # --- Remote target (single-target KISS, v0.6.0) ---
-    remote_type: str | None = None
+    # Station-only: the target is its own resource (``GET /sync`` shows it
+    # without its secret), and ``remote_config`` holds the credentials.
+    remote_type: Annotated[str | None, STATION_ONLY] = None
     """Rclone backend type: ``"webdav"``, ``"s3"``, ``"sftp"``, ``"drive"``."""
 
-    remote_name: str = "silvasonic-remote"
+    remote_name: Annotated[str, STATION_ONLY] = "silvasonic-remote"
     """Rclone remote name used in the generated ``rclone.conf``."""
 
-    remote_config: dict[str, Any] = {}
+    remote_config: Annotated[dict[str, Any], STATION_ONLY] = {}
     """Type-specific config passed to the rclone backend (url, user, pass, etc.)."""
 
     # --- Future implementation details (post-v1.0.0) ---
