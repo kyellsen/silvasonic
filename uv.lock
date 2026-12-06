@@ -2437,13 +2437,32 @@ dependencies = [
     { name = "silvasonic-core" },
 ]
 
+[package.dev-dependencies]
+test = [
+    { name = "pytest-asyncio" },
+    { name = "pytest-dotenv" },
+    { name = "pytest-timeout" },
+    { name = "pytest-xdist" },
+    { name = "silvasonic-test-utils" },
+]
+
 [package.metadata]
 requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
+
+[package.metadata.requires-dev]
+test = [
+    { name = "pytest-asyncio", specifier = ">=0.23.0" },
+    { name = "pytest-dotenv", specifier = ">=0.5.2" },
+    { name = "pytest-timeout", specifier = ">=2.3.1" },
+    { name = "pytest-xdist", specifier = ">=3.5.0" },
+    { name = "silvasonic-test-utils", editable = "packages/test-utils" },
+]
 
 [[package]]
 name = "silvasonic-test-utils"
 source = { editable = "packages/test-utils" }
 dependencies = [
+    { name = "httpx" },
     { name = "pytest" },
     { name = "silvasonic-core" },
     { name = "testcontainers" },
@@ -2451,6 +2470,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.27.0" },
     { name = "pytest", specifier = ">=8.3.0" },
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "testcontainers", specifier = ">=4.14.1" },
