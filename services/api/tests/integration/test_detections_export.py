@@ -15,7 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from silvasonic.api.app import create_app
-from silvasonic.api.export import CSV_COLUMNS, RETRY_AFTER_S
+from silvasonic.api.export import CSV_COLUMNS, RETRY_AFTER_S, ExportDeadlineError
 from silvasonic.api.pagination import TooManyRowsError
 from silvasonic.api.routes import detections as detections_route
 from silvasonic.api.settings import ApiSettings
@@ -147,14 +147,22 @@ class Api:
 
 @pytest.fixture
 async def api(
-    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+    request: pytest.FixtureRequest,
+    station: Station,
+    status: StaticStatus,
+    workspace: Path,
+    tmp_path: Path,
 ) -> AsyncIterator[Api]:
-    """The API on the test's database, with the app and its pool at hand."""
+    """The API on the test's database, with the app and its pool at hand.
+
+    Settings of its own come as the indirect parameter, a dict.
+    """
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
     settings = ApiSettings(
         API_STORAGE_PATH=tmp_path,
         API_RECORDINGS_PATH=workspace / "recorder",
         API_ANALYZER_WORKSPACES_PATH=workspace,
+        **getattr(request, "param", {}),
     )
     app = create_app(settings, engine=reader, status_source=status)
     pool = reader.sync_engine.pool
@@ -464,6 +472,37 @@ class TestDetectionsExport:
         gate.go.set()
         again = await api.client.get(EXPORT, params={"format": "csv"})
         assert again.status_code == 200
+        assert len(_csv(again)) == 5
+
+    @pytest.mark.parametrize("api", [{"API_EXPORT_DEADLINE_S": 0.5}], indirect=True)
+    async def test_a_client_that_stops_reading_is_cut_off_at_the_deadline(
+        self, api: Api, station: Station
+    ) -> None:
+        """A client that never takes the first chunk: dropped at the deadline, slot free."""
+        await _rows(station)
+        requested = False
+        sent: list[str] = []
+
+        async def receive() -> Message:
+            nonlocal requested
+            if not requested:
+                requested = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await anyio.sleep_forever()  # the client stays connected
+            raise AssertionError("unreachable")
+
+        async def send(message: Message) -> None:
+            sent.append(message["type"])
+            if message["type"] == "http.response.body":
+                await anyio.sleep_forever()  # the client stops reading
+
+        with anyio.fail_after(5), pytest.raises(ExportDeadlineError, match=r"0\.5 s"):
+            await api.app(_export_scope(b"format=csv"), receive, send)
+        # The headers went out, the body never ended: no terminating chunk.
+        assert sent == ["http.response.start", "http.response.body"]
+        assert api.pool.checkedout() == 0
+        again = await api.client.get(EXPORT, params={"format": "csv"})
+        assert again.status_code == 200, again.text
         assert len(_csv(again)) == 5
 
     async def test_a_failure_before_the_response_frees_the_slot(

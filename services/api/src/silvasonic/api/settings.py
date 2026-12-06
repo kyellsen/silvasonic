@@ -53,6 +53,12 @@ class ApiSettings(BaseSettings):
     #: container on the station (half a core of a Raspberry Pi 5).
     API_EXPORT_MAX_ROWS: int = Field(default=250_000, ge=1)
 
+    #: Seconds one export may stream before it is aborted: a paused or
+    #: stalled download would otherwise hold the station's only export slot
+    #: as long as its connection lives.  Ten times the estimated minute of a
+    #: full file on the station.
+    API_EXPORT_DEADLINE_S: float = Field(default=600.0, gt=0)
+
     #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
     #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
     #: Gateway's single per-installation login (``silvasonic.api.writes``).

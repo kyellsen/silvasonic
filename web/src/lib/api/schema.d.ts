@@ -704,6 +704,11 @@ export interface paths {
          *     **One at a time.** A station streams one export at a time. While one streams, another request is
          *     answered `429` (`rate_limited`) with `Retry-After`; the slot is free again when the transfer ends,
          *     also when its client goes away.
+         *
+         *     **Deadline.** A transfer may take ten minutes unless the station is configured otherwise. One that
+         *     takes longer, because the client paused or stopped reading or the selection is very slow to read,
+         *     is aborted like an overflow: the connection breaks before the file ends and the client reports a
+         *     failed download. Narrow the time range or the filters.
          */
         get: operations["exportDetections"];
         put?: never;
