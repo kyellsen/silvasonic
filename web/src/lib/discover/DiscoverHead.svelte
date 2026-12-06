@@ -6,7 +6,7 @@ import PageHead from "#lib/components/PageHead.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { DISCOVER_TABS } from "#lib/shell/nav.ts";
 import { page } from "$app/state";
-import { GROUPS, type Group, groupOf, tabSearch } from "./filters.ts";
+import { GROUPS, type Group, groupLabel, groupOf, tabSearch } from "./filters.ts";
 
 let {
   hrefOf,
@@ -14,12 +14,6 @@ let {
   /** The address of the same tab with another group. */
   hrefOf: (group: Group) => string;
 } = $props();
-
-const GROUP_LABELS: Record<Group, () => string> = {
-  all: () => m.discover_group_all(),
-  birds: () => m.discover_group_birds(),
-  bats: () => m.discover_group_bats(),
-};
 
 let group = $derived(groupOf(page.url.searchParams));
 let search = $derived(tabSearch(page.url.searchParams));
@@ -38,7 +32,7 @@ let search = $derived(tabSearch(page.url.searchParams));
       aria-current={group === each ? "true" : undefined}
       class="flex min-h-11 items-center border-b-2 border-transparent px-3 text-base whitespace-nowrap text-muted-foreground hover:text-foreground aria-[current=true]:border-area aria-[current=true]:font-medium aria-[current=true]:text-foreground"
     >
-      {GROUP_LABELS[each]()}
+      {groupLabel(each)}
     </a>
   {/each}
 </nav>
