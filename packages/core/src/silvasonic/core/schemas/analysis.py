@@ -76,6 +76,10 @@ class AnalysisState(BaseModel):
     reason: str | None = None
     finished_at: datetime
     detection_count: int | None = None
+    #: The model that gave up, on ``failed`` with ``REASON_ATTEMPTS_EXHAUSTED``
+    #: only: another model tries the recording again
+    #: (``silvasonic.core.database.pull.release_exhausted``).
+    model: str | None = None
 
     @classmethod
     def done(cls, detection_count: int) -> AnalysisState:
@@ -83,9 +87,9 @@ class AnalysisState(BaseModel):
         return cls(state="done", finished_at=datetime.now(UTC), detection_count=detection_count)
 
     @classmethod
-    def failed(cls, reason: str = REASON_ERROR) -> AnalysisState:
-        """Analysis was attempted and failed."""
-        return cls(state="failed", reason=reason, finished_at=datetime.now(UTC))
+    def failed(cls, reason: str = REASON_ERROR, *, model: str | None = None) -> AnalysisState:
+        """Analysis was attempted and failed; *model* names the model that gave up."""
+        return cls(state="failed", reason=reason, finished_at=datetime.now(UTC), model=model)
 
     @classmethod
     def skipped(cls, reason: str) -> AnalysisState:
@@ -95,5 +99,8 @@ class AnalysisState(BaseModel):
     def to_json(self) -> dict[str, Any]:
         """Serialise for JSONB: ``finished_at`` as RFC 3339 UTC (``…Z``)."""
         data = self.model_dump(mode="json")
+        if data.get("model") is None:
+            # Only an entry given up names its model
+            data.pop("model", None)
         data["finished_at"] = self.finished_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
         return data
