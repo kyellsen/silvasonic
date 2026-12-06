@@ -99,7 +99,10 @@ class TestAlerts:
             None,
         )
         assert before - timedelta(seconds=1) <= _when(location["raised_at"]) <= after
-        assert (sync["code"], sync["params"]) == ("sync.failing", {"pending_count": 1})
+        assert (sync["code"], sync["params"]) == (
+            "sync.failing",
+            {"pending_count": 1, "reason": "upload_failed"},
+        )
         assert sync["raised_at"] == "2026-11-09T08:00:00Z"  # the first failure after a success
 
         counts = (await client.get("/api/v1/station/status")).json()["alerts"]
@@ -398,3 +401,173 @@ class TestAnalysisLagging:
         await _analysis_station(station, monkeypatch, made, **options)
         codes = [item["code"] for item in (await client.get(ALERTS)).json()["items"]]
         assert codes == ([code] if code else [])
+
+    @pytest.mark.parametrize(("wait_h", "raised"), [(40.0, False), (20.0, True), (0.0, True)])
+    async def test_lag_follows_the_archive_wait(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        monkeypatch: pytest.MonkeyPatch,
+        wait_h: float,
+        raised: bool,
+    ) -> None:
+        """Half of ``sync.archive.analysis_wait_h``: a 15-hour wait lags only below 30 hours."""
+        made: list[Made] = [(16 * H, ("done", 5 * M)), (15 * H, None)]
+        now = await _analysis_station(station, monkeypatch, made)
+        await station.add(
+            SettingsSection(section="sync", value={"archive": {"analysis_wait_h": wait_h}})
+        )
+        items = (await client.get(ALERTS)).json()["items"]
+        assert [item["code"] for item in items] == (["analysis.lagging"] if raised else [])
+        if raised:
+            lag = max(timedelta(hours=wait_h) / 2, 30 * M)
+            raised_at = _when(items[0]["raised_at"])
+            assert abs((raised_at - (now - 15 * H + lag)).total_seconds()) < 1
+
+
+@pytest.mark.integration
+class TestArchiveAlerts:
+    """Why the upload fails, and the budget's warnings."""
+
+    async def _archive(self, station: Station, **archive: Any) -> None:
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(cloud_sync=True)
+        value: dict[str, Any] = {"remote_type": "sftp", "remote_config": {"host": "nas"}}
+        if archive:
+            value["archive"] = archive
+        await station.add(SettingsSection(section="sync", value=value))
+
+    @pytest.mark.parametrize(
+        ("error_message", "beat", "reason"),
+        [
+            ('{"kind": "target_full", "error": "quota"}', None, "target_full"),
+            ('{"kind": "connection", "error": "timeout"}', None, "connection_error"),
+            ('{"kind": "target_failing", "error": "refused"}', None, "target_failing"),
+            ('{"error": "Failure"}', None, "upload_failed"),
+            ('{"kind": "target_full"}', "error: connection_error", "connection_error"),
+            ('{"kind": "target_full"}', "crash: OSError", "worker_failed"),
+        ],
+    )
+    async def test_failing_reason(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        error_message: str,
+        beat: str | None,
+        reason: str,
+    ) -> None:
+        """The Upload Worker's word first, else the kind of the newest failed upload."""
+        await self._archive(station)
+        mic = microphone()
+        await station.add(mic)
+        rec = recording(mic, T0)
+        await station.add(rec)
+        await station.add(
+            upload(rec, T0 + timedelta(hours=1), success=False, error_message=error_message)
+        )
+        status.beats = [heartbeat("controller")]
+        if beat is not None:
+            status.beats.append(
+                heartbeat(
+                    "processor",
+                    components={
+                        "upload_worker": {"healthy": False, "details": beat, "required": True}
+                    },
+                    status="error",
+                )
+            )
+        items = (await client.get(ALERTS)).json()["items"]
+        (failing,) = [item for item in items if item["code"] == "sync.failing"]
+        assert failing["params"]["reason"] == reason
+
+    @pytest.mark.parametrize("worker_said", [False, True], ids=["own flag", "worker's word"])
+    async def test_a_refused_sync_section_raises_config_invalid(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus, worker_said: bool
+    ) -> None:
+        """Only the archive is broken: no upload, and ``sync.failing`` says why."""
+        await self._archive(station, budget_bytes=1000)
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0))
+        status.beats = [heartbeat("controller")]
+        if worker_said:
+            status.beats.append(
+                heartbeat(
+                    "processor",
+                    components={
+                        "upload_worker": {
+                            "healthy": False,
+                            "details": "error: config_invalid",
+                            "required": False,
+                        }
+                    },
+                )
+            )
+        items = (await client.get(ALERTS)).json()["items"]
+        (failing,) = [item for item in items if item["code"] == "sync.failing"]
+        assert failing["params"] == {"pending_count": 1, "reason": "config_invalid"}
+
+    async def test_budget_ahead_of_pace(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """Ten days into 90, more than half the budget used: ahead, with the forecast."""
+        today = datetime.now(UTC).date()
+        await self._archive(
+            station,
+            budget_bytes=10_000_000,
+            budget_start=str(today - timedelta(days=10)),
+            budget_end=str(today + timedelta(days=79)),
+        )
+        mic = microphone()
+        await station.add(mic)
+        rec = recording(mic, T0, uploaded_at=T0)
+        await station.add(rec)
+        await station.add(upload(rec, datetime.now(UTC) - timedelta(hours=1), size_bytes=6_000_000))
+        status.beats = [heartbeat("controller")]
+
+        sync = (await client.get("/api/v1/sync")).json()
+        assert sync["archive"]["phase"] == "ahead_of_pace"
+        assert sync["archive"]["used_bytes"] == 6_000_000
+        assert sync["archive"]["budget_start"] == str(today - timedelta(days=10))
+        items = (await client.get(ALERTS)).json()["items"]
+        (ahead,) = [item for item in items if item["code"].startswith("sync.")]
+        assert ahead["code"] == "sync.budget_ahead"
+        assert ahead["severity"] == "warning"
+        assert ahead["params"]["used_bytes"] == 6_000_000
+        assert ahead["params"]["allowance_bytes"] == sync["archive"]["allowance_bytes"]
+        assert ahead["params"]["exhausted_on"] == sync["archive"]["exhausted_on"]
+
+    async def test_budget_exhausted(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """A used-up budget warns, and the upload goes on (``ended`` in the unit tests)."""
+        today = datetime.now(UTC).date()
+        mic = microphone()
+        await station.add(mic)
+        rec = recording(mic, T0, uploaded_at=T0)
+        await station.add(rec)
+        await station.add(upload(rec, datetime.now(UTC) - timedelta(hours=1), size_bytes=2_000))
+        await self._archive(
+            station,
+            budget_bytes=1_000,
+            budget_start=str(today - timedelta(days=1)),
+            budget_end=str(today + timedelta(days=1)),
+        )
+        status.beats = [heartbeat("controller")]
+        items = (await client.get(ALERTS)).json()["items"]
+        (exhausted,) = [item for item in items if item["code"].startswith("sync.")]
+        assert (exhausted["code"], exhausted["params"]) == (
+            "sync.budget_exhausted",
+            {"used_bytes": 2_000, "budget_bytes": 1_000, "phase": "exhausted"},
+        )
+
+    async def test_unreadable_archive_keeps_the_target(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A budget without its period falls back to no budget; the target stays."""
+        await self._archive(station, budget_bytes=1_000)
+        body = (await client.get("/api/v1/sync")).json()
+        assert body["target_state"] == "set"
+        assert body["target"]["type"] == "sftp"
+        assert body["archive"]["phase"] == "none"

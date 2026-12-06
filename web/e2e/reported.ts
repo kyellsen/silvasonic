@@ -74,6 +74,16 @@ const sync: Schemas["SyncStatus"] = {
     username: "station",
     has_secret: true,
   },
+  // A budget for the quarter, used faster than its pace allows.
+  archive: {
+    phase: "ahead_of_pace",
+    budget_bytes: 2_500_000_000_000,
+    used_bytes: 1_200_000_000_000,
+    allowance_bytes: 800_000_000_000,
+    budget_start: "2026-10-01",
+    budget_end: "2026-12-31",
+    exhausted_on: "2026-12-20",
+  },
 };
 
 /** An upload that is switched off: no archive, so no queue. */
@@ -87,6 +97,15 @@ export const syncOff: Schemas["SyncStatus"] = {
   last_success_at: null,
   last_error: null,
   target: null,
+  archive: {
+    phase: "none",
+    budget_bytes: null,
+    used_bytes: 0,
+    allowance_bytes: null,
+    budget_start: null,
+    budget_end: null,
+    exhausted_on: null,
+  },
 };
 
 const [uploaded, retried] = recorded.recordings.season.items;

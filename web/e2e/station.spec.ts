@@ -105,6 +105,37 @@ test("the upload shows its state, its queue and its target", async ({ page }) =>
   await expect(sync).not.toContainText("Target not reached");
 });
 
+test("the upload shows its budget, and the storage what the archive still owes", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...reported,
+    "/storage": { ...recorded.storage, held_for_archive_bytes: 340_000_000_000 },
+  });
+  await playUploads(page);
+  await page.goto("/station/storage");
+  const budget = page.getByTestId("sync-budget");
+  await expect(budget).toContainText("Ahead of pace");
+  await expect(budget).toContainText("1.2\u00a0TB of 2.5\u00a0TB");
+  await expect(budget).toContainText("800\u00a0GB");
+  await expect(budget).toContainText("Oct 1, 2026\u2013Dec 31, 2026");
+  await expect(budget).toContainText("Dec 20, 2026");
+  await expect(page.getByTestId("storage-usage")).toContainText("Held for the archive");
+  await expect(page.getByTestId("storage-usage")).toContainText("340\u00a0GB");
+});
+
+test("without an archive there is no budget and nothing held for it", async ({ page }) => {
+  await playBack(page, {
+    ...reported,
+    "/sync": syncOff,
+    "/storage": { ...recorded.storage, held_for_archive_bytes: 0 },
+  });
+  await page.goto("/station/storage");
+  await expect(page.getByTestId("sync")).toHaveAttribute("data-target", "off");
+  await expect(page.getByTestId("sync-budget")).toHaveCount(0);
+  await expect(page.getByTestId("storage-usage")).not.toContainText("Held for the archive");
+});
+
 test("an upload that is switched off says so and shows no queue", async ({ page }) => {
   await playBack(page, { ...reported, "/sync": syncOff });
   await playUploads(page);
