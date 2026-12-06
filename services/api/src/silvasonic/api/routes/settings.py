@@ -33,23 +33,41 @@ a field added to a model is served without a change here.
     ``invalid`` for a section that does not validate, so a later write can
     require it in ``If-Match`` and repair exactly that section.
 
-Nothing here writes: changing a section changes what the Recorder, the
-analysis and the upload do, and waits for its own decision.
+``PATCH /settings/{section}`` is a write (``silvasonic.api.writes``): a merge
+patch judged by ``silvasonic.api.settings_patch``, conditional on that
+``ETag``, stored in one transaction.  A database trigger raises the row's
+``revision`` on every update, so a patch that changes nothing is not
+written.  None of these sections reaches a Recorder: ``recording`` is read
+by the Controller's profile matcher, ``storage`` and ``sync`` by the
+Processor, ``birdnet`` and ``bats`` by their workers, which watch the
+revision (ADR-0031).  Each changed field logs one ``api.write`` line after
+the commit; no section served here holds a secret, since the station-only
+fields are refused.
 """
 
 import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Body, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from silvasonic.api.deps import API_PREFIX, Session
 from silvasonic.api.problems import ApiError, field_error_code, problem_document
 from silvasonic.api.redaction import is_encrypted, is_secret_key
+from silvasonic.api.settings_patch import (
+    READ_ONLY,
+    field_errors,
+    leaves,
+    merge,
+    patch_errors,
+    value_at,
+)
+from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
 from silvasonic.core.database.models import SettingsSection
 from silvasonic.core.schemas.api import ProblemFieldError
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS, station_only_fields
@@ -211,13 +229,79 @@ async def get_settings(request: Request, session: Session) -> JSONResponse:
     return JSONResponse(body)
 
 
+def _no_section(section: str) -> ApiError:
+    return ApiError(404, "not_found", f"This station serves no settings section {section}.")
+
+
+def _refused(errors: list[ProblemFieldError]) -> ApiError:
+    return ApiError(
+        422, "validation_failed", "The change to this section is invalid.", errors=errors
+    )
+
+
 @router.get("/settings/{section}")
 async def get_settings_section(section: str, session: Session) -> JSONResponse:
     """One section, with the ETag of the version shown, a valid one or not."""
     if section not in SECTIONS:
-        raise ApiError(404, "not_found", f"This station serves no settings section {section}.")
+        raise _no_section(section)
     (reading,) = await read_sections(session, [section])
     if reading.problem is not None:
         reading.problem.headers["ETag"] = etag_of(reading)
         raise reading.problem
     return JSONResponse(reading.values, headers={"ETag": etag_of(reading)})
+
+
+@router.patch("/settings/{section}")
+async def update_settings_section(
+    section: str,
+    patch: Annotated[dict[str, Any], Body(media_type="application/merge-patch+json")],
+    writers: Writers,
+    session: Session,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> JSONResponse:
+    """Change fields of one section; the whole section is validated before it is stored."""
+    if if_match is None or not if_match.strip():
+        raise precondition_required()
+    if section not in SECTIONS:
+        raise _no_section(section)
+    model = SECTIONS[section]
+    if not patch:
+        raise _refused(
+            [ProblemFieldError(pointer="", code="required", detail="Name a field to change.")]
+        )
+    if errors := patch_errors(model, patch, read_only=READ_ONLY.get(section, frozenset())):
+        raise _refused(errors)
+    defaults = model().model_dump(mode="json")
+    now = datetime.now(UTC)
+    async with write(writers) as writer:
+        row = await writer.get(SettingsSection, section)
+        reading = read_section(section, row)
+        require_match(if_match, etag_of(reading))
+        # No row, or one that is no object (RFC 7396 replaces it): the defaults
+        # are patched, so the row holds every field (ADR-0039 §2).
+        if row is not None and isinstance(row.value, Mapping):
+            stored: dict[str, Any] = dict(row.value)
+        else:
+            stored = defaults
+        merged = merge(stored, patch)
+        try:
+            model.model_validate(merged)
+        except ValidationError as exc:
+            raise _refused(field_errors(exc)) from None
+        before, after = merge(defaults, stored), merge(defaults, merged)
+        changes = [
+            (path, value_at(before, path), value_at(after, path))
+            for path in leaves(patch)
+            if value_at(before, path) != value_at(after, path)
+        ]
+        if row is None:
+            if changes:
+                writer.add(SettingsSection(section=section, value=after))
+        elif changes or reading.problem is not None:
+            # A section that did not validate is stored as patched even when
+            # no value differs from what it showed: it validates now.
+            row.value = merged  # a new dict: the JSON column notices assignment
+    for path, old, new in changes:
+        audit("settings", section, ".".join(path), old, new, now)
+    # The read session has not read yet: its snapshot holds the change.
+    return await get_settings_section(section, session)

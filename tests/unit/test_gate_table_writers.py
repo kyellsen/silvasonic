@@ -89,8 +89,8 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "report_samples": frozenset({"fleet.reports", "fleet.watch"}),
     # The seeder writes every section's first state and the infrastructure
     # values from .env; the Station API writes the station section
-    # (PATCH /station).
-    "settings": frozenset({"api.routes.station", "controller.seeder"}),
+    # (PATCH /station) and the sections it serves (PATCH /settings/{section}).
+    "settings": frozenset({"api.routes.settings", "api.routes.station", "controller.seeder"}),
     "species": frozenset({"bats.species", "birdnet.species", "core.enrichment.wiki_enricher"}),
     "station_tokens": frozenset({"fleet.reports", "fleet.tokens"}),
     "stations": frozenset({"fleet.reports", "fleet.routes.stations"}),

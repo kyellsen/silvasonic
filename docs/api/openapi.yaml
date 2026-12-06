@@ -1356,20 +1356,35 @@ paths:
       tags: [Settings]
       operationId: updateSettingsSection
       summary: Change fields of one section
-      description: Takes effect without interrupting recording. The whole section is validated; an invalid combination changes nothing.
+      description: |-
+        Takes effect without interrupting recording: no section here reaches a Recorder. A
+        merge patch of the section named by `section`, with the fields of its schema
+        (`SettingsPatch`), at every level; a `readOnly` field and one the schema does not
+        list are `422`. The patch is checked strictly: no string or boolean is read as a
+        number. An object is merged key by key into the stored one; `null` sets a nullable
+        field to `null` and removes nothing. Then the whole section is validated, and an
+        invalid combination, such as thresholds that do not rise or a window without its
+        end, changes nothing. Send the `ETag` of `GET /settings/{section}` in `If-Match`;
+        the tag of a stored section that does not validate lets a patch repair it, if the
+        patched section validates. A patch that changes nothing keeps the tag.
       x-maturity: core
       x-required-role: admin
       parameters: [{$ref: '#/components/parameters/IfMatch'}]
-      requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/SettingsSectionValue'}}}}
+      requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/SettingsPatch'}}}}
       responses:
         '200':
           description: Updated
           headers: {ETag: {$ref: '#/components/headers/ETag'}}
           content: {application/json: {schema: {$ref: '#/components/schemas/SettingsSectionValue'}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503':
+          description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Logs ───────────────────────────────
@@ -2946,6 +2961,45 @@ components:
             `GET /settings/{section}` answers for it (`settings_invalid`); empty when
             every section validates
           additionalProperties: {$ref: '#/components/schemas/Problem'}
+    SettingsPatch:
+      description: >-
+        A merge patch of the section named by the `section` path parameter: at least one field,
+        only those its schema lists and does not mark `readOnly`, at every level
+      minProperties: 1
+      anyOf:
+        - {$ref: '#/components/schemas/RecordingSettingsPatch'}
+        - {$ref: '#/components/schemas/StorageSettingsPatch'}
+        - {$ref: '#/components/schemas/SyncSettingsPatch'}
+        - {$ref: '#/components/schemas/BirdnetSettingsPatch'}
+        - {$ref: '#/components/schemas/BatsSettingsPatch'}
+    RecordingSettingsPatch: {allOf: [{$ref: '#/components/schemas/RecordingSettings'}], unevaluatedProperties: false}
+    StorageSettingsPatch:
+      type: object
+      description: The `storage` fields an operator sets
+      properties:
+        warning_percent: {$ref: '#/components/schemas/StorageSettings/properties/warning_percent'}
+        critical_percent: {$ref: '#/components/schemas/StorageSettings/properties/critical_percent'}
+        emergency_percent: {$ref: '#/components/schemas/StorageSettings/properties/emergency_percent'}
+        detection_max_age_days: {$ref: '#/components/schemas/StorageSettings/properties/detection_max_age_days'}
+      additionalProperties: false
+    SyncSettingsPatch:
+      type: object
+      description: The `sync` fields an operator sets; the upload target is `/sync/target`
+      properties:
+        bandwidth_limit_bytes_per_s: {$ref: '#/components/schemas/SyncSettings/properties/bandwidth_limit_bytes_per_s'}
+        window:
+          description: Merged into the stored window; the window as patched needs both ends
+          anyOf:
+            - type: object
+              properties:
+                start: {$ref: '#/components/schemas/LocalTime'}
+                end: {$ref: '#/components/schemas/LocalTime'}
+              additionalProperties: false
+            - {type: 'null'}
+        archive: {allOf: [{$ref: '#/components/schemas/ArchiveSettings'}], unevaluatedProperties: false}
+      additionalProperties: false
+    BirdnetSettingsPatch: {allOf: [{$ref: '#/components/schemas/BirdnetSettings'}], unevaluatedProperties: false}
+    BatsSettingsPatch: {allOf: [{$ref: '#/components/schemas/BatsSettings'}], unevaluatedProperties: false}
     SettingsSectionValue:
       description: The schema named by the `section` path parameter
       anyOf:
