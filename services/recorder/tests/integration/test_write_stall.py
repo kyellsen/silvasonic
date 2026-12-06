@@ -67,12 +67,13 @@ def _payload(path: Path) -> int:
 class _Station:
     """A capture, an FFmpeg with the Recorder's outputs, a card that stops."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, rate: int = RATE) -> None:
+        self.rate = rate
         self.workspace = tmp_path / "workspace"
         self.out = tmp_path / "written"
         self.paused = threading.Event()
         self.sent = hashlib.sha256()
-        self.config = FFmpegConfig(sample_rate_hz=RATE, segment_duration_s=SEGMENT_S)
+        self.config = FFmpegConfig(sample_rate_hz=rate, segment_duration_s=SEGMENT_S)
 
     def _fifos(self, run_id: str) -> None:
         for stream in ("raw", "processed"):
@@ -103,7 +104,7 @@ class _Station:
         # The ring buffer: FFmpeg 7.1's ALSA input holds at most 131072 frames.
         with contextlib.suppress(OSError):
             fcntl.fcntl(write_fd, _F_SETPIPE_SZ, 131072 * 2)
-        os.write(write_fd, _wav_header(RATE))
+        os.write(write_fd, _wav_header(self.rate))
         flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
         fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         cmd = [
@@ -117,7 +118,7 @@ class _Station:
             "-ignore_length",
             "1",
             "-max_size",
-            str(RATE * packet_us // 1_000_000 * 2),
+            str(self.rate * packet_us // 1_000_000 * 2),
             "-i",
             "pipe:0",
             *output_args,
@@ -134,7 +135,7 @@ class _Station:
         try:
             while (now := time.monotonic() - start) < RUN_S:
                 while ticks <= int(now * 100):  # 10 ms of audio per tick
-                    data = (ticks % 30000).to_bytes(2, "little") * (RATE // 100)
+                    data = (ticks % 30000).to_bytes(2, "little") * (self.rate // 100)
                     ticks += 1
                     try:
                         written = os.write(write_fd, data)
@@ -181,17 +182,28 @@ def _without_buffer(args: list[str]) -> list[str]:
 
 
 class TestWriteStall:
-    @pytest.mark.parametrize("packet_us", [1000, 125])
-    def test_a_stall_of_seconds_costs_no_sample(self, tmp_path: Path, packet_us: int) -> None:
-        station = _Station(tmp_path)
+    @pytest.mark.parametrize(
+        ("rate", "packet_us"),
+        [
+            (48000, 1000),
+            (48000, 125),
+            # The station's UltraMic: period 384 frames (1 ms), ring 0.341 s
+            (384000, 1000),
+        ],
+    )
+    def test_a_stall_of_seconds_costs_no_sample(
+        self, tmp_path: Path, rate: int, packet_us: int
+    ) -> None:
+        station = _Station(tmp_path, rate)
         args = station.config.output_args(station.workspace, "1a2b3c4d")
 
         produced, dropped = station.record(args, "1a2b3c4d", packet_us)
 
-        assert dropped == 0, f"{dropped / RATE:.3f} s dropped during a {STALL_S} s stall"
+        assert dropped == 0, f"{dropped / rate:.3f} s dropped during a {STALL_S} s stall"
         assert station.frames("raw") == produced
         assert station.raw_digest() == station.sent.hexdigest()  # bit-perfect (ADR-0011)
-        assert abs(station.frames("processed") - produced) <= RATE // 100  # resampler edge
+        # The processed stream is resampled to 48 kHz: compare in seconds.
+        assert abs(station.frames("processed") / 48000 - produced / rate) <= 0.01
 
     def test_without_the_buffer_the_same_stall_drops_audio(self, tmp_path: Path) -> None:
         station = _Station(tmp_path)

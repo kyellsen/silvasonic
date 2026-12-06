@@ -1,12 +1,18 @@
 """What FFmpeg says on its stderr: classified, counted and logged at its level.
 
 FFmpeg runs with the ``level`` log flag, so each line carries its level:
-``[alsa @ 0x55d0] [warning] ALSA buffer xrun.``.  Warnings and errors go to
-the log at warning level, at most ``LOG_BURST`` lines per ``LOG_WINDOW_S``
-(the rest are counted and the next logged line says how many), and into the
-state the heartbeat and the health detail show: counts, the last line and its
-time.  An overrun (``xrun``/``overrun``) is lost input audio and is counted
-on its own as well.
+``[alsa @ 0x55d0] [warning] ALSA buffer xrun.``, and with the ``repeat``
+flag: the ffmpeg tool otherwise prints a line that repeats the one before
+it only once and counts the rest into "Last message repeated N times",
+printed when a different line comes (libavutil's ``AV_LOG_SKIP_REPEATED``).
+That fits rc.1, where three losses left one counted line (2026-12-06).  A
+summary line from a run without the flag still counts N more of its line.
+
+Warnings and errors go to the log at warning level, at most ``LOG_BURST``
+lines per ``LOG_WINDOW_S`` (the rest are counted and the next logged line
+says how many), and into the state the heartbeat and the health detail
+show: counts, the last line and its time.  An overrun (``xrun``/``overrun``)
+is lost input audio and is counted on its own as well.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ log = structlog.get_logger()
 _LEVEL = re.compile(
     r"^(?:\[[^\]]+\] )?\[(?P<level>trace|debug|verbose|info|warning|error|fatal|panic)\] "
 )
+_REPEATED = re.compile(r"^Last message repeated (?P<times>\d+) times?$")
 _ERROR_LEVELS = frozenset({"error", "fatal", "panic"})
 _QUIET_LEVELS = frozenset({"trace", "debug", "verbose", "info"})
 
@@ -39,10 +46,13 @@ LOG_WINDOW_S = 60.0
 RECENT_LINES = 100
 
 
-def with_level_flag(loglevel: str) -> str:
-    """Return FFmpeg's ``-loglevel`` value with the ``level`` flag set."""
-    parts = loglevel.split("+")
-    return loglevel if "level" in parts else f"level+{loglevel}"
+def with_log_flags(loglevel: str) -> str:
+    """Return FFmpeg's ``-loglevel`` value with the ``repeat`` and ``level`` flags set."""
+    *flags, level = loglevel.split("+")
+    for flag in ("level", "repeat"):
+        if flag not in flags:
+            flags.insert(0, flag)
+    return "+".join([*flags, level])
 
 
 class FFmpegLog:
@@ -71,6 +81,7 @@ class FFmpegLog:
         self._last_level: str | None = None
         self._last_line: str | None = None
         self._last_at: datetime.datetime | None = None
+        self._last_overrun = False
         self._recent: deque[str] = deque(maxlen=RECENT_LINES)
         self._window_start = float("-inf")
         self._logged_in_window = 0
@@ -85,6 +96,10 @@ class FFmpegLog:
         """Take one stderr line of FFmpeg."""
         line = line.strip()
         if not line:
+            return
+        repeated = _REPEATED.match(line)
+        if repeated is not None:
+            self._feed_repeats(int(repeated["times"]))
             return
         match = _LEVEL.match(line)
         # A line without a level tag comes from an FFmpeg run without the
@@ -106,6 +121,7 @@ class FFmpegLog:
                 self._overruns += 1
             self._last_level = level
             self._last_line = text
+            self._last_overrun = overrun
             self._last_at = self._now()
             self._recent.append(text)
             suppressed = self._take_log_slot()
@@ -116,6 +132,29 @@ class FFmpegLog:
         event = "ffmpeg.error" if level in _ERROR_LEVELS else "ffmpeg.warning"
         extra: dict[str, Any] = {"suppressed": suppressed} if suppressed else {}
         log.warning(event, level=level, line=text, overrun=overrun, **extra)
+
+    def _feed_repeats(self, times: int) -> None:
+        """Count ``times`` more of the last line, which FFmpeg did not print again."""
+        with self._lock:
+            level, text, overrun = self._last_level, self._last_line, self._last_overrun
+            if level is None or text is None:
+                return
+            if level in _ERROR_LEVELS:
+                self._errors += times
+            else:
+                self._warnings += times
+            if overrun:
+                self._overruns += times
+            self._last_at = self._now()
+            suppressed = self._take_log_slot()
+        if overrun and self._stats is not None:
+            for _ in range(times):
+                self._stats.record_overrun()
+        if suppressed is None:
+            return
+        event = "ffmpeg.error" if level in _ERROR_LEVELS else "ffmpeg.warning"
+        extra: dict[str, Any] = {"suppressed": suppressed} if suppressed else {}
+        log.warning(event, level=level, line=text, overrun=overrun, repeated=times, **extra)
 
     def _take_log_slot(self) -> int | None:
         """Whether this line may be logged (lock held).

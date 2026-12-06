@@ -52,7 +52,7 @@ from pydantic import BaseModel, Field, PositiveInt
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.recorder.clock import clock_synchronized
 from silvasonic.recorder.durable import DurableMover
-from silvasonic.recorder.ffmpeg_log import FFmpegLog, with_level_flag
+from silvasonic.recorder.ffmpeg_log import FFmpegLog, with_log_flags
 
 if TYPE_CHECKING:
     from silvasonic.recorder.recording_stats import RecordingStats
@@ -265,7 +265,7 @@ class FFmpegConfig(BaseModel):
             "-y",
             "-nostdin",
             "-loglevel",
-            with_level_flag(loglevel),
+            with_log_flags(loglevel),
         ]
 
         # Input source
