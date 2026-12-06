@@ -508,6 +508,58 @@
         chdir: "{{ silvasonic_dir }}"
       changed_when: true
 
+    # Nothing else starts the stack after a power cut: rootless Podman starts
+    # no container at boot, whatever its restart policy. With lingering, the
+    # user's service manager runs this unit at boot, without a login and
+    # without waiting for a network, and stops the stack when the station
+    # shuts down. A start that fails is tried again every 30 s, ten times at
+    # most, instead of leaving a station that records nothing. Starting it
+    # here runs `just start` once more, which leaves the containers the task
+    # above started as they are; the unit is then active, so the next
+    # shutdown runs its `just stop`. The play itself keeps stopping and
+    # starting the stack with `just`, which an active oneshot unit with
+    # RemainAfterExit does not notice; enabled, it runs at every boot either
+    # way. The bridge until systemd runs every service (v0.13.0).
+    - name: Create the directory of the user's units
+      ansible.builtin.file:
+        path: "{{ silvasonic_home }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the unit that starts the stack at boot
+      ansible.builtin.copy:
+        dest: "{{ silvasonic_home }}/.config/systemd/user/silvasonic.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Silvasonic stack
+          Wants=podman.socket
+          After=podman.socket
+          StartLimitIntervalSec=900
+          StartLimitBurst=10
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          Restart=on-failure
+          RestartSec=30
+          WorkingDirectory={{ silvasonic_dir }}
+          ExecStart=/usr/bin/just start
+          ExecStop=/usr/bin/just stop
+          TimeoutStartSec=600
+          TimeoutStopSec=300
+
+          [Install]
+          WantedBy=default.target
+
+    - name: Enable the unit that starts the stack at boot
+      ansible.builtin.systemd_service:
+        name: silvasonic.service
+        scope: user
+        daemon_reload: true
+        enabled: true
+        state: started
+
     # --- Measurement --------------------------------------------------------
 
     # The script is newer than the refs it measures, so it travels separately.
