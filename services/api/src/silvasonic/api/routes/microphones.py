@@ -12,15 +12,21 @@ no nudge, as for ``PATCH /modules``.  Nothing else is written: the Controller
 owns the connection, the hardware facts and the workspace name.
 
 *   **A profile is assigned once.**  A microphone without one takes any
-    profile the station has.  One that has a profile keeps it: changing or
+    profile the station has whose settings validate (``422 unknown_profile``,
+    ``422 invalid_profile``).  One that has a profile keeps it: changing or
     removing it is ``409 profile_assigned``.  The Recorder's workspace
     directory is named after the profile (``generate_workspace_name``), so a
     new profile would start a Recorder in a new directory, and the last
     segments of the old one would lie in a directory the Indexer no longer
-    knows a microphone for.
+    knows a microphone for.  The lock falls once the Controller keeps a
+    microphone's workspace across a profile change.
 *   **Enrolled needs a profile.**  Enrolling a microphone that has no
     profile, stored or sent along, is ``422 profile_required``: the
     Controller records only enrolled microphones with a profile.
+
+The answer is read inside the write transaction, so once the change is
+committed only the audit line follows: no later read can turn a stored
+change into an error.
 """
 
 import hashlib
@@ -172,8 +178,27 @@ def profile_assigned() -> ApiError:
     return ApiError(
         409,
         "profile_assigned",
-        "This microphone keeps the profile it has: its recordings are filed under it.",
+        "This microphone keeps the profile it has: its Recorder's workspace is named "
+        "after it. The lock falls once the Controller keeps the workspace across a change.",
     )
+
+
+async def _assignable(writer: AsyncSession, slug: str) -> None:
+    """Refuse a profile the station lacks or whose settings do not validate (422)."""
+    profile = await writer.get(MicrophoneProfile, slug)
+    if profile is None:
+        raise invalid_parameter(
+            "/profile_slug", "unknown_profile", "The station has no profile of this name."
+        )
+    try:
+        ProfileConfig.model_validate(profile_document(profile))
+    except ValidationError as exc:
+        log_unreadable(profile.slug, exc)
+        raise invalid_parameter(
+            "/profile_slug",
+            "invalid_profile",
+            "The settings of this profile do not validate; no Recorder could start with it.",
+        ) from None
 
 
 async def _judged(
@@ -188,10 +213,7 @@ async def _judged(
     if "profile_slug" in changes:
         if microphone.profile_slug is not None:
             raise profile_assigned()
-        if await writer.get(MicrophoneProfile, changes["profile_slug"]) is None:
-            raise invalid_parameter(
-                "/profile_slug", "unknown_profile", "The station has no profile of this name."
-            )
+        await _assignable(writer, changes["profile_slug"])
     profile = changes.get("profile_slug", microphone.profile_slug)
     if changes.get("enrollment_state") == "enrolled" and profile is None:
         raise invalid_parameter(
@@ -206,7 +228,6 @@ async def _judged(
 async def update_microphone(
     update: v1.MicrophoneUpdate,
     writers: Writers,
-    session: Session,
     heartbeats: LiveStatus,
     microphone_id: uuid.UUID,
     response: Response,
@@ -225,7 +246,10 @@ async def update_microphone(
         changes = await _judged(writer, microphone, update)
         for field, value in changes.items():
             setattr(microphone, field, value)
+        await writer.flush()
+        statement = _statement().where(Microphone.id == microphone_id)
+        (answer,) = await _microphones(writer, statement, heartbeats)
     for field, value in sorted(changes.items()):
         audit("microphone", str(microphone_id), field, old[field], value, now)
-    # The read session has not read yet: its snapshot holds the change.
-    return await get_microphone(session, heartbeats, microphone_id, response)
+    response.headers["ETag"] = etag_of(answer)
+    return answer

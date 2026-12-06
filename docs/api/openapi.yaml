@@ -558,7 +558,15 @@ paths:
       responses:
         '200':
           description: OK
-          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          headers:
+            ETag:
+              description: |-
+                A hash of the four fields a client writes (name, `enabled`,
+                `enrollment_state`, `profile_slug`) and of nothing else: no timestamp and no
+                revision. It stays the same while the connection, the recording state and
+                the hardware facts change, so it names the version a change is based on,
+                not a cached copy; this route never answers `If-None-Match` with `304`.
+              schema: {type: string}
           content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}
         '404': {$ref: '#/components/responses/NotFound'}
         default: {$ref: '#/components/responses/Problem'}
@@ -567,15 +575,23 @@ paths:
       operationId: updateMicrophone
       summary: Rename, switch on or off, enrol, or assign a profile
       description: |-
-        Writes the desired state; recording follows within seconds, and no other
-        microphone's recording is touched. Setting `enabled: false` stops recording at
-        once. A microphone records once it is enabled, enrolled and has a profile, so
-        `enrollment_state: enrolled` without a profile, stored or sent, is `422`
-        (`profile_required`), and a profile the station does not have is `422`
-        (`unknown_profile`). A microphone without a profile takes one; one that has a
-        profile keeps it, since its recordings are filed under it: changing or removing
-        it is `409` (`profile_assigned`). Send the `ETag` of `GET /microphones/{microphone_id}`
-        in `If-Match`; it changes with the name, the switch, the enrolment and the profile.
+        Writes the desired state. The Controller acts on it within its next cycle
+        (about a second): it starts or stops this microphone's Recorder, and `enabled:
+        false` stops recording then. The response shows the stored fields, but its
+        `recording` state is read before the Controller has acted: a microphone just
+        switched on reads `failed` (`no_heartbeat`) until its Recorder's first
+        heartbeat. A microphone records once it is
+        enabled, enrolled and has a profile, so `enrollment_state: enrolled` without a
+        profile, stored or sent, is `422` (`profile_required`). A microphone without a
+        profile takes one the station has; a profile the station does not have is `422`
+        (`unknown_profile`), and one whose settings do not validate is `422`
+        (`invalid_profile`). A microphone that has a profile keeps it: changing or
+        removing it is `409` (`profile_assigned`), because the Recorder's workspace
+        directory is named after the profile, and the last segments of the old Recorder
+        would lie where no microphone is filed. The lock falls once the Controller keeps
+        a microphone's workspace across a profile change; until then a profile assigned
+        by mistake cannot be changed through this API. Names need not be unique. Send the
+        `ETag` of `GET /microphones/{microphone_id}` in `If-Match`.
       x-maturity: core
       x-required-role: operator
       parameters: [{$ref: '#/components/parameters/IfMatch'}]
@@ -588,7 +604,7 @@ paths:
         '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
-          description: The microphone keeps the profile it has (`profile_assigned`)
+          description: The microphone keeps the profile it has until the Controller keeps its workspace across a change (`profile_assigned`)
           content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
@@ -2348,7 +2364,7 @@ components:
       additionalProperties: false
       minProperties: 1
       properties:
-        name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`'}
+        name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
         profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Taken only while the microphone has no profile; `null` there changes nothing'}

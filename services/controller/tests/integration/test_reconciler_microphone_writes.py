@@ -8,6 +8,14 @@ of one ``microphones`` row: ``name``, ``enabled``, ``enrollment_state`` and
 does, on a real station database, runs both steps and shows that each change
 starts or stops the Recorder of that microphone and leaves every other
 Recorder running with its configuration unchanged.  Podman is a mock.
+
+What it does not cover: the device scan never runs here, the microphones'
+serials end in distinct suffixes, and the cheap microphone gets a profile
+no other one uses.  So it shows that distinct workspace names stay
+distinct; it does not show that a profile assigned before the scan has
+claimed the microphone's ``workspace_name`` can never take another
+microphone's container name.  That is a Controller guard of its own, with
+its own test.
 """
 
 from __future__ import annotations
