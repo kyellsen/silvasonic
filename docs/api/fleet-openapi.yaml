@@ -129,11 +129,20 @@ paths:
         - A token bound to another station, and an unbound token naming a
           station the server knows, are refused with `409` and code
           `station_mismatch`.
-        - An unknown and a revoked token are answered alike, `401`.
-        - A body above 256 KB is refused with `413` (`payload_too_large`).
+        - An unknown and a revoked token are answered alike, `401`, before
+          the body is read.
+        - A body above 256 KB is refused with `413` (`payload_too_large`),
+          and one that has not arrived within 15 seconds with `408`
+          (`request_timeout`).
         - A number that is not finite (`NaN`, `Infinity`, a decimal beyond
           the range of a double) or an integer beyond 64 bits, anywhere in
-          the body, is refused with `422` (`validation_failed`).
+          the body, is refused with `422` (`validation_failed`); so is a time
+          outside 1970 to 2200, a report with more than 32 microphones and a
+          body nested too deeply to read.
+        - Of `detection_timeline`, the server keeps the days that start at
+          midnight in its zone, from nine days before the server's clock to
+          one day after, at most ten. Other items are left out; the report
+          is taken.
         - More than one report in ten seconds from one token is refused with
           `429`.
 
@@ -152,6 +161,7 @@ paths:
         '204': {description: Accepted}
         '401': {$ref: 'openapi.yaml#/components/responses/Unauthenticated'}
         '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
+        '408': {$ref: 'openapi.yaml#/components/responses/Problem'}
         '413': {$ref: 'openapi.yaml#/components/responses/Problem'}
         '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         '429': {$ref: 'openapi.yaml#/components/responses/RateLimited'}
