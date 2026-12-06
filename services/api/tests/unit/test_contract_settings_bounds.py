@@ -5,8 +5,11 @@ section with it, and the app builds its forms from the contract.  So a value
 at a bound, or one step past it, must be accepted or refused by both alike,
 and both name the same fields, defaults and choices.
 
-The ``storage`` and ``sync`` schemas follow with the storage work; ``recording``
-with its model's lower bound on ``max_microphones``.
+A bound is the field's own: a rule across fields (the storage thresholds
+rise) is in the schema's description, not in a property, so a value the
+model refuses only for such a rule counts as accepted.  ``sync`` has nested
+sections and follows on its own; ``recording`` follows its model's lower
+bound on ``max_microphones``.
 """
 
 import math
@@ -19,7 +22,7 @@ import yaml
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 from silvasonic.core.schemas.bats import BatsSettings
-from silvasonic.core.schemas.settings import BirdnetSettings
+from silvasonic.core.schemas.settings import BirdnetSettings, StorageSettings
 
 CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 
@@ -27,6 +30,7 @@ CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 SECTIONS: dict[str, type[BaseModel]] = {
     "BirdnetSettings": BirdnetSettings,
     "BatsSettings": BatsSettings,
+    "StorageSettings": StorageSettings,
 }
 
 BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
@@ -44,8 +48,20 @@ def contract_properties(name: str) -> dict[str, Any]:
 
 
 def model_properties(model: type[BaseModel]) -> dict[str, Any]:
-    """The property schemas of one core model, as pydantic writes them."""
-    return model.model_json_schema()["properties"]
+    """The property schemas of one core model, nullable ones written as the contract does."""
+    return {
+        field: nullable(schema) for field, schema in model.model_json_schema()["properties"].items()
+    }
+
+
+def nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """Pydantic's ``anyOf: [{type: X, ...}, {type: null}]`` as ``type: [X, 'null']``."""
+    branches = schema.get("anyOf")
+    if not branches or {"type": "null"} not in branches or len(branches) != 2:
+        return schema
+    (value,) = [branch for branch in branches if branch != {"type": "null"}]
+    rest = {key: item for key, item in schema.items() if key != "anyOf"}
+    return rest | value | {"type": [value["type"], "null"]}
 
 
 def beyond(bound: str, value: float, integer: bool) -> float:
@@ -57,11 +73,15 @@ def beyond(bound: str, value: float, integer: bool) -> float:
 
 
 def model_accepts(model: type[BaseModel], field: str, value: object) -> bool:
-    """Whether the model takes ``value`` for ``field``, the other fields at their defaults."""
+    """Whether the model takes ``value`` for ``field``, the other fields at their defaults.
+
+    Only an error located at the field counts: a rule across fields has no
+    location, and the contract states it in the schema's description.
+    """
     try:
         model.model_validate({field: value})
-    except ValidationError:
-        return False
+    except ValidationError as exc:
+        return not any(error["loc"][:1] == (field,) for error in exc.errors())
     return True
 
 
@@ -111,6 +131,8 @@ def test_values_at_a_bound(name: str, field: str, bound: str, value: float) -> N
     """A value at the bound and one past it: the contract decides as the model does."""
     model, schema = SECTIONS[name], contract_properties(name)[field]
     validator = Draft202012Validator(schema)
-    integer = schema.get("type") == "integer"
+    integer = "integer" in (
+        schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+    )
     for stored in (value, beyond(bound, value, integer)):
         assert validator.is_valid(stored) == model_accepts(model, field, stored), stored
