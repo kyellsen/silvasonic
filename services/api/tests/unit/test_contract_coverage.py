@@ -59,6 +59,14 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/logs/stream"),
         ("GET", "/settings"),
         ("GET", "/settings/{section}"),
+        ("GET", "/network"),
+        ("PATCH", "/network/wifi"),
+        ("GET", "/network/wifi/scan"),
+        ("GET", "/network/wifi/networks"),
+        ("POST", "/network/wifi/networks"),
+        ("PATCH", "/network/wifi/networks/{network_id}"),
+        ("DELETE", "/network/wifi/networks/{network_id}"),
+        ("POST", "/network/wifi/networks/{network_id}/connect"),
     }
 )
 
@@ -96,14 +104,6 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("DELETE", "/sync/target"),
         ("POST", "/sync/target/test"),
         ("PATCH", "/settings/{section}"),
-        ("GET", "/network"),
-        ("PATCH", "/network/wifi"),
-        ("GET", "/network/wifi/scan"),
-        ("GET", "/network/wifi/networks"),
-        ("POST", "/network/wifi/networks"),
-        ("PATCH", "/network/wifi/networks/{network_id}"),
-        ("DELETE", "/network/wifi/networks/{network_id}"),
-        ("POST", "/network/wifi/networks/{network_id}/connect"),
     }
 )
 

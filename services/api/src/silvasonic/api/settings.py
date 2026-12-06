@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from silvasonic.core.schemas.network import DEFAULT_SOCKET
 
 #: The contract in a checkout of the repository; the image sets its own path.
 _REPOSITORY_CONTRACT = Path(__file__).resolve().parents[5] / "docs" / "api" / "openapi.yaml"
@@ -63,6 +64,11 @@ class ApiSettings(BaseSettings):
     #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
     #: Gateway's single per-installation login (``silvasonic.api.writes``).
     API_WRITES_ENABLED: bool = False
+
+    #: The network helper's socket (ADR-0048), mounted into this container
+    #: only.  Without it every ``/network`` operation answers
+    #: ``503 network_unavailable``.
+    NETWORK_HELPER_SOCKET: Path = DEFAULT_SOCKET
 
     #: The Station API contract: its ``planned`` operations answer
     #: ``module_unavailable``.
