@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.0 — The schema and database engine the station keeps from v1.0.0 on, and versioned migrations from this release on
 >
-> **Status:** ✅ Released as v0.9.0 (release commit of 2026-12-06; the final tag follows the station run, [Release Checklist](../release_checklist.md) §4). Naming, SQLite, migrations up to `0002`, model provenance and species enrichment are in it; what it left open moved to [later milestones](#moved-to-later-milestones). See the [release notes](#release-notes)
+> **Status:** ✅ Released as v0.9.0 (first release commit of 2026-12-06; its candidate `v0.9.0-rc.1` lost audio in its station run, and the second candidate carries the Recorder's fix, see [Candidates](#candidates); the final tag follows the station run, [Release Checklist](../release_checklist.md) §4). Naming, SQLite, migrations up to `0002`, model provenance and species enrichment are in it; what it left open moved to [later milestones](#moved-to-later-milestones). See the [release notes](#release-notes)
 >
 > **References:** [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0030](../../adr/0030-database-resilience.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -155,9 +155,20 @@ What the audit against `dev` f1266e5f (2026-12-06) found open and the release di
 
 ## Release Notes
 
-> **AS-IS:** the state of the release commit of v0.9.0, 2026-12-06.
+> **AS-IS:** the state of the second release commit of v0.9.0, 2026-12-06, the commit of the candidate `v0.9.0-rc.2`.
 
 v0.9.0 is the first tag since v0.8.0 (2026-04-12). It carries the fixes of [v0.8.1](milestone_0_8_1.md) and this milestone, and beside them work of later milestones that is in the tree but not finished.
+
+### Candidates
+
+- **`v0.9.0-rc.1`** (commit `c03e747f`) failed its station run. On the measurement device, running from an SD card with one ultrasonic microphone at 384 kHz, three of the four criteria of the [Release Checklist](../release_checklist.md) §4 were met: the database stood at schema version 2, every service was healthy and no container restarted, no service logged a locked database, and the analysis kept up with the recordings. The third was not: in about three hours (11:52 to 15:01 UTC) five segments lost audio, 3.78 s in all (0.390, 0.665, 0.655, 0.982 and 1.089 s), each while the card stalled its writes, with 427 to 846 ms per write in the worst second.
+    - The cause, measured on the device: while a write hung, FFmpeg stopped reading the microphone; the ALSA ring buffer, 0.341 s at 384 kHz, overran, and the device restarted with the ring's content discarded. The loss is the whole time the reader stood still. The PCM status, sampled every 100 ms, showed the read pointer standing and the overrun; a trace of the USB host controller showed no error before it.
+    - The Recorder did not notice: FFmpeg prints a line that repeats the one before it only once, and the Recorder logged FFmpeg's lines at debug level.
+- **`v0.9.0-rc.2`** is this commit.
+    - Its Recorder regroups the input into packets of 10 ms and queues up to 20 s of them in memory before each output, so the reader goes on while a write hangs; it logs and counts every FFmpeg warning and error, and reports a segment that comes out short ([Recorder: Input Buffer](https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md#input-buffer)).
+    - What is shown: a stall of 5 s costs no sample in the integration tests, and 19 s were lossless with the FFmpeg of the Recorder image, both on the workstation. On the station it is not measured yet: this candidate's station run measures it, with the same sampling of the PCM status.
+    - Known with it: a segment whose end falls in a stall the queues carried is named up to 20 s late, and a stop during a stall can lose what the queues still hold.
+    - Beside the fix the candidate holds what `dev` gained since the first: more of the Station API and the Station app, the stages Test Tiers and Release Consistency in the gate, and a system test that runs the migration step as the playbook does. A station on `v0.9.0-rc.1` has nothing to migrate.
 
 ### What a station does with v0.9.0
 
@@ -174,17 +185,18 @@ v0.9.0 is the first tag since v0.8.0 (2026-04-12). It carries the fixes of [v0.8
 
 ### In the tree, not finished
 
-- **Station API** ([v0.10.0](milestone_0_10_0.md)): 34 of the contract's 86 operations. There is no login of its own: the Gateway's basic auth guards every path, and the seeded `admin` user with a default password has no consumer yet. The one write, switching a module, is off unless `SILVASONIC_API_WRITES_ENABLED` is set.
-- **Station app** ([v0.11.0](milestone_0_11_0.md)): read-only. Settings cannot be edited, and nothing plays on a real station, because the API serves no audio route yet. `web-mock` and `db-viewer` are still part of the stack.
+- **Station API** ([v0.10.0](milestone_0_10_0.md)): 45 of the contract's 94 operations. There is no login of its own: the Gateway's basic auth guards every path, and the seeded `admin` user with a default password has no consumer yet. Its nine writes are off unless `SILVASONIC_API_WRITES_ENABLED` is set.
+- **Station app** ([v0.11.0](milestone_0_11_0.md)): it plays recordings and clips against the built stack in the gate and in CI, not yet on a deployed station. Of the settings only the station's name, location and time zone can be changed, where writes are on. `web-mock` and `db-viewer` are still part of the stack.
 - **Bats** ([v0.15.0](milestone_0_15_0.md)): the worker is in the image and its module is seeded switched off. It stays off: its trigger fires in a quiet room, and clips have no budget yet.
-- **Fleet** ([Fleet Stage 1](milestone_fleet_stage_1.md)): fleet server, Fleet-Agent and the Console's list of stations. No server is deployed; ADR-0047 was accepted on 2026-12-06, after this release's candidate.
+- **Fleet** ([Fleet Stage 1](milestone_fleet_stage_1.md)): fleet server, Fleet-Agent and the Console's list of stations. No server is deployed; ADR-0047 was accepted on 2026-12-06.
 - **BirdNET+ V3.0**: built into the worker and selectable by a setting on a development machine; the image still installs V2.4 only.
 
 ### Known gaps
 
 - In Panic the Janitor deletes by the database. Files that were never indexed are not freed while any microphone still delivers rows; a fix is under review.
 - Cloud Sync is off by default, and no archive target is connected on the measurement device.
-- Redis is still the channel for heartbeats, logs and the nudge (ADR-0041 is *Proposed*).
+- Redis is still the channel for heartbeats, logs and the nudge (ADR-0041, accepted in two stages on 2026-12-06, is not built yet).
+- Without an archive target a station holds its storage at the Housekeeping threshold of 70 % and deletes the oldest analysed recordings as new ones arrive.
 
 ### Gates of the Release Checklist
 
@@ -196,8 +208,8 @@ The gates of a feature release ([Release Checklist](../release_checklist.md) §0
 | No new test anti-patterns | A sample of the twelve test files that grew most is clean, but for a mocked database session in one integration test (`services/controller/tests/integration/test_podman_hang.py`) and the placeholder in `tests/e2e/` |
 | Critical path verification | Migrations, the Janitor's stages, the Recorder's promotion and watchdog, the Controller's reconciliation, the workers' claims, uploads, the API's write switch, the fleet server's intake and admin listener, and the resource limits each have named tests. Two notes: no test reads the limits from a running container, and the compose template for BirdNET states other limits than the Controller's registry, which is the one in use |
 | Smoke tests | Every service of the release has one; those of `bats`, the fleet server and the Fleet-Agent were added for this release |
-| `just ci` | Passed in the local gate on the tree of the release commit, together with the web gate and the Playwright suite in its container; the final tag names the CI run of the release commit |
-| Station run | The final tag records the candidate's run. Before it, `dev` f1266e5f ran on the measurement device (Phase 7) |
+| `just ci` | Passed in the local gate, together with the web gate and the Playwright suite in its container: for the first candidate on the tree of its release commit, for the second on the tree this commit adds its notes to (gate run 35 of 2026-12-06): unit 3890, integration 1312, system 58, smoke 35, the stack specs 8 of 8, the web gate's 274 unit tests and 292 Playwright tests, and the check stages under the Python 3.12 of the CI runner. The final tag names the CI run of the release commit |
+| Station run | `v0.9.0-rc.1` failed it ([Candidates](#candidates)). The final tag records the run of the candidate it is set on. Before the first candidate, `dev` f1266e5f ran on the measurement device (Phase 7) |
 | Hardware tests (recommended) | Not run for this release |
 
-Beyond the gates: the Playwright suite runs in no CI job, and nothing enforces that a test carries exactly one tier marker matching its directory; all tests carry one today.
+Beyond the gates, at the first candidate: the Playwright suite ran in no CI job, and nothing enforced that a test carries exactly one tier marker matching its directory. Since then the suite's stack specs run in the gate and in CI, the stage Test Tiers enforces the marker, and the gate validates the Compose file and the Caddyfile of `deploy/fleet/`. Every change merged since the first candidate passed a review independent of the session that wrote it and a local gate run before its merge.
