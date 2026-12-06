@@ -201,8 +201,11 @@ class SyncSettings(BaseModel):
     #: Only that floor is enforced: the Upload Worker drops a row that fails
     #: validation and stops uploading, so a slow but working value must pass.
     poll_interval_s: int = Field(30, ge=1)
-    #: Upload bandwidth limit; ``None`` is unlimited.
-    bandwidth_limit_bytes_per_s: int | None = 1_048_576
+    #: Upload bandwidth limit in bytes per second, at least 1024 (1 KiB/s,
+    #: the smallest limit rclone's ``--bwlimit`` is given); ``None`` is
+    #: unlimited.  0 is no "unlimited": it is refused like any value below
+    #: 1024, which would otherwise crawl at 1 KiB/s unnoticed.
+    bandwidth_limit_bytes_per_s: int | None = Field(1_048_576, ge=1024)
     #: Upload only within this daily window, ``HH:MM`` on the wall clock of
     #: ``station.timezone`` (UTC while none is set); ``None`` is always.
     window: TimeWindow | None = None

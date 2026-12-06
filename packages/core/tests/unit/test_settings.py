@@ -289,6 +289,18 @@ class TestSyncSettingsBounds:
         """A rejected row stops the upload, so slow but working values pass."""
         assert SyncSettings(poll_interval_s=value).poll_interval_s == value
 
+    @pytest.mark.parametrize("value", [0, 1023, -1024])
+    def test_bandwidth_limit_below_one_kib_rejected(self, value: int) -> None:
+        """Below 1 KiB/s rclone gets no smaller limit; 0 is no "unlimited"."""
+        with pytest.raises(ValidationError, match="bandwidth_limit_bytes_per_s"):
+            SyncSettings(bandwidth_limit_bytes_per_s=value)
+
+    @pytest.mark.parametrize("value", [None, 1024, 1_048_576])
+    def test_bandwidth_limit_none_or_from_one_kib_accepted(self, value: int | None) -> None:
+        """``None`` is unlimited; 1024 is the smallest limit."""
+        settings = SyncSettings(bandwidth_limit_bytes_per_s=value)
+        assert settings.bandwidth_limit_bytes_per_s == value
+
 
 @pytest.mark.unit
 class TestBirdnetSettingsBounds:
