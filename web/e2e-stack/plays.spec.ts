@@ -125,7 +125,8 @@ test("a recording whose files are gone says so, and its audio is gone", async ({
   // Found missing, it is a deleted recording: Storage lists it, the Timeline does not.
   await page.goto("/station/storage");
   const row = page.getByTestId("deleted-recordings").locator(`[data-recording="${recording}"]`);
-  await expect(row).toContainText("Audio missing");
+  // The deletion log names why it was deleted; the inspector says the audio is missing.
+  await expect(row).toContainText("Missing on disk");
   await row.click();
   const shown = page.getByTestId("inspector").getByTestId("recording-details");
   await expect(shown).toContainText("Audio missing");
