@@ -383,6 +383,11 @@ Test names should describe the **expected behavior**, not the implementation det
 - `TEST_RUN_ID` (UUID per session) / `run_id` (UUID per test) — prevent container name collisions.
 - Owner label `io.silvasonic.owner=controller-test-<ID>` prevents `just stop` from removing test containers.
 - `podman_run(network=...)` and `make_test_spec(..., network=...)` require the network parameter (compile-time guarantee).
+- The Controller's integration tests get their workspace under `tmp_path` from an autouse fixture (`services/controller/tests/integration/conftest.py`), and its `mount_dir_guard` fails a test that would make a mount directory outside the pytest temporary directory.
+
+### Environment from `.env`
+
+`pytest-dotenv` (0.5.2) loads `.env` (the ini option `env_files`) before the conftest files and fills only the variables the shell leaves unset: a value set in the shell wins, even an empty one. `--envfile FILE` loads `FILE` at session start and overrides the shell. `.env` is looked for from the working directory upward, so a git worktree inside the checkout (`.claude/worktrees/`) reads the main checkout's `.env`, and one outside it reads none. A test that depends on a path sets it itself with `monkeypatch.setenv` instead of taking the machine's `.env`.
 
 ---
 
