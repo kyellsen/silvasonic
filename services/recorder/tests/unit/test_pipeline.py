@@ -1038,6 +1038,52 @@ class TestAlsaCaptureParams:
         log.warning.assert_not_called()
         assert log.info.call_args.kwargs["period_s"] == 0.000125
 
+    def test_a_device_that_opens_late_is_read_again(self, tmp_path: Path) -> None:
+        """Review L5: a single read 2 s after the start missed a slow open."""
+        import threading
+
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params",
+                side_effect=[None, {"rate": 48000, "period_size": 480, "buffer_size": 16384}],
+            ),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._watch_alsa_buffer(threading.Event(), waits=(0.0, 0.0, 0.0))
+
+        assert [c.args[0] for c in log.info.call_args_list] == ["pipeline.alsa_buffer"]
+
+    def test_unknown_only_after_the_last_read(self, tmp_path: Path) -> None:
+        import threading
+
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params", return_value=None
+            ) as read,
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._watch_alsa_buffer(threading.Event(), waits=(0.0, 0.0, 0.0))
+
+        assert read.call_count == 3
+        log.info.assert_called_once_with("pipeline.alsa_buffer_unknown", device="hw:2,0", reads=3)
+
+    def test_a_stop_ends_the_reads_without_a_report(self, tmp_path: Path) -> None:
+        import threading
+
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
+        stop = threading.Event()
+        stop.set()
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params") as read,
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._watch_alsa_buffer(stop, waits=(5.0, 5.0))
+
+        read.assert_not_called()
+        log.info.assert_not_called()
+
 
 @pytest.mark.unit
 class TestShortSegments:
