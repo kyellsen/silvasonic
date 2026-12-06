@@ -36,6 +36,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.timeout(90)
 class TestControllerHealthReconciliation:
     """Verify Controller gracefully neutralizes zombie/deadlocked containers."""
 

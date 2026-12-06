@@ -47,6 +47,7 @@ pytestmark = [
     not SOCKET_AVAILABLE,
     reason=f"Podman socket not found at {PODMAN_SOCKET}",
 )
+@pytest.mark.timeout(60)
 class TestCrashRecovery:
     """Verify crash recovery guarantees from ADR-0013 §2.4.
 

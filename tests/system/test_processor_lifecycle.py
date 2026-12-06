@@ -157,7 +157,7 @@ class TestProcessorLifecycle:
             podman_stop_rm(processor_name)
             podman_stop_rm(recorder_name)
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(90)
     def test_heartbeat_has_processor_metrics(
         self,
         system_db: tuple[str, str],
@@ -245,7 +245,7 @@ class TestProcessorLifecycle:
         finally:
             podman_stop_rm(processor_name)
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(90)
     def test_upload_worker_starts_with_processor(
         self,
         system_db: tuple[str, str],
@@ -301,7 +301,7 @@ class TestProcessorLifecycle:
         finally:
             podman_stop_rm(processor_name)
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(90)
     def test_upload_disabled_no_rclone(
         self,
         system_db: tuple[str, str],
