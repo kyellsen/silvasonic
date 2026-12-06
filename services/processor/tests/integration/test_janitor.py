@@ -1141,6 +1141,15 @@ class TestJanitorBookkeeping:
         await engine.dispose()
 
 
+async def _clip_paths(factory: async_sessionmaker[Any], rec_id: uuid.UUID) -> list[str | None]:
+    """The ``clip_path`` of every detection of ``rec_id``."""
+    async with factory() as session:
+        rows = await session.execute(
+            text("SELECT clip_path FROM detections WHERE recording_id = :id"), {"id": rec_id}
+        )
+        return [row[0] for row in rows]
+
+
 class _FakeDisk:
     """A disk whose use is a fixed filler plus the WAV files under ``recordings_dir``.
 
@@ -1317,8 +1326,12 @@ class TestNoDeletableRowsFallback:
         real_fallback = janitor.filesystem_fallback
         booked: list[uuid.UUID] = []
 
+        clip = tmp_path / "birdnet" / "clips" / "race.wav"
+        _create_wav(clip)
+
         async def indexer_wins_the_race(*args: Any, **kwargs: Any) -> Any:
-            # The Indexer commits a row for the oldest file after the empty query
+            # The Indexer commits a row for the oldest file after the empty query,
+            # and BirdNET has already cut a clip from it
             await _seed_microphone(factory, "mic-a")
             booked.append(
                 await _seed_recording(
@@ -1329,6 +1342,7 @@ class TestNoDeletableRowsFallback:
                     started_at=datetime(2026, 12, 6, 8, tzinfo=UTC),
                 )
             )
+            await _seed_detection(factory, recording_id=booked[0], clip_path="clips/race.wav")
             return await real_fallback(*args, **kwargs)
 
         with (
@@ -1339,9 +1353,77 @@ class TestNoDeletableRowsFallback:
 
         assert result.filesystem_fallback == "no_deletable_rows"
         assert not backlog[0].exists()
-        # The fallback books the row of every file it deleted, at once
+        # The fallback books the row of every file it deleted, at once, and
+        # removes its clips as any deletion of the retention does (r3 §1)
         assert await _deletion(factory, booked[0]) == "retention"
+        assert await _clip_paths(factory, booked[0]) == [None]
+        assert not clip.exists()
         assert result.recordings_deleted == 1
+        await engine.dispose()
+
+    async def _booked_pair(
+        self, factory: async_sessionmaker[Any], recordings_dir: Path, hour: int
+    ) -> tuple[uuid.UUID, str, str, Path]:
+        """An indexed pair of mic-a at ``hour`` with a BirdNET clip on disk."""
+        raw = f"mic-a/data/raw/2026-12-06T{hour:02d}-00-00Z.wav"
+        processed = f"mic-a/data/processed/2026-12-06T{hour:02d}-00-00Z.wav"
+        _create_wav(recordings_dir / raw)
+        _create_wav(recordings_dir / processed)
+        rec_id = await _seed_recording(
+            factory,
+            hardware_id="mic-a",
+            raw_path=raw,
+            processed_path=processed,
+            started_at=datetime(2026, 12, 6, hour, tzinfo=UTC),
+        )
+        clip_rel = f"clips/{hour:02d}.wav"
+        clip = recordings_dir.parent / "birdnet" / clip_rel
+        _create_wav(clip)
+        await _seed_detection(factory, recording_id=rec_id, clip_path=clip_rel)
+        return rec_id, raw, processed, clip
+
+    async def test_booking_removes_clips_across_chunks(self, own_db: Path, tmp_path: Path) -> None:
+        """Booked rows lose their clips; a row counts by its processed path alone too (r3 §1)."""
+        import silvasonic.processor.janitor as janitor
+
+        recordings_dir = tmp_path / "recorder"
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "mic-a")
+        first = await self._booked_pair(factory, recordings_dir, 8)
+        second = await self._booked_pair(factory, recordings_dir, 9)
+        for _, raw, processed, _ in (first, second):
+            (recordings_dir / raw).unlink()
+            (recordings_dir / processed).unlink()
+
+        # One path per chunk: each row is booked in a chunk of its own
+        with patch.object(janitor, "_BOOKING_CHUNK", 1):
+            booked = await janitor.book_fallback_deletions(recordings_dir, [first[1], second[2]])
+
+        assert booked == 2
+        for rec_id, _, _, clip in (first, second):
+            assert await _deletion(factory, rec_id) == "retention"
+            assert await _clip_paths(factory, rec_id) == [None]
+            assert not clip.exists()
+        await engine.dispose()
+
+    async def test_partial_unlink_is_not_booked(self, own_db: Path, tmp_path: Path) -> None:
+        """A row whose processed file resisted the unlink stays live with its clip (r3 §2)."""
+        from silvasonic.processor.janitor import book_fallback_deletions
+
+        recordings_dir = tmp_path / "recorder"
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, "mic-a")
+        rec_id, raw, processed, clip = await self._booked_pair(factory, recordings_dir, 8)
+        (recordings_dir / raw).unlink()  # the processed file stays
+
+        booked = await book_fallback_deletions(recordings_dir, [raw, processed])
+
+        assert booked == 0
+        assert await _deletion(factory, rec_id) is None
+        assert await _clip_paths(factory, rec_id) == ["clips/08.wav"]
+        assert clip.exists()
         await engine.dispose()
 
     async def test_switch_to_defensive_then_empty_query_no_fallback(
@@ -1379,8 +1461,12 @@ class TestNoDeletableRowsFallback:
                 )
             )
 
-        # Each row counts 576 000 bytes: on 10 MB the estimate falls 5.76 points
+        # Each row counts 576 000 bytes: on 10 MB the estimate falls 5.76 points.
+        # The fallback measures the fake disk: 91 % with one pair left, so a
+        # fallback that ran here would delete that pair (r3 §3)
+        disk = _FakeDisk(recordings_dir, 10_000_000, 9_100_000 - 2 * WAV_BYTES)
         with (
+            patch("shutil.disk_usage", disk),
             patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0),
             patch("silvasonic.processor.janitor.get_disk_total", return_value=10_000_000),
         ):
@@ -1392,4 +1478,5 @@ class TestNoDeletableRowsFallback:
         assert await _deletion(factory, ids[0]) == "retention"
         assert await _deletion(factory, ids[1]) is None
         assert paths[1].exists()
+        assert disk.percent() >= 90.0
         await engine.dispose()
