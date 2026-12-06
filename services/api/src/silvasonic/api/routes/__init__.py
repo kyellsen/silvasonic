@@ -10,6 +10,7 @@ from silvasonic.api.routes import (
     microphone_profiles,
     microphones,
     modules,
+    network,
     recordings,
     settings,
     species,
@@ -33,6 +34,7 @@ for _module in (
     sync,
     modules,
     settings,
+    network,
     alerts,
     logs,
 ):

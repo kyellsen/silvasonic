@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e08",
+  "ok": true,
+  "result": {
+    "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+    "replaces_network_id": null,
+    "ssid": "example-guest",
+    "outcome": "running",
+    "reason": null,
+    "started_at": "2026-12-06T10:15:00Z",
+    "finished_at": null
+  }
+}
