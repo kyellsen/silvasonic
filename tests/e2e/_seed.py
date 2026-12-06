@@ -4,7 +4,10 @@ Each step calls the function the product itself calls for it, on the host,
 before the stack starts:
 
 * settings and microphone profiles: the Controller's ``ConfigSeeder`` and
-  ``ProfileBootstrapper`` from ``config/``;
+  ``ProfileBootstrapper`` from ``config/``.  The seeder gets the versioned
+  ``defaults.yml`` already loaded, so a checkout's untracked
+  ``defaults.override.yml`` is never read: every machine and CI seed the same
+  station;
 * the microphone: the Controller's ``upsert_microphone`` and
   ``generate_workspace_name``;
 * the recordings: the Processor's Indexer (``index_recordings``) over WAV
@@ -25,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+import yaml
 from silvasonic.birdnet.models import BIRDNET_V2_4
 from silvasonic.birdnet.service import write_clip
 from silvasonic.birdnet.species import ensure_species, label_species_id, v24_label
@@ -98,7 +102,9 @@ async def seed(database_dir: Path, workspace: Path) -> SeededStation:
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions() as session:
-            await ConfigSeeder(defaults_path=CONFIG / "defaults.yml").seed(session)
+            # Pre-loaded defaults skip the seeder's lookup of defaults.override.yml.
+            defaults = yaml.safe_load((CONFIG / "defaults.yml").read_text(encoding="utf-8"))
+            await ConfigSeeder(defaults=defaults).seed(session)
             await ProfileBootstrapper(CONFIG / "profiles").seed(session)
             await session.commit()
 
