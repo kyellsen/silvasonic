@@ -9,7 +9,11 @@ import os
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-from silvasonic.controller.podman_client import SilvasonicPodmanClient, container_info
+from silvasonic.controller.podman_client import (
+    PING_FAILURES_TO_DISCONNECT,
+    SilvasonicPodmanClient,
+    container_info,
+)
 
 # ===================================================================
 # Initialization
@@ -206,7 +210,8 @@ class TestSilvasonicPodmanClientPing:
         client._client.api.head.side_effect = ConnectionError("lost")
         client._connected = True
 
-        assert client.ping() is False
+        # PING_FAILURES_TO_DISCONNECT failed pings in a row clear the connection
+        assert [client.ping() for _ in range(PING_FAILURES_TO_DISCONNECT)][-1] is False
         assert not client.is_connected
 
     def test_ping_no_client(self) -> None:
@@ -248,7 +253,8 @@ class TestSilvasonicPodmanClientPing:
         client._client.api.head.side_effect = TypeError("unexpected")
         client._connected = True
 
-        assert client.ping() is False
+        # PING_FAILURES_TO_DISCONNECT failed pings in a row clear the connection
+        assert [client.ping() for _ in range(PING_FAILURES_TO_DISCONNECT)][-1] is False
         assert not client.is_connected
 
     def test_ping_os_error(self) -> None:
@@ -258,7 +264,8 @@ class TestSilvasonicPodmanClientPing:
         client._client.api.head.side_effect = OSError("connection reset")
         client._connected = True
 
-        assert client.ping() is False
+        # PING_FAILURES_TO_DISCONNECT failed pings in a row clear the connection
+        assert [client.ping() for _ in range(PING_FAILURES_TO_DISCONNECT)][-1] is False
         assert not client.is_connected
 
 
