@@ -57,6 +57,13 @@ log = structlog.get_logger()
 # Failed cycles in a row after which the reconciler reports itself unhealthy
 # (about three seconds at the default 1-s interval).
 UNHEALTHY_AFTER_FAILED_CYCLES = 3
+#: A cycle running this long is logged once (``reconciler.cycle_slow``).
+CYCLE_SLOW_S = 10.0
+#: A cycle running this long turns the ``reconciler`` component unhealthy.
+#: Above the longest single Podman call (a start may take 120 s to answer).
+CYCLE_STUCK_S = 180.0
+#: How often the watchdog looks at the running cycle.
+CYCLE_WATCH_INTERVAL_S = 5.0
 
 
 class CycleAbortedError(Exception):
@@ -197,6 +204,11 @@ class ReconciliationLoop:
         self._health: HealthMonitor | None = None
         self._failed_cycles = 0
         self._backoff = start_backoff or StartBackoff()
+        # Monotonic start of the cycle that runs now; None between cycles
+        self._cycle_started: float | None = None
+        # Whether the running cycle was already reported slow / stuck
+        self._cycle_slow_reported = False
+        self._cycle_stuck_reported = False
         # Cycles in a row whose backoff step raised
         self._backoff_failures = 0
 
@@ -243,15 +255,68 @@ class ReconciliationLoop:
         contracts can be tested in isolation from the infinite run loop and
         its timeout mechanics.
         """
+        self._cycle_started = time.monotonic()
+        self._cycle_slow_reported = False
+        self._cycle_stuck_reported = False
         try:
             await self._reconcile_once()
         except CycleAbortedError:
+            self._end_cycle()
             self._report_cycle(ok=False)
         except Exception:
+            self._end_cycle()
             log.exception("reconciler.cycle_failed")
             self._report_cycle(ok=False)
         else:
+            self._end_cycle()
             self._report_cycle(ok=True)
+
+    def _end_cycle(self) -> None:
+        """Log the length of a slow or stuck cycle that just ended."""
+        started = self._cycle_started
+        self._cycle_started = None
+        if started is None:
+            return
+        duration_s = round(time.monotonic() - started, 1)
+        if self._cycle_stuck_reported:
+            log.warning("reconciler.cycle_recovered", duration_s=duration_s)
+        elif duration_s >= CYCLE_SLOW_S and not self._cycle_slow_reported:
+            log.warning("reconciler.cycle_slow", duration_s=duration_s)
+
+    def check_cycle(self) -> None:
+        """Report the running cycle once it is slow, and once it is stuck.
+
+        A Podman call that hangs neither ends nor fails the cycle, so without
+        this the ``reconciler`` component would keep saying "running".
+        """
+        started = self._cycle_started
+        if started is None:
+            return
+        running_s = time.monotonic() - started
+        if running_s >= CYCLE_SLOW_S and not self._cycle_slow_reported:
+            self._cycle_slow_reported = True
+            log.warning("reconciler.cycle_slow", running_s=round(running_s, 1))
+        if running_s >= CYCLE_STUCK_S:
+            if not self._cycle_stuck_reported:
+                self._cycle_stuck_reported = True
+                log.error("reconciler.cycle_stuck", running_s=round(running_s, 1))
+            if self._health is not None:
+                self._health.update_status(
+                    "reconciler", False, f"cycle running for {running_s:.0f} s", required=False
+                )
+
+    async def _watch_cycles(self) -> NoReturn:
+        """Call :meth:`check_cycle` every ``CYCLE_WATCH_INTERVAL_S``.
+
+        Runs on the event loop, not in a thread: a Podman call that hangs in
+        its thread does not hold it.
+        """
+        while True:
+            await asyncio.sleep(CYCLE_WATCH_INTERVAL_S)
+            try:
+                self.check_cycle()
+            except Exception:
+                log.exception("reconciler.cycle_watch_failed")
 
     async def run(self) -> NoReturn:
         """Run the reconciliation loop until cancelled.
@@ -262,19 +327,23 @@ class ReconciliationLoop:
         3. Query Podman for actual state (running containers).
         4. Reconcile: start missing, stop orphaned.
         """
-        while True:
-            await self._run_cycle_once()
+        watch = asyncio.create_task(self._watch_cycles())
+        try:
+            while True:
+                await self._run_cycle_once()
 
-            # Wait for interval OR immediate trigger
-            try:
-                await asyncio.wait_for(
-                    self._trigger_event.wait(),
-                    timeout=self._interval,
-                )
-            except TimeoutError:
-                pass
-            finally:
-                self._trigger_event.clear()
+                # Wait for interval OR immediate trigger
+                try:
+                    await asyncio.wait_for(
+                        self._trigger_event.wait(),
+                        timeout=self._interval,
+                    )
+                except TimeoutError:
+                    pass
+                finally:
+                    self._trigger_event.clear()
+        finally:
+            watch.cancel()
 
     async def _reconcile_once(self) -> None:
         """Execute a single reconciliation cycle."""
