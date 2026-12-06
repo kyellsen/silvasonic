@@ -335,6 +335,33 @@ class TestGetExtraMeta:
         assert meta["recording"]["watchdog_max_restarts"] == 5
         assert meta["recording"]["watchdog_giving_up"] is False
         assert meta["recording"]["watchdog_last_failure"] is None
+        assert meta["recording"]["ffmpeg"] is None
+        assert meta["recording"]["short_segments"] == {}
+
+    def test_extra_meta_reports_ffmpeg_and_short_segments(
+        self, bare_service: RecorderService
+    ) -> None:
+        """FFmpeg's warnings and the short segments reach the heartbeat (overrun finding)."""
+        from silvasonic.recorder.ffmpeg_log import FFmpegLog
+        from silvasonic.recorder.recording_stats import RecordingStats
+
+        stats = RecordingStats()
+        ffmpeg_log = FFmpegLog(stats)
+        with patch("silvasonic.recorder.ffmpeg_log.log"):
+            ffmpeg_log.feed("[alsa @ 0x1] [warning] ALSA buffer xrun.")
+        stats.record_short("raw", 0.392)
+        mock_pipeline = MagicMock()
+        mock_pipeline.ffmpeg_log = ffmpeg_log
+        bare_service._pipeline = mock_pipeline
+        bare_service._stats = stats
+
+        meta = bare_service.get_extra_meta()["recording"]
+
+        assert meta["ffmpeg"]["warnings"] == 1
+        assert meta["ffmpeg"]["overruns"] == 1
+        assert meta["ffmpeg"]["last_line"] == "[alsa @ 0x1] ALSA buffer xrun."
+        assert meta["ffmpeg"]["last_at"] is not None
+        assert meta["short_segments"] == {"raw": {"count": 1, "missing_s": 0.392}}
 
     def test_extra_meta_with_pipeline(self, bare_service: RecorderService) -> None:
         """Returns recording metadata from active pipeline."""

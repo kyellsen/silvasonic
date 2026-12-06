@@ -174,7 +174,8 @@ class DurableMover:
         self._idle = threading.Condition(self._lock)
         self._worker: threading.Thread | None = None
         self._sync_started = 0.0
-        self._debt: dict[Path, None] = {}
+        # Path -> whether its move was told not to wait (stop, rescue)
+        self._debt: dict[Path, bool] = {}
         self._dropped = 0
         self._not_durable_streak = 0
         self._failed_streak = {False: 0, True: 0}  # per kind: file, directory
@@ -195,9 +196,12 @@ class DurableMover:
             return self._worker is not None
 
     def wait_idle(self, timeout: float) -> bool:
-        """Wait until every sync and the debt are done; ``False`` on timeout."""
+        """Wait until every sync and the debt are done; ``False`` on timeout.
+
+        A debt whose helper thread could not be started is not done either.
+        """
         with self._idle:
-            return self._idle.wait_for(lambda: self._worker is None, timeout)
+            return self._idle.wait_for(lambda: self._worker is None and not self._debt, timeout)
 
     def move(self, src: Path, dst: Path, *, wait_s: float | None = None) -> MoveResult:
         """Sync ``src``, move it to ``dst``, sync ``dst``'s directory.
@@ -230,7 +234,7 @@ class DurableMover:
         if job is None:
             os.replace(src, dst)
             with self._lock:
-                self._add_debt(dst)
+                self._add_debt(dst, deferred=wait <= 0)
                 if self._worker is None:
                     started = self._start_worker(None)
             reason = SYNC_PENDING if busy else SYNC_DEFERRED
@@ -362,7 +366,7 @@ class DurableMover:
             abandoned = job.abandoned
             ended = self._exit_if_idle()
         if abandoned and not job.failed:
-            self._log_late(files=1, sync_s=time.monotonic() - job.started)
+            self._log_late(files=1, deferred=0, sync_s=time.monotonic() - job.started)
         return ended
 
     def _drain(self) -> None:
@@ -371,7 +375,7 @@ class DurableMover:
             with self._idle:
                 if self._exit_if_idle():
                     return
-                paths = list(self._debt)
+                paths = dict(self._debt)
                 self._debt.clear()
             started = time.monotonic()
             synced: list[Path] = []
@@ -382,13 +386,21 @@ class DurableMover:
                     synced.append(path)
             directories = {path.parent for path in synced}
             ok = {d for d in directories if self._sync(d, directory=True)}
-            files = sum(1 for path in synced if path.parent in ok)
-            if files:
-                self._log_late(files=files, sync_s=time.monotonic() - started)
+            done = [path for path in synced if path.parent in ok]
+            if done:
+                self._log_late(
+                    files=len(done),
+                    deferred=sum(1 for path in done if paths[path]),
+                    sync_s=time.monotonic() - started,
+                )
 
-    def _add_debt(self, path: Path) -> None:
-        """Keep ``path`` to sync later; the caller holds the lock."""
-        self._debt[path] = None
+    def _add_debt(self, path: Path, *, deferred: bool) -> None:
+        """Keep ``path`` to sync later; the caller holds the lock.
+
+        ``deferred``: its move was told not to wait (``wait_s=0``), at a stop
+        or a rescue, rather than outlasting its wait.
+        """
+        self._debt[path] = deferred
         if len(self._debt) > self._debt_max:
             del self._debt[next(iter(self._debt))]
             self._dropped += 1
@@ -438,8 +450,13 @@ class DurableMover:
                 in_a_row=streak,
             )
 
-    def _log_late(self, *, files: int, sync_s: float) -> None:
-        """Files made durable after their move, at 1, 2, 4, 8 … catch-ups in a row."""
+    def _log_late(self, *, files: int, deferred: int, sync_s: float) -> None:
+        """Files made durable after their move, at 1, 2, 4, 8 … catch-ups in a row.
+
+        ``cause`` tells a slow disk from the normal catch-up of a stop or a
+        rescue: ``deferred`` when every file's move was told not to wait,
+        ``slow`` when at least one outlasted its wait.
+        """
         with self._lock:
             self._late_streak += 1
             self._late_files += files
@@ -448,7 +465,9 @@ class DurableMover:
             log.info(
                 "segment.sync_late",
                 stream=self._name,
+                cause="deferred" if deferred == files else "slow",
                 files=files,
+                deferred=deferred,
                 sync_s=round(sync_s, 3),
                 files_in_a_row=total,
                 in_a_row=streak,

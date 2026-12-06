@@ -155,6 +155,25 @@ class TestRecordingStatsSteadyState:
             :2
         ] == [(2, 2), (1, 3)]
 
+    def test_summary_carries_short_segments(self) -> None:
+        """Short segments and their missing seconds, per stream, in the summary."""
+        stats = self._make_steady_state_stats(summary_interval_s=0.0)
+        stats.record_short("raw", 0.392)
+        stats.record_short("processed", 0.392)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "seg1.wav", 960_000)
+            stats.record_short("raw", 0.1)
+            stats.record_promotion("raw", "seg2.wav", 960_000)
+
+        summaries = [c for c in mock_log.info.call_args_list if c[0][0] == "recording.summary"]
+        first, second = summaries[0].kwargs, summaries[1].kwargs
+        assert first["interval_short_segments"] == {"raw": 1, "processed": 1}
+        assert second["interval_short_segments"] == {"raw": 1}
+        assert second["total_short_segments"] == {"raw": 2, "processed": 1}
+        assert second["total_missing_s"] == {"raw": 0.492, "processed": 0.392}
+        assert stats.short_segments()["raw"] == {"count": 2, "missing_s": 0.492}
+
     def test_summary_includes_stream_breakdown(self) -> None:
         """Summary logs include per-stream promotion counts."""
         stats = self._make_steady_state_stats(summary_interval_s=0.0)

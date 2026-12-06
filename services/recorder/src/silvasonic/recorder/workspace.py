@@ -14,7 +14,7 @@ from silvasonic.recorder.durable import DurableMover, recorded_target
 from silvasonic.recorder.ffmpeg_pipeline import (
     UNSYNCED_SUFFIX,
     TimestampRegistry,
-    segment_start_time,
+    segment_start_from,
     wav_duration_s,
 )
 
@@ -38,6 +38,7 @@ def _rescued_name(
     registry: TimestampRegistry,
     segment_duration_s: int,
     clock_synced: bool | None,
+    duration_s: float | None,
     *,
     use_recorded: bool = True,
 ) -> str:
@@ -50,10 +51,10 @@ def _rescued_name(
     for this file's own ``{run_id}_{seq}``.  Any other orphan is named
     ``{timestamp}_{duration}s_{run_id}_{seq:08d}[_unsynced].wav`` (ADR-0011):
     the start is the file's mtime minus the audio it holds, read from its
-    header and bounded by its size, so a segment FFmpeg never finalised is
-    named for the audio it has.  Both streams of a segment share the
-    ``registry`` and so the name.  A buffer name of another form keeps its
-    name.
+    header and bounded by its size (``duration_s``, read once by the caller),
+    so a segment FFmpeg never finalised is named for the audio it has.  Both
+    streams of a segment share the ``registry`` and so the name.  A buffer
+    name of another form keeps its name.
     """
     match = _BUFFER_NAME.match(wav.stem)
     if match is None:
@@ -69,15 +70,10 @@ def _rescued_name(
         ):
             return recorded
         log.warning("workspace.orphan_recorded_name_foreign", filename=wav.name, recorded=recorded)
-    start = segment_start_time(wav, segment_duration_s)
+    start = segment_start_from(wav, duration_s, segment_duration_s)
     stamp = registry.get_stamp((run_id, seq), start, clock_synced)
     marker = UNSYNCED_SUFFIX if stamp.unsynced else ""
     return f"{stamp.timestamp}_{segment_duration_s}s_{run_id}_{seq:08d}{marker}.wav"
-
-
-def _holds_no_audio(wav: Path) -> bool:
-    """An orphan of 0 bytes, or a header without a single frame."""
-    return wav.stat().st_size == 0 or wav_duration_s(wav) == 0.0
 
 
 def ensure_workspace(
@@ -131,8 +127,12 @@ def ensure_workspace(
         buffer_dir = base / ".buffer" / stream
         data_dir = base / "data" / stream
         for wav in sorted(buffer_dir.glob("*.wav")):
+            duration: float | None = None
             try:
-                if _holds_no_audio(wav):
+                # Read once: an unfinalised header is logged at each read.
+                duration = wav_duration_s(wav) if wav.stat().st_size else 0.0
+                # 0 bytes, or a header without a single frame
+                if duration == 0.0:
                     wav.unlink()
                     orphans_empty += 1
                     log.info("workspace.orphan_empty_removed", stream=stream, filename=wav.name)
@@ -142,12 +142,12 @@ def ensure_workspace(
             try:
                 if not clock:
                     clock.append(clock_state())
-                name = _rescued_name(wav, registry, segment_duration_s, clock[0])
+                name = _rescued_name(wav, registry, segment_duration_s, clock[0], duration)
                 if (data_dir / name).exists():
                     # Never over a file already in data/: name it from its
                     # mtime instead, as before the recorded names.
                     name = _rescued_name(
-                        wav, registry, segment_duration_s, clock[0], use_recorded=False
+                        wav, registry, segment_duration_s, clock[0], duration, use_recorded=False
                     )
             except Exception:
                 log.exception("workspace.orphan_naming_failed", filename=wav.name)

@@ -76,6 +76,12 @@ class RecordingStats:
         self._total_overruns: int = 0
         self._interval_overruns: int = 0
 
+        # Segments shorter than their nominal length: audio lost inside them
+        # (``record_short``), per stream, since both streams lose the same time
+        self._total_short: dict[str, int] = {}
+        self._interval_short: dict[str, int] = {}
+        self._total_missing_s: dict[str, float] = {}
+
         # Per-stream counters (lifetime)
         self._stream_promoted: dict[str, int] = {}
         self._stream_bytes: dict[str, int] = {}
@@ -149,6 +155,24 @@ class RecordingStats:
             self._total_overruns += 1
             self._interval_overruns += 1
 
+    def record_short(self, stream: str, missing_s: float) -> None:
+        """Count one segment of ``stream`` that lacks ``missing_s`` of audio."""
+        with self._lock:
+            self._total_short[stream] = self._total_short.get(stream, 0) + 1
+            self._interval_short[stream] = self._interval_short.get(stream, 0) + 1
+            self._total_missing_s[stream] = self._total_missing_s.get(stream, 0.0) + missing_s
+
+    def short_segments(self) -> dict[str, dict[str, float]]:
+        """Short segments and their missing seconds so far, per stream (heartbeat)."""
+        with self._lock:
+            return {
+                stream: {
+                    "count": count,
+                    "missing_s": round(self._total_missing_s.get(stream, 0.0), 3),
+                }
+                for stream, count in self._total_short.items()
+            }
+
     def record_error(self, stream: str, filename: str) -> None:
         """Record a failed segment promotion.
 
@@ -210,8 +234,12 @@ class RecordingStats:
             total_not_durable = self._total_not_durable
             interval_overruns = self._interval_overruns
             total_overruns = self._total_overruns
+            interval_short = dict(self._interval_short)
+            total_short = dict(self._total_short)
+            total_missing_s = {k: round(v, 3) for k, v in self._total_missing_s.items()}
 
             # Reset interval counters
+            self._interval_short = {}
             self._interval_overruns = 0
             self._interval_not_durable = 0
             self._interval_sync_max_s = 0.0
@@ -246,6 +274,9 @@ class RecordingStats:
             total_not_durable=total_not_durable,
             interval_overruns=interval_overruns,
             total_overruns=total_overruns,
+            interval_short_segments=interval_short,
+            total_short_segments=total_short,
+            total_missing_s=total_missing_s,
         )
 
     def emit_final_summary(self) -> None:
@@ -259,6 +290,8 @@ class RecordingStats:
             total_errors = self._total_errors
             total_not_durable = self._total_not_durable
             total_overruns = self._total_overruns
+            total_short = dict(self._total_short)
+            total_missing_s = {k: round(v, 3) for k, v in self._total_missing_s.items()}
             uptime_s = round(self._window.uptime_s, 0)
             streams = dict(self._stream_promoted)
             stream_bytes = dict(self._stream_bytes)
@@ -274,6 +307,8 @@ class RecordingStats:
             total_errors=total_errors,
             total_not_durable=total_not_durable,
             total_overruns=total_overruns,
+            total_short_segments=total_short,
+            total_missing_s=total_missing_s,
             uptime_s=uptime_s,
             streams=streams,
             stream_bytes=stream_bytes,

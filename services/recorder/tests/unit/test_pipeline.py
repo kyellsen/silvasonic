@@ -18,12 +18,16 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 from silvasonic.recorder.ffmpeg_pipeline import (
     _ALSA_FORMAT_MAP,
+    MUX_QUEUE_PACKETS,
+    PACKET_S,
     PROCESSED_SAMPLE_RATE,
+    WRITE_STALL_BUFFER_S,
     FFmpegConfig,
     FFmpegPipeline,
     SegmentPromoter,
     SegmentStamp,
     TimestampRegistry,
+    alsa_capture_params,
     probe_alsa_channel_option,
     segment_start_time,
     wav_duration_s,
@@ -155,6 +159,16 @@ class TestFFmpegConfig:
         assert "-f" in args
         assert "alsa" not in args
 
+    def test_a_mock_file_is_read_in_real_time(self) -> None:
+        """A looped file comes at the rate a microphone would deliver (gate run 32)."""
+        cfg = FFmpegConfig(sample_rate_hz=48000, channels=1, sample_format="S16LE")
+        args = cfg.build_ffmpeg_args(
+            "hw:1,0", Path("/app/ws"), run_id="123", mock_source=True, mock_file=Path("/f.wav")
+        )
+
+        assert args.index("-re") < args.index("-stream_loop") < args.index("-i")
+        assert args[args.index("-i") + 1] == "/f.wav"
+
     def test_build_ffmpeg_args_alsa_source(self) -> None:
         """ALSA source uses the device string."""
         cfg = FFmpegConfig(sample_rate_hz=384000, channels=1, sample_format="S24LE")
@@ -228,7 +242,8 @@ class TestFFmpegConfig:
         """Gain filters only the Processed output; Raw stays bit-perfect (N-04).
 
         ``-af`` is an output option and binds to the next output only, so it
-        must sit inside the Processed block, between its ``-map`` and its path.
+        must sit inside each block, between its ``-map`` and its path.  Raw
+        carries only the packet filter, which changes no sample.
         """
         cfg = FFmpegConfig(gain_db=12.0, raw_enabled=raw_enabled, processed_enabled=True)
         args = cfg.build_ffmpeg_args("hw:1,0", Path("/ws"), run_id="123", mock_source=True)
@@ -247,11 +262,11 @@ class TestFFmpegConfig:
         # No filter before the first output: it would bind to whichever comes first.
         assert "-af" not in args[: map_indices[0]]
         for raw_block in raw_blocks:
-            assert "-af" not in raw_block
+            assert raw_block.count("-af") == 1
+            assert raw_block[raw_block.index("-af") + 1] == cfg.packet_filter
         proc_block = proc_blocks[0]
         assert proc_block.count("-af") == 1
-        assert proc_block[proc_block.index("-af") + 1] == "volume=12.0dB"
-        assert args.count("-af") == 1
+        assert proc_block[proc_block.index("-af") + 1] == f"{cfg.packet_filter},volume=12.0dB"
 
     def test_build_ffmpeg_args_gain_raw_only(self) -> None:
         """With Processed disabled, a non-zero gain never filters Raw (N-04)."""
@@ -260,14 +275,16 @@ class TestFFmpegConfig:
 
         assert args.count("-map") == 1
         assert "/.buffer/raw/" in args[-1]
-        assert "-af" not in args
+        assert args[args.index("-af") + 1] == cfg.packet_filter
+        assert not [a for a in args if "volume" in a]
 
     def test_build_ffmpeg_args_no_gain(self) -> None:
-        """Zero gain omits -af filter."""
+        """Zero gain adds no volume filter: both outputs only regroup packets."""
         cfg = FFmpegConfig(gain_db=0.0)
         args = cfg.build_ffmpeg_args("hw:1,0", Path("/ws"), run_id="123", mock_source=True)
 
-        assert "-af" not in args
+        filters = [args[i + 1] for i, a in enumerate(args) if a == "-af"]
+        assert filters == [cfg.packet_filter, cfg.packet_filter]
 
     def test_build_ffmpeg_args_segment_options(self) -> None:
         """Segment muxer options use run_id and sequence natively."""
@@ -930,6 +947,197 @@ class TestOnePromoterPerBuffer:
         assert len([p for p in synced if p.suffix == ".wav"]) == 3
 
 
+@pytest.mark.unit
+class TestWriteStallBuffer:
+    """Each output queues seconds of audio while its writes hang (overrun finding)."""
+
+    def test_both_outputs_carry_the_queue_and_ffmpeg_tags_levels(self, tmp_path: Path) -> None:
+        cmd = FFmpegConfig().build_ffmpeg_args("hw:1,0", tmp_path, "1a2b3c4d")
+
+        assert cmd[cmd.index("-loglevel") + 1] == "repeat+level+warning"
+        queues = [i for i, arg in enumerate(cmd) if arg == "-thread_queue_size"]
+        assert len(queues) == 2
+        assert all(cmd[i + 1] == str(MUX_QUEUE_PACKETS) for i in queues)
+        # Output options, not the input's: each sits after `-i` and before its file.
+        outputs = [i for i, arg in enumerate(cmd) if arg.endswith("_%08d.wav")]
+        assert cmd.index("-i") < queues[0] < outputs[0] < queues[1] < outputs[1]
+
+    def test_one_output_carries_one_queue(self, tmp_path: Path) -> None:
+        cmd = FFmpegConfig(processed_enabled=False).build_ffmpeg_args("hw:1,0", tmp_path, "r")
+        assert cmd.count("-thread_queue_size") == 1
+
+    def test_the_queue_holds_its_seconds(self) -> None:
+        assert pytest.approx(WRITE_STALL_BUFFER_S) == MUX_QUEUE_PACKETS * PACKET_S
+
+    @pytest.mark.parametrize(
+        ("rate", "samples"), [(384000, 3840), (256000, 2560), (48000, 480), (44100, 441)]
+    )
+    def test_packets_are_ten_ms_unpadded(self, rate: int, samples: int) -> None:
+        """``p=0``: the last packet stays short, no zero is ever added."""
+        assert FFmpegConfig(sample_rate_hz=rate).packet_filter == f"asetnsamples=n={samples}:p=0"
+
+
+@pytest.mark.unit
+class TestAlsaCaptureParams:
+    """The period and buffer a device got, read where the kernel shows them."""
+
+    _HW_PARAMS = (
+        "access: RW_INTERLEAVED\nformat: S16_LE\nsubformat: STD\nchannels: 1\n"
+        "rate: 384000 (384000/1)\nperiod_size: 384\nbuffer_size: 131072\n"
+    )
+
+    def _proc(self, tmp_path: Path, text: str, card: int = 2, device: int = 0) -> Path:
+        sub = tmp_path / f"card{card}" / f"pcm{device}c" / "sub0"
+        sub.mkdir(parents=True)
+        (sub / "hw_params").write_text(text)
+        return tmp_path
+
+    @pytest.mark.parametrize("device", ["hw:2,0", "hw:2", "plughw:2,0"])
+    def test_an_open_device(self, tmp_path: Path, device: str) -> None:
+        proc = self._proc(tmp_path, self._HW_PARAMS)
+        assert alsa_capture_params(device, proc) == {
+            "rate": 384000,
+            "period_size": 384,
+            "buffer_size": 131072,
+        }
+
+    @pytest.mark.parametrize(
+        ("device", "text"),
+        [("hw:2,0", "closed\n"), ("hw:3,0", "rate: 1"), ("default", "rate: 1"), ("hw:2,0", "")],
+    )
+    def test_unknown_is_none(self, tmp_path: Path, device: str, text: str) -> None:
+        assert alsa_capture_params(device, self._proc(tmp_path, text)) is None
+
+    def test_the_report_names_the_stall_the_queues_hold(self, tmp_path: Path) -> None:
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params",
+                return_value={"rate": 384000, "period_size": 384, "buffer_size": 131072},
+            ),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._report_alsa_buffer()
+
+        log.info.assert_called_once()
+        assert log.info.call_args.kwargs["alsa_buffer_s"] == 0.341
+        assert log.info.call_args.kwargs["write_stall_s"] == 20.34
+
+    def test_a_short_period_is_no_warning(self, tmp_path: Path) -> None:
+        """125 µs periods are normal for high-speed USB; the packets are regrouped."""
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params",
+                return_value={"rate": 384000, "period_size": 48, "buffer_size": 131072},
+            ),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._report_alsa_buffer()
+
+        log.warning.assert_not_called()
+        assert log.info.call_args.kwargs["period_s"] == 0.000125
+
+
+@pytest.mark.unit
+class TestShortSegments:
+    """A segment lacking audio is reported by the Recorder itself (overrun finding)."""
+
+    def _dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        data_dir = tmp_path / "data" / "raw"
+        buffer_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        return buffer_dir, data_dir
+
+    def _promote(
+        self,
+        tmp_path: Path,
+        durations: list[float],
+        *,
+        final: bool = False,
+        run_id: str = "1a2b3c4d",
+    ) -> tuple[MagicMock, MagicMock]:
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq, duration in enumerate(durations):
+            _write_wav(buffer_dir / f"{run_id}_{seq:08d}.wav", duration)
+        _write_wav(buffer_dir / f"{run_id}_{len(durations):08d}.wav", 1.0)  # being written
+        stats = MagicMock()
+        promoter = SegmentPromoter(
+            buffer_dir, data_dir, segment_duration_s=10, stats=stats, run_id="1a2b3c4d"
+        )
+        with patch("silvasonic.recorder.ffmpeg_pipeline.log") as log:
+            if final:
+                promoter._promote_all()
+            else:
+                promoter._poll_and_promote()
+        return log, stats
+
+    def test_a_short_segment_is_a_warning_and_counted(self, tmp_path: Path) -> None:
+        log, stats = self._promote(tmp_path, [10.0, 9.608, 10.002])
+
+        (short,) = [c for c in log.warning.call_args_list if c.args[0] == "segment.short"]
+        assert short.kwargs["missing_s"] == 0.392
+        assert short.kwargs["actual_s"] == 9.608
+        assert short.kwargs["segment"].endswith("_10s_1a2b3c4d_00000001.wav")
+        stats.record_short.assert_called_once()
+        assert stats.record_short.call_args.args[0] == "raw"
+
+    def test_the_last_segment_of_a_stop_is_not_short(self, tmp_path: Path) -> None:
+        log, stats = self._promote(tmp_path, [10.0], final=True)  # then 1.0 s at the stop
+        assert not [c for c in log.warning.call_args_list if c.args[0] == "segment.short"]
+        stats.record_short.assert_not_called()
+
+    def test_an_earlier_runs_file_is_not_checked(self, tmp_path: Path) -> None:
+        _log, stats = self._promote(tmp_path, [3.0], run_id="ffffffff")
+        stats.record_short.assert_not_called()
+
+    def test_a_segment_around_a_clock_jump_is_spared(self, tmp_path: Path) -> None:
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq, duration in enumerate([10.0, 7.0, 6.0, 5.0]):
+            _write_wav(buffer_dir / f"1a2b3c4d_{seq:08d}.wav", duration)
+        stats = MagicMock()
+        promoter = SegmentPromoter(
+            buffer_dir, data_dir, segment_duration_s=10, stats=stats, run_id="1a2b3c4d"
+        )
+        wall = iter([1000.0, 1100.0, 1100.0, 1100.0])  # the clock steps by 100 s
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.time", side_effect=lambda: next(wall)),
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.monotonic", return_value=0.0),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            promoter._promote_all()
+
+        spared = [
+            c for c in log.info.call_args_list if c.args[0] == "segment.short_after_clock_jump"
+        ]
+        assert len(spared) == 2  # the jump's segment and the next
+        # The last file is the stop's; nothing else is reported as short.
+        stats.record_short.assert_not_called()
+
+    @pytest.mark.parametrize(("step_s", "spared"), [(0.3, True), (0.04, False)])
+    def test_a_clock_step_below_the_old_threshold_is_spared(
+        self, tmp_path: Path, step_s: float, spared: bool
+    ) -> None:
+        """Review M2: a 0.3 s step once raised a false loss; 0.04 s cannot reach 0.1 s."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq, duration in enumerate([10.0, 9.7, 10.0]):
+            _write_wav(buffer_dir / f"1a2b3c4d_{seq:08d}.wav", duration)
+        stats = MagicMock()
+        promoter = SegmentPromoter(
+            buffer_dir, data_dir, segment_duration_s=10, stats=stats, run_id="1a2b3c4d"
+        )
+        wall = iter([1000.0, 1000.0 + step_s, 1000.0 + step_s])
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.time", side_effect=lambda: next(wall)),
+            patch("silvasonic.recorder.ffmpeg_pipeline.time.monotonic", return_value=0.0),
+            patch("silvasonic.recorder.ffmpeg_pipeline.log"),
+        ):
+            promoter._promote_all()
+
+        assert stats.record_short.called is not spared
+
+
 # ===================================================================
 # FFmpegPipeline
 # ===================================================================
@@ -1034,9 +1242,9 @@ class TestFFmpegPipeline:
         config = FFmpegConfig(raw_enabled=False, processed_enabled=False)
 
         stderr_lines = [
-            b"[alsa] ALSA buffer xrun detected\n",
-            b"normal debug line\n",
-            b"[warning] something went wrong\n",
+            b"[alsa @ 0x1] [warning] ALSA buffer xrun.\n",
+            b"[info] normal line\n",
+            b"[error] something went wrong\n",
         ]
 
         mock_proc = MagicMock()
@@ -1056,7 +1264,7 @@ class TestFFmpegPipeline:
         errors = pipeline.stderr_errors
         assert len(errors) == 2
         assert any("xrun" in e for e in errors)
-        assert any("warning" in e for e in errors)
+        assert any("something went wrong" in e for e in errors)
 
         mock_proc.poll.return_value = 0
         pipeline.stop()
@@ -1072,8 +1280,8 @@ class TestFFmpegPipeline:
         mock_proc.poll.return_value = None
         mock_proc.stderr = iter(
             [
-                b"[alsa @ 0x1] ALSA buffer xrun.\n",
-                b"[alsa @ 0x1] Overrun detected\n",
+                b"[alsa @ 0x1] [warning] ALSA buffer xrun.\n",
+                b"[alsa @ 0x1] [warning] Overrun detected\n",
                 b"[warning] something else\n",
             ]
         )
