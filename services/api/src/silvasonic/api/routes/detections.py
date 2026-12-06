@@ -1,11 +1,17 @@
-"""Detections: ``GET /detections``, ``GET /detections/{detection_id}`` and its clip."""
+"""Detections: ``GET /detections``, its export, ``GET /detections/{detection_id}`` and its clip.
+
+``/detections/export`` is registered before ``/detections/{detection_id}``:
+the first route whose path matches answers, and ``export`` is no UUID.
+"""
 
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from silvasonic.api.deps import (
     VARY_ON_LANGUAGE,
     MediaSession,
@@ -13,9 +19,10 @@ from silvasonic.api.deps import (
     Settings,
     detection_clip_url,
 )
+from silvasonic.api.export import CHUNK_ROWS, FORMATS, ExportFormat, encode_chunks
 from silvasonic.api.localization import parse_accept_language, pick
 from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
-from silvasonic.api.pagination import SortOrder, fetch_page
+from silvasonic.api.pagination import SortOrder, count_up_to, fetch_chunks, fetch_page
 from silvasonic.api.params import (
     DEFAULT_LIMIT,
     AcceptLanguage,
@@ -35,7 +42,7 @@ from silvasonic.api.routes.recordings import AUDIO_WAV
 from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import Integer, Select, select, type_coerce
+from sqlalchemy import ColumnElement, Integer, Select, func, select, type_coerce
 
 router = APIRouter(tags=["Detections"])
 
@@ -87,6 +94,103 @@ def statement() -> Select[*tuple[Any, ...]]:
     )
 
 
+@dataclass(frozen=True)
+class DetectionFilters:
+    """The filters of ``GET /detections``; its export takes the same ones.
+
+    Every list holds the parsed values of one array parameter; an empty
+    list does not filter.
+    """
+
+    from_: datetime | None = None
+    to: datetime | None = None
+    species: Sequence[str] = ()
+    categories: Sequence[str] = ()
+    analyzers: Sequence[str] = ()
+    microphones: Sequence[uuid.UUID] = ()
+    recording_id: uuid.UUID | None = None
+    min_confidence: float | None = None
+    reviews: Sequence[str] = ()
+
+    def apply(
+        self, query: Select[*tuple[Any, ...]], *, in_time_order: bool = False
+    ) -> Select[*tuple[Any, ...]]:
+        """Narrow ``query``, a :func:`statement` or one with its joins, to the filters.
+
+        Args:
+            query: The statement to narrow.
+            in_time_order: The query reads many rows in ``started_at``
+                order, chunk by chunk.  Without statistics SQLite takes a
+                filter it can look up in an index (a species, its category,
+                an analyzer, a microphone) for a handful of rows, reads all
+                of them and sorts them, for every chunk again.  ``likely()``
+                tells it such a filter keeps most rows, so it walks
+                ``ix_detections_started_at`` in order and stops after one
+                chunk.  A recording's detections are few: its filter keeps
+                its own index.
+        """
+
+        def term(condition: ColumnElement[bool]) -> ColumnElement[bool]:
+            return func.likely(condition) if in_time_order else condition
+
+        if self.from_ is not None:
+            query = query.where(Detection.started_at >= self.from_)
+        if self.to is not None:
+            query = query.where(Detection.started_at < self.to)
+        if self.species:
+            query = query.where(term(Detection.species_id.in_(self.species)))
+        if self.categories:
+            query = query.where(term(Species.category.in_(self.categories)))
+        if self.analyzers:
+            query = query.where(term(Detection.analyzer.in_(self.analyzers)))
+        if self.microphones:
+            query = query.where(term(Recording.microphone_id.in_(self.microphones)))
+        if self.recording_id is not None:
+            query = query.where(Detection.recording_id == self.recording_id)
+        if self.min_confidence is not None:
+            query = query.where(Detection.confidence >= self.min_confidence)
+        if self.reviews:
+            query = query.where(Detection.review_state.in_(self.reviews))
+        return query
+
+
+def detection_filters(
+    from_: From = None,
+    to: To = None,
+    species_id: ListParam = None,
+    category: ListParam = None,
+    analyzer: ListParam = None,
+    microphone_id: ListParam = None,
+    recording_id: Annotated[uuid.UUID | None, Query()] = None,
+    min_confidence: MinConfidence = None,
+    review_state: ListParam = None,
+) -> DetectionFilters:
+    """Read the filter parameters of a detections operation.
+
+    Raises:
+        ApiError: 422 for a range that ends before it starts, a microphone
+            id that is not a UUID or an unknown review state.
+    """
+    check_range(from_, to)
+    microphones = parse_uuids("microphone_id", microphone_id)
+    reviews = parse_choices("review_state", review_state, REVIEW_STATES)
+    return DetectionFilters(
+        from_=from_,
+        to=to,
+        species=split_list(species_id),
+        categories=split_list(category),  # open enums: an unknown value matches nothing
+        analyzers=split_list(analyzer),
+        microphones=microphones,
+        recording_id=recording_id,
+        min_confidence=min_confidence,
+        reviews=reviews,
+    )
+
+
+#: The filter parameters, read once per request.
+Filters = Annotated[DetectionFilters, Depends(detection_filters)]
+
+
 def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
     """The contract's representation of one detection row."""
     detection: Detection = row.Detection
@@ -120,52 +224,17 @@ def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
 @router.get("/detections", response_model=v1.Page[v1.Detection], dependencies=[VARY_ON_LANGUAGE])
 async def list_detections(
     session: Session,
-    from_: From = None,
-    to: To = None,
-    species_id: ListParam = None,
-    category: ListParam = None,
-    analyzer: ListParam = None,
-    microphone_id: ListParam = None,
-    recording_id: Annotated[uuid.UUID | None, Query()] = None,
-    min_confidence: MinConfidence = None,
-    review_state: ListParam = None,
+    filters: Filters,
     sort: Annotated[DetectionSort, Query()] = "-started_at",
     limit: Limit = DEFAULT_LIMIT,
     cursor: Cursor = None,
     accept_language: AcceptLanguage = None,
 ) -> v1.Page[v1.Detection]:
     """Classification results, newest first by default."""
-    check_range(from_, to)
-    microphones = parse_uuids("microphone_id", microphone_id)
-    reviews = parse_choices("review_state", review_state, REVIEW_STATES)
-    species = split_list(species_id)
-    categories = split_list(category)  # open enums: an unknown value matches nothing
-    analyzers = split_list(analyzer)
-
-    query = statement()
-    if from_ is not None:
-        query = query.where(Detection.started_at >= from_)
-    if to is not None:
-        query = query.where(Detection.started_at < to)
-    if species:
-        query = query.where(Detection.species_id.in_(species))
-    if categories:
-        query = query.where(Species.category.in_(categories))
-    if analyzers:
-        query = query.where(Detection.analyzer.in_(analyzers))
-    if microphones:
-        query = query.where(Recording.microphone_id.in_(microphones))
-    if recording_id is not None:
-        query = query.where(Detection.recording_id == recording_id)
-    if min_confidence is not None:
-        query = query.where(Detection.confidence >= min_confidence)
-    if reviews:
-        query = query.where(Detection.review_state.in_(reviews))
-
     languages = parse_accept_language(accept_language)
     items, next_cursor = await fetch_page(
         session,
-        query,
+        filters.apply(statement()),
         SORT_ORDERS[sort],
         limit=limit,
         cursor=cursor,
@@ -173,6 +242,58 @@ async def list_detections(
         item_of=lambda row: detection_of(row, languages),
     )
     return v1.Page[v1.Detection](items=items, next_cursor=next_cursor)
+
+
+@router.get("/detections/export", response_class=StreamingResponse)
+async def export_detections(
+    request: Request,
+    session: MediaSession,
+    settings: Settings,
+    filters: Filters,
+    format_: Annotated[ExportFormat, Query(alias="format")],
+    accept_language: AcceptLanguage = None,
+) -> StreamingResponse:
+    """Every detection the filters of ``GET /detections`` match, as one file, oldest first.
+
+    The matches are counted first, up to one past the limit
+    (``API_EXPORT_MAX_ROWS``), in the function-scoped session: more than the
+    limit is a ``422`` before the first byte.  The file then streams in
+    keyset chunks, each read in a session of its own, and stops after as
+    many rows as were counted, so no last read scans the index for rows
+    that are not there (``silvasonic.api.export``).
+
+    Raises:
+        ApiError: 422 ``export_too_large`` when more detections match than
+            the station exports in one file.
+    """
+    limit = settings.API_EXPORT_MAX_ROWS
+    matches = await count_up_to(session, filters.apply(statement()), limit + 1, column=Detection.id)
+    if matches > limit:
+        raise ApiError(
+            422,
+            "export_too_large",
+            f"More than {limit} detections match; narrow the time range or the filters.",
+        )
+    languages = parse_accept_language(accept_language)
+    file_format = FORMATS[format_]
+    chunks = fetch_chunks(
+        request.app.state.sessions,
+        filters.apply(statement(), in_time_order=True),
+        SORT_ORDERS["started_at"],
+        chunk=CHUNK_ROWS,
+        limit=matches,
+        key_of=lambda row: sort_key("started_at", row.Detection),
+        item_of=lambda row: detection_of(row, languages),
+    )
+    filename = f"silvasonic-detections-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{file_format.extension}"
+    return StreamingResponse(
+        encode_chunks(chunks, file_format),
+        media_type=file_format.media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Vary": "Accept-Language",
+        },
+    )
 
 
 @router.get(

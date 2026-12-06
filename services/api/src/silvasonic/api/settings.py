@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: The contract in a checkout of the repository; the image sets its own path.
@@ -44,6 +45,11 @@ class ApiSettings(BaseSettings):
     #: Seconds the analyzers' reading (the analysis alerts, the status's
     #: ``analysis.pending_count``) is reused before the database is read again.
     API_ANALYSIS_REFRESH_S: float = 60.0
+
+    #: The most detections ``GET /detections/export`` writes into one file;
+    #: an export that matches more is refused before it starts.  It bounds
+    #: how long one download keeps the API reading.
+    API_EXPORT_MAX_ROWS: int = Field(default=1_000_000, ge=1)
 
     #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
     #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
