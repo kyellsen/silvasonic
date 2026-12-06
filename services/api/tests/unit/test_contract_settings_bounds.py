@@ -7,9 +7,11 @@ and both name the same fields, defaults and choices.
 
 A bound is the field's own: a rule across fields (the storage thresholds
 rise) is in the schema's description, not in a property, so a value the
-model refuses only for such a rule counts as accepted.  ``sync`` has nested
-sections and follows on its own; ``recording`` follows its model's lower
-bound on ``max_microphones``.
+model refuses only for such a rule counts as accepted.  A field that refers
+to another schema (``$ref``) is checked for its presence only; the schema it
+refers to has an entry of its own.  A field marked ``STATION_ONLY`` is left
+out: ``GET /settings`` never serves it, so the contract does not name it, and
+every other field the model has is one the API serves.
 """
 
 import math
@@ -22,7 +24,14 @@ import yaml
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 from silvasonic.core.schemas.bats import BatsSettings
-from silvasonic.core.schemas.settings import BirdnetSettings, StorageSettings
+from silvasonic.core.schemas.settings import (
+    ArchiveSettings,
+    BirdnetSettings,
+    RecordingSettings,
+    StorageSettings,
+    SyncSettings,
+    station_only_fields,
+)
 
 CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 
@@ -31,6 +40,9 @@ SECTIONS: dict[str, type[BaseModel]] = {
     "BirdnetSettings": BirdnetSettings,
     "BatsSettings": BatsSettings,
     "StorageSettings": StorageSettings,
+    "RecordingSettings": RecordingSettings,
+    "ArchiveSettings": ArchiveSettings,
+    "SyncSettings": SyncSettings,
 }
 
 BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
@@ -49,8 +61,11 @@ def contract_properties(name: str) -> dict[str, Any]:
 
 def model_properties(model: type[BaseModel]) -> dict[str, Any]:
     """The property schemas of one core model, nullable ones written as the contract does."""
+    hidden = station_only_fields(model)
     return {
-        field: nullable(schema) for field, schema in model.model_json_schema()["properties"].items()
+        field: nullable(schema)
+        for field, schema in model.model_json_schema()["properties"].items()
+        if field not in hidden
     }
 
 
@@ -60,8 +75,15 @@ def nullable(schema: dict[str, Any]) -> dict[str, Any]:
     if not branches or {"type": "null"} not in branches or len(branches) != 2:
         return schema
     (value,) = [branch for branch in branches if branch != {"type": "null"}]
+    if "type" not in value:  # a reference: checked for presence only
+        return schema
     rest = {key: item for key, item in schema.items() if key != "anyOf"}
     return rest | value | {"type": [value["type"], "null"]}
+
+
+def refers(schema: dict[str, Any]) -> bool:
+    """Whether the property is (or may be) another schema, by ``$ref``."""
+    return "$ref" in str(schema)
 
 
 def beyond(bound: str, value: float, integer: bool) -> float:
@@ -107,20 +129,21 @@ class TestFields:
     """Same fields, defaults and choices."""
 
     def test_same_fields(self, name: str) -> None:
-        """The contract names every model field and no other."""
+        """The contract names every field the API serves, and no other."""
         assert set(contract_properties(name)) == set(model_properties(SECTIONS[name]))
 
     def test_same_defaults(self, name: str) -> None:
         """A field left out of the stored section reads as the contract's default."""
-        defaults = {
-            field: schema.get("default") for field, schema in contract_properties(name).items()
-        }
-        assert defaults == SECTIONS[name]().model_dump()
+        ours = {f: s for f, s in contract_properties(name).items() if not refers(s)}
+        defaults = {field: schema.get("default") for field, schema in ours.items()}
+        assert defaults == SECTIONS[name]().model_dump(include=set(ours))
 
     def test_same_choices_and_types(self, name: str) -> None:
         """Enums and JSON types agree."""
         theirs = model_properties(SECTIONS[name])
         for field, schema in contract_properties(name).items():
+            if refers(schema):
+                continue
             assert schema.get("enum") == theirs.get(field, {}).get("enum"), field
             assert schema.get("type") == theirs.get(field, {}).get("type"), field
 
