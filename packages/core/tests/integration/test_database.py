@@ -6,6 +6,7 @@ database file per test process, created by its first connection.
 
 import asyncio
 import sqlite3
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -249,6 +250,7 @@ class TestCheckDatabaseConnection:
         # A directory that does not exist: SQLite cannot create the file
         bad_engine = create_async_engine("sqlite+aiosqlite:////nonexistent/dir/gone.db")
         bad_session = async_sessionmaker(bad_engine, class_=AsyncSession, expire_on_commit=False)
+        before = set(threading.enumerate())
 
         with patch(
             "silvasonic.core.database.session._get_session_factory",
@@ -260,3 +262,12 @@ class TestCheckDatabaseConnection:
 
         await bad_engine.dispose()
         assert result is False
+
+        # aiosqlite stops the thread of a failed connection without waiting
+        # for it; the thread then reports to this test's event loop.  Let it
+        # finish while the loop still runs: on a closed loop it would die with
+        # "Event loop is closed", which pytest pins on whichever test runs then.
+        workers = [thread for thread in threading.enumerate() if thread not in before]
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 5)
+        assert not any(worker.is_alive() for worker in workers)
