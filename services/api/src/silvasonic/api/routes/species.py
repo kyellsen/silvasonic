@@ -134,7 +134,7 @@ async def first_detections(
     rows = await session.execute(first_ever(species_ids, min_confidence))
     return {
         species_id: int(first_us)
-        for species_id, first_us in rows.tuples()
+        for species_id, first_us in rows
         if species_id is not None  # never: the filter names the species
     }
 
