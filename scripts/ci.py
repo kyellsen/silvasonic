@@ -32,6 +32,7 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -249,9 +250,14 @@ def _stage_clear() -> None:
 
 
 def _stage_build() -> None:
-    """Stage 9: Build container images."""
+    """Stage 9: Build container images, each labelled with this run's build ID.
+
+    The system and smoke stages check the label, so that they never test an
+    older build that happens to carry the same name.
+    """
     import build
 
+    os.environ[build.BUILD_ID_VAR] = uuid.uuid4().hex
     build.main()
 
 
