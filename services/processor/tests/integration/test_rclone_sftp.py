@@ -28,8 +28,23 @@ SFTP_IMAGE = (
 USER = "station"
 PASSWORD = "nas-password-for-tests"
 
+# Seconds the server may take from container start to its SSH banner; it
+# makes its host keys first. Unthrottled that took under 1 s, held to 3 % of
+# one CPU core 6 to 20 s (2026-12-06); the budget is three times the slowest
+# starved start.
+SFTP_STARTUP_BUDGET_S = 60
 
-def _wait_for_ssh(host: str, port: int, timeout_s: float = 30.0) -> None:
+# Seconds for the test itself: the default per test in pyproject.toml.
+TEST_BODY_BUDGET_S = 30
+
+# Whichever test asks for `sftp_server` first pays for its start, so every
+# test of this module gets the start budget on top of its own. Without it the
+# wait and the test shared the 30 s default, and a slow start ended as a bare
+# pytest timeout instead of the message below.
+pytestmark = pytest.mark.timeout(SFTP_STARTUP_BUDGET_S + TEST_BODY_BUDGET_S)
+
+
+def _wait_for_ssh(host: str, port: int, timeout_s: float = SFTP_STARTUP_BUDGET_S) -> None:
     """Wait until the server sends its SSH banner."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -40,7 +55,7 @@ def _wait_for_ssh(host: str, port: int, timeout_s: float = 30.0) -> None:
         except OSError:
             pass
         time.sleep(0.3)
-    msg = f"no SSH banner on {host}:{port}"
+    msg = f"no SSH banner on {host}:{port} within {timeout_s:g} s"
     raise TimeoutError(msg)
 
 
