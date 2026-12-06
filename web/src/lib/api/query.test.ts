@@ -97,3 +97,57 @@ describe("a read while the station is busy", () => {
     expect(query.state).toMatchObject({ kind: "problem" });
   });
 });
+
+describe("a read the clock asks again", () => {
+  /** A request that answers only when told to, and says whether it was called off. */
+  function held() {
+    const calls: { signal: AbortSignal; answer: (value: ApiResult<number>) => void }[] = [];
+    const request = vi.fn(
+      (signal: AbortSignal) =>
+        new Promise<ApiResult<number>>((answer) => {
+          calls.push({ signal, answer });
+        }),
+    );
+    return { request, calls };
+  }
+
+  it("does not ask again while its last request hangs", async () => {
+    const { request, calls } = held();
+    const query = new Query<number>();
+    void query.load(request);
+    expect(query.pending).toBe(true);
+    await query.refresh(request);
+    await query.refresh(request);
+    expect(request).toHaveBeenCalledTimes(1);
+    calls[0]?.answer(ok(3));
+    await vi.waitFor(() => expect(query.state).toEqual({ kind: "ok", data: 3 }));
+    expect(query.pending).toBe(false);
+    void query.refresh(request);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("calls off the hanging request when another window is read", async () => {
+    const { request, calls } = held();
+    const query = new Query<number>();
+    void query.load(request);
+    void query.load(request);
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(calls[1]?.signal.aborted).toBe(false);
+    // A late answer of the request called off is not shown.
+    calls[0]?.answer(ok(1));
+    calls[1]?.answer(ok(2));
+    await vi.waitFor(() => expect(query.state).toEqual({ kind: "ok", data: 2 }));
+  });
+
+  it("calls off its request when its view goes away, and shows nothing late", async () => {
+    const { request, calls } = held();
+    const query = new Query<number>();
+    void query.load(request);
+    query.abort();
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(query.pending).toBe(false);
+    calls[0]?.answer(ok(1));
+    await Promise.resolve();
+    expect(query.state).toEqual({ kind: "loading" });
+  });
+});

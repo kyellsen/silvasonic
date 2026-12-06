@@ -5,12 +5,13 @@
 // *Now*. Everything is read through /api/v1 and nothing else (ADR-0032).
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
-import { Query } from "#lib/api/query.svelte.ts";
+import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
+import { refreshDue } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
@@ -26,7 +27,14 @@ const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const coverage = new Query<Schemas["RecordingCoverage"]>();
 const storage = new Query<Schemas["Storage"]>();
 
-function load(): void {
+const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage];
+
+/**
+ * Reads every card: `anew` for another window (a read still under way is
+ * called off), `again` for the same window (a card whose read is still under
+ * way is skipped, so a slow answer never piles up requests on the station).
+ */
+function load(how: "anew" | "again"): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
@@ -34,53 +42,82 @@ function load(): void {
   // engines or speech are no species (ANIMAL_CATEGORIES). The recording
   // figures do not depend on a species.
   const category = [...ANIMAL_CATEGORIES];
-  void summary.load(() =>
-    call(api.GET("/stats/summary", { params: { query: { from, to, category } } })),
+  function read<T>(query: Query<T>, request: Request<T>): void {
+    void (how === "anew" ? query.load(request) : query.refresh(request));
+  }
+  read(summary, (signal) =>
+    call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
   );
-  void latest.load(() =>
+  read(latest, (signal) =>
     call(
       api.GET("/detections", {
         params: { query: { from, to, limit: 8, sort: "-started_at" } },
+        signal,
       }),
     ),
   );
-  void species.load(() =>
+  read(species, (signal) =>
     call(
       api.GET("/species", {
         params: { query: { from, to, category, limit: 6, sort: "-detection_count" } },
+        signal,
       }),
     ),
   );
-  void timeline.load(() =>
+  read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
         params: { query: { bucket: range.bucket, from, to, timezone } },
+        signal,
       }),
     ),
   );
-  void heatmap.load(() =>
-    call(api.GET("/stats/detections/heatmap", { params: { query: { from, to, timezone } } })),
+  read(heatmap, (signal) =>
+    call(
+      api.GET("/stats/detections/heatmap", { params: { query: { from, to, timezone } }, signal }),
+    ),
   );
   if (coverage.state.kind !== "unavailable") {
-    void coverage.load(() =>
+    read(coverage, (signal) =>
       call(
         api.GET("/stats/recordings/coverage", {
           params: {
             query: { bucket: range.bucket === "hour" ? "hour" : "day", from, to, timezone },
           },
+          signal,
         }),
       ),
     );
   }
-  void storage.load(() => call(api.GET("/storage")));
+  read(storage, (signal) => call(api.GET("/storage", { signal })));
 }
 
-// Reads again when the range changes and once a minute, as the clock ticks;
-// the cards keep their last answer on screen meanwhile.
+/** The window read last, and when. */
+let readKey: string | null = null;
+let readAt = 0;
+
+// Reads anew when the range changes. As the clock ticks it reads the same
+// window again once the pause of its bucket has passed (overview/refresh.ts),
+// and only while the page can be seen; the cards keep their last answer on
+// screen meanwhile.
 $effect(() => {
-  void range.key;
-  void range.now;
-  untrack(load);
+  const key = range.key;
+  const now = range.now.getTime();
+  untrack(() => {
+    if (key !== readKey) {
+      readKey = key;
+      readAt = now;
+      load("anew");
+    } else if (refreshDue(range.bucket, readAt, now, document.visibilityState === "visible")) {
+      readAt = now;
+      load("again");
+    }
+  });
+});
+
+// Leaving the page calls off what is still on its way.
+$effect(() => () => {
+  for (const query of QUERIES) query.abort();
 });
 
 let name = $derived(station.identity.data?.name ?? null);
