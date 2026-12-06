@@ -6,9 +6,9 @@ USB-audio device found.
 
 **A read error is never "no device".**  A card list that cannot be read
 raises :class:`DeviceScanError`: which microphones are connected is then
-unknown, and the reconciler leaves every Recorder as it is for that cycle
-instead of taking every microphone for unplugged.  A USB-Audio card whose sysfs data cannot be read
-whole is unknown in this scan (:attr:`ScanResult.unknown_cards`): it is
+unknown, and the reconciler stops no Recorder for that cycle instead of
+taking every microphone for unplugged.  A USB-Audio card whose sysfs data
+cannot be read whole is unknown in this scan (:attr:`ScanResult.unknown_cards`): it is
 skipped instead of getting a different stable device id (a port-bound or
 ``alsa-cardN`` id would make it a new microphone, and the old one look
 unplugged).  An attribute that does not exist is no error: many devices have
@@ -67,7 +67,9 @@ class DeviceInfo(BaseModel):
         Priority:
         1. ``{vendor}-{product}-{serial}`` — globally unique
         2. ``{vendor}-{product}-port{bus_path}`` — port-bound
-        3. ``alsa-card{index}`` — fallback (unstable across reboots)
+        3. ``alsa-card{index}`` — only for an object built by hand (tests):
+           :meth:`DeviceScanner.scan` never builds one without vendor and
+           product id and port, it lists such a card as unknown instead.
         """
         if self.usb_vendor_id and self.usb_product_id and self.usb_serial:
             return f"{self.usb_vendor_id}-{self.usb_product_id}-{self.usb_serial}"
