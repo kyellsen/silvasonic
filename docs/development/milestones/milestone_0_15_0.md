@@ -2,7 +2,7 @@
 
 > **Target:** v0.15.0 — On-device bat classification with a permissive model, in the MVP
 >
-> **Status:** 🔨 In Progress (the bat worker `bats` is on `dev` since 2026-12-05; 8 of 14 tasks done as of `dev` `f1266e5f`, 2026-12-06. Its module is seeded switched off and stays off on every station until the points of [Before bats is switched on](#before-bats-is-switched-on) are settled)
+> **Status:** 🧩 Begun (the bat worker `bats` is on `dev` since 2026-12-05; 8 of 14 tasks done as of `dev` `f1266e5f`, 2026-12-06. Its module is seeded switched off and stays off on every station until the points of [Before bats is switched on](#before-bats-is-switched-on) are settled)
 >
 > **References:** [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0011](../../adr/0011-audio-recording-strategy.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [Bats service spec](../../services/bats.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
