@@ -171,6 +171,11 @@ class StartBackoff:
                     # An adopted container counts as one that has run long.
                     started = now if track is not None else now - self._short_run_s
                     self._tracks[name] = _Track(config_hash, started)
+                elif track.retry_at is not None:
+                    # Started by someone else while held (an operator): the
+                    # hold is over, and its run counts from now.
+                    track.retry_at = None
+                    track.started_at = now
                 elif now - track.started_at >= self._short_run_s:
                     track.short_runs = 0
                 admitted.append(spec)

@@ -209,3 +209,28 @@ class TestStartBackoff:
             backoff = StartBackoff()
             assert _started(backoff, spec, 0.0)
             assert not _started(backoff, spec, 1.0), worker.name
+
+    def test_a_held_worker_started_by_someone_else_ends_its_hold(self) -> None:
+        """Found running while held: the hold is gone, and its run counts from then."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)  # short run 1, held until 11 s
+        assert spec in backoff.admit([spec], {spec.name}, 2.0).specs  # an operator started it
+        # Gone again at 5 s: a short run counted from 2 s, held 20 s, not the old hold
+        admission = backoff.admit([spec], set(), 5.0)
+        assert admission.short_runs[0].count == 2
+        assert admission.short_runs[0].ran_s == 3.0
+        assert admission.held[0].retry_in_s == 20.0
+
+    def test_a_held_worker_that_then_runs_long_starts_from_zero(self) -> None:
+        """Its run is measured from when it was found running, not from the old start."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)
+        backoff.admit([spec], {spec.name}, 2.0)
+        backoff.admit([spec], {spec.name}, 100.0)
+        assert backoff.short_runs() == {spec.name: 1}, "100 s from 2 s is not long yet"
+        backoff.admit([spec], {spec.name}, 122.0)
+        assert backoff.short_runs() == {}
