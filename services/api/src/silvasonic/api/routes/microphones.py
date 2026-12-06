@@ -27,6 +27,10 @@ owns the connection, the hardware facts and the workspace name.
 *   **Enrolled needs a profile.**  Enrolling a microphone that has no
     profile, stored or sent along, is ``422 profile_required``: the
     Controller records only enrolled microphones with a profile.
+*   **A profile is removed only when ignored.**  A pending microphone
+    without a profile is what the scan matches a profile onto and enrols:
+    removing one is ``422 ignored_required`` unless the microphone is, or in
+    the same change becomes, ``ignored``.
 
 The answer is read inside the write transaction, so once the change is
 committed only the audit line follows: no later read can turn a stored
@@ -242,18 +246,20 @@ async def _judged(
             await _assignable(writer, changes["profile_slug"])
     profile = changes.get("profile_slug", microphone.profile_slug)
     enrollment = changes.get("enrollment_state", microphone.enrollment_state)
-    moved = "profile_slug" in changes or "enrollment_state" in changes
-    if moved and enrollment == "enrolled" and profile is None:
-        if "enrollment_state" in changes:
-            raise invalid_parameter(
-                "/enrollment_state",
-                "profile_required",
-                "A microphone is enrolled with a profile; assign one in the same change.",
-            )
+    if "profile_slug" in changes and profile is None and enrollment != "ignored":
+        # A pending microphone without a profile is what the scan matches a
+        # profile onto: a removed profile would come back, enrolled.
         raise invalid_parameter(
             "/profile_slug",
+            "ignored_required",
+            "A profile is removed only from an ignored microphone: change to the right "
+            "profile instead, or set enrollment_state to ignored in the same change.",
+        )
+    if changes.get("enrollment_state") == "enrolled" and profile is None:
+        raise invalid_parameter(
+            "/enrollment_state",
             "profile_required",
-            "An enrolled microphone keeps a profile; set it to pending in the same change.",
+            "A microphone is enrolled with a profile; assign one in the same change.",
         )
     return changes
 

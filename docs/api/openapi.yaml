@@ -582,8 +582,11 @@ paths:
         switched on reads `failed` (`no_heartbeat`) until its Recorder's first
         heartbeat. A microphone records once it is
         enabled, enrolled and has a profile, so `enrollment_state: enrolled` without a
-        profile, stored or sent, is `422` (`profile_required`), and so is removing the
-        profile of an enrolled microphone without setting it to `pending`. A profile the
+        profile, stored or sent, is `422` (`profile_required`). A profile is removed
+        (`null`) only from a microphone that is, or in the same change becomes, `ignored`,
+        else `422` (`ignored_required`): a pending microphone without a profile is what the
+        station matches a profile onto again; to correct a profile, change it to the right
+        one instead. A profile the
         station does not have is `422` (`unknown_profile`), and one whose settings do not
         validate is `422` (`invalid_profile`). A profile changes only before the
         microphone's first recording: once it has one, it keeps its profile, `409`
@@ -2369,7 +2372,7 @@ components:
         name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
-        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed or removed (`null`) only before the first recording and while the microphone is switched off or not enrolled'}
+        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed or removed (`null`) only before the first recording and while the microphone is switched off or not enrolled; removed only together with `enrollment_state: ignored`'}
     MicrophonePage:
       type: object
       required: [items, next_cursor]
