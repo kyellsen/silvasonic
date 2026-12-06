@@ -61,6 +61,7 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/logs/stream"),
         ("GET", "/settings"),
         ("GET", "/settings/{section}"),
+        ("PATCH", "/settings/{section}"),
         ("GET", "/network"),
         ("PATCH", "/network/wifi"),
         ("GET", "/network/wifi/scan"),
@@ -103,7 +104,6 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PUT", "/sync/target"),
         ("DELETE", "/sync/target"),
         ("POST", "/sync/target/test"),
-        ("PATCH", "/settings/{section}"),
     }
 )
 
