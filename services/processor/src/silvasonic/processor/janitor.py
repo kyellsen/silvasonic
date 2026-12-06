@@ -719,38 +719,70 @@ async def filesystem_fallback(
 _BOOKING_CHUNK = 500
 
 
-async def book_fallback_deletions(paths: Sequence[str]) -> int:
-    """Soft-delete the recordings whose files the filesystem fallback removed.
+def _rows_without_files(
+    recordings_dir: Path, rows: Sequence[tuple[str, str, str | None]]
+) -> list[str]:
+    """The ids of ``rows`` none of whose files is on disk; blocking, run in a thread."""
+    return [
+        recording_id
+        for recording_id, raw_path, processed_path in rows
+        if not any(
+            os.path.lexists(recordings_dir / rel_path)
+            for rel_path in (raw_path, processed_path)
+            if rel_path
+        )
+    ]
+
+
+async def book_fallback_deletions(recordings_dir: Path, paths: Sequence[str]) -> int:
+    """Book the recordings whose files the filesystem fallback removed.
 
     A deleted file may have a row: the Indexer booked it after the empty
     query, or the database was unusable for a moment.  Left live, such a row
     would wait at the head of the upload queue with its file gone, and only
-    the next Panic pass or the Reconciliation Audit would book it.  A row
-    counts when its raw or processed path is among ``paths``; it gets
-    ``deletion_reason = 'retention'`` like any deletion of the retention.
+    the next Panic pass or the Reconciliation Audit would book it.
+
+    A row counts when its raw or processed path is among ``paths``, and is
+    booked only once none of its files is on disk: should one file of the
+    pair have resisted the unlink, the row stays live, and the next Panic
+    pass handles it by the database's rule (an error while the file stays).
+    A booked row ends like any deletion of the retention
+    (:func:`_remove_clips_and_book`): its analyzer clips are removed and
+    cleared, and it gets ``deletion_reason = 'retention'``.
 
     Returns:
         The rows booked.
 
     Raises:
-        SQLAlchemyError: The database could not be written.
+        SQLAlchemyError: The database could not be read or written.
     """
     from silvasonic.core.database.session import get_session
 
     booked = 0
-    statement = text(
-        "UPDATE recordings SET deleted_at = :now, deletion_reason = :reason "
+    query = text(
+        "SELECT id, raw_path, processed_path FROM recordings "
         "WHERE deleted_at IS NULL AND (raw_path IN :paths OR processed_path IN :paths)"
     ).bindparams(bindparam("paths", expanding=True))
     async with get_session() as session:
         for first in range(0, len(paths), _BOOKING_CHUNK):
             chunk = list(paths[first : first + _BOOKING_CHUNK])
-            result = await session.execute(
-                statement,
-                {"paths": chunk, "now": datetime.now(UTC), "reason": DELETION_REASON_RETENTION},
-            )
-            await session.commit()
-            booked += int(getattr(result, "rowcount", 0) or 0)
+            rows = [
+                (str(row[0]), row[1], row[2])
+                for row in (await session.execute(query, {"paths": chunk})).fetchall()
+            ]
+            await session.rollback()  # no transaction open while touching files
+            gone = await asyncio.to_thread(_rows_without_files, recordings_dir, rows)
+            if not gone:
+                continue
+            clips = await _find_clips(session, gone)
+            failed = await _remove_clips_and_book(session, recordings_dir, gone, clips)
+            for clip, exc in failed:
+                log.error(
+                    "janitor.delete_error",
+                    recording_id=clip.recording_id,
+                    error=f"clip {clip.clip_path}: {exc!r}",
+                )
+            booked += len(gone)
     return booked
 
 
@@ -773,6 +805,37 @@ async def panic_filesystem_fallback(
     return outcome.segments
 
 
+async def _remove_clips_and_book(
+    session: AsyncSession,
+    recordings_dir: Path,
+    recording_ids: list[str],
+    clips: list[_Clip],
+) -> list[tuple[_Clip, OSError]]:
+    """End a deletion of the retention: remove the clips, then book both.
+
+    ``recording_ids`` are recordings whose audio files are gone; ``clips``
+    were read before (:func:`_find_clips`), with that transaction ended.
+    Their clips are removed with no transaction open (ADR-0037), then the
+    recordings are soft-deleted and the removed clips cleared in one short
+    transaction (:func:`_book_deletions`).  The database pass
+    (:func:`_delete_batch`) and the filesystem fallback's booking
+    (:func:`book_fallback_deletions`) both end here, so a booked recording
+    never keeps its clips.
+
+    Returns:
+        The clips that could not be removed, with their error; their rows
+        keep ``clip_path``, their recordings are booked all the same.
+    """
+    wanted = set(recording_ids)
+    cleared, failed = await asyncio.to_thread(
+        _unlink_clips,
+        recordings_dir.parent,
+        [clip for clip in clips if clip.recording_id in wanted],
+    )
+    await _book_deletions(session, recording_ids, cleared)
+    return failed
+
+
 async def _delete_batch(
     session: AsyncSession,
     recordings_dir: Path,
@@ -783,10 +846,9 @@ async def _delete_batch(
     """Delete one batch of recordings and book it; return the recordings deleted.
 
     1. Read the clips of the batch, then end that transaction.
-    2. Remove the audio files and, for each recording whose files are gone,
-       its clips, with no transaction open (ADR-0037).
-    3. Soft-delete those recordings and clear their removed clips in one
-       short transaction.
+    2. Remove the audio files with no transaction open (ADR-0037).
+    3. For each recording whose files are gone, remove its clips and book
+       both (:func:`_remove_clips_and_book`).
 
     A recording whose files cannot be removed stays as it is and counts as
     an error; it never holds up the others.  A clip that cannot be removed
@@ -797,10 +859,7 @@ async def _delete_batch(
     clips = await _find_clips(session, [row.id for row in rows])
 
     def _unlink_batch() -> tuple[
-        list[DeletableRecording],
-        list[tuple[DeletableRecording, OSError]],
-        list[str],
-        list[tuple[_Clip, OSError]],
+        list[DeletableRecording], list[tuple[DeletableRecording, OSError]]
     ]:
         removed: list[DeletableRecording] = []
         failed: list[tuple[DeletableRecording, OSError]] = []
@@ -810,13 +869,12 @@ async def _delete_batch(
                 removed.append(row)
             except OSError as exc:
                 failed.append((row, exc))
-        removed_ids = {row.id for row in removed}
-        cleared, failed_clips = _unlink_clips(
-            recordings_dir.parent, [clip for clip in clips if clip.recording_id in removed_ids]
-        )
-        return removed, failed, cleared, failed_clips
+        return removed, failed
 
-    removed, failed, cleared, failed_clips = await asyncio.to_thread(_unlink_batch)
+    removed, failed = await asyncio.to_thread(_unlink_batch)
+    failed_clips = await _remove_clips_and_book(
+        session, recordings_dir, [row.id for row in removed], clips
+    )
 
     paths = {row.id: row.processed_path or row.raw_path for row in rows}
     failures = [(row.id, repr(exc)) for row, exc in failed]
@@ -836,7 +894,6 @@ async def _delete_batch(
                 error=error,
             )
 
-    await _book_deletions(session, [row.id for row in removed], cleared)
     result.recordings_deleted += len(removed)
     for row in removed:
         if stats:
@@ -1184,7 +1241,7 @@ async def run_cleanup_safe(
         rows_booked: int | None = 0
         if outcome.deleted_paths:
             try:
-                rows_booked = await book_fallback_deletions(outcome.deleted_paths)
+                rows_booked = await book_fallback_deletions(recordings_dir, outcome.deleted_paths)
             except Exception as exc:
                 # The next Panic pass or the Reconciliation Audit books them
                 rows_booked = None
