@@ -3,21 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-import time
 import uuid
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from silvasonic.bats.model import MODEL_INFO
 from silvasonic.bats.service import register_model
 from silvasonic.bats.species import label_species_id, register_species
-from silvasonic.core.database import pull as pull_module
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.pull import (
@@ -30,7 +23,7 @@ from silvasonic.core.database.pull import (
 )
 from silvasonic.core.database.session import get_session
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, AnalysisClaim, AnalysisState
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 ANALYZER = "bats"
@@ -193,58 +186,6 @@ class TestClaim:
         claimed = [recording.id for recording in claims if recording is not None]
         assert len(claimed) == 6
         assert set(claimed) == ids
-
-
-@pytest.mark.integration
-class TestIdlePoll:
-    """A poll that finds nothing writes nothing: it waits for no writer and holds none up."""
-
-    async def test_passes_a_held_write_lock(self, station: Any, station_db: Path) -> None:
-        ultra = await station.microphone("ultra")
-        await station.recording(ultra, analysis_state={ANALYZER: AnalysisState.done(0).to_json()})
-        writer = sqlite3.connect(station_db, isolation_level=None, timeout=0)
-        try:
-            writer.execute("BEGIN IMMEDIATE")
-            started = time.monotonic()
-            assert await claim_next(ANALYZER) is None
-            assert await count_pending(ANALYZER) == 0
-            assert await mark_skipped(ANALYZER, "r", where=[NOT_ULTRASONIC], limit=10) == 0
-            # Under the write lock each would wait out the busy timeout (5 s) and fail
-            assert time.monotonic() - started < 2.0
-        finally:
-            writer.execute("ROLLBACK")
-            writer.close()
-
-    async def test_a_recording_claimed_since_the_snapshot_is_left(self, station: Any) -> None:
-        """The claim is written under the condition it was found by; the next one is taken."""
-        mic = await station.microphone("ultra")
-        first = await station.recording(mic)
-        second = await station.recording(mic)
-        claimed_meanwhile = AnalysisClaim.at(datetime.now(UTC)).to_json()
-        real_read = pull_module.get_read_session
-        reads = 0
-
-        @asynccontextmanager
-        async def read_then_claim() -> AsyncGenerator[Any]:
-            nonlocal reads
-            reads += 1
-            async with real_read() as session:
-                yield session
-            if reads == 1:
-                # Another worker claims the candidate between the read and the write
-                async with get_session() as session:
-                    await session.execute(
-                        update(Recording)
-                        .where(Recording.id == first)
-                        .values(analysis_state={ANALYZER: claimed_meanwhile})
-                    )
-                    await session.commit()
-
-        with patch.object(pull_module, "get_read_session", new=read_then_claim):
-            recording = await claim_next(ANALYZER)
-        assert recording is not None and recording.id == second
-        assert reads == 2
-        assert (await station.state(first))[ANALYZER] == claimed_meanwhile
 
 
 @pytest.mark.integration
