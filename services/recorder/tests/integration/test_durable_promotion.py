@@ -113,7 +113,7 @@ class TestHangingDisk:
 
 
 class TestHealthyDisk:
-    """On a disk that answers, every promotion syncs its file and its directory."""
+    """On a disk that answers, every promoted file is synced, and its directory."""
 
     def test_each_segment_is_synced_file_then_directory(self, tmp_path: Path) -> None:
         synced: list[tuple[str, bool]] = []
@@ -132,11 +132,74 @@ class TestHealthyDisk:
         pipeline.start()
         time.sleep(3.5)
         pipeline.stop()
+        # The final pass moves without waiting; its syncs follow in the background.
+        assert all(m.wait_idle(10) for m in pipeline._movers.values())
 
         promoted = pipeline.segments_promoted
         assert promoted >= 4
         files = [name for name, directory in synced if not directory]
         directories = [name for name, directory in synced if directory]
-        assert len(files) == promoted
+        assert len(files) == promoted  # each file once, before its move or after it
         assert sorted(set(directories)) == ["processed", "raw"]
-        assert len(directories) == promoted
+        # One directory sync per live promotion, at least one per stream for the rest.
+        assert promoted - 2 <= len(directories) <= promoted
+
+
+class TestSlowDisk:
+    """A disk that answers, slowly: a restart's gap does not grow, nothing races (review H1)."""
+
+    def test_stop_and_restart_do_not_wait_for_syncs(self, tmp_path: Path) -> None:
+        synced: list[Path] = []
+        lock = threading.Lock()
+
+        def slow(path: Path, *, directory: bool) -> None:
+            time.sleep(0.25)  # below the timeout, but both syncs of a file exceed it
+            with lock:
+                synced.append(path)
+
+        def mover(name: str) -> DurableMover:
+            return DurableMover(name, timeout_s=0.3, fsync=slow)
+
+        with patch.object(ffmpeg_pipeline, "DurableMover", mover):
+            pipeline = _pipeline(tmp_path)
+        stops: list[float] = []
+        run_ids: list[str] = []
+        for _ in range(2):  # start, record, stop as the watchdog does it, twice
+            pipeline.start()
+            run_ids.append(pipeline.run_id)
+            time.sleep(2.5)
+            assert pipeline.is_active
+            started = time.monotonic()
+            pipeline.stop()
+            stops.append(time.monotonic() - started)
+
+        movers = list(pipeline._movers.values())
+        assert all(m.wait_idle(15) for m in movers)
+        # Stopping took FFmpeg's exit and the renames, never the syncs.
+        assert max(stops) < 2.0, stops
+        assert not pipeline._previous, "a promoter outlived its join"
+        for stream in ("raw", "processed"):
+            data_dir = tmp_path / "data" / stream
+            assert not list((tmp_path / ".buffer" / stream).glob("*.wav"))
+            for run_id in run_ids:
+                seqs = sorted(
+                    int(m[1])
+                    for p in data_dir.glob(f"*_{run_id}_*.wav")
+                    if (m := _SEQ.search(p.name))
+                )
+                assert seqs == list(range(len(seqs))) and seqs, f"{stream} {run_id}: a gap"
+        # Every promoted file was synced, before its move or after it.
+        synced_names = {p.name for p in synced}
+        promoted = [p for p in (tmp_path / "data").rglob("*.wav")]
+        unsynced = [
+            p.name
+            for p in promoted
+            if p.name not in synced_names and not _synced_under_buffer_name(p, synced_names)
+        ]
+        assert not unsynced, unsynced
+
+
+def _synced_under_buffer_name(promoted: Path, synced_names: set[str]) -> bool:
+    """A file synced before its move was synced under its ``.buffer/`` name."""
+    m = re.search(r"_([0-9a-f]{8})_(\d{8})(?:_unsynced)?\.wav$", promoted.name)
+    return m is not None and f"{m[1]}_{m[2]}.wav" in synced_names

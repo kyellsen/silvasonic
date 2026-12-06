@@ -13,14 +13,15 @@ FFmpeg runs as a separate OS process.  Python never touches audio data —
 no GIL, no GC pauses, no queue contention.  The ``SegmentPromoter``
 polls ``.buffer/`` for completed segments and promotes them to
 ``data/`` via ``os.replace()`` (POSIX-atomic), with an ``fsync`` of the file
-before and of the target directory after, each bounded in time
+before and of the target directory after, one bounded wait per pass
 (:mod:`silvasonic.recorder.durable`).
 
 Completeness Signal:
     FFmpeg's segment muxer closes segment N *before* opening N+1.
-    Therefore, if ≥2 files exist in ``.buffer/{stream}/``, all but the
-    newest are guaranteed complete.  After FFmpeg exits (SIGINT), **all**
-    remaining files are complete.  No segment-list CSV needed.
+    Therefore, of the files of the running FFmpeg (``{run_id}_{seq}.wav``)
+    all but the newest are complete, and every file of an earlier run is
+    complete.  After FFmpeg exits (SIGINT), **all** files of its run are
+    complete.  No segment-list CSV needed.
 
 Segment Timestamps:
     The timestamp in a promoted filename is the wall-clock time of the
@@ -49,7 +50,7 @@ import structlog
 from pydantic import BaseModel, Field, PositiveInt
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.recorder.clock import clock_synchronized
-from silvasonic.recorder.durable import SYNC_TIMEOUT_S, DurableMover
+from silvasonic.recorder.durable import DurableMover
 
 if TYPE_CHECKING:
     from silvasonic.recorder.recording_stats import RecordingStats
@@ -478,14 +479,20 @@ class TimestampRegistry:
 class SegmentPromoter(threading.Thread):
     """Poll ``.buffer/`` directory and promote completed segments.
 
-    FFmpeg's segment muxer closes segment N before opening N+1.
-    If ≥2 WAV files exist in the buffer directory, all but the newest
-    are guaranteed complete.  Each completed file is synced, atomically
+    FFmpeg's segment muxer closes segment N before opening N+1, so of the
+    files of this promoter's run all but the newest are complete, and so is
+    every file of an earlier run.  Each completed file is synced, atomically
     moved to ``data/`` via ``os.replace()``, and its new directory synced
-    (:class:`~silvasonic.recorder.durable.DurableMover`).
+    (:class:`~silvasonic.recorder.durable.DurableMover`).  One pass waits for
+    syncs at most the mover's timeout in all; the files after that are moved
+    at once and synced in the background.
 
-    After ``stop()`` is called, a **final pass** promotes all remaining
-    files (FFmpeg has exited, so every file is complete).
+    After ``stop()`` is called, a **final pass** promotes the remaining files
+    of its run (FFmpeg has exited, so every one is complete) without waiting
+    for a sync: a restart must not wait for the durability of old files.
+
+    Exactly one promoter works on a ``.buffer/`` directory: one started while
+    its predecessor still runs waits for it before its first pass.
 
     The Processor/Indexer (v0.5.0) polls ``data/`` for new WAVs —
     atomic promotion ensures it never sees partially-written files.
@@ -496,6 +503,10 @@ class SegmentPromoter(threading.Thread):
         stream_name: Stream identifier for logging (``"raw"`` or ``"processed"``).
         poll_interval: Seconds between directory polls.
         mover: Durable mover of this stream, shared across restarts.
+        run_id: The run whose FFmpeg writes into ``buffer_dir``; ``None``
+            treats the newest file by name as the one being written.
+        predecessor: The previous promoter of this ``.buffer/``, if it may
+            still be running.
     """
 
     def __init__(
@@ -509,6 +520,8 @@ class SegmentPromoter(threading.Thread):
         stats: RecordingStats | None = None,
         clock_state: Callable[[], bool | None] | None = None,
         mover: DurableMover | None = None,
+        run_id: str | None = None,
+        predecessor: threading.Thread | None = None,
     ) -> None:
         """Initialize the promoter thread."""
         super().__init__(name=f"segment-promoter-{stream_name}", daemon=True)
@@ -522,9 +535,16 @@ class SegmentPromoter(threading.Thread):
         # Read per segment; the default asks the kernel (Issue 002)
         self._clock_state = clock_state or clock_synchronized
         self._mover = mover or DurableMover(stream_name)
+        self._run_id = run_id
+        self._predecessor = predecessor
         self._running = False
         self._promoted_count = 0
         self._promoted_lock = threading.Lock()
+
+    @property
+    def stream_name(self) -> str:
+        """The stream this promoter moves."""
+        return self._stream_name
 
     @property
     def segments_promoted(self) -> int:
@@ -541,6 +561,13 @@ class SegmentPromoter(threading.Thread):
         self._running = True
         log.info("segment_promoter.started", stream=self._stream_name)
 
+        predecessor = self._predecessor
+        if predecessor is not None and predecessor.is_alive():
+            log.warning("segment_promoter.waiting_for_predecessor", stream=self._stream_name)
+            while self._running and predecessor.is_alive():
+                predecessor.join(timeout=self._poll_interval)
+        self._predecessor = None
+
         while self._running:
             self._poll_and_promote()  # pragma: no cover — integration-tested
             time.sleep(self._poll_interval)  # pragma: no cover — integration-tested
@@ -553,32 +580,41 @@ class SegmentPromoter(threading.Thread):
             promoted=self.segments_promoted,
         )
 
-    def _poll_and_promote(self) -> None:
-        """Promote completed segments from ``.buffer/`` to ``data/``.
+    def _own(self, path: Path) -> bool:
+        """Whether ``path`` was written by this promoter's run."""
+        return self._run_id is None or path.name.startswith(f"{self._run_id}_")
 
-        FFmpeg closes segment N before opening N+1.  Therefore, if ≥2
-        files exist in ``.buffer/``, all but the newest (the active
-        segment being written) are complete and safe to promote.
+    def complete_segments(self) -> list[Path]:
+        """The files in ``.buffer/`` that FFmpeg has closed, oldest first.
+
+        Every file of an earlier run, then all files of this run but the
+        newest, which FFmpeg is still writing.  Names are
+        ``{run_id}_{seq:08d}.wav``, so within a run they sort by sequence.
         """
         files = sorted(self._buffer_dir.glob("*.wav"))
-        if len(files) < 2:
-            return  # 0 or 1 file — nothing complete yet
+        own = [path for path in files if self._own(path)]
+        earlier = [path for path in files if not self._own(path)]
+        return earlier + own[:-1]
 
-        # All except the newest (actively being written by FFmpeg)
-        for src in files[:-1]:
-            self._promote_segment(src)
+    def _poll_and_promote(self) -> None:
+        """Promote completed segments, waiting for syncs at most one timeout in all."""
+        deadline = time.monotonic() + self._mover.timeout_s
+        for src in self.complete_segments():
+            self._promote_segment(src, wait_s=max(0.0, deadline - time.monotonic()))
 
     def _promote_all(self) -> None:
-        """Promote ALL remaining files (called after FFmpeg exits).
+        """Promote the remaining files of this run (called after FFmpeg exits).
 
-        After FFmpeg has been stopped via SIGINT and the process has
-        exited, every remaining file in ``.buffer/`` is complete
-        (FFmpeg finalized the WAV header on shutdown).
+        After FFmpeg has been stopped via SIGINT and the process has exited,
+        every file of its run is complete (FFmpeg finalized the WAV header on
+        shutdown).  They are moved at once and synced in the background.
+        Files of other runs are left to the next promoter or the rescue.
         """
         for src in sorted(self._buffer_dir.glob("*.wav")):
-            self._promote_segment(src)
+            if self._own(src):
+                self._promote_segment(src, wait_s=0.0)
 
-    def _promote_segment(self, src: Path) -> None:
+    def _promote_segment(self, src: Path, wait_s: float | None = None) -> None:
         """Atomically move a segment from .buffer/ to data/ taking safe timestamps."""
         # filename format in .buffer/: {run_id}_{seq}.wav
         stem = src.stem
@@ -607,7 +643,7 @@ class SegmentPromoter(threading.Thread):
 
         try:
             file_size = src.stat().st_size
-            moved = self._mover.move(src, dst)
+            moved = self._mover.move(src, dst, wait_s=wait_s)
             with self._promoted_lock:
                 self._promoted_count += 1
             if self._stats is not None:
@@ -703,6 +739,8 @@ class FFmpegPipeline:
         # One mover per stream for the pipeline's lifetime: a sync that a
         # promoter left running before a restart makes its successor skip.
         self._movers = {stream: DurableMover(stream) for stream in ("raw", "processed")}
+        # A promoter that outlived its join at stop(): the next one waits for it.
+        self._previous: dict[str, SegmentPromoter] = {}
 
     @property
     def is_active(self) -> bool:
@@ -812,6 +850,8 @@ class FFmpegPipeline:
                     registry=self._timestamp_registry,
                     stats=self._stats,
                     mover=self._movers[stream],
+                    run_id=self.run_id,
+                    predecessor=self._previous.pop(stream, None),
                 )
                 p.start()
                 self._promoters.append(p)
@@ -875,11 +915,18 @@ class FFmpegPipeline:
             self._stderr_thread.join(timeout=2)
             self._stderr_thread = None
 
-        # Stop promoters (they do one final pass promoting ALL remaining files).
-        # The pass waits at most one sync on a disk that hangs, then skips.
+        # Stop promoters (each does one final pass over the files of its run).
+        # The pass waits for no sync, so a slow disk does not lengthen a
+        # restart gap; a promoter still running after the join is handed to
+        # its successor, which waits for it before touching .buffer/.
         for promoter in self._promoters:
             promoter.stop()
-            promoter.join(timeout=SYNC_TIMEOUT_S + 3)
+        deadline = time.monotonic() + 3
+        for promoter in self._promoters:
+            promoter.join(timeout=max(0.0, deadline - time.monotonic()))
+            if promoter.is_alive():
+                log.warning("pipeline.promoter_still_running", stream=promoter.stream_name)
+                self._previous[promoter.stream_name] = promoter
 
         promoted = self.segments_promoted
 
