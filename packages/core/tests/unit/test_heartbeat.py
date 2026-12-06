@@ -336,3 +336,16 @@ class TestHeartbeatStatusFile:
         assert pub.redis is redis_mock
         redis_mock.set.assert_awaited_once()
         redis_mock.publish.assert_awaited_once()
+
+    async def test_a_failing_file_never_costs_the_redis_heartbeat(self) -> None:
+        """Whatever the status file raises, the watchdog's Redis key is still written."""
+        writer = MagicMock()
+        writer.write.side_effect = RuntimeError("unexpected")
+        redis_mock = AsyncMock()
+        pub = HeartbeatPublisher(
+            redis=redis_mock, service_name="recorder", instance_id="mic-1", status_file=writer
+        )
+        await pub.publish_once({})
+
+        redis_mock.set.assert_awaited_once()
+        redis_mock.publish.assert_awaited_once()

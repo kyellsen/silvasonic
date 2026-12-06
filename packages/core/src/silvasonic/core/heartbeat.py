@@ -162,7 +162,12 @@ class HeartbeatPublisher:
         payload = self._build_payload(resources)
         json_payload = json.dumps(payload.model_dump())
         if self._status_file is not None:
-            self._status_file.write(json_payload)  # logs its own failure
+            # The writer logs its own OS errors; anything else must not cost
+            # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
+            try:
+                self._status_file.write(json_payload)
+            except Exception as exc:
+                logger.warning("status_file_write_error", error=str(exc))
         if self._redis is None:
             return
         key = f"silvasonic:status:{self._instance_id}"
