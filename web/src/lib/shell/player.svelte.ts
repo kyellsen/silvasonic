@@ -89,14 +89,18 @@ export class Player {
   seekTo(seconds: number): void {
     const audio = this.#audio;
     if (!audio || this.failed || !Number.isFinite(seconds)) return;
-    if (audio.duration > 0) audio.currentTime = Math.min(audio.duration, Math.max(0, seconds));
-    else this.#start = Math.max(0, seconds);
+    if (audio.duration > 0) {
+      // A start still waiting for the metadata event would undo this move.
+      this.#start = null;
+      audio.currentTime = Math.min(audio.duration, Math.max(0, seconds));
+    } else this.#start = Math.max(0, seconds);
   }
 
   /** Moves to a place in what plays, 0 to 1. */
   seek(share: number): void {
     const audio = this.#audio;
     if (!audio || this.failed || !(audio.duration > 0)) return;
+    this.#start = null;
     audio.currentTime = Math.min(1, Math.max(0, share)) * audio.duration;
   }
 

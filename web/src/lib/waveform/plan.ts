@@ -9,8 +9,11 @@ import type { Schemas } from "#lib/api/client.ts";
 /** The largest file the page reads to draw a waveform: a few minutes of the standard format. */
 export const WAVEFORM_MAX_BYTES = 16_000_000;
 
-/** How long the waveform waits for its file before it gives up. */
-export const WAVEFORM_TIMEOUT_MS = 30_000;
+/**
+ * How long the waveform waits while nothing of its file arrives before it
+ * gives up: a slow line that keeps delivering finishes (read.ts).
+ */
+export const WAVEFORM_STALL_MS = 30_000;
 
 /** The highest decoding rate both browsers take for an AudioContext. */
 export const MAX_DECODE_RATE = 96_000;

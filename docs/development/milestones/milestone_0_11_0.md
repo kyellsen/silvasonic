@@ -49,7 +49,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [ ] Login and session handling against the API (ADR-0034) (the API serves no `/auth` route yet, v0.10.0; the app has no login view, and a write carries only the CSRF header the contract names)
 - [x] App shell per the [Shell and Interaction Model](../../arch/web_interface_shell.md): header with station menu, menu that folds to a rail, inspector, player bar, time range; phone shell with tab bar and sheets (4cd150bd; `e2e/shell.spec.ts` on a desktop and a phone viewport)
 - [x] The time range is part of the URL; chart marks that open the inspector are reachable by keyboard (both open in the prototype) (4cd150bd; `?range=` in `e2e/discover.spec.ts`, `lib/charts/marks.ts` with `marks.test.ts`, arrow keys in `e2e/timeline.spec.ts`)
-- [ ] Gateway serves the build; Playwright end-to-end tests in CI (the Gateway serves it since 4a15cc90; the Playwright suite runs in a container with `pnpm run test:e2e:container`, against recorded answers of a real station, but not yet in CI, whose job `web` runs the gate only)
+- [x] Gateway serves the build; Playwright end-to-end tests in CI (the Gateway serves it since 4a15cc90. The specs in `web/e2e-stack/` run in Playwright against the built stack, the gateway and the Station API on a seeded station, in the stage E2E Tests of `just ci` and so in the GitHub job `ci`, since run 31, c4c203c0 and 1cd89c58. The larger suite in `web/e2e/`, against recorded answers of a real station, runs in a container with `pnpm run test:e2e:container`, not in CI)
 
 ---
 
@@ -80,8 +80,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 ### Tasks
 
 - [ ] Recording list with sort and filter (time, microphone, duration, state) (Timeline lists the recordings of the time range, filtered by microphone and by what an analyzer found, sorted by start, 271a0508, `e2e/timeline.spec.ts`; no filter by duration or state)
-- [ ] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508; no Wavesurfer. On a station a recording plays its processed stream and seeks, both streams answer a byte range, the spectrogram renders, a detection plays its clip, and a recording whose files are gone is shown as missing: `web/e2e-stack/plays.spec.ts`, against the seeded stack)
-- [ ] Detection overlay on the waveform (not started; there is no waveform yet)
+- [x] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508. Wavesurfer.js v7 draws the waveform on the recording page and plays nothing: a click on it plays through the same player, 84476e9d, run 32; the page reads the file itself and gives up only once nothing has arrived for 30 s, from `claude/web-recording-followup`. In the gate and in CI, against the built stack: a recording plays its processed stream and seeks, both streams answer a byte range, the spectrogram renders, a detection plays its clip, a recording whose files are gone is shown as missing (`web/e2e-stack/plays.spec.ts`), and the recording page draws the waveform it read through the gateway and plays from a click on it (`web/e2e-stack/recording-page.spec.ts`). No use on a deployed station is recorded yet)
+- [x] Detection overlay on the waveform (the recording's detections as marked stretches of its waveform, at least 8 px wide, a click on one opening its detection, 84476e9d, run 32; `web/e2e/recording-page.spec.ts`, and on the built stack the seeded detection where it lies, `web/e2e-stack/recording-page.spec.ts`)
 
 ---
 

@@ -54,13 +54,14 @@ function details(page: Page, phone: boolean) {
 }
 
 /**
- * How the audio is answered. The waveform reads the whole file (a `fetch`),
- * the player's element asks as `media`: `whole` answers the waveform's read,
- * `delay` holds back every answer to the player.
+ * How the audio is answered, read at each request, so a test may change it
+ * on the way. The waveform reads the whole file (a `fetch`), the player's
+ * element asks as `media`: `whole` answers the waveform's read, and `hold`
+ * keeps every answer to the player back until it settles.
  */
 interface Audio {
   whole?: "file" | "gone" | "garbage" | "never";
-  delay?: number;
+  hold?: Promise<void>;
 }
 
 /** Serves the recording, its detections and its audio; returns the audio requests seen. */
@@ -68,7 +69,7 @@ async function serve(
   page: Page,
   recording: Schemas["Recording"] = RECORDING,
   detections: Schemas["Detection"][] = [FIRST, SECOND],
-  { whole = "file", delay = 0 }: Audio = {},
+  audio: Audio = {},
   { ticking = false }: { ticking?: boolean } = {},
 ): Promise<URL[]> {
   const asked: URL[] = [];
@@ -85,6 +86,7 @@ async function serve(
     // As the station does: a byte range where one is asked for, which seeking needs.
     const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
     const read = route.request().resourceType() !== "media";
+    const whole = audio.whole ?? "file";
     if (read && whole === "never") return;
     if (read && whole === "gone") {
       await route.fulfill({
@@ -98,7 +100,7 @@ async function serve(
       await route.fulfill({ status: 200, contentType: "audio/wav", body: Buffer.alloc(4_096, 7) });
       return;
     }
-    if (!read && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!read && audio.hold) await audio.hold;
     if (!range) {
       await route.fulfill({
         status: 200,
@@ -211,8 +213,12 @@ test("a second click before the file arrives moves the start, and it plays", asy
   page,
 }, testInfo) => {
   test.skip(onPhone(testInfo.project.name), "the phone's player bar has no position slider");
-  // A slow station: the player's first range arrives after both clicks.
-  await serve(page, RECORDING, [FIRST, SECOND], { delay: 1_500 });
+  // A slow station: nothing reaches the player until both clicks are made.
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await serve(page, RECORDING, [FIRST, SECOND], { hold });
   await page.goto(`/timeline/recordings/${RECORDING.id}`);
   const waveform = page.getByTestId("waveform");
   await expect(waveform).toHaveAttribute("data-state", "ok");
@@ -222,8 +228,11 @@ test("a second click before the file arrives moves the start, and it plays", asy
   await page.mouse.click(box.x + box.width * 0.15, box.y + box.height / 2);
   await page.mouse.click(box.x + box.width * 0.9, box.y + box.height / 2);
   const bar = page.getByTestId("player-bar");
-  await expect(bar.getByRole("button", { name: "Pause" })).toBeVisible();
   const position = bar.getByTestId("player-position");
+  // Both clicks came before the station sent anything to the player: the race this is about.
+  await expect(bar.getByRole("button", { name: "Play" })).toBeVisible();
+  release();
+  await expect(bar.getByRole("button", { name: "Pause" })).toBeVisible();
   await expect.poll(async () => Number(await position.inputValue())).toBeGreaterThanOrEqual(0.85);
 });
 
@@ -243,14 +252,46 @@ test("a file that cannot be read is said so at the waveform", async ({ page }) =
   await expect(waveform).toContainText("The waveform could not be drawn.");
 });
 
-test("a file that does not arrive ends the waiting after a while", async ({ page }) => {
-  await serve(page, RECORDING, [FIRST, SECOND], { whole: "never" }, { ticking: true });
+test("a file of which nothing arrives ends the waiting, and can be read again", async ({
+  page,
+}) => {
+  const audio: Audio = { whole: "never" };
+  await serve(page, RECORDING, [FIRST, SECOND], audio, { ticking: true });
   await page.goto(`/timeline/recordings/${RECORDING.id}`);
   const waveform = page.getByTestId("waveform");
   await expect(waveform).toHaveAttribute("data-state", "loading");
   await page.clock.runFor(31_000);
-  await expect(waveform).toHaveAttribute("data-state", "failed");
+  await expect(waveform).toHaveAttribute("data-state", "stalled");
+  await expect(waveform).toContainText("Nothing more of the file arrived for 30 seconds.");
   await expect(page.getByTestId("recording-page-detections").getByRole("button")).toHaveCount(2);
+  // The station answers again: the waveform is drawn.
+  audio.whole = "file";
+  await waveform.getByRole("button", { name: "Try again" }).click();
+  await expect(waveform).toHaveAttribute("data-state", "ok");
+});
+
+test("a click on the spectrogram goes on playing from there", async ({ page }, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "the phone's player bar has no position slider");
+  await serve(page);
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const waveform = page.getByTestId("waveform");
+  await expect(waveform).toHaveAttribute("data-state", "ok");
+  const box = await waveform.getByRole("img").boundingBox();
+  if (!box) throw new Error("the waveform has no box");
+  await page.mouse.click(box.x + box.width * 0.15, box.y + box.height / 2);
+  const bar = page.getByTestId("player-bar");
+  await bar.getByRole("button", { name: "Pause" }).click();
+  await expect(bar.getByRole("button", { name: "Play" })).toBeVisible();
+  // Paused, a click at the middle of the spectrogram plays on from there.
+  const spectrogram = page.getByTestId("spectrogram");
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  const image = await spectrogram.getByRole("img").boundingBox();
+  if (!image) throw new Error("the spectrogram has no box");
+  await page.mouse.click(image.x + image.width * 0.5, image.y + image.height / 2);
+  await expect(bar.getByRole("button", { name: "Pause" })).toBeVisible();
+  const position = bar.getByTestId("player-position");
+  await expect.poll(async () => Number(await position.inputValue())).toBeGreaterThanOrEqual(0.45);
+  expect(Number(await position.inputValue())).toBeLessThan(0.8);
 });
 
 test("a file too large to read has no waveform, and says why", async ({ page }) => {
