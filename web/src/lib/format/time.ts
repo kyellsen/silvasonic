@@ -30,6 +30,17 @@ export function formatDayNumeric(instant: Date, locale: string, zone: string): s
   return format(instant, locale, zone, { day: "numeric", month: "numeric" });
 }
 
+/** A zone the browser can reckon in, or null: one it does not know would make `Intl` throw. */
+export function knownZone(zone: string | null | undefined): string | null {
+  if (!zone) return null;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return null;
+  }
+}
+
 /** `5 Dec, 14:20`. */
 export function formatDateTime(instant: Date, locale: string, zone: string): string {
   return format(instant, locale, zone, {

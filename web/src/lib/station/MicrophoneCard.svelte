@@ -2,7 +2,8 @@
 // A microphone on the Station page: state only (web_interface_shell.md §4);
 // its details and, later, its settings are in the inspector. The whole card
 // selects it. The recording state is what the API answers: `unknown` until
-// the station reports live state from the heartbeats.
+// the station reports live state from the heartbeats. It reads no station
+// state: the present and the selection come in as props.
 import Mic from "@lucide/svelte/icons/mic";
 import type { Schemas } from "#lib/api/client.ts";
 import StateDot from "#lib/components/StateDot.svelte";
@@ -16,13 +17,23 @@ import {
   recordingTone,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { range } from "#lib/range/range.svelte.ts";
-import { selection } from "#lib/shell/selection.svelte.ts";
 
-let { microphone }: { microphone: Schemas["Microphone"] } = $props();
+let {
+  microphone,
+  now,
+  selected = false,
+  onselect,
+}: {
+  microphone: Schemas["Microphone"];
+  /** The present, against which the last segment is told. */
+  now: Date;
+  /** Whether the inspector shows this microphone. */
+  selected?: boolean;
+  /** Called when the card is chosen. */
+  onselect: () => void;
+} = $props();
 
 let activity = $derived(microphone.recording);
-let selected = $derived(selection.key === `microphone:${microphone.id}`);
 let facts = $derived(
   [
     microphone.model,
@@ -36,7 +47,7 @@ let facts = $derived(
   type="button"
   class="flex w-full flex-col gap-3 rounded-xl bg-card p-4 text-left text-card-foreground ring-1 ring-foreground/10 hover:ring-foreground/25 aria-pressed:ring-2 aria-pressed:ring-primary"
   aria-pressed={selected}
-  onclick={() => selection.select({ kind: "microphone", microphone })}
+  onclick={onselect}
   data-testid="microphone-card"
 >
   <span class="flex items-start gap-3">
@@ -66,7 +77,7 @@ let facts = $derived(
     <span class="text-sm text-muted-foreground">
       {m.status_last_segment()}: {formatRelative(
         new Date(activity.last_segment_at),
-        range.now,
+        now,
         i18n.locale,
       )}
     </span>
