@@ -209,6 +209,9 @@ def detection_filters(
 #: The filter parameters, read once per request.
 Filters = Annotated[DetectionFilters, Depends(detection_filters)]
 
+#: One language tag of the form ``Accept-Language`` names them in (``de``, ``de-AT``).
+ExportLanguage = Annotated[str | None, Query(pattern=r"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$")]
+
 
 def detection_of(row: Any, languages: Sequence[str]) -> v1.Detection:
     """The contract's representation of one detection row."""
@@ -270,9 +273,13 @@ async def export_detections(
     settings: Settings,
     filters: Filters,
     format_: Annotated[ExportFormat, Query(alias="format")],
+    lang: ExportLanguage = None,
     accept_language: AcceptLanguage = None,
 ) -> StreamingResponse:
     """Every detection the filters of ``GET /detections`` match, as one file, oldest first.
+
+    ``lang``, one language tag, wins over ``Accept-Language``: a plain link
+    cannot set the header, and the browser's is not the app's language.
 
     **The fence.**  In the function-scoped session, one snapshot, the route
     reads the largest ``rowid`` of ``detections`` and counts the matches at
@@ -319,7 +326,7 @@ async def export_detections(
     except BaseException:
         release()
         raise
-    languages = parse_accept_language(accept_language)
+    languages = parse_accept_language(lang if lang is not None else accept_language)
     file_format = FORMATS[format_]
     in_time_order = matches >= TIME_ORDER_MIN_ROWS
     chunks = fetch_chunks(

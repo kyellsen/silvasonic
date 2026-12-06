@@ -684,8 +684,8 @@ export interface paths {
          *
          *     **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
          *     and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
-         *     `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the requested
-         *     language), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+         *     `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
+         *     `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
          *     `review_state`, `corrected_species_id`, `review_note`. Timestamps are RFC 3339 in UTC; an absent
          *     value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
          *     `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
@@ -3870,6 +3870,8 @@ export interface operations {
                 /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
                 min_confidence?: components["parameters"]["MinConfidence"];
                 review_state?: components["parameters"]["ReviewStateFilter"];
+                /** @description One language tag for `common_name`, as `Accept-Language` names it; wins over that header. A plain link cannot set the header, so a client passes the language of its own interface here. Then English, then the scientific name (see Localisation) */
+                lang?: string;
             };
             header?: {
                 /** @description Language for `common_name` and `description`; then English, then the scientific name (see Localisation) */
