@@ -270,3 +270,38 @@ class TestRecordingStatsThreadSafety:
         # Both threads promoted 100 each
         with patch("silvasonic.recorder.recording_stats.log"):
             stats.emit_final_summary()
+
+
+@pytest.mark.unit
+class TestRecordingStatsDurability:
+    """The summaries carry what the syncs cost and how many promotions were not durable."""
+
+    def test_summary_carries_sync_max_and_not_durable_counts(self) -> None:
+        stats = RecordingStats(startup_duration_s=0.0, summary_interval_s=0.0)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, sync_s=0.25, durable=True)
+            stats.record_promotion("raw", "b.wav", 1000, sync_s=0.0, durable=False)
+
+        summaries = [c for c in mock_log.info.call_args_list if c[0][0] == "recording.summary"]
+        assert sum(c.kwargs["interval_not_durable"] for c in summaries) == 1
+        assert summaries[-1].kwargs["total_not_durable"] == 1
+        assert max(c.kwargs["sync_max_s"] for c in summaries) == 0.25
+
+    def test_startup_line_carries_sync_and_durability(self) -> None:
+        stats = RecordingStats(startup_duration_s=300.0)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, sync_s=0.1234, durable=False)
+
+        call = mock_log.info.call_args
+        assert call.args[0] == "segment.promoted"
+        assert (call.kwargs["sync_s"], call.kwargs["durable"]) == (0.123, False)
+
+    def test_final_summary_carries_not_durable_total(self) -> None:
+        stats = RecordingStats(startup_duration_s=300.0)
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, durable=False)
+            stats.emit_final_summary()
+
+        assert mock_log.info.call_args.kwargs["total_not_durable"] == 1

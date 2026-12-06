@@ -12,7 +12,9 @@ Architecture:
 FFmpeg runs as a separate OS process.  Python never touches audio data —
 no GIL, no GC pauses, no queue contention.  The ``SegmentPromoter``
 polls ``.buffer/`` for completed segments and promotes them to
-``data/`` via ``os.replace()`` (POSIX-atomic).
+``data/`` via ``os.replace()`` (POSIX-atomic), with an ``fsync`` of the file
+before and of the target directory after, each bounded in time
+(:mod:`silvasonic.recorder.durable`).
 
 Completeness Signal:
     FFmpeg's segment muxer closes segment N *before* opening N+1.
@@ -32,7 +34,6 @@ Segment Timestamps:
 from __future__ import annotations
 
 import datetime
-import os
 import signal
 import subprocess
 import threading
@@ -48,6 +49,7 @@ import structlog
 from pydantic import BaseModel, Field, PositiveInt
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.recorder.clock import clock_synchronized
+from silvasonic.recorder.durable import SYNC_TIMEOUT_S, DurableMover
 
 if TYPE_CHECKING:
     from silvasonic.recorder.recording_stats import RecordingStats
@@ -478,8 +480,9 @@ class SegmentPromoter(threading.Thread):
 
     FFmpeg's segment muxer closes segment N before opening N+1.
     If ≥2 WAV files exist in the buffer directory, all but the newest
-    are guaranteed complete.  Each completed file is atomically moved
-    to ``data/`` via ``os.replace()``.
+    are guaranteed complete.  Each completed file is synced, atomically
+    moved to ``data/`` via ``os.replace()``, and its new directory synced
+    (:class:`~silvasonic.recorder.durable.DurableMover`).
 
     After ``stop()`` is called, a **final pass** promotes all remaining
     files (FFmpeg has exited, so every file is complete).
@@ -492,6 +495,7 @@ class SegmentPromoter(threading.Thread):
         data_dir: Target directory (``data/raw/`` or ``data/processed/``).
         stream_name: Stream identifier for logging (``"raw"`` or ``"processed"``).
         poll_interval: Seconds between directory polls.
+        mover: Durable mover of this stream, shared across restarts.
     """
 
     def __init__(
@@ -504,6 +508,7 @@ class SegmentPromoter(threading.Thread):
         poll_interval: float = 0.5,
         stats: RecordingStats | None = None,
         clock_state: Callable[[], bool | None] | None = None,
+        mover: DurableMover | None = None,
     ) -> None:
         """Initialize the promoter thread."""
         super().__init__(name=f"segment-promoter-{stream_name}", daemon=True)
@@ -516,6 +521,7 @@ class SegmentPromoter(threading.Thread):
         self._stats = stats
         # Read per segment; the default asks the kernel (Issue 002)
         self._clock_state = clock_state or clock_synchronized
+        self._mover = mover or DurableMover(stream_name)
         self._running = False
         self._promoted_count = 0
         self._promoted_lock = threading.Lock()
@@ -601,7 +607,7 @@ class SegmentPromoter(threading.Thread):
 
         try:
             file_size = src.stat().st_size
-            os.replace(str(src), str(dst))
+            moved = self._mover.move(src, dst)
             with self._promoted_lock:
                 self._promoted_count += 1
             if self._stats is not None:
@@ -609,6 +615,8 @@ class SegmentPromoter(threading.Thread):
                     self._stream_name,
                     src.name,
                     file_size,
+                    sync_s=moved.sync_s,
+                    durable=moved.durable,
                 )
             else:
                 log.info(
@@ -617,6 +625,8 @@ class SegmentPromoter(threading.Thread):
                     filename=src.name,
                     size_bytes=file_size,
                     total=self.segments_promoted,
+                    sync_s=round(moved.sync_s, 3),
+                    durable=moved.durable,
                 )
         except OSError:  # pragma: no cover — defensive
             if self._stats is not None:  # pragma: no cover
@@ -690,6 +700,9 @@ class FFmpegPipeline:
         # Probed on the first ALSA start and kept: a watchdog restart must not
         # wait for a second FFmpeg call before it records again.
         self._alsa_channel_option: AlsaChannelOption | None = None
+        # One mover per stream for the pipeline's lifetime: a sync that a
+        # promoter left running before a restart makes its successor skip.
+        self._movers = {stream: DurableMover(stream) for stream in ("raw", "processed")}
 
     @property
     def is_active(self) -> bool:
@@ -798,6 +811,7 @@ class FFmpegPipeline:
                     segment_duration_s=self._config.segment_duration_s,
                     registry=self._timestamp_registry,
                     stats=self._stats,
+                    mover=self._movers[stream],
                 )
                 p.start()
                 self._promoters.append(p)
@@ -861,10 +875,11 @@ class FFmpegPipeline:
             self._stderr_thread.join(timeout=2)
             self._stderr_thread = None
 
-        # Stop promoters (they do one final pass promoting ALL remaining files)
+        # Stop promoters (they do one final pass promoting ALL remaining files).
+        # The pass waits at most one sync on a disk that hangs, then skips.
         for promoter in self._promoters:
             promoter.stop()
-            promoter.join(timeout=3)
+            promoter.join(timeout=SYNC_TIMEOUT_S + 3)
 
         promoted = self.segments_promoted
 
