@@ -88,6 +88,18 @@ The frame around every page — header, menu, inspector, player bar, time range,
 | Tab: Statistics | ECharts: night activity curve, Top-10, species diversity |
 | Bat Detail (`/bats/{id}`) | Species detail page with Wikipedia info, image, detection timeline |
 
+### Listening to bats: time expansion
+
+**AS-IS (measured 2026-12-06, nothing built):** a probe played a 3 s, 16-bit WAV at 384 kHz with a 40 kHz tone (−8 dBFS) and a 3 kHz tone (−14 dBFS) in the pinned Playwright container (Chromium 156, Firefox 157):
+
+- Both browsers play a 384 kHz WAV through the `<audio>` element.
+- `playbackRate` 0.1 in Chromium lowers 40 kHz to 4 kHz and 3 kHz to 300 Hz, but only with `preservesPitch = false`. With the default (`true`) the 40 kHz tone is lost.
+- Firefox mutes the element by itself below a `playbackRate` of 0.25 (`muted` turns true at 0.1 and 0.0625, not at 0.25), so the `<audio>` element plays no time expansion in Firefox.
+- The way that works in both: the WAV's samples read by hand into an `AudioBuffer` whose `sampleRate` is a tenth of the file's (38.4 kHz). The same samples at a tenth of the rate are an exact time expansion with no resampling in the browser. Rendered offline, 3 s became 30 s, 40 kHz came out at 4 kHz (−8.3 dB in Chromium, −8.0 dB in Firefox) and 3 kHz at 300 Hz (−14 dB in both). Neighbouring frequencies stayed below −95 dB.
+- An `AudioBuffer` holds 32-bit floats in memory: about 92 MB for one minute of a 384 kHz stream.
+
+**TO-BE (decided 2026-12-06, built with the bat view):** the app plays bats time-expanded through such an `AudioBuffer` at a tenth of the rate, for clips and for short windows of a recording fetched with a `Range` request. The API serves no stretched stream while no one needs whole raw recordings time-expanded.
+
 ---
 
 ## ☀️ Weather (`/weather`)
