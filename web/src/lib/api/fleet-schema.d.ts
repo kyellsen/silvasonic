@@ -563,12 +563,19 @@ export interface components {
          */
         RetentionLevel: "normal" | "warning" | "critical" | "emergency";
         StorageUsage: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Size of the filesystem, including blocks reserved for root.
+             */
             total_bytes: number;
             /** Format: int64 */
             used_bytes: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Bytes the station's services can still write; root's reserve is not in it, so `used_bytes + free_bytes` may be less than `total_bytes`.
+             */
             free_bytes: number;
+            /** @description `used_bytes` as a percentage of the space the services can write, `used_bytes / (used_bytes + free_bytes)`, as `df` computes `Use%`. The Janitor's retention thresholds are shares of the same space, so `retention_level` follows from it. */
             used_percent: number;
             retention_level: components["schemas"]["RetentionLevel"];
         };
@@ -714,7 +721,7 @@ export interface components {
                 /** Format: int64 */
                 other_bytes?: number;
             };
-            /** @description Average over the last days */
+            /** @description Bytes a day at the rate the microphones recorded at in the last 24 hours; pauses and a young station's first hours do not lower it */
             growth_bytes_per_day?: number | null;
             /** @description Until the warning threshold at the current growth; `null` when unknown or already cleaning */
             days_until_cleanup?: number | null;

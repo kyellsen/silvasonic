@@ -82,6 +82,27 @@ test("storage shows usage, thresholds and the forecast", async ({ page }) => {
   );
 });
 
+test("storage measures what is used against the space the station can write", async ({ page }) => {
+  // Root's reserve is in the filesystem's size but no service can write it:
+  // 400 GB used and 100 GB free are 80 % of 500 GB, not "of 600 GB".
+  await playBack(page, {
+    "/storage": {
+      ...recorded.storage,
+      total_bytes: 600_000_000_000,
+      used_bytes: 400_000_000_000,
+      free_bytes: 100_000_000_000,
+      used_percent: 80,
+      retention_level: "critical",
+    },
+  });
+  await page.goto("/station/storage");
+  const usage = page.getByTestId("storage-usage");
+  await expect(usage).toContainText("80%");
+  await expect(usage).toContainText("400\u00a0GB of 500\u00a0GB · 100\u00a0GB free");
+  await expect(usage).not.toContainText("600\u00a0GB");
+  await expect(usage.getByRole("meter")).toHaveAttribute("aria-valuenow", "80");
+});
+
 test("storage the station does not give again stays, as of when it came", async ({ page }) => {
   await playBack(page, {}, { ticking: true });
   await page.goto("/station/storage");

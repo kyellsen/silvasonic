@@ -1,6 +1,10 @@
 <script lang="ts">
 // How full a station's disk is: the share used against the thresholds at
 // which clean-up starts to delete, the retention level, and what fills it.
+// Every figure has one base, the space the services can write
+// (`used_bytes + free_bytes`, as `df` counts it): `used_percent` and the
+// thresholds are shares of it, so the filesystem's size with root's reserve
+// (`total_bytes`) is not shown.
 // It reads no station state: the storage report and whether an archive is
 // set come in as props.
 import type { Schemas } from "#lib/api/client.ts";
@@ -53,7 +57,7 @@ function bytes(value: number | undefined): string | null {
         <p class="num mt-1 text-sm text-muted-foreground">
           {m.storage_used_of({
             used: formatBytes(data.used_bytes, i18n.locale),
-            total: formatBytes(data.total_bytes, i18n.locale),
+            total: formatBytes(data.used_bytes + data.free_bytes, i18n.locale),
           })} · {m.storage_free({ size: formatBytes(data.free_bytes, i18n.locale) })}
         </p>
         <div
