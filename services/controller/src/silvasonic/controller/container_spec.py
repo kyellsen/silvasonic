@@ -94,7 +94,11 @@ class Tier2ServiceSpec(BaseModel):
     )
     restart_policy: RestartPolicy = Field(
         default_factory=RestartPolicy,
-        description="Restart policy (on-failure, max 5)",
+        description=(
+            "Podman's restart policy. Default on-failure, max 5: the Recorder's "
+            "(RECORDER_RESTART_MAX_RETRIES). A worker has 'no' (WORKER_RESTART_POLICY): "
+            "only the reconciler restarts it"
+        ),
     )
 
     # Resource Limits — MANDATORY (ADR-0020)

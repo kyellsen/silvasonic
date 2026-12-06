@@ -120,7 +120,7 @@ class TestReconcilerBackoff:
         assert "silvasonic-bats: 1 short runs, next start in 10 s" in component["details"]
 
     async def test_a_running_container_is_not_stopped_while_held(self) -> None:
-        """Podman's own restart brings a held worker back: it stays, nothing is stopped."""
+        """An operator brings a held worker back: it stays, nothing is stopped."""
         mgr = ContainerManager(MagicMock())
         loop = _loop([WORKER], mgr)
         listings = [[], [], [_running(WORKER)]]
