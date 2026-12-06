@@ -3,8 +3,9 @@
 // over the time range — how much was heard, the most heard and the rarest
 // species, detections over time and by hour of day, how sure the analyzers
 // were, and the heat map. The species lists come from the detections; the
-// charts from the hourly counts (detection_rollups), which keep detections
-// rejected in review later. A bar of the timeline and an hour of the heat map
+// tiles and charts from the hourly counts (detection_rollups), which keep
+// detections rejected in review later and outlast detection retention; a note
+// under the lists says so. A bar of the timeline and an hour of the heat map
 // open in the inspector.
 //
 // "All" means the animal species: sound classes such as engines or speech
@@ -44,9 +45,10 @@ const QUERIES = [summary, top, rarest, timeline, heatmap, confidence];
 let group = $derived(groupOf(page.url.searchParams));
 
 /**
- * Reads every card: `anew` for another window or group (a read still under
- * way is called off), `again` for the same one as the clock ticks (a card
- * whose read is still under way is skipped).
+ * Reads the cards: `anew` for another window or group, every card (a read
+ * still under way is called off); `again` for the same one as the clock
+ * ticks, the cards from the hourly counts only (a card whose read is still
+ * under way is skipped).
  */
 function load(how: "anew" | "again"): void {
   const from = range.window.from.toISOString();
@@ -68,8 +70,13 @@ function load(how: "anew" | "again"): void {
   read(summary, (signal) =>
     call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
   );
-  read(top, species("-detection_count"));
-  read(rarest, species("detection_count"));
+  // The species lists group the detections themselves, which costs the
+  // station more than a chart from the hourly counts: they are read for a
+  // new window or group only, never as the clock ticks.
+  if (how === "anew") {
+    void top.load(species("-detection_count"));
+    void rarest.load(species("detection_count"));
+  }
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
@@ -154,9 +161,12 @@ const SUB = "text-sm text-muted-foreground";
       </QueryView>
     </Tile>
   </div>
-  <div class="grid gap-3.5 lg:grid-cols-2">
-    <TopSpecies species={top.state} />
-    <RarestSpecies species={rarest.state} />
+  <div class="space-y-2">
+    <div class="grid gap-3.5 lg:grid-cols-2">
+      <TopSpecies species={top.state} />
+      <RarestSpecies species={rarest.state} top={top.state} />
+    </div>
+    <p class="text-xs text-muted-foreground" data-testid="statistics-counts-note">{m.discover_counts_note()}</p>
   </div>
   <TimelineCard timeline={timeline.state} />
   <div class="grid gap-3.5 lg:grid-cols-2">

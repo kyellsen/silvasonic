@@ -1,6 +1,8 @@
 <script lang="ts">
 // The species heard least in the range, fewest first (`GET /species` with
-// `sort=detection_count`): the rare guests beside the most heard. A row
+// `sort=detection_count`): the rare guests beside the most heard. Only those
+// the most heard do not list already, so that a range with few species (a new
+// station, the bats) does not show the same species twice in reverse. A row
 // links to the species' page.
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
@@ -12,18 +14,34 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { speciesPath } from "#lib/shell/nav.ts";
+import { beyondTop } from "./stats.ts";
 
-let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
+let {
+  species,
+  top,
+}: {
+  species: QueryState<Schemas["SpeciesPage"]>;
+  /** The most heard species, read beside this list. */
+  top: QueryState<Schemas["SpeciesPage"]>;
+} = $props();
+
+// Waits for the most heard as well: shown before them, the list would shrink
+// a moment later.
+let shown = $derived(species.kind === "ok" && top.kind === "loading" ? top : species);
+let topItems = $derived(top.kind === "ok" ? top.data.items : []);
 </script>
 
 <Panel title={m.discover_rarest()} follows="range">
-  <QueryView state={species} lines={5}>
+  <QueryView state={shown} lines={5}>
     {#snippet children(page)}
+      {@const rare = beyondTop(page.items, topItems)}
       {#if page.items.length === 0}
         <p class="text-sm text-muted-foreground">{m.overview_top_species_none()}</p>
+      {:else if rare.length === 0}
+        <p class="text-sm text-muted-foreground" data-testid="rarest-species-none">{m.discover_rarest_all_top()}</p>
       {:else}
         <ol class="-mx-2 divide-y" data-testid="rarest-species">
-          {#each page.items as entry (entry.id)}
+          {#each rare as entry (entry.id)}
             <li>
               <a
                 href={range.href(speciesPath(entry.id))}

@@ -1,8 +1,9 @@
 <script lang="ts">
 // How sure the analyzers were: the detections of the range per tenth of
 // confidence (`GET /stats/detections/confidence`), from the hourly counts.
-// Many detections in the low tenths say the least confidence of an analyzer
-// lets much uncertain through; the bars open nothing.
+// The station stores no detection below an analyzer's least confidence, so
+// the tenths below it stay empty and the shape above it is what can be read;
+// the note says so. The bars open nothing.
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import Chart from "#lib/charts/Chart.svelte";
