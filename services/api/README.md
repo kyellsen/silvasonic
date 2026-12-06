@@ -28,7 +28,7 @@
 
 *   HTTP requests under `/api/v1`, routed by the Gateway (`/api/`).
 *   The station database, read-only (SQLite, ADR-0037); a second, writable engine only for write routes while writes are enabled.
-*   The services' heartbeats (ADR-0019), read from Redis behind the narrow `StatusSource` interface (`heartbeats.py`), which ADR-0041 would swap for files.
+*   The services' heartbeats (ADR-0019), read behind the narrow `StatusSource` interface (`heartbeats.py`): with `SILVASONIC_RUNTIME_PATH` set, as in `compose.yml`, from each instance's `status.json` in the runtime directory (ADR-0041 §5, first stage); without it, from the Redis keys. A file that has not changed for three of its writer's intervals (`interval_s`, at least 30 s), timed on the API's own monotonic clock from the moment it sees the change, counts as gone; a file seen for the first time is aged by its modification time. A directory that cannot be listed makes the heartbeats unreadable, as an unreachable Redis does.
 *   The Recorder workspace, read-only: its disk usage, and the recordings' audio.
 *   The Analysis Worker workspaces (`birdnet`, `bats`), read-only: detection clips and species pictures, each in the workspace of the analyzer that stored it.
 *   The station computer's CPU, memory, temperature and uptime (`/proc`, `/sys/class/thermal`, via `psutil`).
@@ -69,7 +69,8 @@
 | `SILVASONIC_API_STORAGE_PATH`                    | A path on the recordings' filesystem, measured for storage use | `/data/recorder`               |
 | `SILVASONIC_API_RECORDINGS_PATH`                 | Recorder workspace; recordings' paths are relative to it       | `/data/recorder`               |
 | `SILVASONIC_API_ANALYZER_WORKSPACES_PATH`        | Parent of one workspace per analyzer, named after it           | `/data`                        |
-| `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat, for reading everyone's, and for the log channel | `redis://redis:6379/0`         |
+| `SILVASONIC_RUNTIME_PATH`                        | Runtime directory: the own status file is written, everyone's read there; unset, Redis instead | `/run/silvasonic` (compose)    |
+| `SILVASONIC_REDIS_URL`                           | Redis for the own heartbeat, for reading everyone's without a runtime directory, and for the log channel | `redis://redis:6379/0`         |
 | `SILVASONIC_API_LOG_BUFFER_LINES`                | Newest log lines kept in memory for `GET /logs` (1 … 2000)     | `1000`                         |
 | `SILVASONIC_API_LOG_STREAMS_MAX`                 | Log streams open at once; one more is `429` (1 … 32)           | `4`                            |
 | `SILVASONIC_API_LOG_HEARTBEAT_S`                 | Seconds between the comment lines that keep a log stream open  | `15.0`                         |
