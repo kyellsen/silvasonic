@@ -122,6 +122,36 @@ async def claim_next(
     return recording
 
 
+async def release(analyzer: str, recording_id: uuid.UUID) -> None:
+    """Give the analyzer's claim on a recording back, without counting it.
+
+    For an orderly stop in the middle of an analysis (a deploy, a
+    ``SIGTERM``): the claim is left already expired and one attempt lower,
+    so that the next claim takes the recording at once and counts the same
+    attempt again. A worker killed hard cannot call this; its claim runs out
+    and counts, which is what gives up a recording workers keep dying on.
+    Only a claim (``running``) changes; a result stored meanwhile stays.
+    """
+    expired = AnalysisClaim.timestamp(datetime(1970, 1, 1, tzinfo=UTC))
+    statement = (
+        update(Recording)
+        .where(Recording.id == recording_id, _field(analyzer, "state") == "running")
+        .values(
+            analysis_state=func.json_set(
+                Recording.analysis_state,
+                f"$.{analyzer}.claimed_at",
+                expired,
+                f"$.{analyzer}.attempt",
+                func.coalesce(_field(analyzer, "attempt"), 1) - 1,
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    async with get_session() as session:
+        await session.execute(statement)
+        await session.commit()
+
+
 async def finish(
     analyzer: str,
     recording_id: uuid.UUID,
