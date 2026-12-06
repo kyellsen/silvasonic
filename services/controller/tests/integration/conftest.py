@@ -1,12 +1,14 @@
 """Shared fixtures for Controller integration tests.
 
-Provides an autouse cleanup fixture that resets DB state after each
+Provides an autouse cleanup fixture that resets DB state around each
 test, ensuring parallel-safe execution with ``pytest-xdist``.
 
 With ``-n 4`` each xdist worker gets its **own** session-scoped
 ``station_db``.  Tests on the same worker share that DB and
 run sequentially.  The autouse fixture guarantees a clean slate
-between tests so that leftover rows never cause false positives.
+between tests so that leftover rows never cause false positives:
+after each test for the next one, and before it for what a test of
+another directory on the same worker left behind.
 """
 
 from __future__ import annotations
@@ -21,11 +23,11 @@ from silvasonic.test_utils.helpers import clean_database
 
 @pytest.fixture(autouse=True)
 async def _clean_db_tables(station_db: Path) -> AsyncIterator[None]:
-    """Reset application tables after each test for parallel safety.
+    """Reset application tables around each test for parallel safety.
 
-    Runs **after** every integration test in this directory.  Truncates
-    all user application tables dynamically so that tests running on the
-    same xdist worker with a shared session-scoped database cannot
+    Runs **before and after** every integration test in this directory.
+    Truncates all user application tables dynamically so that tests running
+    on the same xdist worker with a shared session-scoped database cannot
     interfere with each other.
     """
     import os
@@ -40,6 +42,7 @@ async def _clean_db_tables(station_db: Path) -> AsyncIterator[None]:
     override_engine(engine)
 
     try:
+        await clean_database(station_db)
         yield
     finally:
         reset_engine()

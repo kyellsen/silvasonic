@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 @pytest.fixture(autouse=True)
 async def _clean_db_tables(station_db: Path) -> AsyncGenerator[None]:
-    """Reset application tables after each test for parallel safety."""
+    """Reset application tables before and after each test for parallel safety."""
+    await clean_database(station_db)
     yield
     await clean_database(station_db)
 
