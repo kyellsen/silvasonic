@@ -76,6 +76,7 @@ Colours, type and chart colours come only from the token package `arbo-design` (
 
 *   **Unit (Vitest):** time range and zones, buckets of the charts, the coverage grid, the levels and colours of the spectrogram, filters in the address, formats, navigation, theme rule, the log panel's ring buffer, event-stream reading, pause and reconnect with backoff (fake timers, a stream the test writes into); beside the code as `*.test.ts`.
 *   **Browser (Playwright):** the built app against the recorded answers of a real station (`e2e/recorded/`, played back by `e2e/api.ts` at a fixed clock), once in the wide shell and once in the phone shell. The answers of operations the API does not serve yet are written by hand in the contract's shapes (`e2e/reported.ts`) to show the cards filling in; so are the fleet server's answers for the Console (`e2e/fleet.ts`: the recorded station reporting, and a made-up one out of contact). No station and no stack is needed.
+*   **Browser on the stack (Playwright):** `e2e-stack/` runs against a seeded station behind the API and the gateway as built, in the wide shell only (`playwright.stack.config.ts`; the pytest stage `e2e` starts the stack, `tests/e2e/`). `e2e-stack/plays.spec.ts` covers what plays: a recording's processed stream through the player, seeking, a byte range of both streams, the spectrogram, a detection's clip, and a recording whose files are gone (shown as missing, its audio answered `410`).
 
 ## 5. Out of Scope
 
