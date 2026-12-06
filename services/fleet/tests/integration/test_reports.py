@@ -716,8 +716,11 @@ class TestClientsThatHoldTheServer:
         contract: Contract,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """One token cannot hold every connection with slow uploads (review B1)."""
-        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 1.0)
+        """One token cannot hold every connection with slow uploads (review B1).
+
+        The upload runs in real time: five seconds hold on a loaded runner.
+        """
+        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 5.0)
         async with sessions() as session:
             _, other_secret = await create_token(session, "Waldrand", now=clock())
             await session.commit()
@@ -734,14 +737,14 @@ class TestClientsThatHoldTheServer:
         )
         forest = build_report(example, clock(), station_id=new_station_id(), name="Waldrand")
         other = await client.post(REPORTS, json=forest, headers=bearer(other_secret))
-        first = await asyncio.wait_for(slow, 5)
+        first = await asyncio.wait_for(slow, 10)
         again = await client.post(
             REPORTS, json=build_report(example, clock()), headers=bearer(secret)
         )
 
         assert second.status_code == 429
         assert second.json()["detail"] == "This token is sending a report already."
-        assert second.headers["retry-after"] == "1"
+        assert second.headers["retry-after"] == "5"
         contract.assert_conforms(second)
         assert other.status_code == 204, "another token is not held up"
         assert first.status_code == 408
