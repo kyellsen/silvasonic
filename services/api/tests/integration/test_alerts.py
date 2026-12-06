@@ -1,13 +1,15 @@
 """Integration tests: GET /alerts and the alert counts of GET /station/status."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 from silvasonic.api.host import HostProbe
+from silvasonic.core.archive import budget_state
 from silvasonic.core.database.models import Module, SettingsSection
 from silvasonic.core.schemas.alerts import alert_id
+from silvasonic.core.schemas.settings import ArchiveSettings
 
 from ._factories import (
     T0,
@@ -550,14 +552,21 @@ class TestArchiveAlerts:
     async def test_budget_ahead_of_pace(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:
-        """Ten days into 90, more than half the budget used: ahead, with the forecast."""
+        """Ten days into 90, more than half the budget used: ahead, with the forecast.
+
+        The pace grows with the clock (10 MB over 90 days, about 1.3 bytes a
+        second), and ``/sync`` and the alerts each read the clock themselves.
+        So both must show core's pace at a moment between the two requests,
+        the alert never behind ``/sync``: the same reckoning, not one that is
+        close to it.
+        """
         today = datetime.now(UTC).date()
-        await self._archive(
-            station,
+        archive = ArchiveSettings(
             budget_bytes=10_000_000,
-            budget_start=str(today - timedelta(days=10)),
-            budget_end=str(today + timedelta(days=79)),
+            budget_start=today - timedelta(days=10),
+            budget_end=today + timedelta(days=79),
         )
+        await self._archive(station, **archive.model_dump(mode="json", exclude_unset=True))
         mic = microphone()
         await station.add(mic)
         rec = recording(mic, T0, uploaded_at=T0)
@@ -565,17 +574,32 @@ class TestArchiveAlerts:
         await station.add(upload(rec, datetime.now(UTC) - timedelta(hours=1), size_bytes=6_000_000))
         status.beats = [heartbeat("controller")]
 
+        before = datetime.now(UTC)
         sync = (await client.get("/api/v1/sync")).json()
+        items = (await client.get(ALERTS)).json()["items"]
+        after = datetime.now(UTC)
         assert sync["archive"]["phase"] == "ahead_of_pace"
         assert sync["archive"]["used_bytes"] == 6_000_000
         assert sync["archive"]["budget_start"] == str(today - timedelta(days=10))
-        items = (await client.get(ALERTS)).json()["items"]
         (ahead,) = [item for item in items if item["code"].startswith("sync.")]
         assert ahead["code"] == "sync.budget_ahead"
         assert ahead["severity"] == "warning"
         assert ahead["params"]["used_bytes"] == 6_000_000
-        assert ahead["params"]["allowance_bytes"] == sync["archive"]["allowance_bytes"]
-        assert ahead["params"]["exhausted_on"] == sync["archive"]["exhausted_on"]
+        first, last = (budget_state(archive, 6_000_000, at) for at in (before, after))
+        assert first.allowance_bytes is not None and last.allowance_bytes is not None
+        assert (
+            first.allowance_bytes
+            <= sync["archive"]["allowance_bytes"]
+            <= ahead["params"]["allowance_bytes"]
+            <= last.allowance_bytes
+        )
+        assert first.exhausted_on is not None and last.exhausted_on is not None
+        assert (
+            first.exhausted_on
+            <= date.fromisoformat(sync["archive"]["exhausted_on"])
+            <= date.fromisoformat(ahead["params"]["exhausted_on"])
+            <= last.exhausted_on
+        )
 
     async def test_budget_exhausted(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
