@@ -1,0 +1,140 @@
+"""A container that keeps ending soon after its start waits; a Recorder never does."""
+
+from __future__ import annotations
+
+import pytest
+from silvasonic.controller.container_spec import Tier2ServiceSpec
+from silvasonic.controller.start_backoff import StartBackoff
+
+
+def _spec(
+    name: str = "silvasonic-bats", service: str = "bats", image: str = "bats:1"
+) -> Tier2ServiceSpec:
+    return Tier2ServiceSpec(
+        image=image,
+        name=name,
+        network="silvasonic-net",
+        labels={"io.silvasonic.service": service},
+        memory_limit="512m",
+        cpu_limit=1.0,
+        oom_score_adj=500,
+    )
+
+
+def _started(backoff: StartBackoff, spec: Tier2ServiceSpec, now: float) -> bool:
+    """Whether the spec, not running, may start at ``now``."""
+    return spec in backoff.admit([spec], set(), now).specs
+
+
+@pytest.mark.unit
+class TestStartBackoff:
+    def test_waits_grow_from_ten_seconds_and_stop_at_the_cap(self) -> None:
+        """10, 20, 40 … s after each short run, at most 600 s."""
+        backoff = StartBackoff()
+        spec = _spec()
+        now = 0.0
+        assert _started(backoff, spec, now)
+        waits = []
+        for _ in range(8):
+            now += 1.0  # gone again a second after its start
+            admission = backoff.admit([spec], set(), now)
+            assert spec not in admission.specs
+            waits.append(admission.short_runs[0].delay_s)
+            retry_in = admission.held[0].retry_in_s
+            assert not _started(backoff, spec, now + retry_in - 0.1)
+            now += retry_in
+            assert _started(backoff, spec, now)
+        assert waits == [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0]
+
+    def test_a_long_run_starts_the_count_again(self) -> None:
+        """A container that ran 120 s or longer starts again at once, and from zero."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)  # short run 1, held 10 s
+        assert _started(backoff, spec, 11.0)
+        running = backoff.admit([spec], {spec.name}, 11.0 + 120.0)
+        assert spec in running.specs
+        assert backoff.short_runs() == {}
+
+        gone = backoff.admit([spec], set(), 11.0 + 200.0)
+        assert spec in gone.specs
+        assert gone.short_runs == []
+
+    def test_a_run_of_two_minutes_found_gone_is_no_short_run(self) -> None:
+        """Gone after 120 s without a cycle in between that saw it running: not short."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        admission = backoff.admit([spec], set(), 120.0)
+        assert spec in admission.specs
+        assert admission.short_runs == []
+
+    def test_a_new_config_starts_at_once(self) -> None:
+        """Another model, other settings or a new image: no wait, count from zero."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)
+        changed = _spec(image="bats:2")
+        assert changed.config_hash != spec.config_hash
+        assert _started(backoff, changed, 2.0)
+        assert backoff.short_runs() == {}
+
+    def test_a_recorder_is_never_held(self) -> None:
+        """However often a Recorder ends at once, it starts again in the same cycle."""
+        backoff = StartBackoff()
+        recorder = _spec("silvasonic-recorder-mic", service="recorder")
+        assert _started(backoff, recorder, 0.0)
+        for second in range(1, 200):
+            admission = backoff.admit([recorder], set(), float(second))
+            assert recorder in admission.specs
+            assert admission.held == []
+            assert admission.short_runs[0].delay_s == 0.0
+        assert backoff.short_runs() == {recorder.name: 199}
+
+    def test_the_exemption_follows_the_service_label_not_the_name(self) -> None:
+        """A worker named like a Recorder is held; a Recorder named otherwise is not."""
+        backoff = StartBackoff()
+        worker = _spec("silvasonic-recorder-like", service="birdnet")
+        recorder = _spec("mic-capture", service="recorder")
+        assert backoff.admit([worker, recorder], set(), 0.0).specs == [worker, recorder]
+        assert backoff.admit([worker, recorder], set(), 1.0).specs == [recorder]
+
+    def test_a_running_container_is_never_left_out(self) -> None:
+        """Held or not, a container that runs stays desired, so it is never stopped."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)  # held for 10 s
+        # Someone started it anyway (Podman's own restart policy)
+        assert spec in backoff.admit([spec], {spec.name}, 2.0).specs
+
+    def test_an_adopted_container_counts_as_one_that_has_run_long(self) -> None:
+        """Found running at the Controller's start: its end is no short run."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert spec in backoff.admit([spec], {spec.name}, 0.0).specs
+        admission = backoff.admit([spec], set(), 1.0)
+        assert spec in admission.specs
+        assert admission.short_runs == []
+
+    def test_a_container_no_longer_desired_is_forgotten(self) -> None:
+        """Switched off and on again, a worker starts at once."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert not _started(backoff, spec, 1.0)
+        backoff.admit([], set(), 2.0)
+        assert _started(backoff, spec, 3.0)
+
+    def test_steps_can_be_shortened(self) -> None:
+        """The steps are parameters, so a test against Podman need not wait 10 s."""
+        backoff = StartBackoff(short_run_s=5.0, first_delay_s=0.5, max_delay_s=1.0)
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        assert backoff.admit([spec], set(), 0.1).short_runs[0].delay_s == 0.5
+        assert _started(backoff, spec, 0.6)
+        assert backoff.admit([spec], set(), 0.7).short_runs[0].delay_s == 1.0
+        assert _started(backoff, spec, 1.7)
+        assert backoff.admit([spec], set(), 1.8).short_runs[0].delay_s == 1.0
