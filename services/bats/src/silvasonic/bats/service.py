@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import structlog
-from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analysis_steps
+from silvasonic.analysis.worker import AnalysisOutcome, AnalysisWorker
+from silvasonic.bats.analysis import RecordingAnalysis, analysis_steps
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
 from silvasonic.bats.detections import build_detection, clip_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelFileError
@@ -25,33 +27,16 @@ from silvasonic.core.database.analysis_models import (
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import SettingsSection
-from silvasonic.core.database.pull import (
-    MAX_ATTEMPTS,
-    ClaimLostError,
-    claim_attempt,
-    claim_next,
-    claim_stamp,
-    count_pending,
-    finish,
-    mark_skipped,
-    release,
-)
+from silvasonic.core.database.pull import count_pending, mark_skipped
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
-from silvasonic.core.schemas.analysis import (
-    CLAIM_LEASE,
-    REASON_ATTEMPTS_EXHAUSTED,
-    REASON_ERROR,
-    REASON_FILE_MISSING,
-    REASON_SAMPLE_RATE_UNSUPPORTED,
-    AnalysisState,
-)
+from silvasonic.core.schemas.analysis import CLAIM_LEASE, REASON_SAMPLE_RATE_UNSUPPORTED
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.schemas.settings import valid_section
-from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S, SilvaService
-from sqlalchemy import select
+from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -104,33 +89,29 @@ def model_meta(info: AnalysisModelInfo) -> dict[str, str]:
     }
 
 
-class BatsService(SilvaService):
+class BatsService(AnalysisWorker[Classifier, BatsStats]):
     """Bat analysis worker: pulls ultrasonic recordings and stores bat passes.
 
     Reads the Raw stream of microphones that record at 384 kHz, looks for
     ultrasonic activity first and runs the model only where there is some.
+    The loop around one recording, its claim and what becomes of a recording
+    that is not analysed are the skeleton's (``silvasonic.analysis``).
 
     Args:
         model: The classifier to use instead of the one in the image; for tests.
     """
 
+    analyzer = ANALYZER
     service_name = "bats"
     service_port = 9500
 
     def __init__(self, model: Classifier | None = None) -> None:
         """Initialize the worker; the model is opened in :meth:`run`."""
         env_settings = BatsEnvSettings()
-
-        super().__init__(
-            instance_id=env_settings.INSTANCE_ID,
-            workspace_path=env_settings.WORKSPACE_DIR,
-            redis_url=env_settings.REDIS_URL,
-            heartbeat_interval=env_settings.HEARTBEAT_INTERVAL_S,
-        )
-        self.env_settings = env_settings
+        super().__init__(env_settings)
+        self.env_settings: BatsEnvSettings = env_settings
         #: Defaults until ``load_config`` has read the section from the database.
         self.bats_config = BatsSettings()
-        self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
         self.model_dir = Path(env_settings.BATS_MODEL_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / CLIPS_DIR
@@ -304,75 +285,27 @@ class BatsService(SilvaService):
             )
         return analysis, detections
 
-    async def _handle(self, recording: Recording, model: Classifier) -> None:
-        """Analyse a claimed recording and store its result.
+    def candidates(self) -> Sequence[ColumnElement[bool]]:
+        """Claim recordings at the model's 384 kHz only."""
+        return [_ANALYSABLE]
 
-        Only a failure of the analysis itself is stored as ``failed``. A
-        database error while the result is stored reaches the loop, which
-        retries soft (ADR-0030): the claim stays, runs out, and the next
-        attempt analyses the recording again and counts as one. Every result
-        is stored under this claim (``claimed_at``); a claim lost meanwhile
-        raises ``ClaimLostError`` to the loop, and nothing after the store
-        (statistics, enrichment) happens.
-        """
-        claimed_at = claim_stamp(recording.analysis_state, ANALYZER)
-        attempt = claim_attempt(recording.analysis_state, ANALYZER)
-        if attempt > MAX_ATTEMPTS:
-            # Workers died on it again and again: give up instead of dying once more
-            log.error("bats.attempts_exhausted", recording_id=recording.id, attempts=attempt - 1)
-            await finish(
-                ANALYZER,
-                recording.id,
-                AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED),
-                claimed_at=claimed_at,
-            )
-            self.stats.record_gave_up()
-            return
-        if attempt > 1:
-            log.warning("bats.claim_taken_over", recording_id=recording.id, attempt=attempt)
+    def newest_first(self) -> bool:
+        """Claim in the order the settings name."""
+        return self.bats_config.processing_order == "newest_first"
 
-        # The database stores paths relative to the Recorder workspace
-        audio_path = self.recordings_dir / recording.raw_path
-        if not audio_path.exists():
-            log.error("bats.file_missing", path=str(audio_path))
-            await finish(
-                ANALYZER,
-                recording.id,
-                AnalysisState.failed(REASON_FILE_MISSING),
-                claimed_at=claimed_at,
-            )
-            return
+    def audio_path(self, recording: Recording) -> Path:
+        """The Raw file; the database stores paths relative to the Recorder workspace."""
+        return self.recordings_dir / recording.raw_path
 
-        self.health.update_status("bats", True, f"analyzing {recording.id}")
-        started = time.perf_counter()
-        try:
-            analysis, detections = await self._analyse(recording, audio_path, model)
+    async def before_claim(self) -> None:
+        """Skip what the model cannot analyse and count the backlog, on a timer."""
+        await self._housekeeping()
 
-        except UnsupportedSampleRateError as e:
-            # The file is not at the rate its database row names
-            log.warning("bats.unsupported_sample_rate", recording_id=recording.id, error=str(e))
-            await finish(
-                ANALYZER,
-                recording.id,
-                AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED),
-                claimed_at=claimed_at,
-            )
-            self.stats.record_skipped(1, REASON_SAMPLE_RATE_UNSUPPORTED)
-            return
-
-        except Exception as e:
-            self.stats.record_error(recording.id, e)
-            # Deleted while it was read (the Janitor's Panic level) is no analysis error
-            reason = REASON_FILE_MISSING if not audio_path.exists() else REASON_ERROR
-            # Store the failure in state; the error text is in the log
-            await finish(
-                ANALYZER, recording.id, AnalysisState.failed(reason), claimed_at=claimed_at
-            )
-            return
-
-        # From here on every error is the database's: it is not caught here
-        if detections:
-            await register_species({detection.label for detection in detections})
+    async def analyse(
+        self, recording: Recording, audio: Path, model: Classifier
+    ) -> AnalysisOutcome:
+        """Analyse one recording into its entry and its passes."""
+        analysis, detections = await self._analyse(recording, audio, model)
         state = BatsAnalysisState.analysed(
             detection_count=len(detections),
             activity_db=analysis.activity_db,
@@ -380,32 +313,28 @@ class BatsService(SilvaService):
             windows_active=analysis.windows_active,
             trigger_min_frequency_hz=analysis.trigger_min_frequency_hz,
         )
-        await finish(ANALYZER, recording.id, state, detections, claimed_at=claimed_at)
+        return AnalysisOutcome(state, detections)
+
+    async def before_finish(self, outcome: AnalysisOutcome) -> None:
+        """Store the species of the detections before the detections themselves."""
+        if outcome.detections:
+            await register_species({detection.label for detection in outcome.detections})
+
+    def after_finish(
+        self, recording: Recording, outcome: AnalysisOutcome, elapsed_s: float
+    ) -> None:
+        """Count the stored result and hand its species to the enrichment."""
+        # The entries this worker stores are its own (see ``analyse``)
+        state = cast(BatsAnalysisState, outcome.state)
         self.stats.record_analyzed(
             recording.id,
-            time.perf_counter() - started,
-            len(detections),
-            analysis.windows,
-            analysis.windows_active,
+            elapsed_s,
+            len(outcome.detections),
+            state.windows,
+            state.windows_active,
         )
         # Handing over returns at once: no I/O, and nothing from the lookup comes back here
-        self.enrichment.enqueue(detection.label for detection in detections)
-
-    async def _release_claim(self, recording: Recording) -> None:
-        """Give the claim back, uncounted the first time (core ``pull.release``).
-
-        Shielded, so that the stop that cancelled the analysis does not
-        cancel this short transaction too. When it fails, the claim stays,
-        runs out and counts as an attempt. A claim another worker holds by
-        now stays as it is.
-        """
-        claimed_at = claim_stamp(recording.analysis_state, ANALYZER)
-        try:
-            await asyncio.shield(release(ANALYZER, recording.id, claimed_at=claimed_at))
-        except ClaimLostError:
-            log.warning("bats.claim_lost", recording_id=recording.id, when="release")
-        except Exception as exc:
-            log.warning("bats.claim_release_failed", recording_id=recording.id, error=str(exc))
+        self.enrichment.enqueue(detection.label for detection in outcome.detections)
 
     async def _register_model(self, info: AnalysisModelInfo) -> None:
         """Register the model's row, waiting out a database that is not available.
@@ -437,7 +366,7 @@ class BatsService(SilvaService):
         finally:
             await super()._teardown()
 
-    async def _ready_model(self) -> Classifier | None:
+    async def ready_model(self) -> Classifier | None:
         """Open the model and register its row; ``None`` once stopped without one.
 
         An error of :data:`PERMANENT_INIT_ERRORS` holds the worker until it
@@ -492,12 +421,8 @@ class BatsService(SilvaService):
                     self._shutdown_event.wait(), min(left, HOLD_TOUCH_INTERVAL_S)
                 )
 
-    async def run(self) -> None:
-        """Open the model, then analyse recordings until shutdown."""
-        model = await self._ready_model()
-        if model is None:
-            return
-
+    async def on_ready(self, model: Classifier) -> None:
+        """Note the model, clean up after killed clip writes, start the enrichment."""
         self._provenance = model.provenance
         log.info("bats.model_ready", **model_meta(model.provenance))
         try:
@@ -505,48 +430,4 @@ class BatsService(SilvaService):
         except Exception as e:
             # Housekeeping: the files wait for the next start
             log.warning("bats.partial_clip_cleanup_failed", error=str(e))
-        self.health.update_status("bats", True, "idle")
-
         self.enrichment.start()
-        while not self._shutdown_event.is_set():
-            self.health.touch()
-            self.stats.maybe_emit_summary()
-
-            # Snapshot Refresh: reload tuning parameters (ADR-0031)
-            await self._refresh_config()
-
-            try:
-                self.health.update_status("bats", True, "polling")
-                await self._housekeeping()
-
-                recording = await claim_next(
-                    ANALYZER,
-                    newest_first=self.bats_config.processing_order == "newest_first",
-                    where=[_ANALYSABLE],
-                )
-                if recording is None:
-                    await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
-                    continue
-
-                try:
-                    await self._handle(recording, model)
-                except asyncio.CancelledError:
-                    # An orderly stop (SIGTERM cancels run()): the claim goes
-                    # back uncounted. A hard kill leaves it to run out and
-                    # count, which gives up a recording workers die on.
-                    await self._release_claim(recording)
-                    raise
-                except ClaimLostError:
-                    # Taken over after the lease ran out: the other worker's
-                    # result stands, this one is dropped (its clips stay, they
-                    # may be the files the other worker's rows name)
-                    log.warning("bats.claim_lost", recording_id=recording.id, when="finish")
-
-            except Exception as exc:
-                # Soft-fail transient database errors (ADR-0030)
-                log.warning("bats.db_cycle_failed", error=str(exc))
-                self.health.update_status("bats", False, "database_unavailable")
-                await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
-                continue
-
-        self.stats.emit_final_summary()

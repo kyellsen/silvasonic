@@ -2210,6 +2210,7 @@ source = { editable = "services/bats" }
 dependencies = [
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "silvasonic-analysis" },
     { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
 ]
@@ -2218,6 +2219,7 @@ dependencies = [
 requires-dist = [
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "silvasonic-analysis", editable = "packages/analysis" },
     { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile" },
 ]
