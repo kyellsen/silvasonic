@@ -72,6 +72,10 @@ class RecordingStats:
         self._interval_not_durable: int = 0
         self._interval_sync_max_s: float = 0.0
 
+        # FFmpeg's overrun/xrun lines: audio lost at the input (README, Power Loss)
+        self._total_overruns: int = 0
+        self._interval_overruns: int = 0
+
         # Per-stream counters (lifetime)
         self._stream_promoted: dict[str, int] = {}
         self._stream_bytes: dict[str, int] = {}
@@ -139,6 +143,12 @@ class RecordingStats:
             self._check_phase_transition()
             self._maybe_emit_summary()
 
+    def record_overrun(self) -> None:
+        """Count one overrun or xrun line of FFmpeg's stderr."""
+        with self._lock:
+            self._total_overruns += 1
+            self._interval_overruns += 1
+
     def record_error(self, stream: str, filename: str) -> None:
         """Record a failed segment promotion.
 
@@ -198,8 +208,11 @@ class RecordingStats:
             interval_not_durable = self._interval_not_durable
             sync_max_s = self._interval_sync_max_s
             total_not_durable = self._total_not_durable
+            interval_overruns = self._interval_overruns
+            total_overruns = self._total_overruns
 
             # Reset interval counters
+            self._interval_overruns = 0
             self._interval_not_durable = 0
             self._interval_sync_max_s = 0.0
             self._interval_promoted = 0
@@ -231,6 +244,8 @@ class RecordingStats:
             sync_max_s=round(sync_max_s, 3),
             interval_not_durable=interval_not_durable,
             total_not_durable=total_not_durable,
+            interval_overruns=interval_overruns,
+            total_overruns=total_overruns,
         )
 
     def emit_final_summary(self) -> None:
@@ -243,6 +258,7 @@ class RecordingStats:
             total_bytes = self._total_bytes
             total_errors = self._total_errors
             total_not_durable = self._total_not_durable
+            total_overruns = self._total_overruns
             uptime_s = round(self._window.uptime_s, 0)
             streams = dict(self._stream_promoted)
             stream_bytes = dict(self._stream_bytes)
@@ -257,6 +273,7 @@ class RecordingStats:
             total_bytes=total_bytes,
             total_errors=total_errors,
             total_not_durable=total_not_durable,
+            total_overruns=total_overruns,
             uptime_s=uptime_s,
             streams=streams,
             stream_bytes=stream_bytes,

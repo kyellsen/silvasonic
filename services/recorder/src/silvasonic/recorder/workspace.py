@@ -4,7 +4,6 @@ Creates and maintains the standardized workspace directory structure
 required by the Dual Stream Architecture (ADR-0011, ADR-0024).
 """
 
-import contextlib
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -39,13 +38,16 @@ def _rescued_name(
     registry: TimestampRegistry,
     segment_duration_s: int,
     clock_synced: bool | None,
+    *,
+    use_recorded: bool = True,
 ) -> str:
     """Name an orphan from ``.buffer/`` the way the SegmentPromoter would.
 
     A file the promoter had already named carries that name
     (:data:`~silvasonic.recorder.durable.TARGET_XATTR`): a power cut undid
     its move, the Indexer may have listed it, so it keeps the name, clock
-    marker included.  Any other orphan is named
+    marker included.  The recorded name counts only if it is a segment name
+    for this file's own ``{run_id}_{seq}``.  Any other orphan is named
     ``{timestamp}_{duration}s_{run_id}_{seq:08d}[_unsynced].wav`` (ADR-0011):
     the start is the file's mtime minus the audio it holds, read from its
     header and bounded by its size, so a segment FFmpeg never finalised is
@@ -53,14 +55,20 @@ def _rescued_name(
     ``registry`` and so the name.  A buffer name of another form keeps its
     name.
     """
-    recorded = recorded_target(wav)
-    if recorded is not None:
-        return recorded
     match = _BUFFER_NAME.match(wav.stem)
     if match is None:
         log.warning("workspace.orphan_unexpected_name", filename=wav.name)
         return wav.name
     run_id, seq = match["run_id"], int(match["seq"])
+    recorded = recorded_target(wav) if use_recorded else None
+    if recorded is not None:
+        if (
+            recorded.removesuffix(".wav")
+            .removesuffix(UNSYNCED_SUFFIX)
+            .endswith(f"_{run_id}_{seq:08d}")
+        ):
+            return recorded
+        log.warning("workspace.orphan_recorded_name_foreign", filename=wav.name, recorded=recorded)
     start = segment_start_time(wav, segment_duration_s)
     stamp = registry.get_stamp((run_id, seq), start, clock_synced)
     marker = UNSYNCED_SUFFIX if stamp.unsynced else ""
@@ -135,14 +143,32 @@ def ensure_workspace(
                 if not clock:
                     clock.append(clock_state())
                 name = _rescued_name(wav, registry, segment_duration_s, clock[0])
+                if (data_dir / name).exists():
+                    # Never over a file already in data/: name it from its
+                    # mtime instead, as before the recorded names.
+                    name = _rescued_name(
+                        wav, registry, segment_duration_s, clock[0], use_recorded=False
+                    )
             except Exception:
                 log.exception("workspace.orphan_naming_failed", filename=wav.name)
                 name = wav.name
             dst = data_dir / name
-            with contextlib.suppress(OSError):
+            try:
+                if dst.exists():
+                    # Both names are taken: the orphan stays in .buffer/
+                    # under a name no promoter takes, for a person to look at.
+                    kept = wav.with_name(f"{wav.name}.collision")
+                    wav.rename(kept)
+                    log.warning(
+                        "workspace.orphan_name_taken", stream=stream, filename=name, kept=kept.name
+                    )
+                    continue
                 mover.move(wav, dst, wait_s=0.0)
                 orphans_promoted += 1
                 log.info("workspace.orphan_promoted", stream=stream, filename=name)
+            except Exception:
+                # One orphan never stops the start of recording.
+                log.exception("workspace.orphan_move_failed", stream=stream, filename=wav.name)
 
     log.info(
         "workspace.ensured",
