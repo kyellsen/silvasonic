@@ -46,12 +46,6 @@ log = structlog.get_logger()
 #: Opens a session; ``silvasonic.core.database.session.get_session`` in production.
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
-#: Upper bound for ``detection_cleanup_batch_rows``: a batch is one
-#: transaction and one ``IN (…)`` list.  Measured on a laptop, a portion of
-#: 5000 rows held the write lock for up to 1.6 s; 1000 keeps one portion
-#: well below the Controller's patience on a Pi 5.
-MAX_BATCH_ROWS = 1_000
-
 #: Batches one Janitor cycle deletes at most.  The file retention of the next
 #: cycle waits behind them, so a backlog must not hold a cycle for long.
 MAX_BATCHES_PER_CYCLE = 20
@@ -135,10 +129,13 @@ class DetectionRetentionResult:
 def detection_cutoff(now: datetime, max_age_days: int | None) -> datetime | None:
     """Return the time before which detections are expired.
 
-    ``None`` means the retention is off: no setting, one that is not a
-    positive number of days, or one so large that the cutoff lies before
-    the first representable date.  No detection is that old, so treating
-    such a horizon as off deletes nothing it would have deleted.
+    ``None`` means the retention is off: no setting, ``0`` (the model's
+    "never delete"), or a horizon so large that the cutoff lies before the
+    first representable date.  No detection is that old, so treating such a
+    horizon as off deletes nothing it would have deleted; the model sets no
+    upper bound, so this check stays.  A negative number of days, which the
+    model refuses, is off as well: it would put the cutoff in the future and
+    delete every detection.
     """
     if max_age_days is None or max_age_days <= 0:
         return None
@@ -148,17 +145,13 @@ def detection_cutoff(now: datetime, max_age_days: int | None) -> datetime | None
         return None
 
 
-def clamp_batch_rows(batch_rows: int) -> int:
-    """Keep a configured batch size within ``1..MAX_BATCH_ROWS``."""
-    return max(1, min(int(batch_rows), MAX_BATCH_ROWS))
-
-
 def is_checkpoint_due(interval_s: float, last_checkpoint_at: float | None, now: float) -> bool:
     """Decide whether the Janitor checkpoints the WAL in this cycle.
 
     Args:
-        interval_s: ``storage.wal_checkpoint_interval_s``; ``0`` or less
-            switches the Janitor's checkpoint off.
+        interval_s: ``storage.wal_checkpoint_interval_s``; ``0`` switches
+            the Janitor's checkpoint off.  A negative interval, which the
+            model refuses, is off as well rather than due on every cycle.
         last_checkpoint_at: Monotonic time of the last attempt, ``None``
             before the first one.
         now: Monotonic time now.
@@ -295,7 +288,8 @@ async def delete_expired_detections(
         session_factory: Opens a database session.
         workspace_root: Parent of the analyzer workspaces (``/data``).
         cutoff: Detections that started before this are deleted.
-        batch_rows: Rows per batch (clamped to ``1..MAX_BATCH_ROWS``).
+        batch_rows: Rows per batch; ``StorageSettings`` holds
+            ``detection_cleanup_batch_rows`` to 1..1000.
         max_batches: Batches after which the cycle stops.
         pause_s: Pause between two batches.
 
@@ -303,7 +297,6 @@ async def delete_expired_detections(
         The counts of this cycle; ``complete`` tells whether it reached the
         end of the expired detections.
     """
-    batch_rows = clamp_batch_rows(batch_rows)
     result = DetectionRetentionResult()
     after: tuple[int, str] | None = None
 

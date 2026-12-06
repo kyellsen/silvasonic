@@ -129,13 +129,18 @@ class StorageSettings(BaseModel):
     #: At least 1: SQLite reads a negative ``LIMIT`` as unlimited.
     cleanup_batch_files: int = Field(50, ge=1)
     index_interval_s: float = 2.0
-    #: Detections older than this are deleted in batches, the rollups stay
-    #: (ADR-0037); ``None`` keeps every detection.
-    detection_max_age_days: int | None = None
-    #: Detections deleted per transaction of that retention.
-    detection_cleanup_batch_rows: int = 500
-    #: How often the Janitor checkpoints the WAL (ADR-0037); ``0`` never.
-    wal_checkpoint_interval_s: int = 300
+    #: Detections older than this many days are deleted in batches, the
+    #: rollups stay (ADR-0037).  0 means never delete: every detection is
+    #: kept, as with ``None``.  A negative number of days is refused.
+    detection_max_age_days: int | None = Field(None, ge=0)
+    #: Detections deleted per transaction of that retention, 1 to 1000.  A
+    #: batch is one transaction and one ``IN (…)`` list: measured on a
+    #: laptop, 5000 rows held the write lock for up to 1.6 s, and 1000 keeps
+    #: one batch well below the Controller's patience on a Pi 5.
+    detection_cleanup_batch_rows: int = Field(500, ge=1, le=1000)
+    #: Seconds between two WAL checkpoints of the Janitor (ADR-0037).  0 means
+    #: never: the Janitor does not checkpoint.  A negative interval is refused.
+    wal_checkpoint_interval_s: int = Field(300, ge=0)
 
 
 class ArchiveSettings(BaseModel):

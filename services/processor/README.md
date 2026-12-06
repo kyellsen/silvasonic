@@ -78,7 +78,7 @@
 ### Application Settings (Dynamic)
 
 > [!NOTE]
-> Managed centrally via DB / Pydantic: the `storage` section of the `settings` table (`warning_percent`, `critical_percent`, `emergency_percent`, `cleanup_interval_s`, `cleanup_batch_files`, `index_interval_s`, `detection_max_age_days`, `detection_cleanup_batch_rows`, `wal_checkpoint_interval_s`) and the `sync` section. See [Configuration Architecture](../../docs/adr/0023-configuration-management.md) for factory defaults and developer overrides.
+> Managed centrally via DB / Pydantic: the `storage` section of the `settings` table (`warning_percent`, `critical_percent`, `emergency_percent`, `cleanup_interval_s`, `cleanup_batch_files`, `index_interval_s`, `detection_max_age_days`, `detection_cleanup_batch_rows`, `wal_checkpoint_interval_s`) and the `sync` section. A stored `storage` value the model refuses costs only its own field, which keeps its value in use, the default at the first load (core's `valid_section`); the Processor logs `processor.settings_invalid` with field names and messages. See [Configuration Architecture](../../docs/adr/0023-configuration-management.md) for factory defaults and developer overrides.
 
 ## 6. Technology Stack
 
@@ -113,7 +113,7 @@ Per batch the Janitor reads the recordings and their analyzer clips and ends tha
 ### Janitor Database Maintenance
 Every Janitor cycle (`cleanup_interval_s`), whatever the disk usage, the Janitor also looks after the database file (ADR-0037). Both duties are in `silvasonic.processor.database_maintenance`. The checkpoint keeps its own clock: the Janitor's task looks every second whether it is due. A failure in either is logged and never stops the Janitor's loop: the retention tries again in the next cycle, the checkpoint after the next `wal_checkpoint_interval_s`.
 
-**Detection retention.** Detections that started more than `detection_max_age_days` ago are deleted, oldest first. The default is `null`: the retention is off and every detection is kept. Only rows of `detections` are deleted, whatever their review state; rollups and recordings stay. Detections of a recording made while the clock was not synchronised (`recordings.clock_synced = 0`, ADR-0011) are never deleted: their `started_at` can lie far in the past although they are new.
+**Detection retention.** Detections that started more than `detection_max_age_days` ago are deleted, oldest first. The default is `null`: the retention is off and every detection is kept. `0` means never delete as well; a negative number of days is refused. Only rows of `detections` are deleted, whatever their review state; rollups and recordings stay. Detections of a recording made while the clock was not synchronised (`recordings.clock_synced = 0`, ADR-0011) are never deleted: their `started_at` can lie far in the past although they are new.
 
 SQLite has one writer at a time, so the retention never holds the lock for long:
 

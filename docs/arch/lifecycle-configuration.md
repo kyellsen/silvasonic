@@ -88,7 +88,7 @@ Every configuration field is classified into exactly one of three categories:
 | `cleanup_batch_files` | Snapshot | SQL `LIMIT` clause of one deletion batch |
 | `cleanup_interval_s` | Snapshot | Compared with the time since the last Janitor cycle began |
 | `index_interval_s` | Snapshot | Sleep duration |
-| `detection_max_age_days` | Snapshot | Cutoff of the detection retention; `null` is off |
+| `detection_max_age_days` | Snapshot | Cutoff of the detection retention; `null` and `0` are off (never delete) |
 | `detection_cleanup_batch_rows` | Snapshot | SQL `LIMIT` clause of one retention batch |
 | `wal_checkpoint_interval_s` | Snapshot | Compared with the time since the last checkpoint; `0` is off |
 

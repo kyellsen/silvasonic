@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -347,6 +348,28 @@ class TestStorage:
     def test_retention_level_follows_the_janitor(self, used: float, level: str) -> None:
         """A threshold reached is the level (``>=``, as the Janitor's modes)."""
         assert storage_route.retention_level(used, StorageSettings()) == level
+
+    async def test_thresholds_refused_field_costs_only_itself(self) -> None:
+        """A stored value outside the bounds takes its default; /storage still answers."""
+        row = SimpleNamespace(value={"warning_percent": 60.0, "detection_max_age_days": -1})
+        session = AsyncMock()
+        session.get.return_value = row
+
+        with patch.object(storage_route, "logger") as mock_logger:
+            thresholds = await storage_route.thresholds_of(session)
+
+        assert thresholds.warning_percent == 60.0
+        assert thresholds.detection_max_age_days is None
+        mock_logger.warning.assert_called_once_with(
+            "api.storage_settings_invalid", fields=["detection_max_age_days"]
+        )
+
+    async def test_thresholds_default_without_row(self) -> None:
+        """Before the Controller seeds the section, the defaults apply."""
+        session = AsyncMock()
+        session.get.return_value = None
+
+        assert await storage_route.thresholds_of(session) == StorageSettings()
 
     def test_growth_per_day(self) -> None:
         """Bytes per day over the observed span, at least one day."""
