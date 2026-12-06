@@ -56,6 +56,10 @@ MAX_DELAY_S = 600.0
 HELD_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 _SERVICE_LABEL = "io.silvasonic.service"
+#: Doublings beyond which the wait is the cap anyway.  Bounds the exponent:
+#: ``2 ** 1024`` does not fit a float, which a worker that never starts
+#: would reach after 1025 short runs (about seven days at 600 s each).
+_MAX_DOUBLINGS = 30
 
 
 @dataclass(frozen=True)
@@ -133,7 +137,8 @@ class StartBackoff:
         self._tracks: dict[str, _Track] = {}
 
     def _delay(self, short_runs: int) -> float:
-        return min(self._first_delay_s * 2 ** (short_runs - 1), self._max_delay_s)
+        doublings = min(max(short_runs - 1, 0), _MAX_DOUBLINGS)
+        return min(self._first_delay_s * 2**doublings, self._max_delay_s)
 
     def admit(
         self, desired: Iterable[Tier2ServiceSpec], running: set[str], now: float

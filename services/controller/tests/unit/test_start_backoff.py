@@ -59,6 +59,18 @@ class TestStartBackoff:
             assert _started(backoff, spec, now)
         assert waits == [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0]
 
+    @pytest.mark.parametrize("short_runs", [1024, 1025, 1100, 10**6])
+    def test_the_wait_stays_at_the_cap_however_many_short_runs(self, short_runs: int) -> None:
+        """``2 ** 1024`` does not fit a float: the exponent is bounded."""
+        backoff = StartBackoff()
+        spec = _spec()
+        assert _started(backoff, spec, 0.0)
+        backoff._tracks[spec.name].short_runs = short_runs - 1
+        admission = backoff.admit([spec], set(), 1.0)  # gone again: one more short run
+        assert admission.short_runs[0].count == short_runs
+        assert admission.short_runs[0].delay_s == 600.0
+        assert admission.held[0].retry_in_s == 600.0
+
     def test_a_long_run_starts_the_count_again(self) -> None:
         """A container that ran 120 s or longer starts again at once, and from zero."""
         backoff = StartBackoff()
@@ -120,7 +132,7 @@ class TestStartBackoff:
         spec = _spec()
         assert _started(backoff, spec, 0.0)
         assert not _started(backoff, spec, 1.0)  # held for 10 s
-        # Someone started it anyway (Podman's own restart policy)
+        # Someone started it anyway (an operator)
         assert spec in backoff.admit([spec], {spec.name}, 2.0).specs
 
     def test_an_adopted_container_counts_as_one_that_has_run_long(self) -> None:
@@ -199,6 +211,22 @@ class TestStartBackoff:
             assert recorder in admission.specs
             assert admission.held == []
         assert backoff.short_runs() == {recorder.name: 49}
+
+    @patch.dict("os.environ", _FACTORY_ENV)
+    def test_recorder_can_never_be_a_held_service(self) -> None:
+        """Neither the label value nor the label of the real factory's spec is in the set."""
+        microphone = MagicMock()
+        microphone.hardware_id = "0869-0389-00000000034F"
+        microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
+        profile = MagicMock()
+        profile.slug = "ultramic_384_evo"
+        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
+        recorder = build_recorder_spec(microphone, profile)
+
+        assert "recorder" not in HELD_SERVICES
+        assert recorder.labels["io.silvasonic.service"] == "recorder"
+        assert recorder.labels["io.silvasonic.service"] not in HELD_SERVICES
+        assert recorder.labels["io.silvasonic.service"] not in StartBackoff()._held_services
 
     @patch.dict("os.environ", _FACTORY_ENV)
     def test_the_worker_specs_of_the_factory_are_held(self) -> None:
