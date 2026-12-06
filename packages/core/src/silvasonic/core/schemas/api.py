@@ -600,3 +600,19 @@ class Alert(BaseModel):
     acknowledged_at: AwareDatetime | None
     acknowledged_by: uuid.UUID | None
     resolved_at: AwareDatetime | None
+
+
+# --- Logs ----------------------------------------------------------------------
+
+#: The contract's ``LogLevel``, lowest first.
+LogLevel = Literal["debug", "info", "warning", "error", "critical"]
+
+
+class LogLine(BaseModel):
+    """One log line of a component (``LogLine``)."""
+
+    time: AwareDatetime
+    component_id: str
+    level: LogLevel
+    message: str
+    fields: dict[str, Any] = Field(default_factory=dict)
