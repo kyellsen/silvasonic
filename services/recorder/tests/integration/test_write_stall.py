@@ -8,27 +8,37 @@ the device overran.  Here a real FFmpeg runs the Recorder's own output part
 - a producer writes PCM at its real rate into a non-blocking pipe and drops
   what does not fit, as a ring buffer overruns;
 - FFmpeg reads it in packets of one ALSA period: 1 ms, the period of a
-  full-speed USB microphone, or 125 µs, the smallest a high-speed one gets;
+  full-speed USB microphone, or 125 µs, the smallest a high-speed one gets,
+  or 512 frames, about 10 ms at 48 kHz;
 - FFmpeg writes its segments into FIFOs whose readers stop for ``STALL_S``,
   so its writes hang as on a card that does not answer.
 
 With the Recorder's packets and queues no sample is lost and the raw stream
 is the producer's bytes; without them the same stall drops audio, so the test
 can tell the two apart.
+
+Packets this small need the WAV demuxer's ``-max_size`` below 1024 bytes,
+which FFmpeg 7.1 (the Recorder image's) and 9.0 accept and 5.1 and 6.1 (the
+CI runner's, Ubuntu 24.04) refuse.  A case whose period this FFmpeg cannot
+read is skipped with the demuxer's limit in its reason; the case of 512
+frames runs on every one.  The FFmpeg that records is the image's.
 """
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from silvasonic.recorder.ffmpeg_pipeline import FFmpegConfig
@@ -45,6 +55,36 @@ STALL_S = 5.0
 RUN_S = 8.0
 WARM_UP_S = 0.5  # FFmpeg's start: drops then are not the stall's
 _F_SETPIPE_SZ = 1031
+
+
+@functools.cache
+def _ffmpeg_version() -> str:
+    out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False)
+    lines = out.stdout.splitlines()
+    return lines[0] if lines else "version unknown"
+
+
+@functools.cache
+def _wav_min_packet_bytes() -> int:
+    """The smallest ``-max_size`` this FFmpeg's WAV demuxer takes (0 if unknown)."""
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-h", "demuxer=wav"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    found = re.search(r"-max_size\s.*\(from (\d+) to", out.stdout)
+    return int(found[1]) if found else 0
+
+
+def _needs_packets_of(frames: int) -> None:
+    """Skip unless this FFmpeg reads packets of ``frames`` 16-bit mono frames."""
+    smallest = _wav_min_packet_bytes()
+    if frames * 2 < smallest:
+        pytest.skip(
+            f"{_ffmpeg_version()}: its WAV demuxer reads packets of at least {smallest} "
+            f"bytes (-max_size), this period needs {frames * 2}; FFmpeg 7.1 and 9.0 read them"
+        )
 
 
 def _wav_header(rate: int) -> bytes:
@@ -97,7 +137,7 @@ class _Station:
                     return
                 dst.write(chunk)
 
-    def record(self, output_args: list[str], run_id: str, packet_us: int) -> tuple[int, int]:
+    def record(self, output_args: list[str], run_id: str, period_frames: int) -> tuple[int, int]:
         """Record ``RUN_S`` with one write stall; return frames produced and dropped."""
         self._fifos(run_id)
         read_fd, write_fd = os.pipe()
@@ -118,7 +158,7 @@ class _Station:
             "-ignore_length",
             "1",
             "-max_size",
-            str(self.rate * packet_us // 1_000_000 * 2),
+            str(period_frames * 2),
             "-i",
             "pipe:0",
             *output_args,
@@ -141,6 +181,9 @@ class _Station:
                         written = os.write(write_fd, data)
                     except BlockingIOError:
                         written = 0
+                    except BrokenPipeError:
+                        # FFmpeg exited: its stderr says why, below
+                        self._ffmpeg_gone(proc)
                     self.sent.update(data[:written])
                     produced += written // 2
                     if now >= WARM_UP_S:
@@ -152,8 +195,19 @@ class _Station:
             resume.cancel()
             self.paused.clear()
         _, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, err.decode()
+        if proc.returncode != 0:
+            self._ffmpeg_gone(proc, err)
         return produced, dropped
+
+    @staticmethod
+    def _ffmpeg_gone(proc: subprocess.Popen[bytes], err: bytes | None = None) -> NoReturn:
+        """Fail with what FFmpeg said: its version, exit code and stderr."""
+        if err is None:
+            _, err = proc.communicate(timeout=60)
+        pytest.fail(
+            f"FFmpeg exited with {proc.returncode} ({_ffmpeg_version()}):\n"
+            f"{err.decode(errors='replace')}"
+        )
 
     def frames(self, stream: str) -> int:
         return sum(_payload(f) for f in (self.out / stream).iterdir()) // 2
@@ -183,21 +237,23 @@ def _without_buffer(args: list[str]) -> list[str]:
 
 class TestWriteStall:
     @pytest.mark.parametrize(
-        ("rate", "packet_us"),
+        ("rate", "period_frames"),
         [
-            (48000, 1000),
-            (48000, 125),
+            (48000, 48),  # 1 ms
+            (48000, 6),  # 125 µs
             # The station's UltraMic: period 384 frames (1 ms), ring 0.341 s
-            (384000, 1000),
+            (384000, 384),
+            (48000, 512),  # 10.7 ms, readable by every FFmpeg
         ],
     )
     def test_a_stall_of_seconds_costs_no_sample(
-        self, tmp_path: Path, rate: int, packet_us: int
+        self, tmp_path: Path, rate: int, period_frames: int
     ) -> None:
+        _needs_packets_of(period_frames)
         station = _Station(tmp_path, rate)
         args = station.config.output_args(station.workspace, "1a2b3c4d")
 
-        produced, dropped = station.record(args, "1a2b3c4d", packet_us)
+        produced, dropped = station.record(args, "1a2b3c4d", period_frames)
 
         assert dropped == 0, f"{dropped / rate:.3f} s dropped during a {STALL_S} s stall"
         assert station.frames("raw") == produced
@@ -205,12 +261,16 @@ class TestWriteStall:
         # The processed stream is resampled to 48 kHz: compare in seconds.
         assert abs(station.frames("processed") / 48000 - produced / rate) <= 0.01
 
-    def test_without_the_buffer_the_same_stall_drops_audio(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("period_frames", [6, 512])
+    def test_without_the_buffer_the_same_stall_drops_audio(
+        self, tmp_path: Path, period_frames: int
+    ) -> None:
+        _needs_packets_of(period_frames)
         station = _Station(tmp_path)
         args = _without_buffer(station.config.output_args(station.workspace, "1a2b3c4d"))
         assert "-af" in station.config.output_args(station.workspace, "x")
 
-        _produced, dropped = station.record(args, "1a2b3c4d", 125)
+        _produced, dropped = station.record(args, "1a2b3c4d", period_frames)
 
         assert dropped / RATE > 0.5, "the stall did not reach the capture: test not sensitive"
 
