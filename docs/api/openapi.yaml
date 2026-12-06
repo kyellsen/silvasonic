@@ -556,24 +556,70 @@ paths:
       x-maturity: core
       x-required-role: viewer
       responses:
-        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}}
+        '200':
+          description: OK
+          headers:
+            ETag:
+              description: |-
+                A hash of the four fields a client writes (name, `enabled`,
+                `enrollment_state`, `profile_slug`) and of nothing else: no timestamp and no
+                revision. It stays the same while the connection, the recording state and
+                the hardware facts change, so it names the version a change is based on,
+                not a cached copy; this route never answers `If-None-Match` with `304`.
+              schema: {type: string}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}
         '404': {$ref: '#/components/responses/NotFound'}
         default: {$ref: '#/components/responses/Problem'}
     patch:
       tags: [Microphones]
       operationId: updateMicrophone
       summary: Rename, switch on or off, enrol, or assign a profile
-      description: |
-        Writes the desired state; recording follows within seconds. Setting
-        `enabled: false` stops recording at once. Changing `profile_slug`
-        restarts the recording of this microphone only.
+      description: |-
+        Writes the desired state. The Controller acts on it within its next cycle
+        (about a second): it starts or stops this microphone's Recorder, and `enabled:
+        false` stops recording then. The response shows the stored fields, but its
+        `recording` state is read before the Controller has acted: a microphone just
+        switched on reads `failed` (`no_heartbeat`) until its Recorder's first
+        heartbeat. A microphone records once it is
+        enabled, enrolled and has a profile, so `enrollment_state: enrolled` without a
+        profile, stored or sent, is `422` (`profile_required`). A profile is removed
+        (`null`) only from a microphone that is, or in the same change becomes, `ignored`,
+        else `422` (`ignored_required`): a pending microphone without a profile is what the
+        station matches a profile onto again; to correct a profile, change it to the right
+        one instead. A profile the
+        station does not have is `422` (`unknown_profile`), and one whose settings do not
+        validate is `422` (`invalid_profile`). A profile changes only before the
+        microphone's first recording: once it has one, it keeps its profile, `409`
+        (`profile_assigned`), because its recordings were made with that profile's
+        settings. Before that, a profile assigned by mistake is changed while the
+        microphone, as stored, records nothing: switch it off (`enabled: false`) or set it
+        to `pending` first, in a change of its own; else `409` (`microphone_active`).
+        Removing it needs the same and, as above, `ignored`; `pending` is not enough. The
+        new profile takes effect with the Controller's next scan and changes the recording
+        settings, not the microphone's workspace name or its directory: the station claims
+        the name once, with the first profile, and it stays. Names need not be unique. Send the `ETag` of
+        `GET /microphones/{microphone_id}` in `If-Match`.
       x-maturity: core
       x-required-role: operator
+      parameters: [{$ref: '#/components/parameters/IfMatch'}]
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/MicrophoneUpdate'}}}}
       responses:
-        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}}
+        '200':
+          description: Updated
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Microphone'}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 'The profile does not change now: the microphone has recordings (`profile_assigned`), or it is switched on and enrolled (`microphone_active`)'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503':
+          description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
     delete:
       tags: [Microphones]
@@ -2322,11 +2368,13 @@ components:
         hardware: {type: object, additionalProperties: true, description: 'Facts the station read from the device, e.g. USB IDs and the ALSA name'}
     MicrophoneUpdate:
       type: object
+      additionalProperties: false
+      minProperties: 1
       properties:
-        name: {type: string, minLength: 1, maxLength: 100}
+        name: {type: string, minLength: 1, maxLength: 100, description: 'White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it'}
         enabled: {type: boolean}
         enrollment_state: {$ref: '#/components/schemas/EnrollmentState'}
-        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}]}
+        profile_slug: {anyOf: [{$ref: '#/components/schemas/Slug'}, {type: 'null'}], description: 'Changed only before the first recording and while the microphone, as stored, is switched off or not enrolled; removed (`null`) under the same conditions and only together with `enrollment_state: ignored`, stored or sent along'}
     MicrophonePage:
       type: object
       required: [items, next_cursor]
