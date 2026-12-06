@@ -48,10 +48,16 @@ services:
       dockerfile: services/gateway/Containerfile
       labels: *build-labels
     restart: unless-stopped
+    # Resource Limits & QoS (ADR-0020 §2.1): Caddy measured at most 11 MiB private on
+    # the Pi 5 (2026-12-05); 64m leaves its page cache room.
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 64m
+    cpus: 0.5
     env_file: .env
+    # Plain HTTP only: the Caddyfile serves :80. An HTTPS port comes with TLS
+    # (v0.12.0, ADR-0035); published before that, it answered nothing.
     ports:
       - "${SILVASONIC_GATEWAY_HTTP_PORT:-8080}:80"
-      - "${SILVASONIC_GATEWAY_HTTPS_PORT:-8443}:443"
     volumes:
       - ./services/gateway/Caddyfile:/etc/caddy/Caddyfile:ro,z
       - caddy_data:/data
@@ -104,6 +110,12 @@ services:
       dockerfile: services/controller/Containerfile
       labels: *build-labels
     restart: unless-stopped
+    # Resource Limits & QoS (ADR-0020 §2.1): measured at most 90 MiB private on the
+    # Pi 5 (2026-12-05, two microphones, BirdNET and bats); 160m is that and a
+    # half, rounded up.
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 160m
+    cpus: 1.0
     env_file: .env
     environment:
       SILVASONIC_CONTAINER_SOCKET: /var/run/container.sock
@@ -151,6 +163,12 @@ services:
       dockerfile: services/processor/Containerfile
       labels: *build-labels
     restart: unless-stopped
+    # Resource Limits & QoS (ADR-0020 §2.1): measured at most 83 MiB private on the
+    # Pi 5 (2026-12-05) without uploads; 192m adds room for the FLAC encode of
+    # an upload (an ffmpeg child), which that run did not measure.
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 192m
+    cpus: 1.0
     env_file: .env
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
@@ -192,7 +210,7 @@ services:
   # Immutable Tier 2 service. Managed by Controller via podman-py, NOT auto-started.
   # Multiple instances may run concurrently. No database access. No host ports.
   # This profile serves as documentation/template only (see ADR-0013).
-  # Resource limits are enforced at runtime by the Controller (see ADR-0020).
+  # Resource limits are passed at runtime by the Controller (see ADR-0020).
   recorder:
     build:
       context: .
@@ -221,8 +239,10 @@ services:
     # Not the container's audio group: rootless, /dev/snd keeps the host's.
     group_add:
       - keep-groups
-    # Resource Limits & QoS (ADR-0020) — template values, enforced by Controller at runtime
-    mem_limit: 512m
+    # Resource Limits & QoS (ADR-0020) — template only. The Controller's
+    # RecorderEnv holds the values a station runs with; a unit test keeps these
+    # equal to them (tests/unit/test_compose_limits.py).
+    mem_limit: 256m
     cpus: 1.0
     oom_score_adj: -999 # Protected: OOM Killer kills this LAST
 
@@ -243,9 +263,12 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    # Resource Limits & QoS (Template)
-    mem_limit: 1024m
-    cpus: 1.5
+    # Resource Limits & QoS (ADR-0020) — template only. The Controller's worker
+    # registry holds the values a station runs with; a unit test keeps these
+    # equal to them (tests/unit/test_compose_limits.py).
+    mem_limit: 512m
+    cpus: 1.0
+    oom_score_adj: 500
 
   # --- Bats (Inference Worker) ---
   # Tier 2 background worker. Controlled via runtime profiles. The limits a
@@ -265,9 +288,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    # Resource Limits & QoS (Template)
+    # Resource Limits & QoS (ADR-0020) — template only, kept equal to the
+    # worker registry by tests/unit/test_compose_limits.py.
     mem_limit: 512m
     cpus: 1.0
+    oom_score_adj: 500
 
   # --- Redis (Pub/Sub broker for heartbeats and SSE log streaming) ---
   # Ephemeral — no persistence required (status bus, see ADR-0017, ADR-0019, ADR-0022).
@@ -292,8 +317,10 @@ services:
     # Resource Limits & QoS (ADR-0020). Measured idle on the workstation after a
     # load of 100 000 SETs: Redis 7.4 RSS 9.4 MiB (cgroup 5.8 MB), Redis 8.12 RSS
     # 23.5 MiB (cgroup 7.4 MB): 8 loads five modules. Heartbeats, status and
-    # Pub/Sub stay far below the limit; scripts/compose.py passes oom_score_adj 300.
+    # Pub/Sub stay far below the limit (at most 7 MiB private on the Pi 5,
+    # 2026-12-05); scripts/compose.py passes oom_score_adj 300.
     mem_limit: 128m
+    cpus: 0.5
 
   # --- Web-Mock (Tier 1 Dev UI — v0.2.0) ---
   # Full UI shell with mock data for most views. Uses real DB for Settings
@@ -305,6 +332,11 @@ services:
       dockerfile: services/web-mock/Containerfile
       labels: *build-labels
     restart: unless-stopped
+    # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired (R11),
+    # measured at most 95 MiB private on the Pi 5 (2026-12-05).
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 128m
+    cpus: 0.5
     env_file: .env
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
@@ -383,10 +415,9 @@ services:
       retries: 5
       start_period: 15s
     # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
-    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 256m
     cpus: 0.5
-    oom_score_adj: 300
 
   # --- Fleet-Agent (status reports to a fleet server — ADR-0047) ---
   # Tier 1, optional: the profile ``fleet`` runs it, and scripts/compose.py
@@ -428,10 +459,9 @@ services:
       retries: 5
       start_period: 15s
     # Resource Limits & QoS (ADR-0020): expendable next to the Recorder.
-    # podman-compose ignores oom_score_adj; scripts/compose.py passes 300.
+    # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 128m
     cpus: 0.1
-    oom_score_adj: 300
 
   # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
   # Minimal read-only database viewer for development.
@@ -446,6 +476,12 @@ services:
     env_file: .env
     environment:
       SILVASONIC_API_ROOT_PATH: /db-viewer
+    # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired
+    # (R11), off on a station; not measured, sized like web-mock, a FastAPI
+    # tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).
+    # scripts/compose.py passes oom_score_adj 300.
+    mem_limit: 128m
+    cpus: 0.25
     depends_on:
       database-migrate:
         condition: service_completed_successfully
