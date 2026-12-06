@@ -24,12 +24,15 @@ The API ([ADR-0032](0032-api-first-station-contract.md)) has three kinds of clie
 *   **Cross-site request forgery** is stopped without tokens: `SameSite=Strict`, a required custom header (`X-Silvasonic-Csrf: 1`) on every unsafe method, which a foreign page cannot send without a CORS preflight that is never granted, and a check of `Sec-Fetch-Site` / `Origin`. CORS stays closed.
 *   **Passwords** are hashed with Argon2id. At least 12 characters, no composition rules, no forced rotation, common and leaked passwords refused. Failed sign-ins are slowed per account and per address with a growing delay — not locked, so that nobody can lock the only administrator out. Every failure answers alike.
 *   **Scripts and services: API tokens.** `sst_` followed by 32 random bytes, sent as `Authorization: Bearer`. The station stores a hash and shows the secret once. A token has its own role, never above its owner's, an optional expiry and a last-used time; only a signed-in person creates one.
+    > **Amended 2026-12-06:** a service of the station itself needs a token too: once the API authenticates, the fleet-agent of [ADR-0047](0047-fleet-stage-1-status-reports.md) needs a `viewer` token that no person had to create. How the station issues one to its own services is left to the implementation of this ADR.
 *   **Three roles.** `viewer` reads and listens. `operator` also switches microphones and modules and reviews detections. `admin` also changes settings, users, tokens and the system. Each operation declares its lowest role in the contract (`x-required-role`); the API service is the only place that enforces it.
 *   **An audit log** records sign-ins, failures and every change with actor, target and outcome.
 *   **The Gateway authenticates nothing itself.** For the development tools behind it, it asks the API whether the request has a valid session (`forward_auth`).
 *   **Recovery needs the station.** A command on the station resets the administrator. There is no e-mail to hijack.
 
 **Deferred, with their place reserved in the contract:** a second factor (TOTP), passkeys, and sign-in through a fleet account (OpenID Connect). `GET /info` lists the methods a station offers, so adding one is not a breaking change. Passkeys bind to a hostname and need a trusted certificate; they become possible with [ADR-0035](0035-https-and-certificates.md). How a station proves its identity to a fleet is a separate decision.
+
+> **Amended 2026-12-06:** [ADR-0047](0047-fleet-stage-1-status-reports.md) §2.3 decides it: a station token (`sft_`), built like the API tokens above but issued by the fleet server, bound to the station's id by its first report and good for posting that station's reports only.
 
 ## 3. Options Considered
 
