@@ -163,6 +163,17 @@ def _written_files(container: str) -> list[str]:
     return sorted({*changes.get("added", []), *changes.get("changed", [])} - {"/etc"})
 
 
+def _unreadable_profiles(api: str) -> list[str]:
+    """The API's warnings about a stored profile that does not validate.
+
+    The seed writes its profile as the Controller's seeder does: a row the
+    API cannot read is test data no station holds, and must not show here.
+    """
+    logs = podman_logs(api)
+    assert logs.startswith("STDOUT:"), logs
+    return [line for line in logs.splitlines() if "api.profile_unreadable" in line]
+
+
 class TestFleetReporting:
     """The stack with ``api`` and ``fleet-agent`` in front of a fleet server container."""
 
@@ -211,6 +222,7 @@ class TestFleetReporting:
                 timeout=20,
             )
             assert beat["meta"]["last_outcome"] == "delivered"
+            assert _unreadable_profiles(api) == []
         except BaseException:
             for name in (fleet, api, agent):
                 print(podman_logs(name)[-4000:])
@@ -267,6 +279,7 @@ class TestFleetReporting:
 
             assert _healthy(agent, 9300, "/healthy")
             assert _written_files(agent) == []
+            assert _unreadable_profiles(api) == []
         except BaseException:
             for name in (agent, api, recorder):
                 print(podman_logs(name)[-4000:])

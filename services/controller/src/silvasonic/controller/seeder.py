@@ -210,6 +210,20 @@ class ConfigSeeder:
                 log.debug("seeder.config.skipped", section=section)
 
 
+def profile_config(profile: MicProfileSchema) -> dict[str, Any]:
+    """The ``config`` column of a ``microphone_profiles`` row: the profile's sections.
+
+    The other fields are columns of their own.  The Station API puts both
+    back together and validates the result (``api.routes.microphone_profiles``);
+    a row built otherwise is logged there as unreadable.
+    """
+    return {
+        "audio": profile.audio.model_dump(),
+        "processing": profile.processing.model_dump(),
+        "stream": profile.stream.model_dump(),
+    }
+
+
 class ProfileBootstrapper:
     """Seed ``microphone_profiles`` from YAML profile files (ADR-0016)."""
 
@@ -267,18 +281,11 @@ class ProfileBootstrapper:
                 log.debug("seeder.profiles.skipped", slug=slug)
                 continue
 
-            # Build config JSONB from validated sections
-            config_data: dict[str, Any] = {
-                "audio": validated.audio.model_dump(),
-                "processing": validated.processing.model_dump(),
-                "stream": validated.stream.model_dump(),
-            }
-
             db_profile = MicProfileDB(
                 slug=slug,
                 name=validated.name,
                 description=validated.description,
-                config=config_data,
+                config=profile_config(validated),
                 built_in=True,
             )
             session.add(db_profile)

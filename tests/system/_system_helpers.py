@@ -7,6 +7,7 @@ waiters, and device seeding used across all ``tests/system/`` modules.
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 import subprocess
 import time
@@ -17,8 +18,15 @@ from pathlib import Path
 
 import pytest
 from redis import Redis
+from silvasonic.controller.seeder import profile_config
 from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.microphones import AudioConfig, MicrophoneProfile
 from silvasonic.test_utils.built_images import require_image
+
+#: The profile of the test microphones ``seed_test_microphones`` writes.
+TEST_PROFILE = MicrophoneProfile(
+    slug="test_profile", name="Test Profile", audio=AudioConfig(sample_rate_hz=48000)
+)
 
 PROCESSOR_IMAGE = "localhost/silvasonic_processor:latest"
 REDIS_IMAGE = "docker.io/library/redis:8-alpine"
@@ -412,12 +420,17 @@ def seed_test_microphones(db_container: str | Path, hardware_ids: list[str]) -> 
     manually. Each test microphone uses its hardware ID as name and
     workspace name.
 
+    The profile row is built as the Controller's seeder builds one
+    (``profile_config``), so the Station API reads it back without logging
+    it as unreadable.
+
     Uses retries in case a service holds the write lock at that moment.
     """
+    config = json.dumps(profile_config(TEST_PROFILE)).replace("'", "''")
     db_query(
         db_container,
-        """INSERT INTO microphone_profiles (slug, name, config)
-           VALUES ('test_profile', 'Test Profile', '{}')
+        f"""INSERT INTO microphone_profiles (slug, name, config)
+           VALUES ('{TEST_PROFILE.slug}', '{TEST_PROFILE.name}', '{config}')
            ON CONFLICT (slug) DO NOTHING""",
         retries=10,
     )
