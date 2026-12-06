@@ -357,6 +357,35 @@ class TestReadErrors:
         with pytest.raises(CardUnreadableError):
             _lookup(card_dir)
 
+    def test_a_card_unplugged_during_the_walk_does_not_get_its_hubs_identity(
+        self, tmp_path: Any
+    ) -> None:
+        """Card and device directory are gone; the walk reaches the hub above them."""
+        hub = tmp_path / "usb1"
+        hub.mkdir()
+        subsystem_target = tmp_path / "bus" / "usb"
+        subsystem_target.mkdir(parents=True)
+        (hub / "subsystem").symlink_to(subsystem_target)
+        (hub / "uevent").write_text("DEVTYPE=usb_device\nDRIVER=usb\n")
+        for name, value in {"idVendor": "1d6b", "idProduct": "0002", "serial": "xhci"}.items():
+            (hub / name).write_text(value + "\n")
+        # 1-3/sound/card2 was removed between the exists() check and the walk
+        with pytest.raises(CardUnreadableError, match="went away"):
+            _lookup(hub / "1-3" / "sound" / "card2")
+
+    def test_a_card_whose_usb_parent_is_a_root_hub_is_unknown(self, tmp_path: Any) -> None:
+        usb_parent = tmp_path / "usb1"
+        card_dir = usb_parent / "sound" / "card2"
+        card_dir.mkdir(parents=True)
+        subsystem_target = tmp_path / "bus" / "usb"
+        subsystem_target.mkdir(parents=True)
+        (usb_parent / "subsystem").symlink_to(subsystem_target)
+        (usb_parent / "uevent").write_text("DEVTYPE=usb_device\nDRIVER=usb\n")
+        (usb_parent / "idVendor").write_text("1d6b\n")
+        (usb_parent / "idProduct").write_text("0002\n")
+        with pytest.raises(CardUnreadableError, match="root hub"):
+            _lookup(card_dir)
+
     def test_an_unreadable_card_list_raises(self, tmp_path: Any) -> None:
         cards = tmp_path / "cards"
         cards.write_text(" 2 [UltraMic384K    ]: USB-Audio - UltraMic 384K\n")
