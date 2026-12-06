@@ -567,14 +567,16 @@ class TestContainerManager:
         assert mgr.get("test") is None
 
     def test_list_managed_delegates(self) -> None:
-        """list_managed() delegates to podman_client.list_managed_containers()."""
+        """list_managed() uses the strict listing, filtered to its owner label."""
         client = MagicMock()
-        client.list_managed_containers.return_value = [{"name": "test"}]
+        client.list_containers_or_raise.return_value = [{"name": "test"}]
         mgr = ContainerManager(client)
 
         result = mgr.list_managed()
         assert result == [{"name": "test"}]
-        client.list_managed_containers.assert_called_once()
+        client.list_containers_or_raise.assert_called_once_with(
+            label="io.silvasonic.owner=controller"
+        )
 
     def test_reconcile_starts_missing_and_stops_orphaned(self) -> None:
         """reconcile() starts missing containers, stops+removes orphaned."""

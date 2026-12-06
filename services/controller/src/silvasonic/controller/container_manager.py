@@ -3,6 +3,14 @@
 Provides a high-level API for managing Tier 2 containers via the
 ``SilvasonicPodmanClient``.  All operations are synchronous (blocking)
 and should be called via ``asyncio.to_thread()`` from async code.
+
+**An unknown answer is never "nothing there".**  A listing that fails raises
+(``list_managed``); an inspect that fails skips the start in this cycle
+instead of creating over a container that may run.  A container that a
+timed-out create or start may have left behind half started (``created``,
+``configured``, ``initialized``, ``stopping``) is left alone for
+``IN_PROGRESS_S`` after its creation, so it is not killed in the middle of
+its start; after that it counts as stuck and is replaced.
 """
 
 from __future__ import annotations
@@ -16,12 +24,22 @@ from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
 from silvasonic.controller.container_spec import KEEP_HOST_GROUPS, Tier2ServiceSpec
 from silvasonic.controller.podman_client import (
+    PodmanUnavailableError,
     SilvasonicPodmanClient,
     container_info,
+    created_age_s,
     exit_reason,
 )
+from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 log = structlog.get_logger()
+
+#: Seconds after its creation that a half-started container is left alone.
+IN_PROGRESS_S = 120.0
+#: States a container passes through while Podman creates, starts or stops it.
+_IN_PROGRESS_STATES = frozenset({"created", "configured", "initialized", "stopping"})
+#: Services ``sync_state`` handles after the others (the Recorders) are started.
+_WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 
 class ContainerManager:
@@ -56,7 +74,14 @@ class ContainerManager:
             return None
 
         # Check if container already exists
-        existing, ended = self._inspect(spec.name)
+        try:
+            existing, ended, age_s = self._inspect(spec.name)
+        except PodmanUnavailableError as e:
+            # Unknown, not absent: creating now could collide with one that runs
+            log.warning(
+                "container_manager.start.inspect_failed", name=spec.name, error=str(e)[:200]
+            )
+            return None
         if existing is not None:
             status = existing.get("status", "")
             if status == "running":
@@ -65,6 +90,14 @@ class ContainerManager:
                     name=spec.name,
                 )
                 return existing
+            if status in _IN_PROGRESS_STATES and age_s is not None and 0 <= age_s < IN_PROGRESS_S:
+                log.info(
+                    "container_manager.start.in_progress",
+                    name=spec.name,
+                    status=status,
+                    age_s=round(age_s, 1),
+                )
+                return None
 
             # Container exists but is not running (exited/dead) — remove
             # and fall through to recreate.  This prevents restart loops
@@ -232,30 +265,47 @@ class ContainerManager:
         return self.remove(name)
 
     def get(self, name: str) -> dict[str, object] | None:
-        """Get container info by name, or None if not found."""
-        return self._inspect(name)[0]
+        """Get container info by name, or None if not found or unreadable."""
+        try:
+            return self._inspect(name)[0]
+        except PodmanUnavailableError:
+            return None
 
-    def _inspect(self, name: str) -> tuple[dict[str, object] | None, dict[str, object]]:
-        """Container info by name, and why it ended (:func:`exit_reason`).
+    def _inspect(
+        self, name: str
+    ) -> tuple[dict[str, object] | None, dict[str, object], float | None]:
+        """Container info by name, why it ended, and seconds since its creation.
 
-        One inspect call serves both; ``(None, {})`` if not found.
+        One inspect call serves all three; ``(None, {}, None)`` if Podman says
+        there is no such container.
+
+        Raises:
+            PodmanUnavailableError: Not connected, or the inspect failed or
+                timed out: whether the container exists is unknown.
         """
         if not self._podman.is_connected:
-            return None, {}
+            msg = "not connected"
+            raise PodmanUnavailableError(msg)
 
         try:
             container = self._podman.containers.get(name)
-            return container_info(container), exit_reason(container)
+            return container_info(container), exit_reason(container), created_age_s(container)
         except _NotFound:
-            return None, {}
+            return None, {}, None
         except Exception as e:
             log.warning("container_manager.get.failed", name=name, error_type=type(e).__name__)
-            return None, {}
+            raise PodmanUnavailableError(str(e)) from e
 
     def list_managed(self) -> list[dict[str, object]]:
-        """List all containers owned by this Controller."""
-        return self._podman.list_managed_containers(
-            owner_profile=self._owner_profile,
+        """List the running containers owned by this Controller.
+
+        Raises:
+            PodmanUnavailableError: The listing failed or timed out, or Podman
+                is not connected.  What runs is then unknown; it is never
+                taken for "nothing runs".
+        """
+        return self._podman.list_containers_or_raise(
+            label=f"io.silvasonic.owner={self._owner_profile}",
         )
 
     def sync_state(
@@ -270,6 +320,10 @@ class ContainerManager:
         - Restart containers whose config_hash has drifted.
         - Adopt containers that are already running and desired.
 
+        Order: every spec that is not a worker (the Recorders) first, then
+        the workers, then the orphans.  A worker whose stop takes its full
+        grace period thus never delays a Recorder's start in the same cycle.
+
         Args:
             desired: Specs for containers that should be running.
             actual: Info dicts for containers currently running.
@@ -277,8 +331,12 @@ class ContainerManager:
         desired_specs_by_name = {spec.name: spec for spec in desired}
         actual_containers_by_name = {str(c.get("name", "")): c for c in actual}
 
-        # Start missing or drifted containers
-        for name, spec in desired_specs_by_name.items():
+        # Start missing or drifted containers, the Recorders before the workers
+        ordered = sorted(
+            desired_specs_by_name.items(),
+            key=lambda item: item[1].labels.get("io.silvasonic.service", "") in _WORKER_SERVICES,
+        )
+        for name, spec in ordered:
             actual_container = actual_containers_by_name.get(name)
 
             if not actual_container:
