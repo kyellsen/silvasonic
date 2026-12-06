@@ -771,6 +771,31 @@ class TestClientsThatHoldTheServer:
         contract.assert_conforms(too_soon)
         assert taken.status_code == 204, taken.text
 
+    @pytest.mark.parametrize("minutes", [-5, 5], ids=["back", "forward"])
+    async def test_a_wall_clock_stepped_does_not_shorten_the_ten_seconds(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        minutes: int,
+    ) -> None:
+        """The seconds between bodies run on the monotonic clock (review of B1, L1)."""
+        refused = await _post_raw(client, secret, b"{}")
+        clock.step(minutes=minutes)
+        too_soon = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+        clock.advance(seconds=10)
+        taken = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert refused.status_code == 422
+        assert too_soon.status_code == 429
+        assert too_soon.headers["retry-after"] == "10"
+        assert taken.status_code == 204, taken.text
+
     @pytest.mark.parametrize("status", ["401", "413", "422", "429"])
     async def test_every_refusal_closes_the_connection(
         self,

@@ -136,7 +136,11 @@ def too_soon(last_used_at: datetime | None, now: datetime) -> ApiError | None:
     """
     if last_used_at is None or not timedelta(0) <= now - last_used_at < MIN_REPORT_INTERVAL:
         return None
-    wait_s = (MIN_REPORT_INTERVAL - (now - last_used_at)).total_seconds()
+    return rate_limited((MIN_REPORT_INTERVAL - (now - last_used_at)).total_seconds())
+
+
+def rate_limited(wait_s: float) -> ApiError:
+    """The ``429`` of the ten seconds, with the seconds left as ``Retry-After``."""
     return ApiError(
         429,
         "rate_limited",
