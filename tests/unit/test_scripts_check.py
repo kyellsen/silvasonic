@@ -7,10 +7,13 @@ one as silencing its whole line, so the gate refuses both in the folders
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import check
 import pytest
+import tier_scan
 
 
 def _project(tmp_path: Path, source: str) -> Path:
@@ -102,7 +105,7 @@ class TestTestTiersOf:
             "class Helper:\n"
             "    def test_not_collected(self): ...\n"
         )
-        found = {name: tiers for _, name, tiers in check.test_tiers_of(source)}
+        found = {name: tiers for _, name, tiers in tier_scan.test_tiers_of(source)}
         assert found == {
             "TestA::test_one": {"integration", "system", "smoke", "e2e"},
             "test_two": {"integration", "unit"},
@@ -116,7 +119,7 @@ class TestTestTiersOf:
             "@pytest.mark.parametrize('a', [1])\n"
             "def test_it(a): ...\n"
         )
-        assert check.test_tiers_of(source) == [(4, "test_it", set())]
+        assert tier_scan.test_tiers_of(source) == [(4, "test_it", set())]
 
 
 @pytest.mark.unit
@@ -124,7 +127,7 @@ class TestCheckTestTiers:
     """The Test Tiers stage."""
 
     def test_passes_one_tier_in_its_directory(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Root and service directories, the three system tiers side by side."""
         files = {
@@ -140,8 +143,7 @@ class TestCheckTestTiers:
             ),
             "tests/system/test_dir/.venv/test_ignored.py": "def test_x(): ...\n",
         }
-        monkeypatch.setattr(check, "PROJECT_ROOT", _tiered(tmp_path, files))
-        check.check_test_tiers()
+        assert tier_scan.scan(_tiered(tmp_path, files)) == 0
         assert "4 tests in 3 files" in capsys.readouterr().out
 
     @pytest.mark.parametrize(
@@ -178,25 +180,69 @@ class TestCheckTestTiers:
     def test_refuses_and_names_the_test(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
         relative: str,
         source: str,
         message: str,
     ) -> None:
         """Two tiers, none, the wrong directory, no tier directory at all."""
-        monkeypatch.setattr(check, "PROJECT_ROOT", _tiered(tmp_path, {relative: source}))
-        with pytest.raises(SystemExit, match="1"):
-            check.check_test_tiers()
+        assert tier_scan.scan(_tiered(tmp_path, {relative: source})) == 1
         assert message in capsys.readouterr().out
 
-    def test_fails_when_there_is_no_test_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_fails_when_there_is_no_test_file(self, tmp_path: Path) -> None:
         """Testpaths without a test would pass vacuously."""
-        monkeypatch.setattr(check, "PROJECT_ROOT", _tiered(tmp_path, {}))
-        with pytest.raises(SystemExit, match="1"):
+        assert tier_scan.scan(_tiered(tmp_path, {})) == 1
+
+    def test_reads_the_projects_newest_syntax(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """``except A, B:`` (PEP 758, Python 3.14), which the GitHub runner's 3.12 cannot parse."""
+        source = (
+            "import pytest\n@pytest.mark.unit\ndef test_a():\n"
+            "    try:\n        pass\n    except ValueError, TypeError:\n        pass\n"
+        )
+        assert tier_scan.scan(_tiered(tmp_path, {"tests/unit/test_a.py": source})) == 0
+        assert "1 tests in 1 files" in capsys.readouterr().out
+
+    def test_names_a_file_that_does_not_parse(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """With its path and line, not as ``<unknown>``."""
+        source = "import pytest\n\n@pytest.mark.unit\ndef test_a(:\n    pass\n"
+        assert tier_scan.scan(_tiered(tmp_path, {"tests/unit/test_a.py": source})) == 1
+        out = capsys.readouterr().out
+        assert "tests/unit/test_a.py:4: cannot be parsed" in out
+        assert "<unknown>" not in out
+
+
+@pytest.mark.unit
+class TestTheStageRunsTheProjectsInterpreter:
+    """``just`` starts check.py and ci.py with the system's python3; the scan must not run there."""
+
+    def test_runs_the_scan_with_uv_from_the_project_root(self) -> None:
+        """The project's interpreter (.python-version), as for ruff and ty."""
+        done = subprocess.CompletedProcess(args=[], returncode=0)
+        with patch("check.subprocess.run", return_value=done) as run:
             check.check_test_tiers()
+        run.assert_called_once_with(
+            ["uv", "run", "python", "scripts/tier_scan.py"], cwd=check.PROJECT_ROOT
+        )
+        assert (check.PROJECT_ROOT / check.TIER_SCAN).is_file()
+
+    def test_a_finding_fails_the_stage(self) -> None:
+        """The scan's exit code is the stage's."""
+        done = subprocess.CompletedProcess(args=[], returncode=1)
+        with (
+            patch("check.subprocess.run", return_value=done),
+            pytest.raises(SystemExit, match="1"),
+        ):
+            check.check_test_tiers()
+
+    def test_check_does_not_parse_python_itself(self) -> None:
+        """No ``ast`` in check.py: whatever it parses in-process, 3.12 parses too."""
+        assert "import ast" not in (check.PROJECT_ROOT / "scripts" / "check.py").read_text(
+            encoding="utf-8"
+        )
 
 
 @pytest.mark.unit

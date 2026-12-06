@@ -107,9 +107,10 @@ dev = [
 line-length = 100
 target-version = "py314"
 # scripts/ run on the host's system Python, not in the venv: the justfile calls
-# them with `python3`, CI on ubuntu-latest and the station run them there. Keep
-# ruff from writing syntax only Python 3.14 parses (e.g. `except A, B:`) into them.
-per-file-target-version = { "scripts/**" = "py313" }
+# them with `python3`, CI on ubuntu-latest and the station run them there. That
+# is 3.12 on ubuntu-24.04: keep ruff from writing newer syntax (e.g. 3.14's
+# `except A, B:`) into them. What must parse newer code runs under `uv run`.
+per-file-target-version = { "scripts/**" = "py312" }
 exclude = [
     ".git",
     ".ruff_cache",
