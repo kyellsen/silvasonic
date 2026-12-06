@@ -19,7 +19,7 @@ from silvasonic.fleet.tokens import create_token
 from silvasonic.fleet.watch import Watch
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from ._support import Contract, FakeClock, Fleet, Outbox
+from ._support import CONSOLE, Contract, FakeClock, Fleet, Outbox
 
 
 @pytest.fixture
@@ -87,9 +87,11 @@ def watch(app: FastAPI) -> Watch:
 
 @pytest.fixture
 async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    """An HTTP client on the application."""
+    """An HTTP client on the application, sending the Console's CSRF header."""
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://fleet") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://fleet", headers=CONSOLE
+    ) as http:
         yield http
 
 

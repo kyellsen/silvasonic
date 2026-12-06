@@ -13,7 +13,8 @@ listener of its own (:mod:`silvasonic.fleet.listeners`):
     does not exist there and answers ``404``.
 *   :func:`admin_app` answers the whole contract: reading, deleting a
     station, station tokens.  Its listener binds to loopback unless
-    configured otherwise.
+    configured otherwise, and a request there that changes something needs
+    the Console's CSRF header.
 
 So a reverse proxy that forwards more than it should reaches a ``404``,
 not the station list or the token list.  The server terminates no TLS and
@@ -36,6 +37,7 @@ from fastapi.responses import JSONResponse
 from silvasonic.api.problems import ApiError, problem_response, register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
+from silvasonic.fleet.csrf import CsrfMiddleware
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.listening import Listening
@@ -178,7 +180,11 @@ type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
 
 def _application(
-    server: FleetServer, routers: Iterable[APIRouter], lifespan: Lifespan | None = None
+    server: FleetServer,
+    routers: Iterable[APIRouter],
+    lifespan: Lifespan | None = None,
+    *,
+    csrf: bool = False,
 ) -> FastAPI:
     app = FastAPI(
         title="Silvasonic Fleet API",
@@ -200,6 +206,10 @@ def _application(
     app.state.uploads = server.uploads
     app.state.report_attempts = server.report_attempts
     app.state.monotonic = server.monotonic
+    if csrf:
+        # Added first, so it runs inside RequestIdMiddleware: its refusal
+        # carries the request id.
+        app.add_middleware(CsrfMiddleware)
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
     app.exception_handler(OperationalError)(_database_unavailable)
@@ -214,8 +224,12 @@ def public_app(server: FleetServer) -> FastAPI:
 
 
 def admin_app(server: FleetServer, *, lifespan: Lifespan | None = None) -> FastAPI:
-    """The application of the loopback listener: the whole contract."""
-    app = _application(server, [admin_router], lifespan)
+    """The application of the loopback listener: the whole contract.
+
+    A request that changes something needs ``X-Silvasonic-Csrf: 1``
+    (:mod:`silvasonic.fleet.csrf`).
+    """
+    app = _application(server, [admin_router], lifespan, csrf=True)
     app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)
     return app
 

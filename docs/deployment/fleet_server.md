@@ -32,7 +32,7 @@ The server listens twice ([ADR-0047 §2.3](../adr/0047-fleet-stage-1-status-repo
 | Public | `POST /api/v1/reports`, `GET /api/v1/info`, `GET /api/v1/health`; every other path is `404` | every address, port 8000 | `SILVASONIC_FLEET_SERVER_HOST`, `_PORT` |
 | Reading and administration | The whole Fleet API and the Console: the station list, deleting a station, station tokens | loopback, port 8001 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`, `_ADMIN_PORT` |
 
-The second listener asks nobody for a password. It listens on loopback behind the proxy's login, or on a private address the operator alone reaches, such as the machine's tailnet address; never on a public one. The server logs a warning when it is bound to every address.
+The second listener asks nobody for a password. It listens on loopback behind the proxy's login, or on a private address the operator alone reaches, such as the machine's tailnet address; never on a public one. The server logs a warning when it is bound to every address. A request there that changes something must carry `X-Silvasonic-Csrf: 1`, as the Console sends it, or it is refused with `403`; a script that deletes a station or creates a token over HTTP sends the header too. The token command inside the container needs none of this.
 
 | Need | Why | On a VM | On a home machine (`brain`) |
 | --- | --- | --- | --- |
