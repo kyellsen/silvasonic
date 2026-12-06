@@ -8,6 +8,7 @@ what it does with a change is shown in the Controller's own tests
 changes, and only in the four fields a client writes.
 """
 
+import json
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -18,6 +19,7 @@ import httpx
 import pytest
 import structlog
 import yaml
+from silvasonic.api.deps import get_session
 from silvasonic.core.database import session as database_session
 from silvasonic.core.database.models import Microphone
 from sqlalchemy import select, update
@@ -199,6 +201,61 @@ class TestUpdateMicrophone:
         assert response.status_code == 200, response.text
         assert response.json()["connection_state"] == "disconnected"
 
+    async def test_back_to_pending(self, writable: httpx.AsyncClient, station: Station) -> None:
+        """An enrolled microphone may go back to ``pending``; it keeps its profile."""
+        mic = await _added(station, profile_slug=SLUG)
+        before = await _row(station, mic.id)
+        response = await _patch(writable, mic.id, {"enrollment_state": "pending"})
+        assert response.status_code == 200, response.text
+        assert response.json()["enrollment_state"] == "pending"
+        assert await _row(station, mic.id) == {**before, "enrollment_state": "pending"}
+
+    @pytest.mark.parametrize(
+        ("available", "state", "reason"),
+        [(True, "failed", "no_heartbeat"), (False, "unknown", None)],
+        ids=["heartbeats-read", "heartbeats-unavailable"],
+    )
+    async def test_recording_state_right_after_enabling(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        contract: dict[str, Any],
+        available: bool,
+        state: str,
+        reason: str | None,
+    ) -> None:
+        """The answer is read before the Controller acts: no Recorder has reported yet."""
+        mic = await _added(station, profile_slug=SLUG, enabled=False)
+        assert (await writable.get(_url(mic.id))).json()["recording"]["state"] == "stopped"
+        status.available = available
+        response = await _patch(writable, mic.id, {"enabled": True}, "*")
+        assert response.status_code == 200, response.text
+        assert_conforms(contract, response)
+        recording = response.json()["recording"]
+        assert (recording["state"], recording.get("failure_reason")) == (state, reason)
+
+    async def test_answer_needs_no_read_after_the_commit(
+        self, station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+    ) -> None:
+        """A failing read session cannot turn a stored change into an error."""
+        mic = await _added(station, name="Teich")
+        app, engines = _app(status, workspace, tmp_path)
+
+        async def broken() -> AsyncIterator[Any]:
+            raise RuntimeError("read engine down")
+            yield  # pragma: no cover - makes this a generator dependency
+
+        app.dependency_overrides[get_session] = broken
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+            response = await _patch(http, mic.id, {"name": "Hecke"}, "*")
+        for engine in engines:
+            await engine.dispose()
+        assert response.status_code == 200, response.text
+        assert response.json()["name"] == "Hecke"
+        assert (await _row(station, mic.id))["name"] == "Hecke"
+
     async def test_get_names_the_version(
         self, client: httpx.AsyncClient, station: Station, contract: dict[str, Any]
     ) -> None:
@@ -313,6 +370,53 @@ class TestRefused:
         assert _writes(logs) == []
         assert await _row(station, mic.id) == before
 
+    async def test_star_does_not_lift_the_lock(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``If-Match: *`` passes the version, not the profile check: still 409."""
+        mic = await _added(station, profile_slug=SLUG)
+        before = await _row(station, mic.id)
+        response = await _patch(writable, mic.id, {"profile_slug": OTHER_SLUG}, "*")
+        _assert_problem(response, 409, "profile_assigned")
+        assert await _row(station, mic.id) == before
+
+    async def test_profile_that_does_not_validate(
+        self, writable: httpx.AsyncClient, station: Station, contract: dict[str, Any]
+    ) -> None:
+        """422 ``invalid_profile``: no Recorder could start with it, so it is not taken."""
+        await station.add(profile("broken_profile", sample_rate_hz=0))
+        mic = await _added(station, enrollment_state="pending", profile_slug=None)
+        before = await _row(station, mic.id)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(
+                writable, mic.id, {"profile_slug": "broken_profile", "enrollment_state": "enrolled"}
+            )
+        _assert_problem(response, 422, "validation_failed")
+        assert_conforms(contract, response)
+        error = response.json()["errors"][0]
+        assert (error["pointer"], error["code"]) == ("/profile_slug", "invalid_profile")
+        assert _writes(logs) == []
+        assert await _row(station, mic.id) == before
+
+    @pytest.mark.parametrize(
+        "body", [[], None, "Teich", 1], ids=["array", "null", "string", "number"]
+    )
+    async def test_body_that_is_no_object(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        contract: dict[str, Any],
+        body: Any,
+    ) -> None:
+        """A merge patch of a microphone is an object; anything else is 422."""
+        mic = await _added(station)
+        before = await _row(station, mic.id)
+        headers = {**MERGE_PATCH, "If-Match": "*"}
+        response = await writable.patch(_url(mic.id), content=json.dumps(body), headers=headers)
+        _assert_problem(response, 422, "validation_failed")
+        assert_conforms(contract, response)
+        assert await _row(station, mic.id) == before
+
     @pytest.mark.parametrize(
         ("stored", "body", "pointer", "code"),
         [
@@ -389,7 +493,7 @@ class TestRefused:
             "long-slug",
             "number-slug",
             "read-only-field",
-            "unknown-nested-field",
+            "read-only-object",
         ],
     )
     async def test_invalid_body(
