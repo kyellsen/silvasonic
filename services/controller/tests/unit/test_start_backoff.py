@@ -286,5 +286,15 @@ class TestDefer:
         backoff.defer([spec.name])
         assert backoff.admit([spec], set(), now=2.0).specs == []
 
+    def test_a_deferred_start_seen_running_counts_its_next_end(self) -> None:
+        """Podman finished the start after all: a crash soon after it is a short run."""
+        backoff = StartBackoff()
+        spec = _spec()
+        backoff.admit([spec], set(), now=0.0)
+        backoff.defer([spec.name])  # the start's answer timed out
+        backoff.admit([spec], {spec.name}, now=1.0)  # running after all
+        admission = backoff.admit([spec], set(), now=30.0)  # and gone again
+        assert [run.name for run in admission.short_runs] == [spec.name]
+
     def test_defer_of_an_unknown_name_does_nothing(self) -> None:
         StartBackoff().defer(["never-seen"])
