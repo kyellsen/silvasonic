@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.controller.device_scanner import (
@@ -21,6 +24,7 @@ from silvasonic.controller.device_scanner import (
     DeviceScanner,
 )
 from silvasonic.controller.microphone_repository import upsert_microphone
+from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -277,3 +281,74 @@ stream:
         assert hardware["alsa_device"] == "hw:2,0", "ALSA device string did not update!"
         assert hardware["alsa_card_index"] == 2, "ALSA card index did not update!"
         assert hardware["usb_bus_path"] == "1-1.2", "USB bus path did not update!"
+
+
+@contextmanager
+def _sysfs(tmp_path: Path, serial: str) -> Generator[Path]:
+    """``/sys/class/sound/card2`` in a tmp tree: a USB device ``16d0:0b40`` at port ``1-3.2``.
+
+    Yields the device's ``serial`` file.
+    """
+    usb_parent = tmp_path / "sys" / "1-3.2"
+    card_dir = usb_parent / "sound" / "card2"
+    card_dir.mkdir(parents=True)
+    subsystem = tmp_path / "sys" / "bus" / "usb"
+    subsystem.mkdir(parents=True)
+    (usb_parent / "subsystem").symlink_to(subsystem)
+    (usb_parent / "uevent").write_text("DEVTYPE=usb_device\nDRIVER=usb\n")
+    (usb_parent / "idVendor").write_text("16d0\n")
+    (usb_parent / "idProduct").write_text("0b40\n")
+    (usb_parent / "serial").write_text(serial + "\n")
+
+    card_link = MagicMock()
+    card_link.exists.return_value = True
+    card_link.resolve.return_value = card_dir
+    with patch("silvasonic.controller.device_scanner.Path") as path_cls:
+        path_cls.side_effect = lambda p: card_link if str(p).startswith("/sys/") else Path(p)
+        yield usb_parent / "serial"
+
+
+class TestACardUnreadableForOneScan:
+    """Through ``DeviceScanner.scan()`` on a tmp sysfs and the reconciler into the database."""
+
+    async def test_it_is_the_same_microphone_once_readable_again(
+        self, tmp_path: Path, station_db: Path
+    ) -> None:
+        """An unreadable ``serial`` makes the card unknown, not a new, port-bound microphone."""
+        cards = tmp_path / "cards"
+        cards.write_text(" 2 [M500            ]: USB-Audio - Pettersson M500\n")
+        loop = ReconciliationLoop(
+            MagicMock(),
+            device_scanner=DeviceScanner(cards_path=cards),
+            interval=1.0,
+            grace_period_s=0.0,
+        )
+        engine = create_station_engine(station_db)
+
+        async def microphones() -> list[tuple[str, str]]:
+            async with engine.connect() as conn:
+                rows = await conn.execute(
+                    text("SELECT hardware_id, connection_state FROM microphones")
+                )
+                return [(row[0], row[1]) for row in rows]
+
+        try:
+            with _sysfs(tmp_path, serial="ABC123") as serial:
+                assert await loop.scan_and_sync_devices() == 1
+                assert await microphones() == [("16d0-0b40-ABC123", "connected")]
+
+                serial.chmod(0o000)
+                try:
+                    assert await loop.scan_and_sync_devices() == 0
+                finally:
+                    serial.chmod(0o644)
+                assert loop._unknown_cards == [2]
+                assert await microphones() == [("16d0-0b40-ABC123", "connected")], (
+                    "no new row, none disconnected"
+                )
+
+                assert await loop.scan_and_sync_devices() == 1
+                assert loop._unknown_cards == []
+                assert await microphones() == [("16d0-0b40-ABC123", "connected")]
+        finally:
+            await engine.dispose()

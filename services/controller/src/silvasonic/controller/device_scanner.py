@@ -3,12 +3,23 @@
 Enumerates ALSA cards from ``/proc/asound/cards``, correlates each with its
 USB parent via ``sysfs``, and produces a :class:`DeviceInfo` for every
 USB-audio device found.
+
+**A read error is never "no device".**  A card list that cannot be read
+raises :class:`DeviceScanError`: which microphones are connected is then
+unknown, and the reconciler stops no Recorder for that cycle instead of
+taking every microphone for unplugged.  A USB-Audio card whose sysfs data
+cannot be read whole is unknown in this scan (:attr:`ScanResult.unknown_cards`): it is
+skipped instead of getting a different stable device id (a port-bound or
+``alsa-cardN`` id would make it a new microphone, and the old one look
+unplugged).  An attribute that does not exist is no error: many devices have
+no ``serial``.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import structlog
@@ -27,6 +38,14 @@ _CARDS_PATH = Path("/proc/asound/cards")
 _CARD_RE = re.compile(
     r"^\s*(?P<index>\d+)\s+\[(?P<id>[^\]]+)\]\s*:\s*(?P<driver>\S+)\s*-\s*(?P<name>.+)$",
 )
+
+
+class DeviceScanError(Exception):
+    """The ALSA card list could not be read: which devices are connected is unknown."""
+
+
+class CardUnreadableError(Exception):
+    """A card's sysfs data could not be read whole: which device it is, is unknown."""
 
 
 class DeviceInfo(BaseModel):
@@ -48,7 +67,9 @@ class DeviceInfo(BaseModel):
         Priority:
         1. ``{vendor}-{product}-{serial}`` — globally unique
         2. ``{vendor}-{product}-port{bus_path}`` — port-bound
-        3. ``alsa-card{index}`` — fallback (unstable across reboots)
+        3. ``alsa-card{index}`` — only for an object built by hand (tests):
+           :meth:`DeviceScanner.scan` never builds one without vendor and
+           product id and port, it lists such a card as unknown instead.
         """
         if self.usb_vendor_id and self.usb_product_id and self.usb_serial:
             return f"{self.usb_vendor_id}-{self.usb_product_id}-{self.usb_serial}"
@@ -98,11 +119,18 @@ def parse_asound_cards(text: str) -> list[dict[str, str | int]]:
 
 
 def _read_sysfs(path: Path) -> str | None:
-    """Read a sysfs attribute file, return stripped text or ``None``."""
+    """Read a sysfs attribute file: its stripped text, or ``None`` if absent or empty.
+
+    Raises:
+        CardUnreadableError: The file exists but cannot be read
+            (permission, I/O error).
+    """
     try:
         return path.read_text().strip() or None
-    except FileNotFoundError, PermissionError, OSError:
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise CardUnreadableError(f"{path}: {e}") from e
 
 
 def _get_usb_info_for_card(card_index: int) -> UsbInfo:
@@ -113,14 +141,19 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
     ``DEVTYPE=usb_device``).
 
     Returns:
-        :class:`UsbInfo` with populated fields if the card is a USB
-        device, or all-``None`` defaults otherwise.
+        :class:`UsbInfo` of the USB parent device.
+
+    Raises:
+        CardUnreadableError: The card is gone from sysfs, has no USB parent,
+            its vendor or product id cannot be read, the device went away
+            while being read, or the walk failed.  Its identity is unknown.
     """
     result = UsbInfo()
 
     card_path = Path(f"/sys/class/sound/card{card_index}")
     if not card_path.exists():
-        return result
+        msg = f"card{card_index}: not in sysfs"
+        raise CardUnreadableError(msg)
 
     try:
         # Resolve symlink to real sysfs device path
@@ -140,17 +173,39 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
                         result.product_id = _read_sysfs(current / "idProduct")
                         result.serial = _read_sysfs(current / "serial")
                         result.bus_path = current.name  # e.g. "1-3.2"
+                        # Every USB device has both ids; one missing, or the
+                        # device gone now, means it went away while being
+                        # read, and a missing serial may be part of that.
+                        if not (result.vendor_id and result.product_id) or not current.exists():
+                            msg = f"card{card_index}: USB device went away while being read"
+                            raise CardUnreadableError(msg)
                         return result
             current = current.parent
-    except Exception:
-        log.exception("device_scanner.usb_lookup_failed", card_index=card_index)
+    except CardUnreadableError:
+        raise
+    except Exception as e:
+        # Debug: the reconciler logs the reason once, when the card turns unknown
+        log.debug("device_scanner.usb_lookup_failed", card_index=card_index, exc_info=True)
+        raise CardUnreadableError(f"card{card_index}: {type(e).__name__}: {e}") from e
 
-    return result
+    msg = f"card{card_index}: no USB parent device in sysfs"
+    raise CardUnreadableError(msg)
 
 
 # ---------------------------------------------------------------------------
 # DeviceScanner
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class ScanResult:
+    """One scan: the devices identified, and the USB-Audio cards that were not."""
+
+    devices: list[DeviceInfo] = field(default_factory=list)
+    #: ALSA indexes of USB-Audio cards whose identity could not be read.
+    unknown_cards: list[int] = field(default_factory=list)
+    #: Why each of ``unknown_cards`` could not be read, by ALSA index.
+    errors: dict[int, str] = field(default_factory=dict)
 
 
 class DeviceScanner:
@@ -160,23 +215,26 @@ class DeviceScanner:
         """Initialize with path to ALSA cards file."""
         self._cards_path = cards_path
 
-    def scan_all(self) -> list[DeviceInfo]:
-        """Enumerate all USB-Audio devices currently connected.
+    def scan(self) -> ScanResult:
+        """Enumerate the USB-Audio devices connected now.
 
-        Reads ``/proc/asound/cards``, filters for USB-Audio drivers,
-        and enriches each card with USB info from sysfs.
+        Reads ``/proc/asound/cards``, filters for USB-Audio drivers, and
+        enriches each card with USB info from sysfs.  A card whose sysfs data
+        cannot be read whole is listed in ``unknown_cards`` instead.
 
-        Returns:
-            List of :class:`DeviceInfo` for all USB-Audio cards found.
+        Raises:
+            DeviceScanError: The card list cannot be read (missing, permission,
+                I/O error).
         """
         try:
             text = self._cards_path.read_text()
-        except FileNotFoundError:
-            log.warning("device_scanner.cards_not_found", path=str(self._cards_path))
-            return []
+        except OSError as e:
+            # The reconciler logs a change of this state, not every scan
+            log.debug("device_scanner.cards_unreadable", path=str(self._cards_path), error=str(e))
+            raise DeviceScanError(f"{self._cards_path}: {e}") from e
 
         cards = parse_asound_cards(text)
-        devices: list[DeviceInfo] = []
+        result = ScanResult()
 
         for card in cards:
             driver = str(card["driver"])
@@ -184,7 +242,14 @@ class DeviceScanner:
                 continue
 
             index = int(card["index"])
-            usb = _get_usb_info_for_card(index)
+            try:
+                usb = _get_usb_info_for_card(index)
+            except CardUnreadableError as e:
+                # Debug: the reconciler logs a change of the unknown cards
+                log.debug("device_scanner.card_unknown", card_index=index, error=str(e))
+                result.unknown_cards.append(index)
+                result.errors[index] = str(e)[:200]
+                continue
 
             info = DeviceInfo(
                 alsa_card_index=index,
@@ -195,7 +260,19 @@ class DeviceScanner:
                 usb_serial=usb.serial,
                 usb_bus_path=usb.bus_path,
             )
-            devices.append(info)
+            result.devices.append(info)
 
-        log.debug("device_scanner.scan_complete", devices_found=len(devices))
-        return devices
+        log.debug(
+            "device_scanner.scan_complete",
+            devices_found=len(result.devices),
+            unknown_cards=result.unknown_cards,
+        )
+        return result
+
+    def scan_all(self) -> list[DeviceInfo]:
+        """The devices :meth:`scan` identifies; cards it could not identify are left out.
+
+        Raises:
+            DeviceScanError: The card list cannot be read.
+        """
+        return self.scan().devices

@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.controller.device_scanner import (
+    CardUnreadableError,
     DeviceInfo,
+    DeviceScanError,
     DeviceScanner,
     UsbInfo,
     _get_usb_info_for_card,
@@ -149,12 +151,13 @@ class TestReadSysfs:
         assert _read_sysfs(f) is None
 
     def test_read_permission_error(self, tmp_path: Any) -> None:
-        """Returns None when file has no read permissions."""
+        """A file that exists but cannot be read is an error, not an absent attribute."""
         f = tmp_path / "protected"
         f.write_text("secret")
         f.chmod(0o000)
         try:
-            assert _read_sysfs(f) is None
+            with pytest.raises(CardUnreadableError):
+                _read_sysfs(f)
         finally:
             f.chmod(0o644)  # Restore for cleanup
 
@@ -167,7 +170,7 @@ class TestGetUsbInfoForCard:
     """Tests for _get_usb_info_for_card (sysfs USB parent lookup)."""
 
     def test_card_path_not_found(self) -> None:
-        """Returns empty UsbInfo when /sys/class/sound/cardN does not exist."""
+        """A card gone from sysfs (unplugged while scanned) is unknown, not id-less."""
         with patch(
             "silvasonic.controller.device_scanner.Path",
         ) as mock_path_cls:
@@ -175,10 +178,8 @@ class TestGetUsbInfoForCard:
             mock_card_path.exists.return_value = False
             mock_path_cls.return_value = mock_card_path
 
-            result = _get_usb_info_for_card(99)
-
-        assert result.vendor_id is None
-        assert result.product_id is None
+            with pytest.raises(CardUnreadableError):
+                _get_usb_info_for_card(99)
 
     def test_usb_parent_found(self, tmp_path: Any) -> None:
         """Returns populated UsbInfo when USB parent is found in sysfs tree."""
@@ -216,7 +217,7 @@ class TestGetUsbInfoForCard:
         assert result.bus_path == "1-3.2"
 
     def test_no_usb_subsystem(self, tmp_path: Any) -> None:
-        """Returns empty UsbInfo when no USB subsystem is found."""
+        """A USB-Audio card without a USB parent in sysfs is unknown."""
         # card_dir is at root of tmp_path — no USB parent above
         card_dir = tmp_path / "card0"
         card_dir.mkdir()
@@ -229,12 +230,11 @@ class TestGetUsbInfoForCard:
             real_card_path.resolve.return_value = card_dir
             mock_path_cls.return_value = real_card_path
 
-            result = _get_usb_info_for_card(0)
+            with pytest.raises(CardUnreadableError):
+                _get_usb_info_for_card(0)
 
-        assert result.vendor_id is None
-
-    def test_exception_returns_empty(self) -> None:
-        """Returns empty UsbInfo on unexpected exceptions (logged)."""
+    def test_exception_makes_the_card_unknown(self) -> None:
+        """An unexpected error while walking sysfs makes the card unknown (logged)."""
         with (
             patch(
                 "silvasonic.controller.device_scanner.Path",
@@ -246,10 +246,8 @@ class TestGetUsbInfoForCard:
             mock_card_path.resolve.side_effect = RuntimeError("unexpected")
             mock_path_cls.return_value = mock_card_path
 
-            result = _get_usb_info_for_card(7)
-
-        assert result.vendor_id is None
-        assert result.product_id is None
+            with pytest.raises(CardUnreadableError):
+                _get_usb_info_for_card(7)
 
 
 # ===========================================================================
@@ -294,7 +292,99 @@ class TestDeviceScanner:
         assert devices == []
 
     def test_scan_all_file_not_found(self, tmp_path: Any) -> None:
-        """scan_all returns empty list when /proc/asound/cards doesn't exist."""
+        """A missing card list is unknown, never "no devices"."""
         scanner = DeviceScanner(cards_path=tmp_path / "nonexistent")
-        devices = scanner.scan_all()
-        assert devices == []
+        with pytest.raises(DeviceScanError):
+            scanner.scan_all()
+
+
+# ===========================================================================
+# Read errors: unknown, never "no device" or a different id
+# ===========================================================================
+def _usb_tree(tmp_path: Any, **attrs: str) -> Any:
+    """A fake sysfs tree ``1-3.2/sound/card2`` with the given USB attributes."""
+    usb_parent = tmp_path / "1-3.2"
+    card_dir = usb_parent / "sound" / "card2"
+    card_dir.mkdir(parents=True)
+    subsystem_target = tmp_path / "bus" / "usb"
+    subsystem_target.mkdir(parents=True)
+    (usb_parent / "subsystem").symlink_to(subsystem_target)
+    (usb_parent / "uevent").write_text("DEVTYPE=usb_device\nDRIVER=usb\n")
+    for name, value in attrs.items():
+        (usb_parent / name).write_text(value + "\n")
+    return usb_parent, card_dir
+
+
+def _lookup(card_dir: Any) -> UsbInfo:
+    with patch("silvasonic.controller.device_scanner.Path") as mock_path_cls:
+        real_card_path = MagicMock()
+        real_card_path.exists.return_value = True
+        real_card_path.resolve.return_value = card_dir
+        mock_path_cls.side_effect = lambda p: (
+            real_card_path if "/sys/" in str(p) else type(card_dir)(p)
+        )
+        return _get_usb_info_for_card(2)
+
+
+@pytest.mark.unit
+class TestReadErrors:
+    def test_a_device_without_serial_is_identified_by_its_port(self, tmp_path: Any) -> None:
+        """An attribute that does not exist is no error."""
+        _, card_dir = _usb_tree(tmp_path, idVendor="16d0", idProduct="0b40")
+        usb = _lookup(card_dir)
+        assert (usb.vendor_id, usb.product_id, usb.serial, usb.bus_path) == (
+            "16d0",
+            "0b40",
+            None,
+            "1-3.2",
+        )
+
+    def test_an_unreadable_serial_makes_the_card_unknown(self, tmp_path: Any) -> None:
+        """Not a serial-less device: its id would change from serial- to port-bound."""
+        usb_parent, card_dir = _usb_tree(
+            tmp_path, idVendor="16d0", idProduct="0b40", serial="ABC123"
+        )
+        (usb_parent / "serial").chmod(0o000)
+        try:
+            with pytest.raises(CardUnreadableError):
+                _lookup(card_dir)
+        finally:
+            (usb_parent / "serial").chmod(0o644)
+
+    def test_a_missing_vendor_id_makes_the_card_unknown(self, tmp_path: Any) -> None:
+        """Every USB device has both ids: one missing means it went away while read."""
+        _, card_dir = _usb_tree(tmp_path, idProduct="0b40", serial="ABC123")
+        with pytest.raises(CardUnreadableError):
+            _lookup(card_dir)
+
+    def test_an_unreadable_card_list_raises(self, tmp_path: Any) -> None:
+        cards = tmp_path / "cards"
+        cards.write_text(" 2 [UltraMic384K    ]: USB-Audio - UltraMic 384K\n")
+        cards.chmod(0o000)
+        try:
+            with pytest.raises(DeviceScanError):
+                DeviceScanner(cards_path=cards).scan()
+        finally:
+            cards.chmod(0o644)
+
+    def test_an_unknown_card_is_skipped_and_reported(self, tmp_path: Any) -> None:
+        cards = tmp_path / "cards"
+        cards.write_text(
+            " 1 [UltraMic384K    ]: USB-Audio - UltraMic 384K\n"
+            " 2 [M500            ]: USB-Audio - Pettersson M500\n"
+        )
+
+        def lookup(index: int) -> UsbInfo:
+            if index == 2:
+                raise CardUnreadableError("card2: not in sysfs")
+            return UsbInfo(vendor_id="0869", product_id="0389", serial="34F", bus_path="1-2")
+
+        with patch(
+            "silvasonic.controller.device_scanner._get_usb_info_for_card", side_effect=lookup
+        ):
+            result = DeviceScanner(cards_path=cards).scan()
+            devices = DeviceScanner(cards_path=cards).scan_all()
+
+        assert [d.stable_device_id for d in result.devices] == ["0869-0389-34F"]
+        assert result.unknown_cards == [2]
+        assert [d.stable_device_id for d in devices] == ["0869-0389-34F"]
