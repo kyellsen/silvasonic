@@ -20,7 +20,7 @@
 	}
 }
 
-fleet.example.org {  # <- the server's DNS name
+fleet.example.org {  # <- the server's DNS name, also in .env (ADMIN_HOSTNAMES)
 	@station path /api/v1/reports /api/v1/info /api/v1/health
 	handle @station {
 		request_body {
