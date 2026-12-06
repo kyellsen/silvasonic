@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from fastapi import APIRouter, Response
-from pydantic import ValidationError
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
     ANALYSIS_LAG,
@@ -49,7 +48,7 @@ from silvasonic.core.database.models import Microphone, Module, Recording, Setti
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
-from silvasonic.core.schemas.settings import StationSettings
+from silvasonic.core.schemas.settings import StationSettings, valid_section
 from sqlalchemy import ColumnElement, Integer, String, and_, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -105,24 +104,22 @@ def _not_set_up() -> ApiError:
     )
 
 
-def settings_of(value: Mapping[str, Any]) -> StationSettings:
-    """The stored ``station`` section, without the fields that fail validation.
+def settings_of(value: Any) -> StationSettings:
+    """The stored ``station`` section, each field the model refuses at its default.
 
-    A stored value the model refuses — a latitude beyond ±90°, say — is
-    logged and read as unset, so the station's routes answer instead of
-    failing; an unusable location then shows as a missing one.
+    Core's rule for every service (:func:`valid_section`): a stored value the
+    model refuses — a latitude beyond ±90°, say — costs that field alone, so
+    the station's routes answer instead of failing, and an unusable location
+    shows as a missing one.  The API runs on no earlier value, so a refused
+    field takes the default, as a service does at its first start.
     """
-    stored = dict(value)
-    for _ in range(len(stored) + 1):
-        try:
-            return StationSettings.model_validate(stored)
-        except ValidationError as error:
-            invalid = {str(problem["loc"][0]) for problem in error.errors() if problem["loc"]}
-            logger.warning("api.station_settings_invalid", fields=sorted(invalid))
-            if not invalid & stored.keys():
-                break
-            stored = {key: item for key, item in stored.items() if key not in invalid}
-    return StationSettings()
+    settings, rejected = valid_section(StationSettings, value, None)
+    if rejected:
+        # Field names only: a refused value may be anything the row holds.
+        logger.warning(
+            "api.station_settings_invalid", fields=sorted({field.field for field in rejected})
+        )
+    return settings
 
 
 async def station_settings(session: AsyncSession) -> StationSettings:
