@@ -14,6 +14,7 @@ from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.database.pull import MAX_ATTEMPTS
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
 from silvasonic.core.schemas.settings import BirdnetSettings
+from silvasonic.test_utils.loops import budgeted
 
 
 @pytest.mark.unit
@@ -322,7 +323,7 @@ class TestLoopPacing:
         self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
     ) -> None:
         """Nothing to claim, three times: three waits of the polling interval."""
-        with patch.object(service, "_claim_next_recording", new=AsyncMock(return_value=None)):
+        with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
             sleep = loop_sleep(service, shutdown_after=3)
             await service.run()
 
@@ -335,7 +336,9 @@ class TestLoopPacing:
     ) -> None:
         """Every failed cycle waits the retry interval before the next."""
         with patch.object(
-            service, "_claim_next_recording", new=AsyncMock(side_effect=RuntimeError("locked"))
+            service,
+            "_claim_next_recording",
+            new=AsyncMock(side_effect=budgeted(RuntimeError("locked"))),
         ):
             sleep = loop_sleep(service, shutdown_after=3)
             await service.run()
@@ -370,7 +373,9 @@ class TestAttempts:
         finish = AsyncMock()
         with (
             patch.object(
-                service, "_claim_next_recording", new=AsyncMock(side_effect=[recording, None])
+                service,
+                "_claim_next_recording",
+                new=AsyncMock(side_effect=budgeted([recording, None])),
             ),
             patch.object(service, "_process_recording", new=process),
             patch.object(service, "_finish_recording", new=finish),
