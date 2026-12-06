@@ -6,7 +6,7 @@ from typing import Annotated
 import httpx
 import pytest
 from fastapi import FastAPI, Query
-from silvasonic.api.problems import (
+from silvasonic.apikit.problems import (
     PROBLEM_MEDIA_TYPE,
     PROBLEM_TYPE_BASE,
     ApiError,
@@ -17,7 +17,7 @@ from silvasonic.api.problems import (
     pointer,
     register_problem_handlers,
 )
-from silvasonic.api.request_id import HEADER, RequestIdMiddleware
+from silvasonic.apikit.request_id import HEADER, RequestIdMiddleware
 from sqlalchemy.exc import OperationalError
 
 

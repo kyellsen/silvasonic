@@ -14,9 +14,9 @@ contracts of the architecture review (2026-12-06, section 7, G1):
     of imports a module runs when it is loaded;
 *   the fleet server imports neither the station's models, its settings
     schemas nor ``core.redis``;
-*   ``silvasonic.analysis`` is imported by the analyzers only, and
-    ``silvasonic.apikit`` imports no station model (both packages are
-    planned, R2 and R3: the rules hold from their first file).
+*   ``silvasonic.analysis`` is imported by the analyzers only (planned,
+    R2: the rule holds from its first file), and ``silvasonic.apikit``
+    imports neither a service nor a station model.
 
 A direct import counts wherever it stands, inside a function or under
 ``TYPE_CHECKING`` too.  The chains of the Recorder and the Fleet Agent
@@ -69,30 +69,7 @@ DATABASE = ("silvasonic.core.database", "sqlalchemy", "aiosqlite", "sqlite3")
 
 #: Edges that break a rule today, ``(importing module, imported module)``,
 #: by group; each group's name says why it is there and when it falls.
-EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {
-    "The fleet server is built on the Station API's HTTP pieces. Falls when they "
-    "have moved into silvasonic.apikit (R3) and the fleet server imports no "
-    "silvasonic.api module.": frozenset(
-        {
-            ("silvasonic.fleet.app", "silvasonic.api.problems"),
-            ("silvasonic.fleet.app", "silvasonic.api.request_id"),
-            ("silvasonic.fleet.csrf", "silvasonic.api.problems"),
-            ("silvasonic.fleet.hosts", "silvasonic.api.problems"),
-            ("silvasonic.fleet.reports", "silvasonic.api.problems"),
-            ("silvasonic.fleet.routes.alerts", "silvasonic.api.pagination"),
-            ("silvasonic.fleet.routes.alerts", "silvasonic.api.params"),
-            ("silvasonic.fleet.routes.alerts", "silvasonic.api.problems"),
-            ("silvasonic.fleet.routes.meta", "silvasonic.api.problems"),
-            ("silvasonic.fleet.routes.reports", "silvasonic.api.problems"),
-            ("silvasonic.fleet.routes.stations", "silvasonic.api.pagination"),
-            ("silvasonic.fleet.routes.stations", "silvasonic.api.params"),
-            ("silvasonic.fleet.routes.stations", "silvasonic.api.problems"),
-            ("silvasonic.fleet.routes.tokens", "silvasonic.api.pagination"),
-            ("silvasonic.fleet.routes.tokens", "silvasonic.api.params"),
-            ("silvasonic.fleet.routes.tokens", "silvasonic.api.problems"),
-        }
-    ),
-}
+EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {}
 
 
 @dataclass(frozen=True)
@@ -172,9 +149,12 @@ RULES = (
         allowed_importers=("silvasonic.analysis", "silvasonic.birdnet", "silvasonic.bats"),
     ),
     Rule(
-        "silvasonic.apikit imports no station model",
+        "silvasonic.apikit imports no service and no station model",
         ("silvasonic.apikit",),
-        ("silvasonic.core.database.models",),
+        (
+            "silvasonic.core.database.models",
+            *(f"silvasonic.{service}" for service in sorted(SERVICES)),
+        ),
     ),
 )
 

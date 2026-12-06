@@ -34,10 +34,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 2. UV installer (pinned version — must match all other Containerfiles)
 COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
-# 3. Copy workspace files (the server uses the HTTP plumbing of the api package)
+# 3. Copy workspace files (the HTTP pieces it shares with the Station API are
+#    in packages/apikit)
 COPY pyproject.toml uv.lock ./
 COPY packages/ packages/
-COPY services/api/ services/api/
 COPY services/fleet/ services/fleet/
 
 # 4. Install with uv

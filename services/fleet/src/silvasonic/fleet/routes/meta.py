@@ -1,7 +1,7 @@
 """Meta: ``GET /info`` and ``GET /health``."""
 
 from fastapi import APIRouter, Request
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core import __version__
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION

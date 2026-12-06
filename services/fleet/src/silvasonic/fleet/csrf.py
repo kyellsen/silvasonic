@@ -27,7 +27,7 @@ public listener has no such check; it serves nothing a browser could change.
 
 from urllib.parse import urlsplit
 
-from silvasonic.api.problems import ApiError, problem_response
+from silvasonic.apikit.problems import ApiError, problem_response
 from silvasonic.fleet.deps import API_PREFIX
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -74,7 +74,7 @@ def _refusal(scope: Scope) -> str | None:
 class CsrfMiddleware:
     """Refuse a request that changes something without proving the Console sent it.
 
-    It sits inside :class:`~silvasonic.api.request_id.RequestIdMiddleware`,
+    It sits inside :class:`~silvasonic.apikit.request_id.RequestIdMiddleware`,
     so its refusal carries the request id like every other problem document.
     """
 
