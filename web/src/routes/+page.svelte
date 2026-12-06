@@ -11,7 +11,7 @@ import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
-import { refreshDue } from "#lib/overview/refresh.ts";
+import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
@@ -92,9 +92,7 @@ function load(how: "anew" | "again"): void {
   read(storage, (signal) => call(api.GET("/storage", { signal })));
 }
 
-/** The window read last, and when. */
-let readKey: string | null = null;
-let readAt = 0;
+const pace = new ReadPace();
 
 // Reads anew when the range changes. As the clock ticks it reads the same
 // window again once the pause of its bucket has passed (overview/refresh.ts),
@@ -104,14 +102,8 @@ $effect(() => {
   const key = range.key;
   const now = range.now.getTime();
   untrack(() => {
-    if (key !== readKey) {
-      readKey = key;
-      readAt = now;
-      load("anew");
-    } else if (refreshDue(range.bucket, readAt, now, document.visibilityState === "visible")) {
-      readAt = now;
-      load("again");
-    }
+    const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
+    if (how) load(how);
   });
 });
 
