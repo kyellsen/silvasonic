@@ -1,7 +1,9 @@
 """Integration tests for UUIDv7 identifiers (ADR-0033) on SQLite (ADR-0037).
 
 The ORM generates ids in Python; the schema's column default builds an
-equivalent one for raw SQL. Runs through the shared ``station_db`` fixture.
+equivalent one for raw SQL. Each test gets a database file of its own in
+``tmp_path``: two of them commit microphones, 306 in all, and the database a
+test process shares (``station_db``) would hand them to the next test.
 """
 
 import asyncio
@@ -36,11 +38,9 @@ def _assert_v7(value: uuid.UUID) -> None:
 
 
 @pytest.fixture
-async def session_factory(
-    station_db: Path,
-) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """Session factory bound to the shared test database."""
-    engine = create_station_engine(station_db)
+async def session_factory(tmp_path: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Session factory on the test's own database."""
+    engine = create_station_engine(tmp_path / "silvasonic.db")
     yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     await engine.dispose()
 
