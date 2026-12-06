@@ -18,12 +18,15 @@ The state is read from those rows, and from the Upload Worker's health in
 the Processor's heartbeat:
 
 *   ``disabled`` — the module is switched off.
+*   ``failing`` — the ``sync`` section is one the model refuses, so the
+    Upload Worker uploads nothing (``config_invalid``); or the latest attempt
+    failed, or the Upload Worker reports itself unhealthy (no target, no
+    encryption key, a crash).
 *   ``unconfigured`` — on, but no remote target is set.
-*   ``failing`` — the latest attempt failed, or the Upload Worker reports
-    itself unhealthy (no target, no encryption key, a crash).
 *   ``idle`` — nothing waits.
 *   ``waiting_for_window`` — recordings wait, and now is outside the daily
-    upload window (UTC, as the Upload Worker reads it).
+    upload window, on the wall clock of ``station.timezone`` (UTC while none
+    is set), as the Upload Worker reads it.
 *   ``uploading`` — recordings wait, and the Upload Worker works through them.
 
 ``archive`` is the archive's budget (ADR-0040 §2.4), read from
@@ -41,7 +44,7 @@ is passed on.
 import json
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, tzinfo
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
@@ -51,7 +54,13 @@ from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.pagination import SortOrder, fetch_page
 from silvasonic.api.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
 from silvasonic.api.redaction import is_encrypted, is_secret_key
-from silvasonic.core.archive import archived_bytes, budget_state, period_bounds
+from silvasonic.core.archive import (
+    archived_bytes,
+    budget_state,
+    period_bounds,
+    station_zone,
+    within_window,
+)
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -60,7 +69,7 @@ from silvasonic.core.schemas.cloud_sync import (
     TARGET_FAILING_KIND,
     TARGET_FULL_KIND,
 )
-from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings, TimeWindow
+from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
 from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +101,13 @@ REASON_OF_KIND: Mapping[str, str] = {
 #: ``sync.failing``'s ``reason`` for a failed upload of no known kind: a
 #: missing file, a checksum mismatch, a refusal of that one file.
 UPLOAD_FAILED_REASON = "upload_failed"
+
+#: ``sync.failing``'s ``reason`` when the ``sync`` section is one the model
+#: refuses: the Upload Worker uploads nothing until it is corrected.
+CONFIG_INVALID_REASON = "config_invalid"
+
+#: Keys of the ``sync`` section a refused one still shows: where it uploads to.
+TARGET_KEYS = ("remote_type", "remote_name", "remote_config")
 
 #: ``sync.failing``'s ``reason`` when the Upload Worker reports a problem
 #: other than an ended batch (a crash, a missing encryption key).
@@ -155,21 +171,6 @@ def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
     )
 
 
-def within_window(window: TimeWindow | None, now: datetime) -> bool:
-    """Whether ``now`` lies in the daily upload window (UTC); ``None`` is always.
-
-    A window may cross midnight (``22:00`` to ``06:00``); one whose start equals
-    its end is empty, as the Upload Worker reads it.
-    """
-    if window is None:
-        return True
-    start, end = time.fromisoformat(window.start), time.fromisoformat(window.end)
-    current = now.astimezone(UTC).time()
-    if start <= end:
-        return start <= current < end
-    return current >= start or current < end
-
-
 def worker_problem(heartbeats: Heartbeats) -> str | None:
     """What the Upload Worker reports as wrong in the Processor's heartbeat."""
     for beat in heartbeats.of_service("processor"):
@@ -195,7 +196,8 @@ def failing_reason(problem: str | None, last_failure_kind: str | None) -> str:
     """Why the upload fails (``sync.failing``'s ``params.reason``, an open enum).
 
     The Upload Worker's own word comes first: the reason it ended its last
-    batch with, or ``worker_failed`` for any other problem it reports.
+    batch with, ``config_invalid`` for a ``sync`` section it refuses, or
+    ``worker_failed`` for any other problem it reports.
     Otherwise the ``kind`` of the newest failed upload: ``connection_error``,
     ``target_full``, ``target_failing`` for a streak of refusals, and
     ``upload_failed`` for a failure of no known kind.
@@ -207,30 +209,53 @@ def failing_reason(problem: str | None, last_failure_kind: str | None) -> str:
     return REASON_OF_KIND.get(last_failure_kind or "", UPLOAD_FAILED_REASON)
 
 
-async def sync_settings(session: AsyncSession) -> SyncSettings:
-    """The ``sync`` settings section; defaults if it is missing or unreadable.
+def target_only(value: object) -> SyncSettings:
+    """What a refused ``sync`` section still says: its target, nothing else.
 
-    ``archive`` is read on its own: an unreadable archive falls back to its
-    defaults without hiding the target.
+    The rest stays at the model's defaults for display only; nothing acts on
+    it, since the Upload Worker uploads nothing while the section is refused.
+    """
+    if not isinstance(value, Mapping):
+        return SyncSettings()
+    target = {key: value[key] for key in TARGET_KEYS if key in value}
+    try:
+        return SyncSettings.model_validate(target)
+    except ValidationError:
+        remote_type = value.get("remote_type")
+        return SyncSettings(remote_type=remote_type if isinstance(remote_type, str) else None)
+
+
+async def sync_section(session: AsyncSession) -> tuple[SyncSettings, bool]:
+    """The ``sync`` section as the Upload Worker reads it, and whether it is refused.
+
+    The worker's rule: one field the model refuses refuses the section, and
+    no default stands in for it (a broken window is not "always", a broken
+    budget not "no budget").  A refused section keeps its target
+    (:func:`target_only`), so ``target_state`` stays ``set`` and the stop is
+    reported as ``failing`` with ``config_invalid``.  A missing row is the
+    defaults, not refused.
     """
     row = await session.get(SettingsSection, "sync")
-    if row is None or not isinstance(row.value, Mapping):
-        return SyncSettings()
-    value = dict(row.value)
-    stored_archive = value.pop("archive", None)
+    if row is None:
+        return SyncSettings(), False
     try:
-        settings = SyncSettings.model_validate(value)
+        return SyncSettings.model_validate(row.value), False
     except ValidationError:
-        return SyncSettings()
-    try:
-        archive = (
-            ArchiveSettings.model_validate(stored_archive)
-            if stored_archive is not None
-            else ArchiveSettings()
-        )
-    except ValidationError:
-        archive = ArchiveSettings()
-    return settings.model_copy(update={"archive": archive})
+        return target_only(row.value), True
+
+
+async def sync_settings(session: AsyncSession) -> SyncSettings:
+    """The ``sync`` settings (see :func:`sync_section`); a refused one shows its target only."""
+    settings, _ = await sync_section(session)
+    return settings
+
+
+async def station_window_zone(session: AsyncSession) -> tzinfo:
+    """The time zone of the upload window: ``station.timezone``, else UTC."""
+    row = await session.get(SettingsSection, "station")
+    name = row.value.get("timezone") if row is not None and isinstance(row.value, Mapping) else None
+    zone, _ = station_zone(name if isinstance(name, str) else None)
+    return zone
 
 
 def target_state_of(enabled: bool, settings: SyncSettings) -> v1.SyncTargetState:
@@ -299,6 +324,9 @@ async def last_failure_kind(session: AsyncSession) -> str | None:
 async def sync_failing_reason(session: AsyncSession, heartbeats: Heartbeats) -> str:
     """Why the upload fails, for ``sync.failing`` (see :func:`failing_reason`)."""
     problem = worker_problem(heartbeats)
+    if problem is None and (await sync_section(session))[1]:
+        # The worker has not said so yet; the section speaks for itself.
+        return CONFIG_INVALID_REASON
     return failing_reason(problem, None if problem else await last_failure_kind(session))
 
 
@@ -306,7 +334,7 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
     """The upload state, queue, target and budget."""
     now = datetime.now(UTC)
     enabled = await module_enabled(session)
-    settings = await sync_settings(session)
+    settings, invalid = await sync_section(session)
     target = target_of(settings)
     configured = target is not None and bool(settings.remote_config)
     archive_state = target_state_of(enabled, settings)
@@ -345,13 +373,15 @@ async def sync_status(session: AsyncSession, heartbeats: Heartbeats) -> v1.SyncS
     state: v1.SyncState
     if not enabled:
         state = "disabled"
+    elif invalid:
+        state = "failing"
     elif not configured:
         state = "unconfigured"
     elif failing_since_success or worker_problem(heartbeats) is not None:
         state = "failing"
     elif pending_count == 0:
         state = "idle"
-    elif not within_window(settings.window, now):
+    elif not within_window(settings.window, await station_window_zone(session), now):
         state = "waiting_for_window"
     else:
         state = "uploading"

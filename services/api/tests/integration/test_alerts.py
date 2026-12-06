@@ -481,6 +481,33 @@ class TestArchiveAlerts:
         (failing,) = [item for item in items if item["code"] == "sync.failing"]
         assert failing["params"]["reason"] == reason
 
+    @pytest.mark.parametrize("worker_said", [False, True], ids=["own flag", "worker's word"])
+    async def test_a_refused_sync_section_raises_config_invalid(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus, worker_said: bool
+    ) -> None:
+        """Only the archive is broken: no upload, and ``sync.failing`` says why."""
+        await self._archive(station, budget_bytes=1000)
+        mic = microphone()
+        await station.add(mic)
+        await station.add(recording(mic, T0))
+        status.beats = [heartbeat("controller")]
+        if worker_said:
+            status.beats.append(
+                heartbeat(
+                    "processor",
+                    components={
+                        "upload_worker": {
+                            "healthy": False,
+                            "details": "error: config_invalid",
+                            "required": False,
+                        }
+                    },
+                )
+            )
+        items = (await client.get(ALERTS)).json()["items"]
+        (failing,) = [item for item in items if item["code"] == "sync.failing"]
+        assert failing["params"] == {"pending_count": 1, "reason": "config_invalid"}
+
     async def test_budget_ahead_of_pace(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:

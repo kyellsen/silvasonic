@@ -13,7 +13,6 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from pydantic import ValidationError
@@ -25,11 +24,13 @@ from silvasonic.core.archive import (
     archived_bytes,
     budget_state,
     period_bounds,
+    station_zone,
+    within_window,
 )
 from silvasonic.core.crypto import load_encryption_key
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
-from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings, TimeWindow
+from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
 from silvasonic.processor.modules.archive_selection import FileChoice, select_files
 from silvasonic.processor.modules.audit_logger import (
     log_upload_attempt,
@@ -61,12 +62,6 @@ BUDGET_RESYNC_S = 600.0
 TARGET_FAILURE_STREAK = 5
 
 
-def _minutes(hh_mm: str) -> int:
-    """Convert ``"HH:MM"`` to minutes since midnight."""
-    hours, minutes = hh_mm.split(":")
-    return int(hours) * 60 + int(minutes)
-
-
 def validation_reasons(error: ValidationError) -> str:
     """Which fields failed and why, never their values.
 
@@ -77,54 +72,6 @@ def validation_reasons(error: ValidationError) -> str:
         f"{'.'.join(map(str, err['loc'])) or '(section)'}: {err['msg']}"
         for err in error.errors(include_url=False, include_input=False, include_context=False)
     )
-
-
-def station_zone(name: str | None) -> tuple[tzinfo, str | None]:
-    """The station's time zone for the upload window, and why it is UTC instead.
-
-    Returns:
-        ``(zone, problem)``: the zone named in ``station.timezone``, or UTC
-        with ``"no_timezone"`` when none is set and ``"unknown_timezone"``
-        when the name cannot be loaded.  The window never stops for it.
-    """
-    if not name:
-        return UTC, "no_timezone"
-    try:
-        return ZoneInfo(name), None
-    except ZoneInfoNotFoundError, ValueError, OSError:
-        return UTC, "unknown_timezone"
-
-
-def _is_within_window(
-    window: TimeWindow | None, zone: tzinfo = UTC, now: datetime | None = None
-) -> bool:
-    """Return True if the station's wall clock is within the upload window.
-
-    The window is ``HH:MM`` on the wall clock of ``zone``, the station's
-    time zone (the contract's ``TimeWindow``).  ``None`` means continuous
-    upload.  A window whose ``start`` is later than its ``end`` crosses
-    midnight (e.g. 22:00 to 06:00).  ``start == end`` is an empty window.
-
-    On the day the clocks go forward, the part of the window inside the
-    skipped hour does not happen; on the day they go back, the part inside
-    the repeated hour is open twice.
-
-    Args:
-        window: The ``sync.window`` setting.
-        zone: The station's time zone.
-        now: The moment to judge; the current time by default.
-    """
-    if window is None:
-        return True
-
-    local = (now or datetime.now(UTC)).astimezone(zone)
-    current = local.hour * 60 + local.minute
-    start = _minutes(window.start)
-    end = _minutes(window.end)
-    if start <= end:
-        return start <= current < end
-    # Overnight window (e.g., 22:00 to 06:00)
-    return current >= start or current < end
 
 
 class UploadWorker:
@@ -170,6 +117,8 @@ class UploadWorker:
         #: The ``station.timezone`` the zone was last resolved from.
         self._zone_name: str | None = None
         self._zone_resolved = False
+        #: Whether the last ``sync`` row read was one the model refuses.
+        self.config_invalid = False
 
     async def _fetch_config(self) -> tuple[str, SyncSettings | None, bool]:
         """Fetch station name, sync settings and the cloud_sync module switch.
@@ -193,6 +142,7 @@ class UploadWorker:
 
             # Get sync settings
             sync_conf = await session.get(SettingsSection, "sync")
+            self.config_invalid = False
             if not sync_conf:
                 return station_name, None, enabled
 
@@ -200,12 +150,25 @@ class UploadWorker:
                 settings = SyncSettings(**sync_conf.value)
                 return station_name, settings, enabled
             except ValidationError as e:
-                log.error("upload_worker.config_invalid", reasons=validation_reasons(e))
-                return station_name, None, enabled
+                reasons = validation_reasons(e)
             except TypeError as e:
                 # Not a mapping: the type alone, its text may quote the value.
-                log.error("upload_worker.config_invalid", reasons=type(e).__name__)
-                return station_name, None, enabled
+                reasons = type(e).__name__
+            # Strict: no default stands in for a refused field (a broken window
+            # is not "always", a broken budget not "none"); nothing goes up.
+            self.config_invalid = True
+            log.error("upload_worker.config_invalid", reasons=reasons)
+            return station_name, None, enabled
+
+    def _report(self, healthy: bool, details: str) -> None:
+        """Report the worker's state as an optional component of the Processor's health.
+
+        Optional: an upload that fails, or settings that stop it, must not
+        make the Processor unhealthy, which also runs the Indexer and the
+        Janitor and would be restarted for it.  The Station API reads the
+        component itself (``GET /sync``, ``sync.failing``).
+        """
+        self.health.update_status("upload_worker", healthy, details, required=False)
 
     def _set_zone(self, name: str | None) -> None:
         """Resolve the window's time zone; log once per change of ``station.timezone``."""
@@ -454,32 +417,36 @@ class UploadWorker:
             encryption_key = load_encryption_key()
         except RuntimeError as e:
             log.error("upload_worker.fatal", error=str(e))
-            self.health.update_status("upload_worker", False, "fatal: Missing encryption key")
+            self._report(False, "fatal: Missing encryption key")
             return
 
         while not self._shutdown_event.is_set():
             try:
                 station_name, settings, enabled = await self._fetch_config()
 
+                if enabled and self.config_invalid:
+                    self._report(False, "error: config_invalid")
+                    await self._sleep(60)
+                    continue
+
                 if not settings or not enabled:
-                    self.health.update_status("upload_worker", True, "state: disabled")
+                    self._report(True, "state: disabled")
                     await self._sleep(60)  # Default sleep if inactive
                     continue
 
                 if not settings.remote_type:
                     log.warning("upload_worker.no_remote_configured")
-                    self.health.update_status("upload_worker", False, "error: no_target")
+                    self._report(False, "error: no_target")
                     await self._sleep(settings.poll_interval_s)
                     continue
 
-                if not _is_within_window(settings.window, self.zone):
-                    self.health.update_status("upload_worker", True, "state: outside_window")
+                if not within_window(settings.window, self.zone, datetime.now(UTC)):
+                    self._report(True, "state: outside_window")
                     await self._sleep(settings.poll_interval_s)
                     continue
 
                 # We are active and within window
-                self.health.update_status(
-                    "upload_worker",
+                self._report(
                     True,
                     f"pending: {self.stats.total_pending}, target: {settings.remote_type}"
                     + self._archive_summary(),
@@ -490,7 +457,7 @@ class UploadWorker:
                 if not success:
                     reason = self.abort_reason or "connection_error"
                     log.warning("upload_worker.batch_aborted", reason=reason)
-                    self.health.update_status("upload_worker", False, f"error: {reason}")
+                    self._report(False, f"error: {reason}")
 
                 await self._sleep(settings.poll_interval_s)
 
@@ -498,7 +465,7 @@ class UploadWorker:
                 log.exception("upload_worker.crash", exc_info=e)
                 # Only the type name: the message can quote decrypted settings, and
                 # health is served unauthenticated and sent to Redis (S-01).
-                self.health.update_status("upload_worker", False, f"crash: {type(e).__name__}")
+                self._report(False, f"crash: {type(e).__name__}")
                 await self._sleep(60)  # Fixed backoff on total crash
 
         self.stats.emit_final_summary()
