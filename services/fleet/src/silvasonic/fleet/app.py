@@ -72,7 +72,8 @@ async def _database_unavailable(request: Request, exc: OperationalError) -> JSON
         503,
         "database_unavailable",
         "The fleet database cannot be used right now.",
-        headers={"Retry-After": str(RETRY_AFTER_S)},
+        # Closed like every refusal of a report: it can come before the body.
+        headers={"Retry-After": str(RETRY_AFTER_S), "Connection": "close"},
     )
     return problem_response(request, problem)
 
