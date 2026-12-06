@@ -3,6 +3,7 @@
 // to or why not, and every attempt the station made for the same recording.
 // Trying again is a write and waits for the API's writes.
 import FileAudio from "@lucide/svelte/icons/file-audio";
+import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
@@ -20,12 +21,17 @@ let { upload }: { upload: Schemas["Upload"] } = $props();
 const attempts = new Query<Schemas["UploadPage"]>();
 let opening = $state<"idle" | "loading" | "failed">("idle");
 
+// Read again only when another recording's attempt is shown. The read itself
+// reads and writes `attempts.state`; tracked, every answer would start the
+// next read without end (effect_update_depth_exceeded).
 $effect(() => {
   const recording_id = upload.recording_id;
-  opening = "idle";
-  void attempts.load(() =>
-    call(api.GET("/sync/uploads", { params: { query: { recording_id, limit: 20 } } })),
-  );
+  untrack(() => {
+    opening = "idle";
+    void attempts.load(() =>
+      call(api.GET("/sync/uploads", { params: { query: { recording_id, limit: 20 } } })),
+    );
+  });
 });
 
 async function showRecording(): Promise<void> {

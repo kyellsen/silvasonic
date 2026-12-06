@@ -171,9 +171,17 @@ test("upload attempts are listed and filtered, and one opens with the others for
   await expect(page.getByTestId("filter-uploads")).toHaveValue("failed");
   await expect(rows).toHaveCount(failed.length);
 
+  let reads = 0;
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/sync/uploads" && url.searchParams.has("recording_id")) reads += 1;
+  });
   await rows.first().click();
   const shown = details(page, phone).getByTestId("upload-details");
   await expect(shown).toContainText("connection timed out");
+  // The attempts of the recording are read once, not again after every answer.
+  await page.waitForTimeout(500);
+  expect(reads).toBe(1);
   await expect(shown.getByTestId("upload-attempts").getByRole("listitem")).toHaveCount(
     retried.length,
   );
