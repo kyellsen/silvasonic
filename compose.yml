@@ -54,9 +54,10 @@ services:
     mem_limit: 64m
     cpus: 0.5
     env_file: .env
+    # Plain HTTP only: the Caddyfile serves :80. An HTTPS port comes with TLS
+    # (v0.12.0, ADR-0035); published before that, it answered nothing.
     ports:
       - "${SILVASONIC_GATEWAY_HTTP_PORT:-8080}:80"
-      - "${SILVASONIC_GATEWAY_HTTPS_PORT:-8443}:443"
     volumes:
       - ./services/gateway/Caddyfile:/etc/caddy/Caddyfile:ro,z
       - caddy_data:/data
