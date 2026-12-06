@@ -1,0 +1,280 @@
+// The station's log lines as the Diagnostics page follows them: the recent
+// lines from `GET /logs`, then each new one from `GET /logs/stream` (SSE).
+//
+// The lines sit in a ring buffer of fixed size, so a tab left open holds as
+// many lines after a week as after a minute. Each line gets an id of its own,
+// so the list on screen only appends and drops rows, and what arrives within
+// one frame is shown at once, so a flood of lines costs one update per frame.
+// A pause freezes what is on screen while the buffer keeps filling. When the
+// stream ends or cannot be opened the panel connects again after a wait that
+// grows with each failed attempt (backoff.ts), and at least as long as the
+// station's `Retry-After`. A station that does not offer the logs is told
+// once and not asked again.
+//
+// `stop` ends everything: it calls the request off (which closes the
+// connection) and the wait for the next attempt. The page stops when it is
+// left or its tab is hidden, and starts again when it is shown.
+import {
+  type ApiResult,
+  api,
+  call,
+  isUnavailable,
+  retryAfter,
+  type Schemas,
+} from "#lib/api/client.ts";
+import type { Problem } from "#lib/api/problem.ts";
+import { reconnectDelay } from "./backoff.ts";
+import { RingBuffer } from "./ring.ts";
+import { SseParser } from "./sse.ts";
+
+export type LogLine = Schemas["LogLine"];
+export type LogLevel = Schemas["LogLevel"];
+
+/** A line as the panel holds it: an id that never repeats, and its service. */
+export interface LiveLine {
+  id: number;
+  line: LogLine;
+  /** The part of `component_id` before the colon: `recorder` of `recorder:<hardware id>`. */
+  service: string;
+}
+
+/** The filters of both reads, as the contract names them. */
+export interface LogQuery {
+  component_id?: string[];
+  min_level?: LogLevel;
+}
+
+/** Lines the panel keeps. */
+export const BUFFER_LINES = 500;
+
+/** Recent lines read when the panel connects: as many as it keeps (the contract's largest page). */
+export const RECENT_LINES = 500;
+
+/** A stream open this long counts as working: the next failure starts the backoff again. */
+export const STEADY_MS = 30_000;
+
+/** Where the panel stands. */
+export type LiveState =
+  | { kind: "stopped" }
+  | { kind: "connecting" }
+  | { kind: "live" }
+  /** Connects again in `seconds`; `problem` is the station's answer, null when none came. */
+  | { kind: "waiting"; seconds: number; problem: Problem | null }
+  | { kind: "unavailable" };
+
+/** The two reads, so a test can answer them. */
+export interface LogSource {
+  recent(query: LogQuery, signal: AbortSignal): Promise<ApiResult<{ items: LogLine[] }>>;
+  stream(
+    query: LogQuery,
+    signal: AbortSignal,
+  ): Promise<ApiResult<ReadableStream<Uint8Array> | null>>;
+}
+
+/** The station's own logs. */
+export const stationLogs: LogSource = {
+  recent: (query, signal) =>
+    call(api.GET("/logs", { params: { query: { ...query, limit: RECENT_LINES } }, signal })),
+  stream: (query, signal) =>
+    call(api.GET("/logs/stream", { params: { query }, parseAs: "stream", signal })),
+};
+
+/** Runs a function before the next frame is drawn. */
+export type Schedule = (show: () => void) => void;
+
+const nextFrame: Schedule = (show) => {
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(show);
+  else setTimeout(show, 16);
+};
+
+const LEVELS = new Set(["debug", "info", "warning", "error", "critical"]);
+
+/** Whether a message of the stream is a log line; anything else is skipped. */
+export function isLogLine(value: unknown): value is LogLine {
+  if (typeof value !== "object" || value === null) return false;
+  const line = value as Record<string, unknown>;
+  return (
+    typeof line.time === "string" &&
+    typeof line.component_id === "string" &&
+    typeof line.level === "string" &&
+    LEVELS.has(line.level) &&
+    typeof line.message === "string"
+  );
+}
+
+function parseLine(data: string): LogLine | null {
+  try {
+    const value: unknown = JSON.parse(data);
+    return isLogLine(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export class LiveLogs {
+  state = $state<LiveState>({ kind: "stopped" });
+  /** The lines on screen, oldest first: the buffer, or what it held when paused. */
+  lines = $state.raw<LiveLine[]>([]);
+  /** Every service a line came from since the page opened, in order of appearance. */
+  services = $state.raw<string[]>([]);
+  paused = $state(false);
+  /** Lines that arrived since the pause, at most the size of the buffer. */
+  missed = $state(0);
+
+  readonly #source: LogSource;
+  readonly #schedule: Schedule;
+  readonly #buffer: RingBuffer<LiveLine>;
+  #query: LogQuery = {};
+  #run = 0;
+  #attempt = 0;
+  #nextId = 0;
+  #shown = true;
+  #controller: AbortController | null = null;
+  #timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    source: LogSource = stationLogs,
+    {
+      capacity = BUFFER_LINES,
+      schedule = nextFrame,
+    }: { capacity?: number; schedule?: Schedule } = {},
+  ) {
+    this.#source = source;
+    this.#schedule = schedule;
+    this.#buffer = new RingBuffer<LiveLine>(capacity);
+  }
+
+  /** Follows the lines that match `query`; a running follow is called off first. */
+  start(query: LogQuery): void {
+    this.#end();
+    this.#query = query;
+    this.#attempt = 0;
+    void this.#connect(++this.#run);
+  }
+
+  /** Calls the request and the next attempt off; the lines stay on screen. */
+  stop(): void {
+    this.#end();
+    this.state = { kind: "stopped" };
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.missed = 0;
+    this.#show();
+  }
+
+  #end(): void {
+    this.#run += 1;
+    this.#controller?.abort();
+    this.#controller = null;
+    if (this.#timer !== null) clearTimeout(this.#timer);
+    this.#timer = null;
+  }
+
+  async #connect(run: number): Promise<void> {
+    this.state = { kind: "connecting" };
+    const controller = new AbortController();
+    this.#controller = controller;
+    const recent = await this.#source.recent(this.#query, controller.signal);
+    if (run !== this.#run) return;
+    if (recent.kind !== "ok") {
+      this.#retry(run, recent);
+      return;
+    }
+    // The station keeps what it received; it replaces what the panel held,
+    // so a gap while the panel was away is filled. Newest first: reversed.
+    this.#buffer.clear();
+    for (const line of [...recent.data.items].reverse()) {
+      if (isLogLine(line)) this.#push(line);
+    }
+    this.#show();
+    const opened = await this.#source.stream(this.#query, controller.signal);
+    if (run !== this.#run) return;
+    if (opened.kind !== "ok" || opened.data === null) {
+      this.#retry(run, opened.kind === "ok" ? { kind: "unreachable" } : opened);
+      return;
+    }
+    this.state = { kind: "live" };
+    const since = Date.now();
+    await this.#read(run, opened.data);
+    if (run !== this.#run) return;
+    // The station ended the stream: its log source went away, or it stops.
+    if (Date.now() - since >= STEADY_MS) this.#attempt = 0;
+    this.#retry(run, null);
+  }
+
+  async #read(run: number, body: ReadableStream<Uint8Array>): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const parser = new SseParser();
+    try {
+      while (run === this.#run) {
+        const { done, value } = await reader.read();
+        if (done || run !== this.#run) return;
+        let added = 0;
+        for (const data of parser.push(decoder.decode(value, { stream: true }))) {
+          const line = parseLine(data);
+          if (line === null) continue;
+          this.#push(line);
+          added += 1;
+        }
+        if (added > 0) this.#add(added);
+      }
+    } catch {
+      // Called off, or the connection broke: the caller decides.
+    } finally {
+      reader.cancel().catch(() => undefined);
+    }
+  }
+
+  #push(line: LogLine): void {
+    const service = line.component_id.split(":", 1)[0] ?? line.component_id;
+    this.#nextId += 1;
+    this.#buffer.push({ id: this.#nextId, line, service });
+    if (!this.services.includes(service)) this.services = [...this.services, service];
+  }
+
+  #add(count: number): void {
+    if (this.paused) {
+      this.missed = Math.min(this.missed + count, this.#buffer.capacity);
+      return;
+    }
+    this.#show();
+  }
+
+  /** Shows the buffer before the next frame; more lines until then join the same update. */
+  #show(): void {
+    if (!this.#shown) return;
+    this.#shown = false;
+    this.#schedule(() => {
+      this.#shown = true;
+      if (!this.paused) this.lines = this.#buffer.toArray();
+    });
+  }
+
+  #retry(run: number, result: ApiResult<unknown> | null): void {
+    this.#controller = null;
+    let problem: Problem | null = null;
+    let minimum = 0;
+    if (result !== null && result.kind === "problem") {
+      if (isUnavailable(result.problem)) {
+        this.state = { kind: "unavailable" };
+        return;
+      }
+      problem = result.problem;
+      minimum = retryAfter(result.response);
+    }
+    const seconds = reconnectDelay(this.#attempt, minimum);
+    this.#attempt += 1;
+    this.state = { kind: "waiting", seconds, problem };
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      if (run === this.#run) void this.#connect(run);
+    }, seconds * 1000);
+  }
+}

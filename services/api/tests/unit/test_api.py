@@ -109,19 +109,68 @@ class TestMain:
         from silvasonic.api import __main__ as entry
 
         monkeypatch.setenv("SILVASONIC_API_PORT", "8124")
+        app = MagicMock()
         with (
-            patch.object(entry.uvicorn, "run") as run,
-            patch.object(entry, "create_app", return_value="app") as factory,
+            patch.object(entry, "StationServer") as server,
+            patch.object(entry, "create_app", return_value=app) as factory,
         ):
             entry.main()
         factory.assert_called_once()
-        run.assert_called_once()
-        assert run.call_args.args == ("app",)
-        assert run.call_args.kwargs["port"] == 8124
-        assert run.call_args.kwargs["host"] == "0.0.0.0"
+        server.assert_called_once()
+        config = server.call_args.args[0]
+        assert config.app is app
+        assert config.port == 8124
+        assert config.host == "0.0.0.0"
+        # Bounded below Podman's stop timeout, so the lifespan's shutdown
+        # runs before SIGKILL.
+        assert config.timeout_graceful_shutdown == entry.GRACEFUL_SHUTDOWN_S
+        assert entry.GRACEFUL_SHUTDOWN_S < entry.PODMAN_STOP_TIMEOUT_S == 10
+        assert server.call_args.kwargs["before_shutdown"] == app.state.log_hub.end_streams
+        server.return_value.run.assert_called_once()
+
+    def test_a_failed_startup_exits_with_uvicorns_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A lifespan or bind that failed exits 3, as ``uvicorn.run`` does, never 0."""
+        from silvasonic.api import __main__ as entry
+
+        monkeypatch.setenv("SILVASONIC_API_PORT", "8124")
+        with (
+            patch.object(entry, "StationServer") as server,
+            patch.object(entry, "create_app", return_value=MagicMock()),
+        ):
+            server.return_value.started = False
+            with pytest.raises(SystemExit) as exited:
+                entry.main()
+        assert exited.value.code == entry.STARTUP_FAILURE == 3
 
     def test_main_guard(self) -> None:
         """``python -m silvasonic.api`` calls ``main()``."""
-        with patch("uvicorn.run") as run, patch("silvasonic.api.app.create_station_engine"):
+        import uvicorn
+
+        def started(server: uvicorn.Server) -> None:
+            server.started = True
+
+        with (
+            patch("uvicorn.Server.run", autospec=True, side_effect=started) as run,
+            patch("silvasonic.api.app.create_station_engine"),
+        ):
             runpy.run_module("silvasonic.api", run_name="__main__")
         run.assert_called_once()
+
+    async def test_shutdown_ends_the_log_streams_before_uvicorn_drains(self) -> None:
+        """SIGTERM ends the streams first; Uvicorn would wait for them forever."""
+        import uvicorn
+        from silvasonic.api.__main__ import StationServer
+
+        order: list[str] = []
+        server = StationServer(
+            uvicorn.Config(MagicMock()), before_shutdown=lambda: order.append("streams")
+        )
+
+        async def drain(_self: object, sockets: object = None) -> None:
+            order.append("uvicorn")
+
+        with patch.object(uvicorn.Server, "shutdown", drain):
+            await server.shutdown()
+        assert order == ["streams", "uvicorn"]
