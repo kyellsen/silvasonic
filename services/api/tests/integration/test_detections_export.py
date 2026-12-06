@@ -193,11 +193,18 @@ class TestDetectionsExport:
             {"analyzer": "bats", "category": "bird"},
         ],
     )
+    @pytest.mark.parametrize("time_order_from", [0, 10**9], ids=["time-order", "planner"])
     async def test_filters_match_the_list(
-        self, client: httpx.AsyncClient, station: Station, params: dict[str, Any]
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        monkeypatch: pytest.MonkeyPatch,
+        params: dict[str, Any],
+        time_order_from: int,
     ) -> None:
-        """What the list shows for a filter is what the file holds."""
+        """What the list shows for a filter is what the file holds, read either way."""
         await _rows(station)
+        monkeypatch.setattr(detections_route, "TIME_ORDER_MIN_ROWS", time_order_from)
         response = await client.get(EXPORT, params={"format": "csv", **params})
         assert response.status_code == 200, response.text
         assert [r["id"] for r in _csv(response)] == await _listed(client, params)
@@ -216,19 +223,50 @@ class TestDetectionsExport:
             assert exported == await _listed(client, params)
             assert exported
 
+    @pytest.mark.parametrize("time_order_from", [0, 10**9], ids=["time-order", "planner"])
     async def test_streams_in_chunks(
-        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        monkeypatch: pytest.MonkeyPatch,
+        time_order_from: int,
     ) -> None:
         """Read two at a time, every detection comes once, ties at a chunk's edge included."""
         await _rows(station)
         monkeypatch.setattr(detections_route, "CHUNK_ROWS", 2)
-        for params in ({}, {"category": "bird"}, {"min_confidence": 0.5}):
+        monkeypatch.setattr(detections_route, "TIME_ORDER_MIN_ROWS", time_order_from)
+        for params in (
+            {},
+            {"category": "bird"},
+            {"species_id": "turdus-merula"},
+            {"min_confidence": 0.5},
+        ):
             response = await client.get(EXPORT, params={"format": "csv", **params})
             exported = [r["id"] for r in _csv(response)]
             assert exported == await _listed(client, params)
         response = await client.get(EXPORT, params={"format": "ndjson"})
         lines = response.content.splitlines()
         assert [json.loads(line)["id"] for line in lines] == await _listed(client, {})
+
+    async def test_the_count_picks_time_order(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Time order from ``TIME_ORDER_MIN_ROWS`` matches on; below, the planner chooses."""
+        await _rows(station)
+        monkeypatch.setattr(detections_route, "TIME_ORDER_MIN_ROWS", 3)
+        seen: list[bool] = []
+        apply = detections_route.DetectionFilters.apply
+
+        def spy(self: Any, query: Any, *, in_time_order: bool = False) -> Any:
+            seen.append(in_time_order)
+            return apply(self, query, in_time_order=in_time_order)
+
+        monkeypatch.setattr(detections_route.DetectionFilters, "apply", spy)
+        for params, time_order in (({"category": "bird"}, True), ({"category": "bat"}, False)):
+            seen.clear()
+            response = await client.get(EXPORT, params={"format": "csv", **params})
+            assert response.status_code == 200, response.text
+            assert seen[-1] is time_order, params
 
     async def test_a_row_written_between_chunks_takes_no_place(
         self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
