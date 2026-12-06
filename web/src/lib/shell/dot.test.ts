@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { dotOf } from "./station.svelte.ts";
+import { dotOf } from "./dot.ts";
 
 function status(recording: number, expected: number, synced = true): Schemas["StationStatus"] {
   return {

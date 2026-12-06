@@ -152,6 +152,8 @@ const STATION_STATE: Words = {
   ok: () => m.station_state_ok(),
   degraded: () => m.station_state_degraded(),
   error: () => m.station_state_error(),
+  // Only a fleet server says it of a station (fleet-openapi.yaml, `FleetStationState`).
+  silent: () => m.station_state_silent(),
 };
 
 export function stationStateLabel(state: string): string {
@@ -228,6 +230,7 @@ const ALERT: Words = {
   "storage.critical": () => m.alert_storage_critical(),
   "clock.unsynced": () => m.alert_clock_unsynced(),
   "station.location_missing": () => m.alert_location_missing(),
+  "station.silent": () => m.alert_station_silent(),
   "sync.failing": () => m.alert_sync_failing(),
   "analysis.failing": () => m.alert_analysis_failing(),
   "analysis.stalled": () => m.alert_analysis_stalled(),

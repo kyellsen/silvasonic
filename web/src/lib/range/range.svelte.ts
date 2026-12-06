@@ -2,6 +2,7 @@
 // holds it, so it survives a change of page and a link reproduces the view.
 // Pages read `range.window`; the header sets it with `range.set`.
 
+import { knownZone } from "#lib/format/time.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
@@ -22,17 +23,6 @@ import {
 /** The zone of the device the page is read on. */
 export const DEVICE_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-/** A zone the browser can reckon in, or null. */
-function known(zone: string | null | undefined): string | null {
-  if (!zone) return null;
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: zone });
-    return zone;
-  } catch {
-    return null;
-  }
-}
-
 class RangeState {
   /** The clock the presets are resolved at; `tick()` moves it. */
   now = $state(new Date());
@@ -45,7 +35,7 @@ class RangeState {
    * none (`timezone` is null until it is set) or is not read yet, the
    * device's; `ZoneNote` says which one it is.
    */
-  readonly zone: string = $derived(known(station.identity.data?.timezone) ?? DEVICE_ZONE);
+  readonly zone: string = $derived(knownZone(station.identity.data?.timezone) ?? DEVICE_ZONE);
   readonly choice: RangeChoice = $derived(parseRange(page.url.searchParams));
   readonly window: TimeWindow = $derived(resolveRange(this.choice, this.now, this.zone));
   readonly bucket: Bucket = $derived(bucketOf(this.window));

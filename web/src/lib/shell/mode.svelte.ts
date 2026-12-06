@@ -18,7 +18,24 @@ export const FLEET_CAPABILITY = "fleet";
 /** How long the start waits for `GET /info` before it takes the server for a station. */
 export const INFO_WAIT_MS = 5_000;
 
+/**
+ * How long the start shows nothing while it waits for `GET /info`; a slower
+ * answer gets a quiet loading state, so a slow station does not look broken.
+ */
+export const SLOW_START_MS = 300;
+
 export type Mode = "station" | "fleet";
+
+/** Where each app starts, and where an address of the other app leads. */
+export const HOME: Record<Mode, string> = { station: "/", fleet: "/stations" };
+
+/**
+ * The app a route belongs to: the Console's pages are in the layout group
+ * `(fleet)`, every other page is the Station app's, its error page included.
+ */
+export function modeOfRoute(id: string | null): Mode {
+  return id?.startsWith("/(fleet)") ? "fleet" : "station";
+}
 
 /** The mode an answer of `GET /info` stands for; no answer is a station. */
 export function modeOf(info: Schemas["Info"] | null): Mode {

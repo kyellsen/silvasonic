@@ -12,7 +12,10 @@ import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "./AlertList.svelte";
+import { station } from "./station.svelte.ts";
+import { stationAlertHref } from "./station-alerts.ts";
 
 let { variant = "ghost" }: { variant?: "ghost" } = $props();
 
@@ -77,7 +80,13 @@ $effect(() => {
           {#if page.items.length === 0}
             <p class="text-sm text-muted-foreground">{m.notifications_none()}</p>
           {:else}
-            <AlertList alerts={page.items} onfollow={() => (open = false)} />
+            <AlertList
+              alerts={page.items}
+              now={range.now}
+              microphoneName={(id) => station.microphoneName(id)}
+              href={stationAlertHref}
+              onfollow={() => (open = false)}
+            />
           {/if}
         {/snippet}
       </QueryView>

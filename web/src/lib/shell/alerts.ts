@@ -51,6 +51,10 @@ export function alertPath(code: string): string | null {
   }
 }
 
+function text(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
 function count(value: unknown, locale: string): string | null {
   return typeof value === "number" ? formatNumber(value, locale) : null;
 }
@@ -86,7 +90,16 @@ export function alertDetail(
   const { params, subject } = alert;
   switch (alert.code) {
     case "recording.stalled":
-      return subject?.type === "microphone" ? microphoneName(subject.id) : null;
+      // A fleet server's alert names the microphone itself (fleet-openapi.yaml, `FleetAlert`).
+      return subject?.type === "microphone"
+        ? (microphoneName(subject.id) ?? text(params.microphone_name))
+        : null;
+    case "station.silent":
+      return typeof params.last_report_at === "string"
+        ? m.alert_detail_last_report({
+            time: formatRelative(new Date(params.last_report_at), now, locale),
+          })
+        : null;
     case "storage.warning":
     case "storage.critical":
       return typeof params.used_percent === "number"

@@ -1,19 +1,20 @@
 // The one build in front of a station and in front of a fleet server
-// (ADR-0047 §2.7): `GET /info` decides at the start. A fleet server gets a
-// note until the Console's pages exist, and none of the station's reads; a
-// station, and a server whose `/info` does not answer, get the Station app.
+// (ADR-0047 §2.7): `GET /info` decides at the start. A fleet server gets the
+// Console (fleet.spec.ts) and none of the station's reads; a station, and a
+// server whose `/info` does not answer, get the Station app.
 import { expect, test } from "@playwright/test";
 import { playBack, recorded } from "./api.ts";
+import { fleet } from "./fleet.ts";
 
 /** The station's reads that a fleet server does not serve. */
 const STATION_READS = ["/api/v1/station", "/api/v1/microphones", "/api/v1/station/status"];
 
-test("a fleet server gets a note and none of the station's reads", async ({ page }) => {
-  await playBack(page, { "/info": { ...recorded.info, capabilities: ["fleet"] } });
+test("a fleet server gets the Console and none of the station's reads", async ({ page }) => {
+  await playBack(page, fleet);
   const asked: string[] = [];
   page.on("request", (request) => asked.push(new URL(request.url()).pathname));
   await page.goto("/");
-  await expect(page.getByTestId("fleet-pending")).toContainText("This address is a fleet server");
+  await expect(page.getByTestId("fleet-stations")).toBeVisible();
   await expect(page.getByRole("navigation")).toHaveCount(0);
   // Longer than a refresh of the shell would wait to read again.
   await page.waitForTimeout(1_000);
@@ -28,7 +29,7 @@ test("a station gets the Station app, and its /info is read once", async ({ page
     if (new URL(request.url()).pathname === "/api/v1/info") infos.push(request.url());
   });
   await page.goto("/station");
-  await expect(page.getByTestId("fleet-pending")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-stations")).toHaveCount(0);
   await expect(page.getByTestId("station-identity-line")).toContainText(recorded.station.name);
   expect(infos).toHaveLength(1);
 });
@@ -37,6 +38,18 @@ test("a server whose /info does not answer is taken for a station", async ({ pag
   await playBack(page);
   await page.route("**/api/v1/info", (route) => route.abort());
   await page.goto("/station");
-  await expect(page.getByTestId("fleet-pending")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-stations")).toHaveCount(0);
   await expect(page.getByTestId("station-identity-line")).toContainText(recorded.station.name);
+});
+
+test("a slow /info gets a quiet loading state until it answers", async ({ page }) => {
+  await playBack(page, fleet);
+  await page.route("**/api/v1/info", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await route.fulfill({ json: fleet["/info"] });
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("start-loading").getByRole("status")).toHaveText("Loading");
+  await expect(page.getByTestId("fleet-stations")).toBeVisible();
+  await expect(page.getByTestId("start-loading")).toHaveCount(0);
 });

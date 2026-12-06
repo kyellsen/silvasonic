@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { formatBytes } from "./bytes.ts";
 import { formatDuration, formatSampleRate } from "./duration.ts";
 import { formatConfidence, formatPercent } from "./number.ts";
-import { formatRelative, formatTime } from "./time.ts";
+import { formatRelative, formatTime, knownZone } from "./time.ts";
 
 describe("formats", () => {
   it("writes bytes in decimal units", () => {
@@ -33,5 +33,12 @@ describe("formats", () => {
     const now = new Date("2026-12-05T13:20:00Z");
     expect(formatRelative(new Date("2026-12-05T13:18:00Z"), now, "en")).toBe("2 min. ago");
     expect(formatRelative(new Date("2026-12-03T13:20:00Z"), now, "en")).toBe("2 days ago");
+  });
+
+  it("keeps only a zone the browser knows", () => {
+    expect(knownZone("Europe/Berlin")).toBe("Europe/Berlin");
+    expect(knownZone("Not/AZone")).toBeNull();
+    expect(knownZone(null)).toBeNull();
+    expect(knownZone("")).toBeNull();
   });
 });
