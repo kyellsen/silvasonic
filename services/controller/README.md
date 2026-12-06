@@ -249,13 +249,14 @@ Re-plugging a microphone must re-activate the same Recorder with the same worksp
 | USB device **with** serial number    | `{vendor_id}-{product_id}-{serial}`       | ✅ Globally unique, survives port changes   |
 | USB device **without** serial number | `{vendor_id}-{product_id}-port{bus_path}` | ⚠️ Stable as long as same physical USB port |
 
-The stable device ID is stored as `microphones.hardware_id` (unique; the primary key `microphones.id` is a UUIDv7 that other tables reference) and determines:
+The stable device ID is stored as `microphones.hardware_id` (unique; the primary key `microphones.id` is a UUIDv7 that other tables reference). It is the **Redis instance ID** (`silvasonic:status:{device_id}`), and the scan finds the microphone's row by it.
 
-*   **Recorder container name:** `silvasonic-recorder-{slug}-{suffix}` (e.g. `silvasonic-recorder-ultramic-384-evo-034f`)
-*   **Workspace directory:** `workspace/recorder/{slug}-{suffix}/`
-*   **Redis instance ID:** `silvasonic:status:{device_id}`
+The Recorder's name and directory come from the microphone's **workspace name**, stored in `microphones.workspace_name`:
 
-The **suffix** is derived from the device's hardware identity (last 4 chars of USB serial, USB bus path, or ALSA card index). The **slug** comes from the assigned Microphone Profile.
+*   **Recorder container name:** `silvasonic-recorder-{workspace_name}` (e.g. `silvasonic-recorder-ultramic-384-evo-034f`)
+*   **Workspace directory:** `workspace/recorder/{workspace_name}/`
+
+The scan claims the workspace name once, as `{slug}-{suffix}`. The **slug** is that of the profile the microphone had when the name was claimed; the **suffix** is derived from the device's hardware identity (last 4 chars of USB serial, USB bus path, or ALSA card index). A later profile change never renames it, so the slug in the name may be an earlier profile's (see [Microphone State Evaluation](#microphone-state-evaluation)).
 
 This ensures that **re-plugging a microphone re-activates the same Recorder** with the same workspace, storage, and identity — no duplicate Recorders are created.
 
