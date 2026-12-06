@@ -11,8 +11,9 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from pydantic import ValidationError
@@ -66,18 +67,46 @@ def _minutes(hh_mm: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
-def _is_within_window(window: TimeWindow | None) -> bool:
-    """Return True if the current UTC time is within the allowed upload window.
+def station_zone(name: str | None) -> tuple[tzinfo, str | None]:
+    """The station's time zone for the upload window, and why it is UTC instead.
 
-    ``None`` means continuous upload.  A window whose ``start`` is later than
-    its ``end`` crosses midnight (e.g. 22:00 to 06:00).  ``start == end``
-    is an empty window.
+    Returns:
+        ``(zone, problem)``: the zone named in ``station.timezone``, or UTC
+        with ``"no_timezone"`` when none is set and ``"unknown_timezone"``
+        when the name cannot be loaded.  The window never stops for it.
+    """
+    if not name:
+        return UTC, "no_timezone"
+    try:
+        return ZoneInfo(name), None
+    except ZoneInfoNotFoundError, ValueError, OSError:
+        return UTC, "unknown_timezone"
+
+
+def _is_within_window(
+    window: TimeWindow | None, zone: tzinfo = UTC, now: datetime | None = None
+) -> bool:
+    """Return True if the station's wall clock is within the upload window.
+
+    The window is ``HH:MM`` on the wall clock of ``zone``, the station's
+    time zone (the contract's ``TimeWindow``).  ``None`` means continuous
+    upload.  A window whose ``start`` is later than its ``end`` crosses
+    midnight (e.g. 22:00 to 06:00).  ``start == end`` is an empty window.
+
+    On the day the clocks go forward, the part of the window inside the
+    skipped hour does not happen; on the day they go back, the part inside
+    the repeated hour is open twice.
+
+    Args:
+        window: The ``sync.window`` setting.
+        zone: The station's time zone.
+        now: The moment to judge; the current time by default.
     """
     if window is None:
         return True
 
-    now = datetime.now(UTC)
-    current = now.hour * 60 + now.minute
+    local = (now or datetime.now(UTC)).astimezone(zone)
+    current = local.hour * 60 + local.minute
     start = _minutes(window.start)
     end = _minutes(window.end)
     if start <= end:
@@ -124,6 +153,11 @@ class UploadWorker:
         self._used_bytes = 0
         self._used_period: tuple[datetime, datetime] | None = None
         self._used_synced_at = 0.0
+        #: The station's time zone for the upload window (``station.timezone``).
+        self.zone: tzinfo = UTC
+        #: The ``station.timezone`` the zone was last resolved from.
+        self._zone_name: str | None = None
+        self._zone_resolved = False
 
     async def _fetch_config(self) -> tuple[str, SyncSettings | None, bool]:
         """Fetch station name, sync settings and the cloud_sync module switch.
@@ -138,6 +172,8 @@ class UploadWorker:
             station_name = "silvasonic"
             if station_conf and "name" in station_conf.value:
                 station_name = station_conf.value["name"]
+            zone_name = station_conf.value.get("timezone") if station_conf else None
+            self._set_zone(zone_name if isinstance(zone_name, str) else None)
 
             # Get the module switch
             module = await session.get(Module, CLOUD_SYNC_MODULE_ID)
@@ -154,6 +190,17 @@ class UploadWorker:
             except Exception as e:
                 log.error("upload_worker.config_invalid", error=str(e))
                 return station_name, None, enabled
+
+    def _set_zone(self, name: str | None) -> None:
+        """Resolve the window's time zone; log once per change of ``station.timezone``."""
+        if self._zone_resolved and name == self._zone_name:
+            return
+        self.zone, problem = station_zone(name)
+        self._zone_name, self._zone_resolved = name, True
+        if problem is not None:
+            (log.warning if problem == "unknown_timezone" else log.info)(
+                "upload_worker.window_in_utc", reason=problem, timezone=name
+            )
 
     async def _budget(self, session: AsyncSession, archive: ArchiveSettings) -> BudgetState:
         """The archive's budget state now, from a byte count kept between batches.
@@ -412,7 +459,7 @@ class UploadWorker:
                     await self._sleep(settings.poll_interval_s)
                     continue
 
-                if not _is_within_window(settings.window):
+                if not _is_within_window(settings.window, self.zone):
                     self.health.update_status("upload_worker", True, "state: outside_window")
                     await self._sleep(settings.poll_interval_s)
                     continue
