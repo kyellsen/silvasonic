@@ -474,9 +474,30 @@ export interface paths {
         head?: never;
         /**
          * Rename, switch on or off, enrol, or assign a profile
-         * @description Writes the desired state; recording follows within seconds. Setting
-         *     `enabled: false` stops recording at once. Changing `profile_slug`
-         *     restarts the recording of this microphone only.
+         * @description Writes the desired state. The Controller acts on it within its next cycle
+         *     (about a second): it starts or stops this microphone's Recorder, and `enabled:
+         *     false` stops recording then. The response shows the stored fields, but its
+         *     `recording` state is read before the Controller has acted: a microphone just
+         *     switched on reads `failed` (`no_heartbeat`) until its Recorder's first
+         *     heartbeat. A microphone records once it is
+         *     enabled, enrolled and has a profile, so `enrollment_state: enrolled` without a
+         *     profile, stored or sent, is `422` (`profile_required`). A profile is removed
+         *     (`null`) only from a microphone that is, or in the same change becomes, `ignored`,
+         *     else `422` (`ignored_required`): a pending microphone without a profile is what the
+         *     station matches a profile onto again; to correct a profile, change it to the right
+         *     one instead. A profile the
+         *     station does not have is `422` (`unknown_profile`), and one whose settings do not
+         *     validate is `422` (`invalid_profile`). A profile changes only before the
+         *     microphone's first recording: once it has one, it keeps its profile, `409`
+         *     (`profile_assigned`), because its recordings were made with that profile's
+         *     settings. Before that, a profile assigned by mistake is changed while the
+         *     microphone, as stored, records nothing: switch it off (`enabled: false`) or set it
+         *     to `pending` first, in a change of its own; else `409` (`microphone_active`).
+         *     Removing it needs the same and, as above, `ignored`; `pending` is not enough. The
+         *     new profile takes effect with the Controller's next scan and changes the recording
+         *     settings, not the microphone's workspace name or its directory: the station claims
+         *     the name once, with the first profile, and it stays. Names need not be unique. Send the `ETag` of
+         *     `GET /microphones/{microphone_id}` in `If-Match`.
          */
         patch: operations["updateMicrophone"];
         trace?: never;
@@ -1148,7 +1169,29 @@ export interface paths {
         head?: never;
         /**
          * Change fields of one section
-         * @description Takes effect without interrupting recording. The whole section is validated; an invalid combination changes nothing.
+         * @description No section here reaches a running Recorder; `storage` can delete stored data (see
+         *     `StorageSettings`), and `recording.auto_enrollment` decides for microphones
+         *     plugged in later. A merge patch of the section named by `section`, with the
+         *     fields of its patch schema (`SettingsPatch`), at every level; a `readOnly` field,
+         *     one not writable yet and one the schema does not list are `422`. The patch is
+         *     checked strictly: no string or boolean is read as a number. Some fields keep
+         *     tighter bounds here than the section's own schema, which also covers values set
+         *     on the station (the storage thresholds, `detection_max_age_days`; an empty
+         *     `window`). An object is merged key by key into the stored one; `null` sets a
+         *     nullable field to `null` and removes nothing. Then the whole section is
+         *     validated, and an invalid combination, such as a window without its end, changes
+         *     nothing. A valid change that would delete stored data at once is `409` unless
+         *     `confirm=true`: a storage threshold lowered to or below the disk's use
+         *     (`would_delete_recordings`, each such threshold named with the disk's use), since
+         *     retention deletes down to the new value even where the disk already stood above
+         *     the old one, or a shorter detection horizon (`would_delete_detections`). A disk
+         *     that cannot be measured for that check is `503` (`storage_unavailable`) without
+         *     `confirm`; with it, every lowered threshold counts. A confirmed deletion is logged
+         *     with the disk's use it was judged at. The response is the
+         *     section as stored, every field present, read in the same transaction. Send the
+         *     `ETag` of `GET /settings/{section}` in `If-Match`, or `*` for any version; the
+         *     tag of a stored section that does not validate lets a patch repair it, if the
+         *     patched section validates. A patch that changes nothing keeps the tag.
          */
         patch: operations["updateSettingsSection"];
         trace?: never;
@@ -2154,9 +2197,11 @@ export interface components {
             };
         };
         MicrophoneUpdate: {
+            /** @description White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format`. Need not be unique: no service files anything under it */
             name?: string;
             enabled?: boolean;
             enrollment_state?: components["schemas"]["EnrollmentState"];
+            /** @description Changed only before the first recording and while the microphone, as stored, is switched off or not enrolled; removed (`null`) under the same conditions and only together with `enrollment_state: ignored`, stored or sent along */
             profile_slug?: components["schemas"]["Slug"] | null;
         };
         MicrophonePage: {
@@ -2611,32 +2656,32 @@ export interface components {
         };
         RecordingSettings: {
             /**
-             * @description Start recording from a newly plugged-in microphone whose type is known for certain
+             * @description Start recording from a newly plugged-in microphone whose type is known for certain. `false` touches no running Recorder, but a microphone plugged in or replaced later stays `pending` and records nothing until it is enrolled
              * @default true
              */
             auto_enrollment: boolean;
             /** @default 5 */
             max_microphones: number;
         };
-        /** @description The `storage` section. Mirrors `StorageSettings` in `silvasonic.core.schemas.settings` field for field; that model is the source, and a change there changes this schema. The three thresholds must rise strictly: warning, then critical, then emergency. A `readOnly` field is operational tuning of the Processor that no operator sets. */
+        /** @description The `storage` section. Mirrors `StorageSettings` in `silvasonic.core.schemas.settings` field for field; that model is the source, and a change there changes this schema. The three thresholds must rise strictly: warning, then critical, then emergency. Retention (the Processor's Janitor) measures the disk as a share of the space the services can write (`GET /storage`, `used_percent`) and acts in three modes, each within a minute of the disk reaching its threshold: from `warning_percent` Housekeeping deletes recordings that are analysed and uploaded, or owed to no archive; from `critical_percent` Defensive deletes uploaded recordings, analysed or not, and while no archive target is set any recording by age; from `emergency_percent` Panic deletes the oldest recordings whatever their upload or analysis state. A threshold lowered below the disk's use therefore deletes at once; `PATCH /settings/storage` asks for `confirm` then. The bounds here are those of the stored section; through `PATCH` an operator sets tighter ones (`StorageSettingsPatch`). A `readOnly` field is operational tuning of the Processor that no operator sets. */
         StorageSettings: {
             /**
-             * @description Disk usage at which the Janitor starts housekeeping
+             * @description Disk use at which Housekeeping starts
              * @default 70
              */
             warning_percent: number;
             /**
-             * @description Disk usage at which the Janitor deletes defensively
+             * @description Disk use at which Defensive starts
              * @default 80
              */
             critical_percent: number;
             /**
-             * @description Disk usage at which the Janitor deletes in panic
+             * @description Disk use at which Panic starts
              * @default 90
              */
             emergency_percent: number;
             /**
-             * @description Detections older than this many days are deleted in batches, the rollups stay (ADR-0037). 0 means never delete: every detection is kept, as with `null`. A negative number of days is refused.
+             * @description Detections older than this many days are deleted in batches, with their clips; the hourly rollups stay (ADR-0037). 0 means never delete: every detection is kept, as with `null`. A negative number of days is refused, and so is one past 36500 (a hundred years).
              * @default null
              */
             detection_max_age_days: number | null;
@@ -2673,7 +2718,7 @@ export interface components {
              */
             readonly poll_interval_s: number;
             /**
-             * @description `null` is unlimited
+             * @description `null` is unlimited; at most 10 GiB/s
              * @default 1048576
              */
             bandwidth_limit_bytes_per_s: number | null;
@@ -2684,10 +2729,10 @@ export interface components {
             window: components["schemas"]["TimeWindow"] | null;
             archive?: components["schemas"]["ArchiveSettings"];
         };
-        /** @description What the station archives, and its budget (ADR-0040). Every stream of every microphone goes up. Mirrors `ArchiveSettings` in `silvasonic.core.schemas.settings`; that model is the source. A budget needs `budget_start` and `budget_end`, the end not before the start. */
+        /** @description What the station archives, and its budget (ADR-0040). Every stream of every microphone goes up. Mirrors `ArchiveSettings` in `silvasonic.core.schemas.settings`; that model is the source. A budget needs `budget_start` and `budget_end`, the end not before the start. While the Controller is given `SILVASONIC_ARCHIVE_BUDGET_BYTES`, `_START` and `_END`, it writes the budget at every start, replacing one set through the API. */
         ArchiveSettings: {
             /**
-             * @description Hardware IDs of microphones whose raw ultrasonic files the bat analysis judged silent (no trigger, no detection) stay out of the archive. Needs the `bats` module.
+             * @description Hardware IDs of microphones whose raw ultrasonic files the bat analysis judged silent (no trigger, no detection) stay out of the archive. Needs the `bats` module. Not writable through `PATCH /settings/sync` until the bat worker's activity trigger has a guard against dense calling: until then a listed microphone could keep files with calls out of the archive.
              * @default []
              */
             release_silent: string[];
@@ -2821,6 +2866,59 @@ export interface components {
             invalid_sections?: {
                 [key: string]: components["schemas"]["Problem"];
             };
+        };
+        /** @description A merge patch of the section named by the `section` path parameter: at least one field, only those its patch schema lists, at every level */
+        SettingsPatch: components["schemas"]["RecordingSettingsPatch"] | components["schemas"]["StorageSettingsPatch"] | components["schemas"]["SyncSettingsPatch"] | components["schemas"]["BirdnetSettingsPatch"] | components["schemas"]["BatsSettingsPatch"];
+        /** @description The `recording` fields an operator sets */
+        RecordingSettingsPatch: {
+            auto_enrollment?: components["schemas"]["RecordingSettings"]["auto_enrollment"];
+            max_microphones?: components["schemas"]["RecordingSettings"]["max_microphones"];
+        };
+        /** @description The `storage` fields an operator sets, with tighter bounds than the stored section's: a floor below which retention would delete recordings meant to be kept, and a cap above which Panic would start only once the Recorder can no longer write. The thresholds as patched must still rise strictly. */
+        StorageSettingsPatch: {
+            /** @description Disk use at which Housekeeping starts */
+            warning_percent?: number;
+            /** @description Disk use at which Defensive starts */
+            critical_percent?: number;
+            /** @description Disk use at which Panic starts */
+            emergency_percent?: number;
+            /** @description `0` or `null` keeps every detection; otherwise 30 to 36500 days */
+            detection_max_age_days?: null | 0 | number;
+        };
+        /** @description The `sync` fields an operator sets; the upload target is `/sync/target` */
+        SyncSettingsPatch: {
+            bandwidth_limit_bytes_per_s?: components["schemas"]["SyncSettings"]["bandwidth_limit_bytes_per_s"];
+            /** @description Merged into the stored window; the window as patched needs both ends, and they differ: a window whose start is its end is empty and uploads nothing */
+            window?: {
+                start?: components["schemas"]["LocalTime"];
+                end?: components["schemas"]["LocalTime"];
+            } | null;
+            /** @description Merged into the stored archive settings; `release_silent` is not writable yet (see `ArchiveSettings`) */
+            archive?: {
+                analysis_wait_h?: components["schemas"]["ArchiveSettings"]["analysis_wait_h"];
+                budget_bytes?: components["schemas"]["ArchiveSettings"]["budget_bytes"];
+                budget_start?: components["schemas"]["ArchiveSettings"]["budget_start"];
+                budget_end?: components["schemas"]["ArchiveSettings"]["budget_end"];
+            };
+        };
+        /** @description The `birdnet` fields an operator sets */
+        BirdnetSettingsPatch: {
+            min_confidence?: components["schemas"]["BirdnetSettings"]["min_confidence"];
+            sensitivity?: components["schemas"]["BirdnetSettings"]["sensitivity"];
+            overlap_s?: components["schemas"]["BirdnetSettings"]["overlap_s"];
+            clip_padding_s?: components["schemas"]["BirdnetSettings"]["clip_padding_s"];
+            model?: components["schemas"]["BirdnetSettings"]["model"];
+            thread_count?: components["schemas"]["BirdnetSettings"]["thread_count"];
+            processing_order?: components["schemas"]["BirdnetSettings"]["processing_order"];
+        };
+        /** @description The `bats` fields an operator sets */
+        BatsSettingsPatch: {
+            min_confidence?: components["schemas"]["BatsSettings"]["min_confidence"];
+            clip_padding_s?: components["schemas"]["BatsSettings"]["clip_padding_s"];
+            thread_count?: components["schemas"]["BatsSettings"]["thread_count"];
+            processing_order?: components["schemas"]["BatsSettings"]["processing_order"];
+            trigger_threshold_db?: components["schemas"]["BatsSettings"]["trigger_threshold_db"];
+            trigger_min_frequency_hz?: components["schemas"]["BatsSettings"]["trigger_min_frequency_hz"];
         };
         /** @description The schema named by the `section` path parameter */
         SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatsSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
@@ -3127,6 +3225,7 @@ export interface components {
         /** @description The station database stayed locked (`database_busy`); retry after `Retry-After` seconds */
         DatabaseBusy: {
             headers: {
+                "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
             };
             content: {
@@ -3216,6 +3315,8 @@ export interface components {
         WifiNetworkId: string;
         /** @description `true` to go ahead with a change that cuts the station's only uplink */
         Confirm: boolean;
+        /** @description `true` to go ahead with a change that deletes stored data at once */
+        ConfirmDeletion: boolean;
         Limit: number;
         /** @description The `next_cursor` of the previous page */
         Cursor: string;
@@ -4034,6 +4135,14 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /**
+                     * @description A hash of the four fields a client writes (name, `enabled`,
+                     *     `enrollment_state`, `profile_slug`) and of nothing else: no timestamp and no
+                     *     revision. It stays the same while the connection, the recording state and
+                     *     the hardware facts change, so it names the version a change is based on,
+                     *     not a cached copy; this route never answers `If-None-Match` with `304`.
+                     */
+                    ETag?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4070,7 +4179,10 @@ export interface operations {
     updateMicrophone: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description The `ETag` of the version this change is based on */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
             path: {
                 microphone_id: components["parameters"]["MicrophoneId"];
             };
@@ -4085,14 +4197,28 @@ export interface operations {
             /** @description Updated */
             200: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["Microphone"];
                 };
             };
+            403: components["responses"]["WritesDisabled"];
             404: components["responses"]["NotFound"];
+            /** @description The profile does not change now: the microphone has recordings (`profile_assigned`), or it is switched on and enrolled (`microphone_active`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
+            428: components["responses"]["PreconditionRequired"];
+            503: components["responses"]["DatabaseBusy"];
             default: components["responses"]["Problem"];
         };
     };
@@ -5188,7 +5314,10 @@ export interface operations {
     };
     updateSettingsSection: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `true` to go ahead with a change that deletes stored data at once */
+                confirm?: components["parameters"]["ConfirmDeletion"];
+            };
             header: {
                 /** @description The `ETag` of the version this change is based on */
                 "If-Match": components["parameters"]["IfMatch"];
@@ -5200,7 +5329,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/merge-patch+json": components["schemas"]["SettingsSectionValue"];
+                "application/merge-patch+json": components["schemas"]["SettingsPatch"];
             };
         };
         responses: {
@@ -5214,10 +5343,30 @@ export interface operations {
                     "application/json": components["schemas"]["SettingsSectionValue"];
                 };
             };
+            403: components["responses"]["WritesDisabled"];
             404: components["responses"]["NotFound"];
+            /** @description The change would delete stored data at once (`would_delete_recordings`, `would_delete_detections`); send `confirm=true` to go ahead */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
             428: components["responses"]["PreconditionRequired"];
+            /** @description The station database stayed locked (`database_busy`; retry after `Retry-After` seconds), or the recordings' filesystem cannot be measured for a lowered storage threshold (`storage_unavailable`; no `Retry-After`) */
+            503: {
+                headers: {
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
