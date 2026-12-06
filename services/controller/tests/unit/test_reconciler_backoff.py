@@ -2,8 +2,10 @@
 
 ``StartBackoff`` itself is ``test_start_backoff.py``; these tests cover how
 ``_reconcile_once`` applies it: a held spec does not reach ``sync_state``, a
-running container is never stopped for it, a Recorder is never held, and a
-container removed for a lapsed watchdog counts as a short run.
+running container is never stopped for it, a Recorder is never held, a
+container removed for a lapsed watchdog counts as a short run, switching a
+module off and on clears its hold, and a fault of the backoff step starts
+everything instead of nothing (fail open).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import pytest
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
+from silvasonic.controller.start_backoff import StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.core.health import HealthMonitor
 from structlog.testing import capture_logs
@@ -183,3 +186,86 @@ class TestReconcilerBackoff:
         assert [e["container"] for e in logs if e["event"] == "reconciler.start_held"] == [
             WORKER.name
         ]
+
+    async def test_switching_a_module_off_and_on_clears_its_hold(self) -> None:
+        """Off for one cycle, then on: the worker starts at once, from a count of zero."""
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        loop = _loop([WORKER], mgr)
+        workers = loop._sys_evaluator
+        assert isinstance(workers, _Evaluator)
+
+        with _no_database():
+            await loop._reconcile_once()  # started
+            await loop._reconcile_once()  # gone at once: held
+            assert _desired(mgr) == []
+            workers.specs = []  # module switched off
+            await loop._reconcile_once()
+            workers.specs = [WORKER]  # and on again
+            await loop._reconcile_once()
+
+        assert _desired(mgr) == [WORKER.name]
+        assert loop._backoff.short_runs() == {}
+
+
+class _BrokenBackoff(StartBackoff):
+    def admit(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("bug in the backoff")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestBackoffFailsOpen:
+    async def test_a_backoff_that_raises_starts_everything(self) -> None:
+        """Recorder and worker reach ``sync_state`` as without the backoff."""
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        with _no_database(), capture_logs() as logs:
+            await loop._reconcile_once()
+
+        assert _desired(mgr) == [RECORDER.name, WORKER.name]
+        failed = [e for e in logs if e["event"] == "reconciler.start_backoff_failed"]
+        assert len(failed) == 1
+        assert failed[0]["log_level"] == "error"
+        component = health.get_status()["components"]["start_backoff"]
+        assert component["healthy"] is False
+        assert "RuntimeError: bug in the backoff" in component["details"]
+
+    async def test_a_report_that_raises_starts_everything(self) -> None:
+        """The logging and the health report of the step are covered too."""
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        loop = _loop([RECORDER, WORKER], mgr)
+        loop.set_health(HealthMonitor())
+
+        with (
+            _no_database(),
+            patch.object(loop, "_report_backoff", side_effect=ValueError("bad field")),
+        ):
+            await loop._reconcile_once()
+            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+            await loop._reconcile_once()  # the worker is gone at once: held, but raises
+            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+
+    async def test_a_backoff_that_keeps_raising_fails_no_cycle(self) -> None:
+        """Not ``reconciler.cycle_failed``, and logged at 1, 2, 4 … faults in a row."""
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        with _no_database(), capture_logs() as logs:
+            for _ in range(5):
+                await loop._run_cycle_once()
+
+        assert not [e for e in logs if e["event"] == "reconciler.cycle_failed"]
+        assert loop._failed_cycles == 0
+        assert health.get_status()["components"]["reconciler"]["healthy"] is True
+        failed = [e["failures"] for e in logs if e["event"] == "reconciler.start_backoff_failed"]
+        assert failed == [1, 2, 4]
+        assert mgr.sync_state.call_count == 5

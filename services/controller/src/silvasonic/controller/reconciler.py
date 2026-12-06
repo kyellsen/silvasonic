@@ -12,6 +12,7 @@ and reconciles against actual state from Podman (running containers queried by l
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, NoReturn
@@ -195,6 +196,8 @@ class ReconciliationLoop:
         self._health: HealthMonitor | None = None
         self._failed_cycles = 0
         self._backoff = start_backoff or StartBackoff()
+        # Cycles in a row whose backoff step raised
+        self._backoff_failures = 0
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
@@ -330,7 +333,14 @@ class ReconciliationLoop:
 
         # Step 3.7: A worker that keeps ending soon after its start waits
         # before the next one; a Recorder never does (start_backoff.py).
-        desired = self._admit(desired, actual)
+        # The backoff spares workers; it must never cost a Recorder its
+        # start: on any fault here, start everything (fail open).
+        try:
+            desired = self._admit(desired, actual)
+        except Exception as exc:
+            self._backoff_failed(exc)
+        else:
+            self._backoff_failures = 0
 
         # Step 4: Track container actions in stats (before sync)
         if self._stats is not None:
@@ -396,6 +406,25 @@ class ReconciliationLoop:
                 )
         self._report_backoff(admission.held)
         return admission.specs
+
+    def _backoff_failed(self, exc: Exception) -> None:
+        """Log and show a fault of the backoff step; the cycle goes on without it.
+
+        Logged with its traceback at 1, 2, 4, 8 … faults in a row, not once a
+        second while it keeps failing.  Nothing in here may raise.
+        """
+        self._backoff_failures += 1
+        count = self._backoff_failures
+        with contextlib.suppress(Exception):
+            if count & (count - 1) == 0:
+                log.exception("reconciler.start_backoff_failed", failures=count)
+            if self._health is not None:
+                self._health.update_status(
+                    "start_backoff",
+                    False,
+                    f"failed, every start goes through: {type(exc).__name__}: {exc}"[:300],
+                    required=False,
+                )
 
     def _report_backoff(self, held: list[HeldStart]) -> None:
         """Show the containers with short runs in the ``start_backoff`` component."""
