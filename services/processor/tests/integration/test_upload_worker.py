@@ -28,6 +28,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TEST_KEY = b"Kaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa="
+STATION_ID = "01938a6e-7b2c-7d4e-8f00-0123456789ab"
 
 
 async def _set_cloud_sync_module(session: AsyncSession, enabled: bool) -> None:
@@ -148,7 +149,7 @@ class TestUploadWorkerIntegration:
         worker = UploadWorker(factory, health, tmp_path)
 
         result = await worker._process_batch(
-            station_name="silvasonic",
+            station="silvasonic-0123456789ab",
             settings=SyncSettings(remote_type="rclone", remote_name="remote"),
             encryption_key=TEST_KEY,
         )
@@ -199,16 +200,17 @@ class TestUploadWorkerIntegration:
             await session.execute(
                 text("""
                     INSERT INTO settings (section, value)
-                    VALUES ('station', '{"name": "Waldstation"}')
+                    VALUES ('station', :value)
                     ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value
-                """)
+                """),
+                {"value": json.dumps({"name": "Waldstation", "id": STATION_ID})},
             )
             await session.commit()
 
         worker = UploadWorker(factory, HealthMonitor(), tmp_path)
-        station_name, settings, module_enabled = await worker._fetch_config()
+        station, settings, module_enabled = await worker._fetch_config()
 
-        assert station_name == "Waldstation"
+        assert station == "waldstation-0123456789ab"
         assert settings is not None
         assert settings.remote_type == "rclone"
         assert module_enabled is enabled

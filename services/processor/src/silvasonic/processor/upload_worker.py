@@ -38,7 +38,7 @@ from silvasonic.processor.modules.audit_logger import (
     settle_recording,
 )
 from silvasonic.processor.modules.flac_encoder import FlacEncodingError, encode_wav_to_flac
-from silvasonic.processor.modules.path_builder import build_remote_path
+from silvasonic.processor.modules.path_builder import build_remote_path, station_folder
 from silvasonic.processor.modules.rclone_client import RcloneClient
 from silvasonic.processor.modules.upload_stats import UploadStats
 from silvasonic.processor.modules.work_poller import (
@@ -120,19 +120,19 @@ class UploadWorker:
         #: Whether the last ``sync`` row read was one the model refuses.
         self.config_invalid = False
 
-    async def _fetch_config(self) -> tuple[str, SyncSettings | None, bool]:
-        """Fetch station name, sync settings and the cloud_sync module switch.
+    async def _fetch_config(self) -> tuple[str | None, SyncSettings | None, bool]:
+        """Fetch the station's archive folder, sync settings and the cloud_sync module switch.
 
         Returns:
-            ``(station_name, settings, enabled)``.  ``enabled`` is ``False``
-            when the ``cloud_sync`` row of ``modules`` is disabled or absent.
+            ``(station, settings, enabled)``.  ``station`` is the station's
+            folder in the archive, ``None`` while the ``station`` section has
+            no ID (the Controller's seeder gives it one).  ``enabled`` is
+            ``False`` when the ``cloud_sync`` row of ``modules`` is disabled
+            or absent.
         """
         async with self.session_factory() as session:
-            # Get station name
             station_conf = await session.get(SettingsSection, "station")
-            station_name = "silvasonic"
-            if station_conf and "name" in station_conf.value:
-                station_name = station_conf.value["name"]
+            station = self._station_folder(station_conf.value if station_conf else {})
             zone_name = station_conf.value.get("timezone") if station_conf else None
             self._set_zone(zone_name if isinstance(zone_name, str) else None)
 
@@ -144,11 +144,11 @@ class UploadWorker:
             sync_conf = await session.get(SettingsSection, "sync")
             self.config_invalid = False
             if not sync_conf:
-                return station_name, None, enabled
+                return station, None, enabled
 
             try:
                 settings = SyncSettings(**sync_conf.value)
-                return station_name, settings, enabled
+                return station, settings, enabled
             except ValidationError as e:
                 reasons = validation_reasons(e)
             except TypeError as e:
@@ -158,7 +158,23 @@ class UploadWorker:
             # is not "always", a broken budget not "none"); nothing goes up.
             self.config_invalid = True
             log.error("upload_worker.config_invalid", reasons=reasons)
-            return station_name, None, enabled
+            return station, None, enabled
+
+    @staticmethod
+    def _station_folder(value: object) -> str | None:
+        """The archive folder of the ``station`` section, ``None`` without a usable ID.
+
+        Without its ID no file goes up: a folder named after the station alone
+        is the one two stations of the same name would share (ADR-0040 §2.7).
+        """
+        if not isinstance(value, dict):
+            return None
+        try:
+            station_id = uuid.UUID(str(value["id"]))
+        except KeyError, ValueError:
+            return None
+        name = value.get("name")
+        return station_folder(name if isinstance(name, str) else "silvasonic", station_id)
 
     def _report(self, healthy: bool, details: str) -> None:
         """Report the worker's state as an optional component of the Processor's health.
@@ -231,7 +247,7 @@ class UploadWorker:
         """
         target_filename = choice.path.with_suffix(".flac").name
         remote_path = build_remote_path(
-            item.station_name,
+            item.station,
             item.profile_slug,
             item.hardware_id,
             item.started_at,
@@ -310,7 +326,7 @@ class UploadWorker:
 
     async def _process_batch(
         self,
-        station_name: str,
+        station: str,
         settings: SyncSettings,
         encryption_key: bytes,
     ) -> bool:
@@ -354,7 +370,7 @@ class UploadWorker:
                 if self._shutdown_event.is_set():
                     break
 
-                item.station_name = station_name
+                item.station = station
                 choices = select_files(item, archive)
 
                 # Verify the files still exist (Janitor might have deleted them).
@@ -422,7 +438,7 @@ class UploadWorker:
 
         while not self._shutdown_event.is_set():
             try:
-                station_name, settings, enabled = await self._fetch_config()
+                station, settings, enabled = await self._fetch_config()
 
                 if enabled and self.config_invalid:
                     self._report(False, "error: config_invalid")
@@ -440,6 +456,12 @@ class UploadWorker:
                     await self._sleep(settings.poll_interval_s)
                     continue
 
+                if station is None:
+                    log.warning("upload_worker.no_station_id")
+                    self._report(False, "error: no_station_id")
+                    await self._sleep(settings.poll_interval_s)
+                    continue
+
                 if not within_window(settings.window, self.zone, datetime.now(UTC)):
                     self._report(True, "state: outside_window")
                     await self._sleep(settings.poll_interval_s)
@@ -452,7 +474,7 @@ class UploadWorker:
                     + self._archive_summary(),
                 )
 
-                success = await self._process_batch(station_name, settings, encryption_key)
+                success = await self._process_batch(station, settings, encryption_key)
 
                 if not success:
                     reason = self.abort_reason or "connection_error"

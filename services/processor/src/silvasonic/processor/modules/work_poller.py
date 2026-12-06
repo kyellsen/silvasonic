@@ -95,7 +95,8 @@ class PendingRecording:
     #: The Indexer had registered the raw file (``raw_size_bytes > 0``) when
     #: the row was read; a row registered with its processed file alone has not.
     raw_indexed: bool = True
-    station_name: str = ""
+    #: The station's folder in the archive (``path_builder.station_folder``).
+    station: str = ""
 
 
 async def find_pending_uploads(

@@ -82,7 +82,7 @@ async def test_row_becomes_pending_recording(mock_session: AsyncMock, recordings
     assert rec.bat_detection_count == 2
     assert rec.uploaded_streams == {"processed", "raw"}
     assert rec.raw_indexed is True
-    assert rec.station_name == ""
+    assert rec.station == ""
 
 
 @pytest.mark.unit
