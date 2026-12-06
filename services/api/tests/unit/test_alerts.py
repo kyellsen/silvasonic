@@ -1,5 +1,6 @@
 """Unit tests: the alerts derived from the station's state, their ids, times and pages."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -252,6 +253,76 @@ class TestOutcomeCache:
         assert await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=59), read) != first
         await cache.get({"bats", "birdnet"}, NOW + timedelta(seconds=120), read)
         assert len(reads) == 3
+
+    async def test_one_reading_at_a_time(self) -> None:
+        """Requests that miss together wait for one reading instead of each taking one."""
+        reads: list[None] = []
+        release = asyncio.Event()
+
+        async def read() -> alerts.AnalysisReading:
+            reads.append(None)
+            await release.wait()
+            return alerts.AnalysisReading([], pending_count=len(reads))
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        waiting = [asyncio.create_task(cache.get({"birdnet"}, NOW, read)) for _ in range(3)]
+        await asyncio.sleep(0)
+        release.set()
+        first, second, third = await asyncio.gather(*waiting)
+        assert len(reads) == 1
+        assert first is second is third
+
+    async def test_waiters_share_a_failure(self) -> None:
+        """A reading that fails fails its waiters too; the next request reads anew."""
+        reads: list[None] = []
+        release = asyncio.Event()
+
+        async def failing() -> alerts.AnalysisReading:
+            reads.append(None)
+            await release.wait()
+            raise TimeoutError("database is locked")
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        waiting = [asyncio.create_task(cache.get({"birdnet"}, NOW, failing)) for _ in range(3)]
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(*waiting, return_exceptions=True)
+        assert len(reads) == 1
+        assert all(isinstance(result, TimeoutError) for result in results)
+
+        async def working() -> alerts.AnalysisReading:
+            return alerts.AnalysisReading([], pending_count=0)
+
+        assert (await cache.get({"birdnet"}, NOW, working)).pending_count == 0
+
+    async def test_cancelled_reading_passes_on_no_old_failure(self) -> None:
+        """A reading cancelled after an earlier failure leaves its waiter to read anew."""
+        cache = alerts.OutcomeCache(refresh_s=60)
+
+        async def failing() -> alerts.AnalysisReading:
+            raise TimeoutError("database is locked")
+
+        with pytest.raises(TimeoutError):
+            await cache.get({"birdnet"}, NOW, failing)
+
+        started = asyncio.Event()
+
+        async def hanging() -> alerts.AnalysisReading:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def working() -> alerts.AnalysisReading:
+            return alerts.AnalysisReading([], pending_count=7)
+
+        reader = asyncio.create_task(cache.get({"birdnet"}, NOW, hanging))
+        await started.wait()
+        waiter = asyncio.create_task(cache.get({"birdnet"}, NOW, working))
+        await asyncio.sleep(0)
+        reader.cancel()
+        assert (await waiter).pending_count == 7
+        with pytest.raises(asyncio.CancelledError):
+            await reader
 
     async def test_zero_never_reuses(self) -> None:
         """``refresh_s=0`` reads on every request."""
