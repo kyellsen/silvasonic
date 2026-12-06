@@ -54,7 +54,7 @@
 - [ADR-0012: Use Pydantic for Data Validation](adr/0012-use-pydantic.md)
 - [ADR-0013: Tier 2 Container Management — Podman-Only with podman-py](adr/0013-tier2-container-management.md)
 - [ADR-0014: Dual Deployment Strategy — Compose (Dev) / Quadlets (Prod)](adr/0014-dual-deployment-strategy.md)
-- [ADR-0015: NVMe-Only Storage Policy](adr/0015-nvme-only-storage.md)
+- [ADR-0015: NVMe-Only Storage Policy](adr/0015-nvme-only-storage.md) *(superseded by ADR-0049)*
 - [ADR-0016: Hybrid YAML/DB Profile Management](adr/0016-hybrid-yaml-db-profiles.md)
 - [ADR-0017: Service State Management — Desired vs. Actual State](adr/0017-service-state-management.md)
 - [ADR-0018: Worker Pull Orchestration — Self-Service Analysis via DB Polling](adr/0018-worker-pull-orchestration.md)
@@ -86,6 +86,7 @@
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 - [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(accepted)*
 - [ADR-0048: Network Setup of a Station — Wi-Fi](adr/0048-network-setup-wifi.md)
+- [ADR-0049: Reference Hardware, Storage Media and Platforms](adr/0049-reference-hardware-media-and-platforms.md)
 
 ## Development
 
