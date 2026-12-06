@@ -174,14 +174,14 @@ A recording whose audio the Janitor has deleted is never claimed, so a deletion 
 
 The trigger works on the mel power the model's spectrogram is built from, in three steps:
 
-1. **Background.** Each mel bin has a floor, the background its cells are measured against (below). A cell's excess is its power over that floor or, where the cell stays above the bin's plain floor for 16 ms, its power over the plain floor, whichever is larger.
+1. **Background.** Each mel bin has a floor, the background its cells are measured against (below). A cell's excess is its power over that floor or, where the cell stays above the bin's plain floor for 16 ms, its power over the plain floor, whichever is larger. In a bin that is a pulse train, the train is the floor of such cells too: near 250 Hz the frames, 500 a second, sample a train at their Nyquist rate, and for long stretches every frame holds part of a pulse, as during a call. Frames of digital silence, zeros where the stream had no samples, are no part of any floor.
 2. **Frame level.** The excess, in decibels, that at least two cells of the frame reach. One loud cell does not count. The mel filters overlap, so a pure tone lights two bins.
 3. **Window level.** The level that at least two frames of the window reach.
 
 Only two kinds of sound that are there all the time may become a bin's background, because only they are demonstrably no bat:
 
 - **A steady tone** is its own floor.
-- **Electronics.** Switching power supplies, LED drivers and displays emit pulses of 2 to 6 ms, 60 to 240 times a second, 100 times from the mains. In a quiet room beside the first station, such a train at 37 kHz made every window active, and the model named it *Pipistrellus kuhlii* (2026-12-05).
+- **Electronics.** Switching power supplies, LED drivers and displays repeat pulses of a few milliseconds 50 to 250 times a second, 100 times from the mains. In a quiet room beside the first station, such a train at 37 kHz made every window active, and the model named it *Pipistrellus kuhlii* (2026-12-05).
 
 Two floors and two bounds keep everything else, bats above all, from becoming background:
 
@@ -190,10 +190,16 @@ Two floors and two bounds keep everything else, bats above all, from becoming ba
 
 What it cannot see:
 
-- **Gaps shorter than about 4 ms.** The frames, 2 ms apart, do not resolve them. A constant-frequency call filling more than about 92 % of the time is its own floor.
-- **Calls at a fixed rate of 50 to 250 a second** through most of a recording are a pulse train to it. A bat does that only in a feeding buzz, which lasts less than a second; with a jitter of ±20 %, 60 calls a second stay active.
+- **Gaps shorter than about 4 ms.** The frames, 2 ms apart, do not resolve them. A constant-frequency call that leaves only such gaps is its own floor: at a period of 50 ms, a call filling more than about 92 % of the time.
+- **Calls at a fixed rate of 50 to 250 a second** through most of a recording are a pulse train to it. A bat does that only in a feeding buzz, which lasts less than a second: a buzz inside a pass raises no floor, and the pass stays active. With a jitter of ±20 %, 60 calls a second stay active.
+- **A long call in a bin a pulse train fills** counts only by how far it rises above the train.
 
-**The level is often an absolute one.** A floor below the model's log offset (a power of 10⁻⁶, which the model adds before the logarithm) is raised to it. In the 40 recordings of the quiet room, every bin above about 52 kHz lies there; the bins between 15 and 52 kHz lie above it. Where a bin lies there, the level is the power over 10⁻⁶: it follows the microphone's gain, and a threshold raised by some decibels costs as many decibels of sensitivity. Where it lies above, a call filling most of the time loses up to 12 dB to the plain floor's bound. The European bats that call like that, horseshoe bats, call at 80 to 115 kHz.
+What it lets through, for the model to reject as `Background`:
+
+- **Pulse trains slower than 50 a second.** A bat calls at that rate. Ultrasonic distance and motion sensors ping 10 to 40 times a second.
+- **A pulse train that runs for less than about three quarters of a recording.** It is not the background of a recording it is mostly absent from: a device that switches on or off within a segment makes that segment active.
+
+**The level is often an absolute one.** A floor below the model's log offset (a power of 10⁻⁶, which the model adds before the logarithm) is raised to it. In the 40 recordings of the quiet room, every bin above about 52 kHz lies there; the bins between 15 and 52 kHz lie above it. Where a bin lies there, the level is the power over 10⁻⁶: it follows the microphone's gain, and a threshold raised by some decibels costs as many decibels of sensitivity. Where it lies above, a call filling most of the time loses up to 12 dB to the plain floor's bound: a constant-frequency call filling four fifths of the time at ten times the noise's amplitude reaches 22.8 dB, three times louder 32.3 dB. The European bats that call like that, horseshoe bats, call at 80 to 115 kHz, where the quiet room's bins lie below the offset; how far wind and rain raise them outdoors is not measured yet.
 
 A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
 
@@ -231,12 +237,12 @@ WHERE json_extract(analysis_state, '$.bats.state') = 'done'
 GROUP BY night;
 ```
 
-`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels of one rule compare with none of another (rule 1 before 2026-12-06, plain floor alone; rule 2 without the bounds), so the query keeps one rule.
+`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels of one rule compare with none of another (rule 1 before 2026-12-06, plain floor alone; rule 2 without the bounds), so the query keeps one rule. Entries of an earlier rule are not analysed again: the worker claims pending recordings only, so their levels and their detections stay as they were written.
 
 > [!NOTE]
-> The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-dense-calling-2026-12-06)).
+> The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-dense-calling-2026-12-06), [review](../../docs/development/research/bsg_bat_check_2026_12.md#review-of-rule-3-2026-12-06)).
 >
-> - **23 dB, provisional.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. White noise reaches 11 dB. The margins are 2 to 3 dB, measured on references and one room, not on a station's nights outdoors. Until it is measured there, no microphone opts into `sync.archive.release_silent`.
+> - **23 dB, provisional.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. A synthetic train modelled on them reaches 21.5 dB and holds the threshold in the tests from below; the golden pass attenuated by 20 dB holds it from above. White noise reaches 11 dB. The margins are 2 to 3 dB, measured on references and one room, not on a station's nights outdoors. Until it is measured there, no microphone opts into `sync.archive.release_silent`.
 > - **What 23 dB costs.** Where the level is absolute, a call needs 7 dB more power than under the plain floor at 16 dB: the pipistrelle pass of the golden fixtures still triggers attenuated by 20 dB, with 1.6 dB to spare; under the plain floor at 16 dB it did down to 28 dB. The weakest window of a real reference pass lost 0 to 4 dB of level.
 > - **9 kHz.** It is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold.
 > - **What gets through.** The trigger is no classifier: clicks, steps and typing in the room trigger, as do a grasshopper and, from July to October, bush-crickets between 10 and 40 kHz. The model is left to reject them.

@@ -24,17 +24,20 @@ archived, so it errs towards letting through.
 
 **The background of a bin** is a low quantile of its power over the
 recording, the plain floor (:func:`plain_floor`): calls are short, so the
-lower quartile lies between them. Two kinds of sound are there all the time
-and still not a bat, and only these two may become a bin's background:
+lower quartile lies between them. Frames of digital silence, where the
+stream held zeros, are no part of it (:func:`sounding`). Two kinds of sound
+are there all the time and still not a bat, and only these two may become a
+bin's background:
 
 - *A steady tone* (a carrier) is its own plain floor.
 - *A train of short pulses repeated faster than a bat calls*: switching
-  power supplies, LED drivers and displays emit pulses of 2 to 6 ms at 60
-  to 240 Hz, 100 Hz from the mains. In a quiet room beside the first station
-  such a train at 37 kHz made every window active, and the model named it
-  *Pipistrellus kuhlii* (2026-12-05). The plain floor lies in the gaps of
-  the train. Averaged over :data:`FLOOR_BLOCK_FRAMES` the train is as steady
-  as a carrier (:func:`averaged_floor`).
+  power supplies, LED drivers and displays repeat pulses of a few
+  milliseconds 50 to 250 times a second, 100 Hz from the mains. In a quiet
+  room beside the first station such a train at 37 kHz made every window
+  active, and the model named it *Pipistrellus kuhlii* (2026-12-05). The
+  plain floor lies in the gaps of the train. Averaged over
+  :data:`FLOOR_BLOCK_FRAMES` the train is as steady as a carrier
+  (:func:`averaged_floor`).
 
 Everything else that fills a bin must not become its background, and two
 bounds keep it from doing so:
@@ -53,7 +56,10 @@ bounds keep it from doing so:
 
 A cell's excess is its power over the bounded averaged floor, or over the
 plain floor where it stays above that for :data:`SUSTAINED_FRAMES` (a long
-call in a bin a train also fills), whichever is larger.
+call in a bin it fills, a horseshoe bat's), whichever is larger. In a bin
+that is a pulse train the train is the background of such cells too: near
+250 Hz the frames, 500 a second, sample a train at their Nyquist rate, and
+for long stretches every frame holds part of a pulse, as during a call.
 
 **What it cannot see**, stated so that nobody relies on it:
 
@@ -62,7 +68,19 @@ call in a bin a train also fills), whichever is larger.
   gaps is its own floor.
 - Calls repeated at a fixed rate of 50 to 250 a second through most of a
   recording are a pulse train to it. A bat does that only in a feeding
-  buzz, which lasts less than a second.
+  buzz, which lasts less than a second; a buzz within a pass leaves the
+  pass active.
+- A long call in a bin that a pulse train fills counts only by how far it
+  rises above the train.
+
+**What it lets through**, for the model to reject as ``Background``:
+
+- Pulse trains slower than 50 Hz: a bat calls at that rate. Ultrasonic
+  distance and motion sensors ping 10 to 40 times a second.
+- A pulse train that runs for less than about three quarters of a
+  recording: it is not the background of a recording it is mostly absent
+  from. A device switching on or off within a segment makes that segment
+  active.
 
 **The level is often an absolute one.** A floor below the model's log
 offset :data:`~silvasonic.bats.spectrogram.LOG_FLOOR` (1e-6) is raised to
@@ -72,8 +90,13 @@ above about 52 kHz lies there, and the bins between 15 and 52 kHz lie above
 it. Where a bin lies there, the level is the power over 1e-6: it follows the
 microphone's gain, and a threshold raised by some decibels costs as many
 decibels of absolute sensitivity. Where it lies above, a call filling most
-of the time loses up to :data:`GAP_RISE_DB` to the plain floor's bound; the
-European bats that do that, horseshoe bats, call at 80 to 115 kHz.
+of the time loses up to :data:`GAP_RISE_DB` to the plain floor's bound: a
+constant-frequency call filling four fifths of the time at ten times the
+amplitude of the noise reaches 22.8 dB, three times louder 32.3 dB. The
+European bats that call
+like that, horseshoe bats, call at 80 to 115 kHz, where the quiet room's
+bins lie below the offset; how far wind and rain raise them outdoors is not
+measured yet.
 
 The threshold is a comparison at the very end. The level itself does not
 depend on it, so the level stored with a recording tells what any other
@@ -104,15 +127,17 @@ from silvasonic.bats.spectrogram import (
 #: calling more than half of the time does not become its own floor.
 FLOOR_QUANTILE = 0.25
 #: The quietest frames of a bin, the gaps a call leaves: this quantile of
-#: its power over the recording.
+#: its power over the recording's sounding frames (:func:`sounding`).
 GAP_QUANTILE = 0.02
 #: Decibels the plain floor may lie above the gaps (:data:`GAP_QUANTILE`).
-#: A call filling nine tenths of the time lies its own level above its gaps.
-#: The 40 recordings of the quiet room reach 11.2 dB. Noise reaches up to
-#: 12.7 dB over 10 s in the narrowest bins (an exponential power, as one FFT
-#: bin has, 11.5 dB in the limit); the bound lowers their floor by less than
-#: a decibel. Below the model's log offset a filled bin's floor then stays at
-#: the offset; above it, such a call loses up to this much.
+#: A call filling most of the time lies its own level above its gaps; above
+#: the model's log offset it loses this much to the bound, below it the
+#: offset holds its floor. Noise has its lower quartile up to 12.6 dB above
+#: its gaps in the narrowest bins (one FFT bin's power is exponential,
+#: 11.5 dB in the limit), the 40 recordings of the quiet room up to 13.1 dB:
+#: the bound lowers their floor by about a decibel at most. At 8 dB a
+#: filling call would keep 4 dB more, but a pulse train near 230 Hz at full
+#: scale would then make every window active.
 GAP_RISE_DB = 12.0
 #: Frames the power is averaged over for the averaged floor: 40 ms. A pulse
 #: train with a period up to 20 ms (50 Hz) is steady at this scale. For
@@ -146,9 +171,14 @@ MIN_FRAMES = 2
 LEVEL_FLOOR_DB = -120.0
 #: The same as a power ratio, the smallest excess a cell can have.
 _RATIO_FLOOR = np.float32(10.0 ** (LEVEL_FLOOR_DB / 10.0))
+#: A frame whose bins all hold less power than this is digital silence:
+#: zeros, or a constant, where the stream had no samples. It is no part of
+#: any background (:func:`sounding`). Noise at the least significant bit of
+#: 16-bit audio gives every frame 3e-10 at least.
+SILENT_POWER = 1e-20
 #: Smallest power the envelope of :func:`periodicity` takes, so that a bin
 #: of digital silence has a logarithm.
-_ENVELOPE_FLOOR = 1e-20
+_ENVELOPE_FLOOR = SILENT_POWER
 
 
 def band_start(min_frequency_hz: float) -> int:
@@ -214,8 +244,9 @@ def periodicity(column: FloatArray, floor: float) -> float:
     """Return how strongly a bin's power repeats with a period of 4 to 20 ms.
 
     The envelope is the logarithm of the power, raised to the bin's plain
-    floor so that the noise in the gaps does not count, minus its own mean
-    over ``FLOOR_BLOCK_FRAMES``. The result is the highest peak of the
+    floor so that the noise in the gaps does not count, minus its mean over
+    the ``FLOOR_BLOCK_FRAMES + 1`` frames centred on each (42 ms). The
+    result is the highest peak of the
     envelope's normalised autocorrelation at a lag within ``PERIOD_FRAMES``;
     -1 where there is none.
 
@@ -266,23 +297,40 @@ def _sustained(ratio: FloatArray, frames: int) -> FloatArray:
     return kept
 
 
-def background(mel: FloatArray) -> tuple[FloatArray, FloatArray]:
-    """Return each mel bin's floor and plain floor, both raised to ``LOG_FLOOR``.
+def sounding(mel: FloatArray) -> FloatArray:
+    """Return the frames that are not digital silence (``SILENT_POWER``).
 
+    All of them where none is: a recording of zeros has nothing else.
+    """
+    heard = mel.max(axis=1, initial=0.0) >= SILENT_POWER
+    return mel[heard] if np.any(heard) else mel
+
+
+def background(mel: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return each mel bin's floor and its floor for sustained cells, raised to ``LOG_FLOOR``.
+
+    Both come from the frames that are not digital silence (:func:`sounding`).
     The floor is the averaged floor, at most ``AVERAGED_RISE_DB`` above the
     plain floor unless the bin's power repeats like a pulse train
     (:func:`periodicity` reaches ``PERIODICITY_MIN``). Whether it does is only
     asked where the bound would lower the floor.
+
+    The floor for sustained cells is the plain floor, but in a bin that is a
+    pulse train the train's own floor: near 250 Hz a train is sampled at the
+    frames' Nyquist rate, and for long stretches every frame holds part of a
+    pulse, as a long call would.
     """
-    plain = plain_floor(mel)
-    averaged = averaged_floor(mel)
+    heard = sounding(mel)
+    plain = plain_floor(heard)
+    averaged = averaged_floor(heard)
     floor = np.minimum(averaged, plain * np.float32(10.0 ** (AVERAGED_RISE_DB / 10.0)))
+    held = plain.copy()
     for b in np.flatnonzero(floor < averaged):
-        if periodicity(mel[:, b], float(plain[b])) >= PERIODICITY_MIN:
-            floor[b] = averaged[b]
+        if periodicity(heard[:, b], float(plain[b])) >= PERIODICITY_MIN:
+            floor[b] = held[b] = averaged[b]
     return (
         np.maximum(floor, LOG_FLOOR).astype(np.float32),
-        np.maximum(plain, LOG_FLOOR).astype(np.float32),
+        np.maximum(held, LOG_FLOOR).astype(np.float32),
     )
 
 
@@ -305,8 +353,8 @@ def frame_levels(mel: FloatArray, min_frequency_hz: float) -> FloatArray:
     band = mel[:, band_start(min_frequency_hz) :]
     if len(band) == 0:
         return np.empty(0, dtype=np.float32)
-    floor, plain = background(band)
-    sustained = _sustained(band / plain, SUSTAINED_FRAMES)
+    floor, held = background(band)
+    sustained = _sustained(band / held, SUSTAINED_FRAMES)
     ratio = band / floor
     np.maximum(ratio, sustained, out=ratio)
     del sustained

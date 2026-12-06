@@ -30,6 +30,7 @@ from silvasonic.bats.trigger import (
     MIN_FRAMES,
     PERIOD_FRAMES,
     PERIODICITY_MIN,
+    SILENT_POWER,
     SUSTAINED_FRAMES,
     active_windows,
     averaged_floor,
@@ -39,9 +40,10 @@ from silvasonic.bats.trigger import (
     noise_floor,
     periodicity,
     plain_floor,
+    sounding,
     window_levels,
 )
-from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.schemas.bats import TRIGGER_RULE, BatsSettings
 
 THRESHOLD_DB = BatsSettings().trigger_threshold_db
 #: Excerpts of real recordings; their sources are in the README beside them.
@@ -56,6 +58,17 @@ OLD_THRESHOLD_DB = 16.0
 REAL_NOISE = 0.0005
 #: A pipistrelle pass the authors' code was checked on (golden values).
 GOLDEN_AUDIO = GOLDEN_DIR / load_golden()["audio"]["file"]
+#: Pulse trains as electronics emit them: rates of 50 to 280 Hz, among them
+#: those near 250 Hz, which the frames (500 a second) sample at their
+#: Nyquist rate, with pulses of 1, 2 and 4 ms where they leave gaps.
+TRAIN_RATES_HZ = (50.0, 60.0, 94.0, 100.0, 120.0, 150.0, 200.0, 225.0, 230.0, 240.0)
+NYQUIST_RATES_HZ = (245.0, 249.5, 250.0, 250.5, 255.0, 260.0, 270.0, 280.0)
+STATION_TRAINS = [
+    (rate_hz, pulse_s)
+    for rate_hz in (*TRAIN_RATES_HZ, *NYQUIST_RATES_HZ)
+    for pulse_s in (0.001, 0.002, 0.004)
+    if pulse_s * rate_hz < 0.97
+]
 
 
 def _levels(samples: np.ndarray, min_frequency_hz: float = F_MIN) -> tuple[list[int], list[float]]:
@@ -87,21 +100,74 @@ def _pulses(
     frequency_hz: float = 37_000.0,
     level: float = 0.1,
     noise: float = 0.01,
+    during: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Noise with short tone pulses at a fixed rate, 20 dB above the noise.
 
-    Electronics repeat such pulses 60 to 240 times a second, a bat its calls
-    at most about 15 times a second outside a feeding buzz.
+    Electronics repeat such pulses 50 to 250 times a second, a bat its calls
+    at most about 15 times a second outside a feeding buzz. ``during`` is
+    the stretch of the recording the train runs in, all of it by default.
     """
     rng = np.random.default_rng(13)
     samples = (rng.standard_normal(int(seconds * SAMPLE_RATE)) * noise).astype(np.float32)
     n = int(pulse_s * SAMPLE_RATE)
     t = np.arange(n) / SAMPLE_RATE
     pulse = (level * np.sin(2 * np.pi * frequency_hz * t) * np.hanning(n)).astype(np.float32)
-    for at in np.arange(0.0, seconds - pulse_s, 1.0 / rate_hz):
+    first, last = during or (0.0, seconds)
+    for at in np.arange(first, min(last, seconds - pulse_s), 1.0 / rate_hz):
         start = int(at * SAMPLE_RATE)
         samples[start : start + n] += pulse
     return samples
+
+
+def _irregular_pulses(seed: int = 25) -> np.ndarray:
+    """Electronics near the threshold: 38 kHz pulses at 100 Hz whose level varies.
+
+    The quiet room's train varies widely from pulse to pulse, and its
+    loudest frames reach 20.9 dB in its 40 recordings, which are not in the
+    repository. Here each pulse varies by 5 dB (one standard deviation)
+    above the white noise of the other tests: the train is its own floor,
+    and its loudest pulses rise about 21.5 dB above it.
+    """
+    rng = np.random.default_rng(seed)
+    samples = rng.standard_normal(10 * SAMPLE_RATE) * 0.01
+    n = int(0.002 * SAMPLE_RATE)
+    pulse = np.sin(2 * np.pi * 37_500.0 * np.arange(n) / SAMPLE_RATE) * np.hanning(n)
+    for at in np.arange(0.0, 10.0 - 0.002, 0.01):
+        start = int(at * SAMPLE_RATE)
+        samples[start : start + n] += 0.02 * 10 ** (rng.normal(0.0, 5.0) / 20) * pulse
+    return samples.astype(np.float32)
+
+
+#: Where the buzz of :func:`_pass_with_buzz` lies, in seconds.
+BUZZ_S = (7.0, 7.5)
+
+
+def _pass_with_buzz(level: float, buzz_rate_hz: float | None, search: bool = True) -> np.ndarray:
+    """A bat passing at a station's noise, ending in a feeding buzz.
+
+    Search calls (the sweeps of :func:`_crowd`) 10 a second from 2 to 6 s,
+    20 a second while it approaches, then a buzz of 1.5 ms calls at half
+    their amplitude for half a second (:data:`BUZZ_S`) at ``buzz_rate_hz``.
+    Without a rate there is no buzz, without ``search`` only the buzz.
+    """
+    rng = np.random.default_rng(29)
+    samples = rng.standard_normal(10 * SAMPLE_RATE) * REAL_NOISE
+    sweep = np.linspace(60_000.0, 45_000.0, int(0.005 * SAMPLE_RATE))
+    track = np.concatenate([sweep, np.full(int(0.003 * SAMPLE_RATE), 45_000.0)])
+    call = np.sin(2 * np.pi * np.cumsum(track) / SAMPLE_RATE) * np.hanning(len(track))
+    for at in np.concatenate([np.arange(2.0, 6.0, 0.1), np.arange(6.0, 7.0, 0.05)]):
+        start = int(at * SAMPLE_RATE)
+        gain = level * 10 ** (rng.uniform(-3, 3) / 20)
+        if search:
+            samples[start : start + len(call)] += gain * call
+    if buzz_rate_hz is not None:
+        n = int(0.0015 * SAMPLE_RATE)
+        buzz_call = np.sin(2 * np.pi * 40_000.0 * np.arange(n) / SAMPLE_RATE) * np.hanning(n)
+        for at in np.arange(BUZZ_S[0], BUZZ_S[1], 1.0 / buzz_rate_hz):
+            start = int(at * SAMPLE_RATE)
+            samples[start : start + n] += 0.5 * level * buzz_call
+    return samples.astype(np.float32)
 
 
 def _horseshoe(
@@ -276,24 +342,67 @@ class TestBackground:
     def test_crowd_of_bats_cannot_raise_its_floor_beyond_the_bound(self) -> None:
         """A crowd lifts the averaged floor by its own level; the bound keeps the floor down."""
         mel = mel_power(_crowd(90.0, 0.1, noise=0.01))
-        floor, plain = background(mel)
+        floor, held = background(mel)
+        plain = np.maximum(plain_floor(mel), LOG_FLOOR)
         bound = plain * 10 ** (AVERAGED_RISE_DB / 10)
         call_bin = int(np.argmax(mel.mean(axis=0)))
         assert averaged_floor(mel)[call_bin] > 10.0 * bound[call_bin]
         assert np.all(floor <= bound * (1 + 1e-5))
+        assert np.all(held == plain)
 
     @pytest.mark.parametrize("level", [0.1, 1.0])
     def test_pulse_train_keeps_its_averaged_floor(self, level: float) -> None:
         mel = mel_power(_pulses(100.0, level=level))
-        floor, plain = background(mel)
+        floor, _ = background(mel)
         pulse_bin = int(np.argmax(mel.mean(axis=0)))
         assert floor[pulse_bin] == averaged_floor(mel)[pulse_bin]
-        assert floor[pulse_bin] > 10 ** (AVERAGED_RISE_DB / 10) * plain[pulse_bin]
+        assert floor[pulse_bin] > 10 ** (AVERAGED_RISE_DB / 10) * plain_floor(mel)[pulse_bin]
+
+    def test_pulse_train_is_the_floor_of_sustained_cells_too(self) -> None:
+        """Near 250 Hz every frame holds part of a pulse for long stretches."""
+        mel = mel_power(_pulses(240.0, pulse_s=0.002, noise=REAL_NOISE))
+        floor, held = background(mel)
+        pulse_bin = int(np.argmax(mel.mean(axis=0)))
+        assert held[pulse_bin] == floor[pulse_bin] == averaged_floor(mel)[pulse_bin]
 
     def test_floors_are_raised_to_the_models_log_offset(self) -> None:
-        floor, plain = background(np.zeros((100, N_MELS), dtype=np.float32))
+        floor, held = background(np.zeros((100, N_MELS), dtype=np.float32))
         assert np.all(floor == np.float32(LOG_FLOOR))
-        assert np.all(plain == np.float32(LOG_FLOOR))
+        assert np.all(held == np.float32(LOG_FLOOR))
+
+
+@pytest.mark.unit
+class TestDigitalSilence:
+    """Frames where the stream held zeros are no part of any floor (review of rule 3, M2)."""
+
+    def test_silent_frames_are_left_out(self) -> None:
+        mel = np.ones((100, N_MELS), dtype=np.float32)
+        mel[10:20] = 0.0
+        mel[30] = SILENT_POWER / 2
+        assert len(sounding(mel)) == 89
+
+    def test_a_recording_of_zeros_keeps_its_frames(self) -> None:
+        mel = np.zeros((100, N_MELS), dtype=np.float32)
+        assert len(sounding(mel)) == 100
+
+    def test_the_quietest_bit_is_sound(self) -> None:
+        """Noise at the least significant bit of 16-bit audio is no silence."""
+        rng = np.random.default_rng(31)
+        lsb = (np.round(rng.standard_normal(SAMPLE_RATE) * 0.5) / 32768).astype(np.float32)
+        mel = mel_power(lsb)
+        assert len(sounding(mel)) == len(mel)
+
+    @pytest.mark.parametrize("noise", [0.003, 0.01, 0.03])
+    @pytest.mark.parametrize("runs", [1, 10])
+    def test_dropouts_leave_noise_quiet(self, synth: Any, noise: float, runs: int) -> None:
+        """2.5 % zeros, in one run or ten: under rule 3 as first written every window was active."""
+        samples = synth.noise(10.0, seed=6, level=noise)
+        length = int(0.025 * len(samples) / runs)
+        for k in range(runs):
+            start = int((k + 0.5) * len(samples) / runs) if runs > 1 else 0
+            samples[start : start + length] = 0.0
+        _, active = _windows(samples)
+        assert not any(active)
 
 
 @pytest.mark.unit
@@ -343,21 +452,29 @@ class TestRealRecordingRegime:
 class TestSustained:
     """A cell above the plain floor for ``SUSTAINED_FRAMES`` keeps that excess."""
 
-    def test_only_a_run_of_sustained_frames_counts(self) -> None:
-        """Over a pulse train, a run of 16 ms keeps its excess; one frame less does not.
-
-        Two bins carry a train of two frames in five, 30 dB above the floor:
-        averaged, it is 4 dB above its own floor. One run fills the gaps for
-        ``SUSTAINED_FRAMES``, another for one frame less.
-        """
+    def test_only_a_run_of_sustained_frames_keeps_its_excess(self) -> None:
+        """A run of 16 ms keeps its lowest excess; one frame less sinks to its surroundings."""
         assert SUSTAINED_FRAMES == 8
+        ratio = np.ones((40, 2), dtype=np.float32)
+        ratio[5 : 5 + SUSTAINED_FRAMES, 0] = np.linspace(100.0, 200.0, SUSTAINED_FRAMES)
+        ratio[20 : 20 + SUSTAINED_FRAMES - 1, 1] = 1000.0
+        kept = trigger._sustained(ratio, SUSTAINED_FRAMES)
+        assert np.all(kept[5 : 5 + SUSTAINED_FRAMES, 0] == 100.0)
+        assert np.all(kept[:, 1] == 1.0)
+        assert kept[4, 0] == kept[13, 0] == 1.0
+
+    def test_over_a_pulse_train_a_run_counts_by_its_rise_above_the_train(self) -> None:
+        """The stated limit (module docstring): the train is the floor of sustained cells too.
+
+        Two bins carry a train of two frames in five, 30 dB above the gaps:
+        averaged, it lies 4 dB below its pulses. A run that fills the gaps for
+        ``SUSTAINED_FRAMES`` rises those 4 dB, no more.
+        """
         mel = np.ones((300, N_MELS), dtype=np.float32)
         mel[np.arange(300) % 5 < 2, 3:5] = 1000.0
         mel[100 : 100 + SUSTAINED_FRAMES, 3:5] = 1000.0
-        mel[200 : 200 + SUSTAINED_FRAMES - 1, 3:5] = 1000.0
         levels = frame_levels(mel, F_MIN)
-        assert levels[100 : 100 + SUSTAINED_FRAMES] == pytest.approx(30.0, abs=1e-3)
-        assert levels[200 : 200 + SUSTAINED_FRAMES - 1] == pytest.approx(3.97, abs=0.01)
+        assert levels[100 : 100 + SUSTAINED_FRAMES] == pytest.approx(3.97, abs=0.01)
         assert levels[50] == pytest.approx(3.97, abs=0.01)
         assert levels[52] == pytest.approx(0.0, abs=1e-3)
 
@@ -410,16 +527,27 @@ class TestSustained:
         _, active = _windows(samples)
         assert all(active)
 
-    def test_above_the_log_offset_a_filling_call_pays_the_gap_bound(self) -> None:
+    @pytest.mark.parametrize(("level", "level_db"), [(0.05, 16.9), (0.1, 22.9), (0.3, 32.5)])
+    def test_above_the_log_offset_a_filling_call_pays_the_gap_bound(
+        self, level: float, level_db: float
+    ) -> None:
         """The stated cost (module docstring): its floor lies ``GAP_RISE_DB`` above its gaps.
 
-        The same call above the white noise of the other tests stays about 3 dB
-        short of the threshold; 10 dB louder it passes.
+        A call filling four fifths of the time above the white noise of the
+        other tests, at five, ten and thirty times the noise's amplitude. At
+        ten times it sits at the provisional threshold, so no test relies on
+        which side (review of rule 3, M1).
         """
-        _, levels = _levels(_horseshoe(call_s=0.04, period_s=0.05, seconds=4.0))
-        assert THRESHOLD_DB - 6.0 < max(levels) < THRESHOLD_DB
-        _, active = _windows(_horseshoe(call_s=0.04, period_s=0.05, seconds=4.0, level=0.3))
-        assert all(active)
+        _, levels = _levels(_horseshoe(call_s=0.04, period_s=0.05, seconds=4.0, level=level))
+        assert max(levels) == pytest.approx(level_db, abs=0.3)
+
+    @pytest.mark.parametrize(("level", "triggers"), [(0.05, False), (0.3, True)])
+    def test_above_the_log_offset_a_filling_call_needs_more_level(
+        self, level: float, triggers: bool
+    ) -> None:
+        """6 dB under the threshold it is lost, 9.5 dB over it it is kept."""
+        _, active = _windows(_horseshoe(call_s=0.04, period_s=0.05, seconds=4.0, level=level))
+        assert all(active) if triggers else not any(active)
 
     @pytest.mark.parametrize(("call_s", "period_s"), [(0.045, 0.05), (0.09, 0.1), (0.093, 0.1)])
     def test_a_call_filling_nine_tenths_of_the_time_triggers(
@@ -628,16 +756,55 @@ class TestElectronics:
         _, active = _windows(_pulses(rate_hz, level=level))
         assert not any(active)
 
-    @pytest.mark.parametrize("rate_hz", [50.0, 60.0, 100.0, 120.0, 240.0])
-    def test_pulse_train_at_a_stations_noise_triggers_no_window(self, rate_hz: float) -> None:
-        _, active = _windows(_pulses(rate_hz, noise=REAL_NOISE))
+    @pytest.mark.parametrize(("rate_hz", "pulse_s"), STATION_TRAINS)
+    @pytest.mark.parametrize("level", [0.1, 1.0])
+    def test_pulse_train_at_a_stations_noise_triggers_no_window(
+        self, rate_hz: float, pulse_s: float, level: float
+    ) -> None:
+        """Pulses of 1, 2 and 4 ms, also where the frames sample a train at their Nyquist rate.
+
+        Under rule 3 as first written a train of 2 ms pulses at 240 Hz made
+        every window active (review of rule 3, H1).
+        """
+        _, active = _windows(_pulses(rate_hz, pulse_s=pulse_s, level=level, noise=REAL_NOISE))
         assert not any(active)
+
+    def test_electronics_hold_the_threshold_from_below(self) -> None:
+        """A train whose loudest pulses reach 21.5 dB (review of rule 3, M4).
+
+        It is quiet at the provisional threshold and would not be 2 dB
+        lower: the threshold cannot move down by that much without this test
+        failing, as the room's recordings (20.9 dB) would object.
+        """
+        _, levels = _levels(_irregular_pulses())
+        assert max(levels) == pytest.approx(21.5, abs=0.3)
+        assert not any(active_windows(levels, THRESHOLD_DB))
 
     @pytest.mark.parametrize("rate_hz", [5.0, 10.0, 15.0, 20.0, 30.0, 45.0])
     def test_same_pulses_at_a_bats_rate_trigger(self, rate_hz: float) -> None:
-        """Rule 2 lost 20 calls a second and more: they filled most 40 ms blocks."""
+        """Rule 2 lost 20 calls a second and more: they filled most 40 ms blocks.
+
+        The other side of it, a stated limit (module docstring): electronics
+        this slow are activity too, as ultrasonic sensors pinging 10 to 40
+        times a second are (review of rule 3, M5).
+        """
         _, active = _windows(_pulses(rate_hz))
         assert all(active)
+
+    def test_a_train_through_part_of_a_recording_is_activity(self) -> None:
+        """The stated limit (module docstring): 2 s of 10 s are no background (review, M3)."""
+        samples = _pulses(100.0, 10.0, pulse_s=0.002, noise=REAL_NOISE, during=(0.0, 2.0))
+        starts, active = _windows(samples)
+        for start, on in zip(starts, active, strict=True):
+            assert on == (start * FRAME_S < 2.0)
+
+    @pytest.mark.parametrize("during", [(0.0, 8.0), (1.5, 10.0)])
+    def test_a_train_through_most_of_a_recording_is_background(
+        self, during: tuple[float, float]
+    ) -> None:
+        samples = _pulses(100.0, 10.0, pulse_s=0.002, noise=REAL_NOISE, during=during)
+        _, active = _windows(samples)
+        assert not any(active)
 
     def test_quiet_room_triggers_no_window(self) -> None:
         """37 kHz pulses at 100 Hz beside the first station, which the model called a bat."""
@@ -661,3 +828,81 @@ class TestElectronics:
             read_mono(FIXTURES / "rhinolophus_ferrumequinum_xc1195934_1100ms.flac")
         )
         assert active and all(active)
+
+
+@pytest.mark.unit
+class TestFeedingBuzz:
+    """A buzz of 150 to 250 calls a second raises no floor (review of rule 3, H1).
+
+    Such rates count as a pulse train only where they fill most of a
+    recording; a buzz lasts less than a second.
+    """
+
+    @staticmethod
+    def _span(start: int) -> tuple[float, float]:
+        return start * FRAME_S, (start + WINDOW_FRAMES) * FRAME_S
+
+    @pytest.mark.parametrize("rate_hz", [150.0, 200.0, 250.0])
+    @pytest.mark.parametrize("level", [0.003, 0.03])
+    def test_the_pass_reads_the_same_with_its_buzz(self, rate_hz: float, level: float) -> None:
+        """Every window of the pass before the buzz is active, and as with no buzz at all."""
+        starts, levels = _levels(_pass_with_buzz(level, rate_hz))
+        _, without = _levels(_pass_with_buzz(level, None))
+        for start, level_db, without_db in zip(starts, levels, without, strict=True):
+            begin, end = self._span(start)
+            if end <= BUZZ_S[0]:
+                assert level_db == pytest.approx(without_db, abs=0.01)
+            if begin < BUZZ_S[0] and end > 2.05:
+                assert level_db >= THRESHOLD_DB
+
+    @pytest.mark.parametrize("rate_hz", [150.0, 200.0, 250.0])
+    def test_a_buzz_alone_is_activity(self, rate_hz: float) -> None:
+        """Its windows are active, the others are not."""
+        starts, active = _windows(_pass_with_buzz(0.03, rate_hz, search=False))
+        for start, on in zip(starts, active, strict=True):
+            begin, end = self._span(start)
+            assert on == (begin < BUZZ_S[1] and end > BUZZ_S[0])
+
+
+@pytest.mark.unit
+class TestRule:
+    """The levels of rule 3, pinned: a change to them raises ``TRIGGER_RULE``.
+
+    The golden pipistrelle sits where floors are raised to the model's log
+    offset and reads the same under every rule so far. These signals reach
+    what the rule decides: a crowd in a bounded bin, a call filling its bin
+    over its gaps, a train as its own floor, a train sampled at the frames'
+    Nyquist rate, a recording with dropouts. A change to one of these levels
+    is a new rule: raise ``TRIGGER_RULE`` in ``silvasonic.core.schemas.bats``
+    with it, so that stored levels name the rule they come from.
+    """
+
+    @staticmethod
+    def _dropouts() -> np.ndarray:
+        samples = np.random.default_rng(6).standard_normal(4 * SAMPLE_RATE) * 0.01
+        samples[: int(0.025 * len(samples))] = 0.0
+        return samples.astype(np.float32)
+
+    @pytest.mark.parametrize(
+        ("signal", "level_db"),
+        [
+            ("crowd", 34.41),
+            ("filling_call", 34.96),
+            ("room_train", 19.29),
+            ("nyquist_train", 5.58),
+            ("irregular_train", 21.52),
+            ("dropouts", 10.05),
+        ],
+    )
+    def test_levels_of_rule_3(self, signal: str, level_db: float) -> None:
+        samples = {
+            "crowd": lambda: _crowd(90.0, 0.1, noise=0.01),
+            "filling_call": lambda: _horseshoe(0.04, 0.05, 4.0, level=0.02, noise=REAL_NOISE),
+            "room_train": lambda: read_mono(FIXTURES / "quiet_room_pulse_train_2000ms.flac"),
+            "nyquist_train": lambda: _pulses(240.0, pulse_s=0.002, noise=REAL_NOISE),
+            "irregular_train": _irregular_pulses,
+            "dropouts": self._dropouts,
+        }[signal]()
+        _, levels = _levels(samples)
+        assert TRIGGER_RULE == 3
+        assert max(levels) == pytest.approx(level_db, abs=0.05)
