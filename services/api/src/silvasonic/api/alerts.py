@@ -17,7 +17,20 @@ history).  The codes and their severities are
 *   ``station.location_missing`` — BirdNET is switched on and the station
     has no latitude or longitude.
 *   ``sync.failing`` — an archive target is set and the upload state is
-    ``failing``.
+    ``failing`` (``params.pending_count``; ``params.reason``, an open enum:
+    the reason the Upload Worker ended its last batch with —
+    ``connection_error``, ``target_full``, ``target_failing`` — or
+    ``worker_failed`` for any other problem it reports; without a word from
+    it, the kind of the newest failed upload, ``upload_failed`` if it has
+    none).
+*   ``sync.budget_ahead`` — an archive target is set and it uses its budget
+    faster than the pace of the period allows (phase ``ahead_of_pace``;
+    ``params.used_bytes``, ``params.allowance_bytes``,
+    ``params.exhausted_on``).
+*   ``sync.budget_exhausted`` — an archive target is set and its budget is
+    used up, or its period has ended (phase ``exhausted`` or ``ended``;
+    ``params.used_bytes``, ``params.budget_bytes``, ``params.phase``).  The
+    budget only warns: the upload goes on (ADR-0040 §2.4).
 *   ``analysis.failing`` — a switched-on analyzer finished at least
     :data:`ANALYSIS_FAILURES` recordings as ``failed`` in the last
     :data:`ANALYSIS_WINDOW` and none as ``done`` (subject: the module;
@@ -37,9 +50,10 @@ history).  The codes and their severities are
 *   ``analysis.lagging`` — a switched-on analyzer works (it is not
     ``analysis.stalled``), but the oldest recording on disk made since its
     last switching on that still waits for it is older than
-    :data:`ANALYSIS_LAG`: it does not keep up, and after
-    :data:`ANALYSIS_WAIT` the Upload Worker archives such recordings without
-    their analysis (ADR-0040) (subject: the module;
+    the lag — half the archive's ``sync.archive.analysis_wait_h``, never less
+    than :data:`ANALYSIS_STALL` (:func:`analysis_lag`): it does not keep up,
+    and after that wait the Upload Worker archives the recordings it waits
+    for without their analysis (ADR-0040) (subject: the module;
     ``params.oldest_waiting_at``, ``params.lagging_count``).  A backlog from
     before the switching on does not count.  The remedy is resource limits
     or hardware.
@@ -55,9 +69,10 @@ BirdNET's switch, the first upload that failed after the last success, the
 oldest failure of a failing analyzer in the window, the latest of a stalled
 analyzer's last finished analysis, its switching on and the station's boot,
 the moment the oldest recording waiting for a lagging analyzer passed
-:data:`ANALYSIS_LAG`.
-Where the station knows no such time, it is when this API process first
-saw the condition; that resets when the API restarts.
+the lag.
+Where the station knows no such time — the budget alerts among them, since
+``exhausted_on`` is a forecast, not a start — it is when this API process
+first saw the condition; that resets when the API restarts.
 """
 
 from __future__ import annotations
@@ -73,9 +88,11 @@ from silvasonic.api.activity import activity_of, expected_to_record
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.pagination import SortOrder
 from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.core.archive import BudgetPhase
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+from silvasonic.core.schemas.settings import ArchiveSettings
 
 #: How far back ``analysis.failing`` looks at finished analyses.
 ANALYSIS_WINDOW = timedelta(minutes=30)
@@ -90,16 +107,23 @@ ANALYSIS_FAILURES = 20
 #: hour is far inside the day the Upload Worker waits for an analysis.
 ANALYSIS_STALL = timedelta(minutes=30)
 
-#: How long the Upload Worker waits for an analysis before it archives a
-#: recording without it: the default of the archive's
-#: ``sync.archive.analysis_wait_h`` (ADR-0040) — for ultrasound up to 38 GB a
-#: day.  A constant until that setting reaches this branch.
-ANALYSIS_WAIT = timedelta(hours=24)
+#: Budget phases that raise ``sync.budget_exhausted``.
+EXHAUSTED_PHASES = frozenset({BudgetPhase.EXHAUSTED.value, BudgetPhase.ENDED.value})
 
-#: How long a recording may wait for a working analyzer before it is
-#: ``analysis.lagging``: half the archive's wait, so there is time to act
-#: before recordings are archived unanalysed.
-ANALYSIS_LAG = ANALYSIS_WAIT / 2
+
+def analysis_lag(archive: ArchiveSettings) -> timedelta:
+    """How long a recording may wait for a working analyzer before it is ``analysis.lagging``.
+
+    Half the archive's wait for an analysis (``analysis_wait_h``, ADR-0040),
+    so there is time to act before recordings are archived unanalysed; never
+    less than :data:`ANALYSIS_STALL`, or a short wait would call every
+    recording in the works lagging.
+    """
+    return max(timedelta(hours=archive.analysis_wait_h) / 2, ANALYSIS_STALL)
+
+
+#: The lag at the archive's default wait (a day): 12 hours.
+ANALYSIS_LAG = analysis_lag(ArchiveSettings())
 
 #: Severities, most urgent first.
 SEVERITY_RANK: Mapping[str, int] = {"critical": 0, "warning": 1, "info": 2}
@@ -142,8 +166,8 @@ class AnalyzerOutcomes:
             recording and after it.  Only read when a recording waits.
         enabled_at: When the analyzer's module was last switched.
         oldest_lagging_at: Start of the oldest recording on disk, made since
-            ``enabled_at``, that has waited for the analyzer longer than
-            :data:`ANALYSIS_LAG`.
+            ``enabled_at``, that has waited for the analyzer longer than the
+            lag (:func:`analysis_lag`).
         lagging_count: The recordings that have.
     """
 
@@ -193,6 +217,10 @@ class StationFacts:
     booted_at: datetime | None = None
     #: When the facts were read; the stalled analyzers are judged against it.
     read_at: datetime | None = None
+    #: Why the upload fails, while it does (``sync.failing``'s ``params.reason``).
+    sync_failing_reason: str | None = None
+    #: How long a recording may wait for a working analyzer (:func:`analysis_lag`).
+    analysis_lag: timedelta = ANALYSIS_LAG
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
@@ -230,14 +258,8 @@ def conditions(facts: StationFacts) -> list[Condition]:
         found.append(
             Condition(AlertCode.STATION_LOCATION_MISSING, since=facts.location_missing_since)
         )
-    if facts.sync.target_state == "set" and facts.sync.state == "failing":
-        found.append(
-            Condition(
-                AlertCode.SYNC_FAILING,
-                params={"pending_count": facts.sync.pending_count},
-                since=facts.sync_failing_since,
-            )
-        )
+    if facts.sync.target_state == "set":
+        found += sync_conditions(facts)
     for outcome in facts.analysis:
         if outcome.failed_count >= ANALYSIS_FAILURES and outcome.done_count == 0:
             found.append(
@@ -271,9 +293,45 @@ def conditions(facts: StationFacts) -> list[Condition]:
                         "oldest_waiting_at": outcome.oldest_lagging_at,
                         "lagging_count": outcome.lagging_count,
                     },
-                    outcome.oldest_lagging_at + ANALYSIS_LAG,
+                    outcome.oldest_lagging_at + facts.analysis_lag,
                 )
             )
+    return found
+
+
+def sync_conditions(facts: StationFacts) -> list[Condition]:
+    """The archive's conditions, judged only while a target is set."""
+    found: list[Condition] = []
+    sync, archive = facts.sync, facts.sync.archive
+    if sync.state == "failing":
+        params: dict[str, Any] = {"pending_count": sync.pending_count}
+        if facts.sync_failing_reason is not None:
+            params["reason"] = facts.sync_failing_reason
+        found.append(
+            Condition(AlertCode.SYNC_FAILING, params=params, since=facts.sync_failing_since)
+        )
+    if archive.phase == BudgetPhase.AHEAD_OF_PACE.value:
+        found.append(
+            Condition(
+                AlertCode.SYNC_BUDGET_AHEAD,
+                params={
+                    "used_bytes": archive.used_bytes,
+                    "allowance_bytes": archive.allowance_bytes,
+                    "exhausted_on": archive.exhausted_on,
+                },
+            )
+        )
+    elif archive.phase in EXHAUSTED_PHASES:
+        found.append(
+            Condition(
+                AlertCode.SYNC_BUDGET_EXHAUSTED,
+                params={
+                    "used_bytes": archive.used_bytes,
+                    "budget_bytes": archive.budget_bytes,
+                    "phase": archive.phase,
+                },
+            )
+        )
     return found
 
 
@@ -297,6 +355,10 @@ def stalled_since(
     return since if now - since >= ANALYSIS_STALL else None
 
 
+#: What a reading is cached under: the switched-on analyzers and the lag.
+_ReadingKey = tuple[frozenset[str], timedelta]
+
+
 class OutcomeCache:
     """The analyzers' reading, taken from the database at most every ``refresh_s``.
 
@@ -313,20 +375,21 @@ class OutcomeCache:
     def __init__(self, refresh_s: float) -> None:
         """Reuse a reading for ``refresh_s`` seconds."""
         self._refresh = timedelta(seconds=refresh_s)
-        self._read: tuple[datetime, frozenset[str], AnalysisReading] | None = None
+        self._read: tuple[datetime, _ReadingKey, AnalysisReading] | None = None
         self._lock = asyncio.Lock()
         #: Readings finished so far, and how the last one of ``key`` failed.
         self._finished = 0
-        self._failure: tuple[frozenset[str], Exception] | None = None
+        self._failure: tuple[_ReadingKey, Exception] | None = None
 
     async def get(
         self,
         enabled: Iterable[str],
         now: datetime,
         read: Callable[[], Awaitable[AnalysisReading]],
+        lag: timedelta = ANALYSIS_LAG,
     ) -> AnalysisReading:
-        """The reading of ``enabled``: the last one if fresh, else ``read()``."""
-        key = frozenset(enabled)
+        """The reading of ``enabled`` at ``lag``: the last one if fresh, else ``read()``."""
+        key: _ReadingKey = (frozenset(enabled), lag)
         if (reading := self._fresh(key, now)) is not None:
             return reading
         finished = self._finished
@@ -352,7 +415,7 @@ class OutcomeCache:
             self._read = (now, key, reading)
             return reading
 
-    def _fresh(self, key: frozenset[str], now: datetime) -> AnalysisReading | None:
+    def _fresh(self, key: _ReadingKey, now: datetime) -> AnalysisReading | None:
         if self._read is None:
             return None
         at, analyzers, reading = self._read

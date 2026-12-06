@@ -39,6 +39,10 @@ class AlertCode(StrEnum):
     STATION_LOCATION_MISSING = "station.location_missing"
     #: Uploads fail, or the Upload Worker reports a problem.
     SYNC_FAILING = "sync.failing"
+    #: The archive uses its budget faster than the pace of its period allows (ADR-0040).
+    SYNC_BUDGET_AHEAD = "sync.budget_ahead"
+    #: The archive's budget is used up, or its period has ended (ADR-0040).
+    SYNC_BUDGET_EXHAUSTED = "sync.budget_exhausted"
     #: An analyzer fails on every recording it finishes (subject: the module).
     ANALYSIS_FAILING = "analysis.failing"
     #: A switched-on analyzer finishes nothing while recordings wait (subject: the module).
@@ -58,6 +62,8 @@ ALERT_SEVERITY: Mapping[AlertCode, Severity] = MappingProxyType(
         AlertCode.CLOCK_UNSYNCED: "warning",
         AlertCode.STATION_LOCATION_MISSING: "warning",
         AlertCode.SYNC_FAILING: "warning",
+        AlertCode.SYNC_BUDGET_AHEAD: "warning",
+        AlertCode.SYNC_BUDGET_EXHAUSTED: "warning",
         AlertCode.ANALYSIS_FAILING: "warning",
         AlertCode.ANALYSIS_STALLED: "warning",
         AlertCode.ANALYSIS_LAGGING: "warning",

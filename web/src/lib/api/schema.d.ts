@@ -955,7 +955,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Upload state, queue and target
+         * Upload state, queue, target and budget
          * @description Switch uploading on and off through `PATCH /modules/cloud_sync`.
          */
         get: operations["getSyncStatus"];
@@ -1833,7 +1833,7 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (`params.pending_count`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than 12 hours, half the archive's wait for an analysis, after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails; `params.pending_count`, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
              * @example recording.stalled
              * @example station.silent
              * @example clock.unsynced
@@ -1841,6 +1841,8 @@ export interface components {
              * @example storage.critical
              * @example station.location_missing
              * @example sync.failing
+             * @example sync.budget_ahead
+             * @example sync.budget_exhausted
              * @example analysis.failing
              * @example analysis.stalled
              * @example analysis.lagging
@@ -1862,7 +1864,7 @@ export interface components {
             params: {
                 [key: string]: unknown;
             };
-            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled` the latest of the analyzer's last finished analysis, its switching on and the station's boot, for `analysis.lagging` the moment the oldest waiting recording passed 12 hours. Where the station knows no such time, when the API first saw the condition; that resets when the API restarts. */
+            /** @description The earliest time the station knows the condition held: for `recording.stalled` the start of the microphone's newest segment (or when it was first seen), for `station.location_missing` the later of the last change to the location and to BirdNET's switch, for `sync.failing` the first upload that failed after the last success, for `analysis.failing` the oldest failure in the window, for `analysis.stalled` the latest of the analyzer's last finished analysis, its switching on and the station's boot, for `analysis.lagging` the moment the oldest waiting recording passed the lag. Where the station knows no such time (`sync.budget_ahead` and `sync.budget_exhausted` among them), when the API first saw the condition; that resets when the API restarts. */
             raised_at: components["schemas"]["Timestamp"];
             acknowledged_at?: components["schemas"]["NullableTimestamp"];
             acknowledged_by?: components["schemas"]["Uuid"] | null;
@@ -2245,6 +2247,11 @@ export interface components {
             /** @description Until the warning threshold at the current growth; `null` when unknown or already cleaning */
             days_until_cleanup?: number | null;
             oldest_recording_at?: components["schemas"]["NullableTimestamp"];
+            /**
+             * Format: int64
+             * @description Raw and processed bytes on disk the archive still owes: recordings neither settled nor deleted, while `SyncStatus.target_state` is `set`; 0 otherwise. Retention frees them only at the level `emergency`.
+             */
+            held_for_archive_bytes: number;
         };
         SyncTarget: {
             /**
@@ -2270,6 +2277,44 @@ export interface components {
              */
             secret?: string;
         };
+        /** @description The archive's budget (ADR-0040). It only reports and warns; it never holds an upload back. Present whether or not an archive exists: `phase: none` means no budget is set, "no archive" is `SyncStatus.target_state`. */
+        SyncArchive: {
+            /**
+             * @description Open enum. `none` no budget, `not_started` before `budget_start`, `running` within the pace, `ahead_of_pace` more used than the pace allows by now, `exhausted` the whole budget used, `ended` after `budget_end`.
+             * @enum {string}
+             */
+            phase: "none" | "not_started" | "running" | "ahead_of_pace" | "exhausted" | "ended";
+            /**
+             * Format: int64
+             * @description `null` without a budget
+             */
+            budget_bytes: number | null;
+            /**
+             * Format: int64
+             * @description Bytes uploaded successfully within the budget period; 0 without a period
+             */
+            used_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes the pace allows by now: the budget times the days since `budget_start`, plus one, over the days of the period; `null` without a budget or outside the period.
+             */
+            allowance_bytes: number | null;
+            /**
+             * Format: date
+             * @description First day of the period (UTC)
+             */
+            budget_start: string | null;
+            /**
+             * Format: date
+             * @description Last day of the period (UTC), inclusive
+             */
+            budget_end: string | null;
+            /**
+             * Format: date
+             * @description The day the budget runs out at the average rate so far, if before `budget_end`; only while `running` or `ahead_of_pace`, and `null` before anything went up.
+             */
+            exhausted_on: string | null;
+        };
         SyncStatus: {
             enabled: boolean;
             configured: boolean;
@@ -2278,7 +2323,10 @@ export interface components {
              * @enum {string}
              */
             target_state: "off" | "no_target" | "set";
-            /** @enum {string} */
+            /**
+             * @description `failing` also while the `sync` settings are invalid: nothing is uploaded until they are corrected, and the target they name is still shown. `waiting_for_window` judges the window on the wall clock of the station's time zone, as the Upload Worker does.
+             * @enum {string}
+             */
             state: "disabled" | "unconfigured" | "idle" | "uploading" | "waiting_for_window" | "failing";
             /** @description Recordings the archive still owes; `null` unless `target_state` is `set`, so "no archive" never reads as "everything waiting". Switching an archive on later makes the recordings still on disk pending. */
             pending_count: number | null;
@@ -2296,6 +2344,7 @@ export interface components {
                 message?: string;
             } | null;
             target?: components["schemas"]["SyncTarget"] | null;
+            archive: components["schemas"]["SyncArchive"];
         };
         SyncTestResult: {
             ok: boolean;
@@ -2395,6 +2444,37 @@ export interface components {
              * @default null
              */
             window: components["schemas"]["TimeWindow"] | null;
+            archive?: components["schemas"]["ArchiveSettings"];
+        };
+        /** @description What the station archives, and its budget (ADR-0040). Every stream of every microphone goes up. Mirrors `ArchiveSettings` in `silvasonic.core.schemas.settings`; that model is the source. A budget needs `budget_start` and `budget_end`, the end not before the start. */
+        ArchiveSettings: {
+            /**
+             * @description Hardware IDs of microphones whose raw ultrasonic files the bat analysis judged silent (no trigger, no detection) stay out of the archive. Needs the `bats` module.
+             * @default []
+             */
+            release_silent: string[];
+            /**
+             * @description Hours such a file waits for the bat analysis; without a result by then it goes up
+             * @default 24
+             */
+            analysis_wait_h: number;
+            /**
+             * @description Bytes the station expects to upload in the period; `null` is no budget and no warning
+             * @default null
+             */
+            budget_bytes: number | null;
+            /**
+             * Format: date
+             * @description First day of the period (UTC)
+             * @default null
+             */
+            budget_start: string | null;
+            /**
+             * Format: date
+             * @description Last day of the period (UTC), inclusive
+             * @default null
+             */
+            budget_end: string | null;
         };
         BirdnetSettings: {
             /** @default 0.65 */

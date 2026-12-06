@@ -216,6 +216,21 @@ class TestFleetSchemas:
         assert report.status is None
         assert report.microphones is None
 
+    def test_storage_from_a_station_before_held_bytes_is_read(
+        self, documents: dict[str, dict[str, Any]]
+    ) -> None:
+        """A station not updated yet sends ``storage`` without ``held_for_archive_bytes``.
+
+        The fleet server validates every report, and every stored one again on
+        each alert pass; refusing it would make every such station silent.
+        """
+        example = _example_report(documents)
+        storage = {k: v for k, v in example["storage"].items() if k != "held_for_archive_bytes"}
+        example = example | {"storage": storage}
+        report = fleet.StationReport.model_validate(example)
+        assert report.storage is not None
+        assert report.storage.held_for_archive_bytes == 0
+
     def test_a_report_without_identity_is_refused(
         self, documents: dict[str, dict[str, Any]]
     ) -> None:

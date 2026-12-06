@@ -20,6 +20,7 @@ and the field is left out of the JSON instead of being sent as ``null``.
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 from typing import Annotated, Any, Literal
 
@@ -523,6 +524,11 @@ class Storage(StorageUsage):
     growth_bytes_per_day: float | None
     days_until_cleanup: float | None
     oldest_recording_at: AwareDatetime | None
+    #: Raw and processed bytes on disk the archive still owes; 0 without an archive.
+    #: The Station API always sets it.  The default is for the fleet server: a
+    #: station whose API predates the field reports without it, and none of
+    #: those has an archive switched on.
+    held_for_archive_bytes: int = 0
 
 
 # --- Sync ----------------------------------------------------------------------
@@ -547,6 +553,20 @@ class SyncError(BaseModel):
     message: str
 
 
+class SyncArchive(BaseModel):
+    """The archive's budget (``SyncStatus.archive``, ADR-0040 §2.4)."""
+
+    #: Open enum: ``none``, ``not_started``, ``running``, ``ahead_of_pace``,
+    #: ``exhausted``, ``ended`` (``silvasonic.core.archive.BudgetPhase``).
+    phase: str
+    budget_bytes: int | None
+    used_bytes: int
+    allowance_bytes: int | None
+    budget_start: dt.date | None
+    budget_end: dt.date | None
+    exhausted_on: dt.date | None
+
+
 class SyncStatus(BaseModel):
     """Upload state, queue and target (``SyncStatus``)."""
 
@@ -561,6 +581,7 @@ class SyncStatus(BaseModel):
     last_connection_error_at: AwareDatetime | None
     last_error: SyncError | None
     target: SyncTarget | None
+    archive: SyncArchive
 
 
 class Upload(BaseModel):

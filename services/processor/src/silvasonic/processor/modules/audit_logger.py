@@ -15,26 +15,13 @@ from typing import Any, cast
 
 from silvasonic.core.database.models.recordings import Recording, Upload
 from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.cloud_sync import (
+    CONNECTION_ERROR_KIND,
+    TARGET_FAILING_KIND,
+    TARGET_FULL_KIND,
+)
 from sqlalchemy import CursorResult, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
-
-#: ``kind`` in an upload's ``error_message`` of an attempt that never reached
-#: the remote (network down, DNS, timeout).
-CONNECTION_ERROR_KIND = "connection"
-
-#: ``kind`` of an attempt the target refused for lack of space (quota, full
-#: disk).  Like a connection error it says nothing about the recording.
-TARGET_FULL_KIND = "target_full"
-
-#: ``kind`` of the refusals of a streak that ended the batch: so many
-#: recordings in a row refused that the target, not each of them, is the
-#: fault (OpenSSH's SFTP server reports a full disk only as "Failure").
-#: Written after the fact (:func:`mark_target_failing`); it does not count.
-TARGET_FAILING_KIND = "target_failing"
-
-#: Kinds of failed attempts that say nothing about the recording and never
-#: count towards the failures that hold it back.
-NEUTRAL_KINDS = (CONNECTION_ERROR_KIND, TARGET_FULL_KIND, TARGET_FAILING_KIND)
 
 
 async def log_upload_attempt(
