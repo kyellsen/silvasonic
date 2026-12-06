@@ -303,8 +303,9 @@ async def export_detections(
 
     **One at a time.**  The route takes the station's export slot
     (:class:`~silvasonic.api.export.ExportSlot`) before the count; the
-    response gives it back when the transfer ends; a refusal, or any other
-    failure before the response exists, gives it back at once.
+    response gives it back when the transfer ends, at the latest after
+    ``API_EXPORT_DEADLINE_S``, when it aborts the transfer; a refusal, or
+    any other failure before the response exists, gives it back at once.
 
     Raises:
         ApiError: 422 ``export_too_large`` when more detections match than
@@ -340,6 +341,7 @@ async def export_detections(
         return SlotResponse(
             encode_chunks(chunks, file_format),
             release=release,
+            deadline_s=settings.API_EXPORT_DEADLINE_S,
             media_type=file_format.media_type,
             headers={
                 "Content-Disposition": (

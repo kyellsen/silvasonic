@@ -34,7 +34,8 @@ and the client reports a failed download instead of keeping a short file.
 streams.  Two would compete for the CPU and the database with the
 analyzers and the dashboard, and each holds a connection while a chunk is
 read.  The slot is free again when the transfer ends, also when the client
-goes away in the middle (:class:`SlotResponse`).
+goes away in the middle, and at the latest when the transfer's deadline
+passes and it is aborted (:class:`SlotResponse`).
 """
 
 import csv
@@ -180,24 +181,48 @@ class ExportSlot:
         return release
 
 
+class ExportDeadlineError(Exception):
+    """An export was still streaming when its deadline passed."""
+
+
 class SlotResponse(StreamingResponse):
     """A streamed export that releases its slot when the transfer ends, however it ends.
 
     Starlette cancels the stream when the client disconnects, also in the
-    middle of a chunk's query; the ``finally`` runs then too.
+    middle of a chunk's query; the ``finally`` runs then too.  A client that
+    stays connected but stops reading would hold the slot as long as TCP
+    lives, since Starlette has no send timeout: the whole transfer has a
+    deadline, after which the stream is cancelled the same way and
+    :class:`ExportDeadlineError` drops the connection without the
+    terminating chunk.
     """
 
     def __init__(
-        self, content: AsyncIterable[bytes], *, release: Callable[[], None], **kwargs: Any
+        self,
+        content: AsyncIterable[bytes],
+        *,
+        release: Callable[[], None],
+        deadline_s: float,
+        **kwargs: Any,
     ) -> None:
-        """Stream ``content``; call ``release`` once the response is done."""
+        """Stream ``content`` for at most ``deadline_s``; call ``release`` once done."""
         super().__init__(content, **kwargs)
         self._release = release
+        self._deadline_s = deadline_s
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Send the response, then release the slot."""
+        """Send the response within the deadline, then release the slot.
+
+        Raises:
+            ExportDeadlineError: The deadline passed before the last byte.
+        """
         try:
-            await super().__call__(scope, receive, send)
+            with anyio.move_on_after(self._deadline_s) as deadline:
+                await super().__call__(scope, receive, send)
+            if deadline.cancelled_caught:
+                logger.warning("api.export_deadline", deadline_s=self._deadline_s)
+                msg = f"the export took longer than its deadline of {self._deadline_s:g} s"
+                raise ExportDeadlineError(msg)
         finally:
             self._release()
 
