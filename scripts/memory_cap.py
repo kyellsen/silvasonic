@@ -55,6 +55,10 @@ STOP_TIMEOUT_S = 10
 # How long to wait for a scope that is being stopped to reach its result.
 SETTLE_S = 5.0
 
+# The longest one systemctl call of the cleanup may take: signals are held
+# meanwhile, and a stuck user bus would otherwise block for sd-bus's 25 s.
+SYSTEMCTL_TIMEOUT_S = 30
+
 # Exit codes of a process ended by SIGKILL or SIGTERM, as a shell (128 + n)
 # and as subprocess (-n) reports them.
 _SIGNALLED = {137, -9, 143, -15}
@@ -89,7 +93,59 @@ def cap_available() -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return probe.returncode == 0
+    if probe.returncode != 0:
+        return False
+    reset_stale_scopes()
+    return True
+
+
+_UNIT_PID = re.compile(r"^silvasonic-test-(\d+)-[a-z0-9-]+\.scope$")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def reset_stale_scopes() -> None:
+    """Drop the failed scopes of runs that are gone, such as a SIGKILLed ``just ci``.
+
+    A failed scope stays loaded until it is reset, so that its result can be
+    read (no ``--collect``). A run resets its own; only one killed before its
+    cleanup leaves one behind, and the user manager then reports "degraded".
+    """
+    try:
+        listed = (
+            subprocess.run(
+                [
+                    *("systemctl", "--user", "list-units", "--all", "--state=failed"),
+                    *("--no-legend", "--plain", "silvasonic-test-*"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=SYSTEMCTL_TIMEOUT_S,
+                check=False,
+            ).stdout
+            or ""
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in listed.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        match = _UNIT_PID.match(unit)
+        if match and not _alive(int(match.group(1))):
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(
+                    ["systemctl", "--user", "reset-failed", unit],
+                    capture_output=True,
+                    timeout=SYSTEMCTL_TIMEOUT_S,
+                    check=False,
+                )
 
 
 def unit_name(stage: str, pid: int | None = None) -> str:
@@ -146,11 +202,19 @@ def end_process_group(
         os.killpg(pgid, signal.SIGKILL)
 
 
+class Stopped(SystemExit):
+    """This script was sent SIGTERM; its code is the one a shell reports (143).
+
+    A class of its own, so that the pipeline ends the whole run for it but
+    goes on after a stage whose command merely exited 143 itself.
+    """
+
+
 def _raise_for(signum: int) -> None:
-    """Raise what Python raises for Ctrl-C, or SystemExit for SIGTERM."""
+    """Raise what Python raises for Ctrl-C, or Stopped for SIGTERM."""
     if signum == signal.SIGINT:
         raise KeyboardInterrupt
-    raise SystemExit(128 + signum)
+    raise Stopped(128 + signum)
 
 
 class _SignalGate:
@@ -196,6 +260,8 @@ def _signals_held() -> Generator[_SignalGate]:
         if gate.holding:
             gate.held = gate.held or signum
             return
+        # Every later signal waits: the one raised now unwinds into the cleanup.
+        gate.holding = True
         _raise_for(signum)
 
     signums = [signal.SIGTERM]
@@ -219,12 +285,25 @@ def scope_result(unit: str, settle_s: float = SETTLE_S) -> str:
     """
     deadline = time.monotonic() + settle_s
     while True:
-        shown = subprocess.run(
-            ["systemctl", "--user", "show", f"{unit}.scope", "-p", "ActiveState", "-p", "Result"],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout
+        try:
+            shown = subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    f"{unit}.scope",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "Result",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=SYSTEMCTL_TIMEOUT_S,
+                check=False,
+            ).stdout
+        except subprocess.TimeoutExpired:
+            return ""
         props = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
         if props.get("ActiveState") != "deactivating" or time.monotonic() >= deadline:
             return props.get("Result", "")
@@ -234,11 +313,13 @@ def scope_result(unit: str, settle_s: float = SETTLE_S) -> str:
 def _end_scope(unit: str) -> None:
     """Stop the scope, which ends what it left running, and drop a failed one."""
     for verb in ("stop", "reset-failed"):
-        subprocess.run(
-            ["systemctl", "--user", verb, f"{unit}.scope"],
-            capture_output=True,
-            check=False,
-        )
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(
+                ["systemctl", "--user", verb, f"{unit}.scope"],
+                capture_output=True,
+                timeout=SYSTEMCTL_TIMEOUT_S,
+                check=False,
+            )
 
 
 def _report(stage: str, returncode: int, reason: str) -> None:
@@ -276,7 +357,12 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
     with _signals_held() as gate:
         # In a scope the stage stays in the terminal's process group and gets
         # Ctrl-C itself; without one it leads a group of its own.
-        proc = subprocess.Popen(argv, cwd=cwd, start_new_session=not capped)
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, start_new_session=not capped)
+        except BaseException:
+            # Nothing started; a signal held meanwhile ends the script, not the error.
+            gate.release()
+            raise
         try:
             gate.release()
             returncode = proc.wait()
