@@ -240,6 +240,39 @@ def birdnet_container(
 
 
 @pytest.fixture()
+def bats_container(
+    smoke_network: Network,
+    database_dir: Path,
+    redis_container_smoke: DockerContainer,
+) -> Generator[DockerContainer]:
+    """Start an isolated bat worker with the shared database and Redis.
+
+    Function-scoped: fresh container per test. The module ``bats`` is seeded
+    switched off; the test starts the container itself, as the Controller
+    does once it is switched on. Its workspace and the Recorder's are tmpfs:
+    no recording is offered.
+    """
+    _require_image("silvasonic_bats")
+    _ = redis_container_smoke
+
+    container = (
+        _container("silvasonic_bats")
+        .with_exposed_ports(9500)
+        .with_volume_mapping(str(database_dir), "/data/database", "z")
+        .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
+        .with_network(smoke_network)
+        .with_tmpfs_mount("/data/bats")
+        .with_tmpfs_mount("/data/recorder")
+    )
+    container.start()
+    try:
+        wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(9500)))
+        yield container
+    finally:
+        container.stop()
+
+
+@pytest.fixture()
 def web_mock_container() -> Generator[DockerContainer]:
     """Start an isolated Web-Mock container.
 
