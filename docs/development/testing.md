@@ -45,9 +45,10 @@ Only cross-cutting tests (multi-service, stack-level) belong in root `tests/`.
 > **Exception:** `tests/system/` contains `.system`, `.system_hw_auto` and `.system_hw_manual`
 > because they share Podman socket, DB, and hardware-config fixtures via a common `conftest.py`.
 
-The gate enforces this table: its stage **Test Tiers** (`check_test_tiers` in
-`scripts/check.py`, part of `just check` and `just ci`) fails unless every test carries
-exactly one tier marker and sits in a directory that holds that tier. pytest runs with
+The gate enforces this table: its stage **Test Tiers** (`scripts/tier_scan.py`, run by
+`just check` and `just ci` with the project's Python, since test files use syntax the
+system `python3` may not parse) fails unless every test carries exactly one tier marker
+and sits in a directory that holds that tier. pytest runs with
 `strict_markers`, so a misspelt marker fails collection instead of selecting nothing, and
 a test stage that collects no test fails instead of passing empty.
 
