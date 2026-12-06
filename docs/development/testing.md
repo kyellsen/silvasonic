@@ -146,7 +146,7 @@ that list, visible in review.
 - Use the `station_db` fixture (a SQLite file per test process) for the database and `testcontainers` for Redis.
 - Do **NOT** rely on the Compose stack — integration tests must be self-contained.
 - Use `polyfactory` for generating Pydantic model instances as test data.
-- Integration tests that run FFmpeg use the host's: they must pass with FFmpeg 6.1 (the CI runner, Ubuntu 24.04), 7.1 (the Recorder and Processor images, which is the FFmpeg that records and encodes on a station) and 9.0 (the workstation). A case an older FFmpeg cannot run is skipped with the limit it hit in its reason, never left out silently; the product never uses the host's FFmpeg.
+- **FFmpeg: the host's runs the tests, the image's proves the behaviour.** Integration tests that run FFmpeg use the host's, whose version every test run prints in its header. They must pass with FFmpeg 6.1 (the CI runner, Ubuntu 24.04), 7.1 (the Recorder and Processor images, which is the FFmpeg that records and encodes on a station) and 9.0 (the workstation); a case an older FFmpeg cannot run is skipped with the limit it hit in its reason, never left out silently. A host run shows that the code drives FFmpeg correctly; a statement about how FFmpeg behaves (what it loses, writes or reports under a condition) is proven only with the image's FFmpeg: in the Recorder's image, or in a system test that starts it. The product never uses the host's FFmpeg.
 
 ### System Tests (`@pytest.mark.system`)
 
@@ -376,6 +376,10 @@ Override example: `SILVASONIC_INTEGRATION_WORKERS=8 just test-int`
 With `pytest-xdist`, each worker gets its own session-scoped `station_db` file. An **autouse** `_clean_db_tables` fixture calls a centralized `clean_database` helper from `silvasonic-test-utils`.
 
 This helper dynamically queries the database for all application tables and truncates them using `RESTART IDENTITY CASCADE`. This automatically respects foreign key relationships and entirely removes the need to manually maintain cleanup lists when adding new tables to the schema.
+
+### Open Database Connections
+
+An aiosqlite connection belongs to the event loop that opened it. An integration test closes every engine it builds before its loop closes: `await engine.dispose()` (the synchronous `engine.sync_engine.dispose()` leaves the connections open), and `await dispose_default_engine()` for the engine behind `get_session` it pointed at a database of its own. A connection left open is collected later, during another test, and its worker thread then fails against a closed loop. The plugin `silvasonic.test_utils.connection_leaks`, loaded by the root `conftest.py`, collects the young generations after every integration test and fails the teardown of the test that left one open, naming its file and line. A connection that outlives that collection is found by one full collection after a worker's last test: the error then lands on that last test, but it names the test that created the connection.
 
 ---
 

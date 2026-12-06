@@ -6,6 +6,7 @@ database, avoiding brittle Mock cascades for SQLAlchemy sessions.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,11 @@ pytestmark = [
 
 
 @pytest.fixture
-def session_factory(station_db: Path) -> async_sessionmaker[AsyncSession]:
+async def session_factory(station_db: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Sessions on the shared station database; the engine closes its connections after."""
     engine = create_station_engine(station_db)
-    return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await engine.dispose()
 
 
 @pytest.fixture

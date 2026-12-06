@@ -8,6 +8,7 @@ transitions and ensure the pipeline correctly logs to the uploads table.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,15 +23,19 @@ from silvasonic.core.schemas.settings import SyncSettings
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.upload_worker import UploadWorker
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 @pytest.fixture
-def db_engine(station_db: Path) -> Any:
-    """Provide an async SQLAlchemy engine for the shared station database."""
+async def db_engine(station_db: Path) -> AsyncIterator[AsyncEngine]:
+    """Provide an async SQLAlchemy engine for the shared station database.
+
+    Disposed with ``await``: the synchronous ``dispose`` of an async engine
+    drops its aiosqlite connections without closing them.
+    """
     engine = create_station_engine(station_db)
     yield engine
-    engine.sync_engine.dispose()
+    await engine.dispose()
 
 
 @pytest.fixture

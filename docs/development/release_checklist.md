@@ -52,6 +52,7 @@ Silvasonic has **one** central version file. All sub-packages (Controller, Recor
 | `README.md` Status-Block                        | **YES**                          | `> **Status:** vX.Y.Z — Milestone`                           |
 | `ROADMAP.md` Milestone table                    | **YES**                          | Set version status to `✅ Current`, mark previous as `✅ Done`, the next milestone as `🔨 In Progress`; more than one may be in progress |
 | The milestone document                          | **YES**                          | Status, the tasks ticked with their evidence, the tasks moved to a later milestone by name, and the release notes: what a station can do with this release and what it cannot |
+| `tests/system/test_database_migration_image.py` | **YES**                          | One line in `RELEASED_SCHEMA_VERSIONS`: the tag and the schema version it leaves on its stations (`SCHEMA_VERSION`). The migration step's system test then runs the next rollout over that state |
 | Sub-package `pyproject.toml`                    | **NO**                           | Version is derived dynamically from `silvasonic-core`        |
 | `uv.lock`                                       | **YES — Indirectly**             | Run `uv lock` to sync the lockfile after `pyproject.toml` bump  |
 
@@ -100,7 +101,7 @@ The release commit holds the files of §1 and nothing else. In a checkout that o
 
 ```bash
 git status
-git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/
+git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/ tests/system/test_database_migration_image.py
 git diff --cached --stat
 git commit -m "release: vX.Y.Z — Milestone-Name"
 ```
