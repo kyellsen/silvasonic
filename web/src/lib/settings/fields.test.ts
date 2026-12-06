@@ -35,6 +35,7 @@ describe("settings fields", () => {
     expect(formatSetting("sync.archive.budget_bytes", 2_000_000_000_000, "de")).toBe("2,0\u00a0TB");
     expect(formatSetting("bats.clip_padding_s", 0.25, "en")).toBe("0.25 sec");
     expect(formatSetting("storage.wal_checkpoint_interval_s", 300, "en")).toBe("5 min");
+    expect(formatSetting("sync.poll_interval_s", 30, "en")).toBe("30 sec");
     expect(formatSetting("sync.archive.analysis_wait_h", 24, "en")).toBe("24 hr");
     expect(formatSetting("bats.trigger_min_frequency_hz", 9000, "en")).toBe("9\u00a0kHz");
     expect(formatSetting("bats.trigger_threshold_db", 16, "de")).toBe("16\u00a0dB");
