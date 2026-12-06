@@ -196,7 +196,7 @@ class MicrophoneStateEvaluator:
 
         specs = self._one_spec_per_name(built, failed)
         self.failed_hardware_ids = frozenset(failed)
-        self._release_holds()
+        self._release_holds({m.hardware_id for m, _ in built} - failed)
         log.debug("reconciler.evaluated", eligible_count=len(specs))
         return specs
 
@@ -253,11 +253,19 @@ class MicrophoneStateEvaluator:
         else:
             log.debug(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
 
-    def _release_holds(self) -> None:
-        """Forget the holds this `evaluate()` did not see again."""
+    def _release_holds(self, recording: set[str]) -> None:
+        """Forget the holds this `evaluate()` did not see again.
+
+        ``reconciler.microphone_released`` only for a microphone that has a
+        Recorder spec now.  One that left the query (disabled, unplugged,
+        unenrolled) or is held for another reason ends its hold with
+        ``reconciler.microphone_hold_ended``.
+        """
         for event, hardware_id in self._held.keys() - self._held_now.keys():
             log.info(
-                "reconciler.microphone_released",
+                "reconciler.microphone_released"
+                if hardware_id in recording
+                else "reconciler.microphone_hold_ended",
                 hardware_id=hardware_id,
                 reason=event.removeprefix("reconciler."),
             )
