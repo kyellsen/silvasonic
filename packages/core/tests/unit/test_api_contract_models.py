@@ -81,20 +81,6 @@ KNOWN: dict[str, str] = {
     ),
     "SettingsSectionName: values only in the contract ['notifications', 'weather'], "
     "only in core []": "planned modules; each brings its section and model with it",
-    "MicrophoneProfile: fields only in the model ['schema_version']": (
-        "the profile file's format version is served; to be decided in a contract wagon"
-    ),
-    "Module.activity: null allowed only in the model": (
-        "every served module gets an activity, so no null is sent; contract wagon"
-    ),
-    "SpeciesCategory: values only in the contract [], "
-    "only in core ['arachnid', 'fish', 'reptile']": "contract wagon",
-    "StationStatus.sync.state: closed set in the model ['disabled', 'failing', 'idle', "
-    "'unconfigured', 'uploading', 'waiting_for_window'], none in the contract": "contract wagon",
-    "Storage.breakdown: fields only in the contract ['clips_bytes', 'other_bytes']": (
-        "contract wagon"
-    ),
-    "SyncTarget.type: values only in the contract [], only in core ['drive']": "contract wagon",
 }
 
 
@@ -345,7 +331,11 @@ def _compare_model(
     _COVERED.add(model)
     side = replace(side, drop_none=side.drop_none or model in DUMPED_WITHOUT_NONE)
     properties, required = _object(schema, doc)
-    fields = {_wire_name(name, field): field for name, field in model.model_fields.items()}
+    fields = {
+        _wire_name(name, field): field
+        for name, field in model.model_fields.items()
+        if not field.exclude  # never on the wire
+    }
     if only_contract := sorted(set(properties) - set(fields)):
         yield f"{side.where}: fields only in the contract {only_contract}"
     if only_model := sorted(set(fields) - set(properties)):
