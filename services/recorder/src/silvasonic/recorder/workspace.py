@@ -163,7 +163,7 @@ def ensure_workspace(
                         "workspace.orphan_name_taken", stream=stream, filename=name, kept=kept.name
                     )
                     continue
-                mover.move(wav, dst, wait_s=0.0)
+                mover.move(wav, dst, defer=True)
                 orphans_promoted += 1
                 log.info("workspace.orphan_promoted", stream=stream, filename=name)
             except Exception:

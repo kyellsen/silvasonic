@@ -140,6 +140,9 @@ device it did not set up that way.  Only the demuxer's own list tells.
 """
 
 _ALSA_PROBE_TIMEOUT_S = 5.0
+# Waits before each read of the device's buffer after a start: at 2, 4 and
+# 8 s.  FFmpeg opens a device within a second; a slow one gets two more reads.
+_ALSA_REPORT_WAITS_S = (2.0, 2.0, 4.0)
 
 
 def probe_alsa_channel_option(ffmpeg_binary: str = "ffmpeg") -> AlsaChannelOption:
@@ -518,7 +521,7 @@ def alsa_capture_params(
     path = proc_asound / f"card{match['card']}" / f"pcm{match['device'] or 0}c" / "sub0"
     try:
         text = (path / "hw_params").read_text()
-    except OSError:
+    except OSError, ValueError:  # ValueError: not UTF-8
         return None
     params: dict[str, int] = {}
     for line in text.splitlines():
@@ -751,7 +754,7 @@ class SegmentPromoter(threading.Thread):
         own = [src for src in sorted(self._buffer_dir.glob("*.wav")) if self._own(src)]
         for src in own:
             # The newest one ended with the stop, not at its boundary.
-            self._promote_segment(src, wait_s=0.0, last=src == own[-1])
+            self._promote_segment(src, defer=True, last=src == own[-1])
 
     def _clock_jumped(self) -> bool:
         """Whether the wall clock jumped since the last promotion, or just before it.
@@ -802,7 +805,7 @@ class SegmentPromoter(threading.Thread):
             self._stats.record_short(self._stream_name, missing)
 
     def _promote_segment(
-        self, src: Path, wait_s: float | None = None, *, last: bool = False
+        self, src: Path, wait_s: float | None = None, *, defer: bool = False, last: bool = False
     ) -> None:
         """Atomically move a segment from .buffer/ to data/ taking safe timestamps."""
         # filename format in .buffer/: {run_id}_{seq}.wav
@@ -836,7 +839,7 @@ class SegmentPromoter(threading.Thread):
 
         try:
             file_size = src.stat().st_size
-            moved = self._mover.move(src, dst, wait_s=wait_s)
+            moved = self._mover.move(src, dst, wait_s=wait_s, defer=defer)
             with self._promoted_lock:
                 self._promoted_count += 1
             if self._stats is not None:
@@ -925,7 +928,7 @@ class FFmpegPipeline:
         # FFmpeg's stderr: counted and logged at its level for the
         # pipeline's lifetime (heartbeat, health detail)
         self._ffmpeg_log = FFmpegLog(stats)
-        self._alsa_report: threading.Timer | None = None
+        self._alsa_report_stop = threading.Event()
         self._final_promoted = 0  # cached count surviving past stop()
         self._last_returncode: int | None = None
         # Probed on the first ALSA start and kept: a watchdog restart must not
@@ -1060,17 +1063,43 @@ class FFmpegPipeline:
         log.info("pipeline.started", ffmpeg_pid=self._proc.pid)
 
         if not self._mock_source:
-            # FFmpeg opens the device within a second; its buffer is known then.
-            self._alsa_report = threading.Timer(2.0, self._report_alsa_buffer)
-            self._alsa_report.daemon = True
-            self._alsa_report.start()
+            # Each start its own Event: a stop ends only the watcher of its run.
+            self._alsa_report_stop = threading.Event()
+            threading.Thread(
+                target=self._watch_alsa_buffer,
+                args=(self._alsa_report_stop,),
+                name="alsa-buffer-report",
+                daemon=True,
+            ).start()
 
-    def _report_alsa_buffer(self) -> None:
-        """Log the capture device's period and buffer, and the stall they and the queues hold."""
+    def _watch_alsa_buffer(
+        self, stop: threading.Event, waits: tuple[float, ...] | None = None
+    ) -> None:
+        """Report the device's buffer once it is open; unknown only after the last read.
+
+        A device not named ``hw:``/``plughw:`` has no buffer to read: one try.
+        """
+        if waits is None:
+            waits = _ALSA_REPORT_WAITS_S
+        if _HW_DEVICE.match(self._device) is None:
+            waits = waits[:1]
+        for wait in waits:
+            if stop.wait(wait):
+                return
+            if self._report_alsa_buffer():
+                return
+        log.info("pipeline.alsa_buffer_unknown", device=self._device, reads=len(waits))
+
+    def _report_alsa_buffer(self) -> bool:
+        """Log the capture device's period and buffer, and the stall they and the queues hold.
+
+        Returns:
+            Whether the device was open and its buffer known; nothing is
+            logged when it was not.
+        """
         params = alsa_capture_params(self._device)
         if params is None:
-            log.info("pipeline.alsa_buffer_unknown", device=self._device)
-            return
+            return False
         rate = params["rate"]
         buffer_s = params["buffer_size"] / rate
         log.info(
@@ -1083,6 +1112,7 @@ class FFmpegPipeline:
             period_s=round(params["period_size"] / rate, 6),
             write_stall_s=round(WRITE_STALL_BUFFER_S + buffer_s, 2),
         )
+        return True
 
     def _monitor_stderr(self) -> None:
         """Read FFmpeg stderr and capture warnings/errors."""
@@ -1100,9 +1130,7 @@ class FFmpegPipeline:
         not exit within the timeout.
         """
         self._active = False
-        if self._alsa_report is not None:
-            self._alsa_report.cancel()
-            self._alsa_report = None
+        self._alsa_report_stop.set()
 
         if self._proc is not None and self._proc.poll() is None:
             try:
