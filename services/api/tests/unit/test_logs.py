@@ -17,14 +17,18 @@ from typing import Any
 
 import httpx
 import pytest
+import structlog
 import yaml
+from silvasonic.api import logs as logs_module
 from silvasonic.api.app import create_app
 from silvasonic.api.logs import (
     END,
     HEARTBEAT,
     HEARTBEAT_COMMENT,
+    LIVENESS_S,
     MAX_MESSAGE_CHARS,
     MAX_PAYLOAD_BYTES,
+    REJECT_LOG_INTERVAL_S,
     STREAM_OPENING,
     LogFilter,
     LogHub,
@@ -44,7 +48,7 @@ def payload(
     *,
     service: str = "recorder",
     instance_id: str = "0869-0389-1",
-    level: str = "info",
+    level: object = "info",
     timestamp: object = "2026-12-06T09:59:58.123456Z",
     **extra: object,
 ) -> str:
@@ -75,9 +79,16 @@ def line_of(data: str) -> v1.LogLine:
 class FakePubSub:
     """A subscription whose messages the test hands over with :meth:`send`."""
 
-    def __init__(self, refuse: Exception | None = None) -> None:
-        """A subscription; with ``refuse``, one whose subscribe fails."""
+    def __init__(self, refuse: Exception | None = None, *, answers_pings: bool = True) -> None:
+        """A subscription; with ``refuse``, one whose subscribe fails.
+
+        ``None`` handed over with :meth:`send` reads as a silent interval.
+        A ping is answered with a ``pong`` message, or, without
+        ``answers_pings``, with another silent interval.
+        """
         self.refuse = refuse
+        self.answers_pings = answers_pings
+        self.pings = 0
         self.channels: tuple[str, ...] = ()
         self.closed = False
         self.inbox: asyncio.Queue[object] = asyncio.Queue()
@@ -97,6 +108,11 @@ class FakePubSub:
         if isinstance(item, Exception):
             raise item
         return item
+
+    async def ping(self, message: str | None = None) -> None:
+        self.pings += 1
+        answer = {"type": "pong", "channel": None, "data": message}
+        self.inbox.put_nowait(answer if self.answers_pings else None)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -135,6 +151,17 @@ class FakeRedisFactory:
     def __call__(self, url: str) -> FakeRedis:
         self.urls.append(url)
         return self.clients[len(self.urls) - 1]
+
+
+class Clock:
+    """A monotonic clock the test moves."""
+
+    def __init__(self) -> None:
+        """Start at an arbitrary point."""
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 def message(data: str | bytes) -> dict[str, Any]:
@@ -210,6 +237,17 @@ class TestLogLine:
         assert line_of(payload(timestamp="2026-12-06T09:00:00")).time == datetime(
             2026, 12, 6, 9, tzinfo=UTC
         )
+
+    def test_time_whose_offset_overflows_falls_back_to_the_reception(self) -> None:
+        """An offset that moves the time past year 1 or 9999 does not raise."""
+        assert line_of(payload(timestamp="0001-01-01T00:00:00+01:00")).time == NOW
+        assert line_of(payload(timestamp="9999-12-31T23:59:59-01:00")).time == NOW
+
+    def test_level_of_another_scheme(self) -> None:
+        """A numeric level (pino's ``30``) keeps the line: ``info``, the value in fields."""
+        line = line_of(payload(level=30))
+        assert line.level == "info"
+        assert line.fields["level"] == "30"
 
     def test_control_characters_and_escapes_are_removed(self) -> None:
         """Terminal colours, bells and carriage returns do not reach a client."""
@@ -448,6 +486,116 @@ class TestLogHubSource:
             assert first.closed and refused.closed
             assert factory.clients[0].closed and factory.clients[1].closed
             assert factory.urls == ["redis://fake"] * 3
+        finally:
+            await hub.stop()
+
+    async def test_a_bad_message_costs_only_that_message(
+        self, running: tuple[LogHub, FakePubSub], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An error while reading one message neither ends the streams nor the subscription."""
+        hub, pubsub = running
+        real_parse = logs_module.parse_payload
+
+        def parse(data: str | bytes, received: datetime) -> v1.LogLine | None:
+            if b"boom" in (data if isinstance(data, bytes) else data.encode()):
+                raise RuntimeError("a bug in reading one line")
+            return real_parse(data, received)
+
+        monkeypatch.setattr(logs_module, "parse_payload", parse)
+        stream = hub.open_stream(LogFilter())
+        await pubsub.send(
+            message(payload("boom")),
+            message(payload(timestamp="0001-01-01T00:00:00+01:00")),
+            message(payload("after")),
+        )
+        assert hub.available
+        assert hub.stream_count == 1
+        assert hub.rejected == 1
+        assert [item.message for item in drain(stream)] == ["Recording started", "after"]
+
+    async def test_rejections_are_warned_at_a_bounded_rate(self) -> None:
+        """Many bad messages give one warning per interval, with the count."""
+        clock = Clock()
+        pubsub = FakePubSub()
+        hub = LogHub("redis://fake", client_factory=FakeRedisFactory(pubsub), monotonic=clock)
+        await hub.start()
+        try:
+            await hub.wait_available()
+            with structlog.testing.capture_logs() as logged:
+                await pubsub.send(*(message(b"{not json") for _ in range(50)))
+                clock.now += REJECT_LOG_INTERVAL_S
+                await pubsub.send(message(b"{not json"))
+            warnings = [event for event in logged if event["event"] == "api.log_lines_rejected"]
+            assert [w["since_last_warning"] for w in warnings] == [1, 50]
+            assert hub.rejected == 51
+        finally:
+            await hub.stop()
+
+    async def test_a_silent_connection_is_asked_and_stays(
+        self, running: tuple[LogHub, FakePubSub]
+    ) -> None:
+        """After a silent interval the hub pings; an answer keeps it available."""
+        hub, pubsub = running
+        await pubsub.send(None)
+        assert pubsub.pings == 1
+        assert hub.available
+        await pubsub.send(message(payload()))
+        assert len(hub.recent()) == 1
+
+    async def test_a_silent_connection_that_does_not_answer_is_dropped(self) -> None:
+        """No answer to the ping is a lost connection: streams end, the hub reconnects."""
+        silent, second = FakePubSub(answers_pings=False), FakePubSub()
+        factory = FakeRedisFactory(silent, second)
+        hub = LogHub("redis://fake", retry_delays_s=(0.0,), client_factory=factory)
+        await hub.start()
+        try:
+            await hub.wait_available()
+            stream = hub.open_stream(LogFilter())
+            silent.inbox.put_nowait(None)
+            await hub.wait_available(False)
+            assert list(drain(stream)) == [END]
+            await hub.wait_available()
+            assert silent.closed
+            assert len(factory.urls) == 2
+        finally:
+            await hub.stop()
+
+    async def test_lines_not_confirmed_live_are_not_served(self) -> None:
+        """Without an answer from Redis for too long, the lines count as not live."""
+        clock = Clock()
+        pubsub = FakePubSub()
+        hub = LogHub("redis://fake", client_factory=FakeRedisFactory(pubsub), monotonic=clock)
+        await hub.start()
+        try:
+            await hub.wait_available()
+            clock.now += LIVENESS_S + 1
+            assert not hub.available
+            with pytest.raises(LogsUnavailableError):
+                hub.recent()
+            with pytest.raises(LogsUnavailableError):
+                hub.open_stream(LogFilter())
+            await pubsub.send(message(payload()))
+            assert hub.available
+        finally:
+            await hub.stop()
+
+    async def test_a_client_that_cannot_be_made_is_an_outage(self) -> None:
+        """A URL redis-py refuses is reported and retried; stopping still works."""
+        pubsub = FakePubSub()
+        calls: list[str] = []
+
+        def factory(url: str) -> FakeRedis:
+            calls.append(url)
+            if len(calls) == 1:
+                raise ValueError("Redis URL must specify one of the following schemes")
+            return FakeRedis(pubsub)
+
+        hub = LogHub("redis://fake", retry_delays_s=(0.0,), client_factory=factory)
+        await hub.start()
+        try:
+            await hub.wait_available(False)
+            await hub.wait_available()
+            assert len(calls) == 2
         finally:
             await hub.stop()
 

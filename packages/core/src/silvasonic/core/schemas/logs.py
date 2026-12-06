@@ -35,7 +35,8 @@ class LogPayload(BaseModel):
         instance_id: Its ``io.silvasonic.device_id`` label: a microphone's
             hardware id for a Recorder, the worker's name for a singleton.
         container_name: The container's name.
-        level: structlog's level name, or :data:`RAW_LEVEL`.
+        level: structlog's level name, or :data:`RAW_LEVEL`; any JSON value,
+            since a library may print a level of its own scheme (pino's ``30``).
         message: structlog's ``event`` (any JSON value), or the raw line.
         timestamp: structlog's timestamp, or when the forwarder read a raw line.
         logger: structlog's logger name, if the line had one.
@@ -48,7 +49,7 @@ class LogPayload(BaseModel):
     service: str
     instance_id: str
     container_name: str = ""
-    level: str = "info"
+    level: Any = "info"
     message: Any = ""
     timestamp: Any = None
     logger: Any = None
