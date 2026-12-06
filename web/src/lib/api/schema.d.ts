@@ -1075,11 +1075,12 @@ export interface paths {
         };
         /**
          * One section
-         * @description As in `GET /settings`. A section this station has no settings for is `404
-         *     not_found`. A stored section that does not validate is `409 settings_invalid`,
-         *     with one `errors` entry per rejected field (a JSON Pointer into the stored
-         *     section; the stored value is not repeated); the service then runs on its own
-         *     fallback, its values in use or its defaults.
+         * @description As in `GET /settings`. A section this station serves no settings for is `404
+         *     not_found`. A stored section that does not validate is `409 settings_invalid`:
+         *     the section as stored is invalid, and no service uses it as stored. It has one
+         *     `errors` entry per rejected field, a JSON Pointer into the stored section and a
+         *     code; no entry repeats a stored value. The `409` carries an `ETag` too, so a
+         *     change can name exactly the version it repairs.
          */
         get: operations["getSettingsSection"];
         put?: never;
@@ -4522,6 +4523,7 @@ export interface operations {
             /** @description The stored section does not validate (`settings_invalid`); `errors` names each field */
             409: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {

@@ -12,7 +12,8 @@ from typing import Any
 
 import httpx
 import pytest
-from silvasonic.api.routes.settings import SECRET_KEY, SECTIONS
+from silvasonic.api.redaction import is_secret_key
+from silvasonic.api.routes.settings import SECTIONS
 from silvasonic.core.database.models import SettingsSection
 from silvasonic.core.schemas.settings import station_only_fields
 
@@ -52,10 +53,13 @@ class TestSettingsDefaults:
         for name in SECTIONS:
             assert body[name] == _defaults(name), name
 
-    async def test_station_is_not_a_settings_section(self, client: httpx.AsyncClient) -> None:
-        """``station`` is served as ``GET /station``."""
-        assert "station" not in (await client.get(f"{PREFIX}/settings")).json()
-        response = await client.get(f"{PREFIX}/settings/station")
+    @pytest.mark.parametrize("section", ["station", "auth"])
+    async def test_station_and_auth_are_no_settings_sections(
+        self, client: httpx.AsyncClient, section: str
+    ) -> None:
+        """``station`` is served as ``GET /station``; ``auth`` is never served."""
+        assert section not in (await client.get(f"{PREFIX}/settings")).json()
+        response = await client.get(f"{PREFIX}/settings/{section}")
         assert (response.status_code, response.json()["code"]) == (404, "not_found")
 
     async def test_one_section_carries_an_etag(self, client: httpx.AsyncClient) -> None:
@@ -126,6 +130,40 @@ class TestStoredSettings:
         assert {error["code"] for error in problem["errors"]} == {"out_of_range", "not_allowed"}
         assert "7.25" not in response.text
         assert "random" not in response.text
+        assert response.headers["etag"] == '"1-invalid"'
+
+    @pytest.mark.parametrize(
+        ("value", "pointer", "stored"),
+        [
+            (
+                {"warning_percent": 91.5, "critical_percent": 81.5, "emergency_percent": 95.5},
+                "",
+                ("91.5", "81.5", "95.5"),
+            ),
+            ({"index_interval_s": -7.25}, "/index_interval_s", ("-7.25",)),
+        ],
+        ids=["threshold-order", "index-interval"],
+    )
+    async def test_a_validator_message_is_not_repeated(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        value: dict[str, float],
+        pointer: str,
+        stored: tuple[str, ...],
+    ) -> None:
+        """A validator's own message quotes the stored values: code and pointer only."""
+        await station.add(SettingsSection(section="storage", value=value))
+        for path in ("/settings", "/settings/storage"):
+            response = await client.get(PREFIX + path)
+            body = response.json()
+            problem = body["invalid_sections"]["storage"] if path == "/settings" else body
+            assert [(error["pointer"], error["code"]) for error in problem["errors"]] == [
+                (pointer, "invalid")
+            ], path
+            assert all("detail" not in error for error in problem["errors"]), path
+            for text in stored:
+                assert text not in response.text, (path, text)
 
     async def test_an_invalid_section_leaves_the_others(
         self, client: httpx.AsyncClient, station: Station
@@ -167,12 +205,13 @@ class TestSettingsSecrets:
     async def test_the_upload_target_and_its_credentials_stay(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
-        """No target field, no secret-looking key, no encrypted or secret value."""
+        """No target field, no secret-looking key, no encrypted value, in objects and lists."""
         await station.add(
             SettingsSection(
                 section="sync",
                 value={
                     "bandwidth_limit_bytes_per_s": None,
+                    "archive": {"release_silent": ["mic-1", "enc:gAAAAlisted"]},
                     "remote_type": "s3",
                     "remote_name": "station-archive",
                     "remote_config": {
@@ -182,6 +221,8 @@ class TestSettingsSecrets:
                         "secret_access_key": SECRETS[2],
                         "token": SECRETS[3],
                         "key_file": SECRETS[4],
+                        "key_file_pass": SECRETS[1],
+                        "password2": SECRETS[2],
                     },
                 },
             )
@@ -193,11 +234,17 @@ class TestSettingsSecrets:
             for secret in (*SECRETS, "enc:", "cloud.example.org", "station-archive"):
                 assert secret not in text, (path, secret)
             keys = _keys(response.json())
-            assert not {key for key in keys if SECRET_KEY.search(key)}, path
+            assert not {key for key in keys if is_secret_key(key)}, path
             assert not keys & {"remote_type", "remote_name", "remote_config"}, path
         sync = (await client.get(f"{PREFIX}/settings/sync")).json()
         assert sync["bandwidth_limit_bytes_per_s"] is None
-        assert sync == {**_defaults("sync"), "bandwidth_limit_bytes_per_s": None}
+        # An encrypted value inside a list goes too, the list stays.
+        archive = {**_defaults("sync")["archive"], "release_silent": ["mic-1"]}
+        assert sync == {
+            **_defaults("sync"),
+            "bandwidth_limit_bytes_per_s": None,
+            "archive": archive,
+        }
 
     async def test_an_invalid_sync_section_names_no_value(
         self, client: httpx.AsyncClient, station: Station

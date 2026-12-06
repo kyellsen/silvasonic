@@ -5,28 +5,33 @@ model the services themselves parse it with (``SETTINGS_SECTIONS`` in
 ``silvasonic.core.schemas.settings``): the API keeps no schema of its own, so
 a field added to a model is served without a change here.
 
-*   **Sections.**  Every section of ``SETTINGS_SECTIONS`` but ``station``,
-    which is served as ``GET /station``.  A section the station has no model
-    for (``weather``, ``notifications`` of the contract, or any other name)
-    is ``404 not_found``.
+*   **Sections.**  Only those named in :data:`SERVED_SECTIONS`; every other
+    section of ``SETTINGS_SECTIONS`` is named in :data:`NOT_SERVED` with the
+    reason, so a section added to core is served only by a decision here
+    (a unit test fails until it is made).  ``station`` is ``GET /station``;
+    ``auth`` (the default password) is no settings section at all.  A name
+    the station serves no settings for is ``404 not_found``.
 *   **Defaults.**  A missing row, and every field a row leaves out, takes the
     model's default, as the service reading it does.
 *   **Invalid sections.**  A stored row the model rejects is not passed on
     and never a 500: ``GET /settings/{section}`` answers ``409
     settings_invalid`` with one ``errors`` entry per rejected field (a JSON
-    Pointer into the stored section, without the stored value), and ``GET
-    /settings`` leaves the section out and puts that same problem document
-    under ``invalid_sections``.  Which values a service then runs on is the
-    service's own rule (its values in use, or the defaults), and the API
-    cannot see it.
+    Pointer into the stored section and a code; the detail only where it is
+    Pydantic's own words, never a validator's message, which may quote the
+    stored value), and ``GET /settings`` leaves the section out and puts that
+    same problem document under ``invalid_sections``.  The section as stored
+    is invalid, and no service uses it as stored; what a service uses instead
+    is its own rule, which the API cannot see.
 *   **Secrets.**  A field marked ``STATION_ONLY`` on its model is left out:
     today the upload target of ``sync`` (its credentials, and the target
-    itself, which ``GET /sync`` shows without its secret).  As a safety net,
-    a key that names a secret and a value encrypted at rest (``enc:``) are
-    dropped too, wherever they sit, and logged: the model should mark it.
+    itself, which ``GET /sync`` shows without its secret).  Behind that, the
+    best-effort net of ``silvasonic.api.redaction`` drops keys whose name
+    marks a secret and values encrypted at rest (``enc:``), in objects and
+    lists, and logs each place once: the model should mark such a field.
 *   **ETag.**  ``GET /settings/{section}`` names the version it shows: the
-    row's ``revision`` and a hash of the representation, so a later write can
-    require it in ``If-Match``.
+    row's ``revision`` and a hash of the representation, or the revision and
+    ``invalid`` for a section that does not validate, so a later write can
+    require it in ``If-Match`` and repair exactly that section.
 
 Nothing here writes: changing a section changes what the Recorder, the
 analysis and the upload do, and waits for its own decision.
@@ -34,7 +39,6 @@ analysis and the upload do, and waits for its own decision.
 
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -45,6 +49,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from silvasonic.api.deps import API_PREFIX, Session
 from silvasonic.api.problems import ApiError, field_error_code, problem_document
+from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.core.database.models import SettingsSection
 from silvasonic.core.schemas.api import ProblemFieldError
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS, station_only_fields
@@ -55,12 +60,17 @@ logger = structlog.get_logger()
 
 router = APIRouter(tags=["Settings"])
 
-#: Sections served elsewhere: ``station`` is ``GET /station`` and ``PATCH /station``.
-SERVED_ELSEWHERE = frozenset({"station"})
+#: The sections ``GET /settings`` serves, in the order of ``config/defaults.yml``.
+SERVED_SECTIONS: tuple[str, ...] = ("recording", "storage", "sync", "birdnet", "bats")
 
-#: The sections this station serves, by name, in the order of ``config/defaults.yml``.
+#: The sections of ``SETTINGS_SECTIONS`` that are not served here, and why.
+NOT_SERVED: Mapping[str, str] = {
+    "station": "served as GET /station and PATCH /station",
+}
+
+#: The model of each served section.
 SECTIONS: Mapping[str, type[BaseModel]] = {
-    name: model for name, model in SETTINGS_SECTIONS.items() if name not in SERVED_ELSEWHERE
+    name: SETTINGS_SECTIONS[name] for name in SERVED_SECTIONS if name in SETTINGS_SECTIONS
 }
 
 #: The key of ``GET /settings`` that holds the sections the station cannot read.
@@ -69,16 +79,12 @@ INVALID_KEY = "invalid_sections"
 #: Problem code of a stored section its model rejects.
 SETTINGS_INVALID = "settings_invalid"
 
-#: Prefix of a value Fernet-encrypted at rest (``silvasonic.core.crypto``).
-ENCRYPTED_PREFIX = "enc:"
+#: Pydantic error types whose message a validator writes itself, and may
+#: quote the stored value in (``got 0.9``): their ``detail`` is left out.
+VALIDATOR_MESSAGES = frozenset({"value_error", "assertion_error"})
 
-#: A key that names a secret: rclone's ``pass``, or one of these words in a
-#: ``snake_case`` name (``secret_access_key``, ``client_secret``, ``token``).
-#: ``pass`` counts only alone, so a ``high_pass_hz`` stays.
-SECRET_KEY = re.compile(
-    r"^(pass|passwd)$|(^|_)(password|passphrase|secret|token|credentials?|api_key|private_key)(_|$)",
-    re.IGNORECASE,
-)
+#: Places the net has already logged, so a polling client does not repeat them.
+_LOGGED_DROPS: set[tuple[str, str]] = set()
 
 
 @dataclass(frozen=True)
@@ -91,24 +97,32 @@ class SectionReading:
     problem: ApiError | None
 
 
+def _dropped(section: str, where: str) -> None:
+    if (section, where) not in _LOGGED_DROPS:
+        _LOGGED_DROPS.add((section, where))
+        logger.warning("api.settings_secret_dropped", section=section, field=where)
+
+
 def scrub(value: Any, section: str, path: str = "") -> Any:
-    """``value`` without secret-looking keys and encrypted values, at any depth."""
+    """``value`` without secret-looking keys and encrypted values, in objects and lists."""
     if isinstance(value, Mapping):
         kept: dict[str, Any] = {}
         for key, item in value.items():
             where = f"{path}/{key}"
-            if SECRET_KEY.search(str(key)) or _encrypted(item):
-                logger.warning("api.settings_secret_dropped", section=section, field=where)
+            if is_secret_key(str(key)) or is_encrypted(item):
+                _dropped(section, where)
                 continue
             kept[str(key)] = scrub(item, section, where)
         return kept
     if isinstance(value, list):
-        return [scrub(item, section, f"{path}/{index}") for index, item in enumerate(value)]
+        items: list[Any] = []
+        for index, item in enumerate(value):
+            if is_encrypted(item):
+                _dropped(section, f"{path}/{index}")
+                continue
+            items.append(scrub(item, section, f"{path}/{index}"))
+        return items
     return value
-
-
-def _encrypted(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(ENCRYPTED_PREFIX)
 
 
 def public_values(section: str, settings: BaseModel) -> dict[str, Any]:
@@ -127,15 +141,14 @@ def invalid(section: str, exc: ValidationError) -> ApiError:
     return ApiError(
         409,
         SETTINGS_INVALID,
-        f"The stored settings section {section} does not validate; "
-        "the services do not run on it as stored.",
+        f"The stored settings section {section} is invalid; no service uses it as it is stored.",
         errors=[
             ProblemFieldError(
                 pointer=_pointer(tuple(error["loc"])),
                 code=field_error_code(error["type"]),
-                detail=error["msg"],
+                detail=None if error["type"] in VALIDATOR_MESSAGES else error["msg"],
             )
-            for error in exc.errors(include_input=False, include_url=False)
+            for error in exc.errors(include_input=False, include_url=False, include_context=False)
         ],
     )
 
@@ -165,7 +178,14 @@ async def read_sections(session: AsyncSession, names: list[str]) -> list[Section
 
 
 def etag_of(reading: SectionReading) -> str:
-    """A strong ETag of the representation: the row's revision and a hash of the values."""
+    """A strong ETag of the version shown.
+
+    The row's revision and a hash of the values; for a section that does not
+    validate the revision and ``invalid``: nothing of what is stored is
+    hashed, so the tag tells nothing about a value it does not show.
+    """
+    if reading.values is None:
+        return f'"{reading.revision}-invalid"'
     body = json.dumps(reading.values, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(body.encode()).hexdigest()[:16]
     return f'"{reading.revision}-{digest}"'
@@ -193,10 +213,11 @@ async def get_settings(request: Request, session: Session) -> JSONResponse:
 
 @router.get("/settings/{section}")
 async def get_settings_section(section: str, session: Session) -> JSONResponse:
-    """One section, with the ETag of the version shown."""
+    """One section, with the ETag of the version shown, a valid one or not."""
     if section not in SECTIONS:
-        raise ApiError(404, "not_found", f"This station has no settings section {section}.")
+        raise ApiError(404, "not_found", f"This station serves no settings section {section}.")
     (reading,) = await read_sections(session, [section])
     if reading.problem is not None:
+        reading.problem.headers["ETag"] = etag_of(reading)
         raise reading.problem
     return JSONResponse(reading.values, headers={"ETag": etag_of(reading)})

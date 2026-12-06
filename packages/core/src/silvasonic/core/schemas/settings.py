@@ -28,9 +28,9 @@ class StationOnly:
 
     ``Annotated[<type>, STATION_ONLY]`` on a field keeps it out of every
     representation of the section the Station API serves (``GET /settings``):
-    credentials, and whatever has a resource of its own with stricter access,
-    such as the upload target (``GET /sync/target``, admin only).  The field
-    is stored, validated and dumped as any other.
+    credentials, and whatever has a resource of its own, such as the upload
+    target (``GET /sync`` shows it without its secret).  The field is stored,
+    validated and dumped as any other.
     """
 
 
