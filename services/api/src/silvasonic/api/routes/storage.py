@@ -1,4 +1,11 @@
-"""Storage: ``GET /storage``."""
+"""Storage: ``GET /storage``.
+
+``held_for_archive_bytes`` is what the archive still owes on disk: the raw
+and processed bytes of recordings neither settled nor deleted, while an
+archive target is set (``SyncStatus.target_state``), else 0.  The Janitor
+leaves those files alone at the retention levels ``warning`` and
+``critical``; only ``emergency`` deletes them regardless (ADR-0040).
+"""
 
 import asyncio
 import shutil
@@ -9,6 +16,7 @@ from typing import Protocol
 from fastapi import APIRouter
 from silvasonic.api.deps import Session, Settings
 from silvasonic.api.problems import ApiError
+from silvasonic.api.routes.sync import target_state
 from silvasonic.core.database.models import Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -111,6 +119,22 @@ async def storage_usage(session: AsyncSession, path: Path) -> v1.StorageUsage:
     return usage_of(await disk_usage(path), await thresholds_of(session))
 
 
+async def held_for_archive(session: AsyncSession) -> int:
+    """Raw and processed bytes on disk the archive still owes; 0 without an archive."""
+    if await target_state(session) != "set":
+        return 0
+    held = (
+        await session.execute(
+            select(
+                func.coalesce(
+                    func.sum(Recording.raw_size_bytes + Recording.processed_size_bytes), 0
+                )
+            ).where(Recording.uploaded_at.is_(None), Recording.deleted_at.is_(None))
+        )
+    ).scalar_one()
+    return int(held)
+
+
 @router.get("/storage", response_model=v1.Storage)
 async def get_storage(session: Session, settings: Settings) -> v1.Storage:
     """Disk usage of the recordings' filesystem, retention level and forecast."""
@@ -161,4 +185,5 @@ async def get_storage(session: Session, settings: Settings) -> v1.Storage:
             growth,
         ),
         oldest_recording_at=from_epoch_us(on_disk[2]) if on_disk[2] is not None else None,
+        held_for_archive_bytes=await held_for_archive(session),
     )

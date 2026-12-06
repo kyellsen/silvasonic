@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
-from silvasonic.core.archive import WARNING_PHASES, BudgetPhase, allowance, budget_state
+from silvasonic.core.archive import (
+    WARNING_PHASES,
+    BudgetPhase,
+    allowance,
+    archived_bytes,
+    budget_state,
+)
+from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
 
 #: 90 days, 2027-01-01 to 2027-03-31: 1 GB a day.
@@ -121,3 +129,16 @@ class TestBudgetState:
         state = budget_state(BUDGET, 0, _at(1, 11))
         assert state.phase is BudgetPhase.RUNNING
         assert state.exhausted_on is None
+
+
+@pytest.mark.unit
+async def test_archived_bytes_reads_the_sum() -> None:
+    """The period's bytes come back as an int, bounded in epoch microseconds."""
+    result = MagicMock()
+    result.scalar_one.return_value = 1234
+    session = AsyncMock()
+    session.execute.return_value = result
+
+    assert await archived_bytes(session, _at(1, 1), _at(4, 1)) == 1234
+    params = session.execute.call_args.args[1]
+    assert params == {"start": to_epoch_us(_at(1, 1)), "end": to_epoch_us(_at(4, 1))}

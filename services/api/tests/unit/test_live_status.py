@@ -18,7 +18,14 @@ from silvasonic.api.heartbeats import (
     parse_heartbeats,
 )
 from silvasonic.api.host import HostProbe
-from silvasonic.api.routes.sync import target_of, within_window
+from silvasonic.api.routes.sync import (
+    error_kind,
+    failing_reason,
+    target_of,
+    target_only,
+    target_state_of,
+)
+from silvasonic.core.archive import within_window
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
@@ -395,9 +402,31 @@ class TestSyncReading:
         ],
     )
     def test_window(self, window: tuple[str, str] | None, hour: int, inside: bool) -> None:
-        """The window is UTC, may cross midnight, and is empty when start equals end."""
+        """In UTC, the window may cross midnight and is empty when start equals end."""
         span = TimeWindow(start=window[0], end=window[1]) if window else None
-        assert within_window(span, NOW.replace(hour=hour)) is inside
+        assert within_window(span, UTC, NOW.replace(hour=hour)) is inside
+
+    @pytest.mark.parametrize(
+        ("value", "remote_type", "host"),
+        [
+            (
+                {"remote_type": "sftp", "remote_config": {"host": "nas"}, "poll_interval_s": 0},
+                "sftp",
+                "nas",
+            ),
+            ({"remote_type": "sftp", "remote_config": "host=nas"}, "sftp", None),
+            ({"remote_type": 7}, None, None),
+            (["sftp"], None, None),
+        ],
+    )
+    def test_a_refused_section_keeps_its_target(
+        self, value: object, remote_type: str | None, host: str | None
+    ) -> None:
+        """Only the target of a refused ``sync`` section is read; the rest is not acted on."""
+        settings = target_only(value)
+        assert settings.remote_type == remote_type
+        assert settings.remote_config.get("host") == host
+        assert settings.poll_interval_s == 30
 
     def test_target(self) -> None:
         """Encrypted values stay hidden; plain options and the server are shown."""
@@ -423,3 +452,39 @@ class TestSyncReading:
         plain = target_of(SyncSettings(remote_type="s3", remote_config={"user": "station"}))
         assert plain is not None
         assert (plain.username, plain.has_secret) == ("station", False)
+
+    def test_target_state(self) -> None:
+        """An archive exists only with the module on and a target type set."""
+        set_ = SyncSettings(remote_type="sftp")
+        assert target_state_of(False, set_) == "off"
+        assert target_state_of(True, SyncSettings()) == "no_target"
+        assert target_state_of(True, set_) == "set"
+
+    @pytest.mark.parametrize(
+        ("problem", "kind", "reason"),
+        [
+            ("error: target_full", "connection", "target_full"),
+            ("error: connection_error", None, "connection_error"),
+            ("error: target_failing", None, "target_failing"),
+            ("crash: OSError", "connection", "worker_failed"),
+            ("fatal: Missing encryption key", None, "worker_failed"),
+            (None, "connection", "connection_error"),
+            (None, "target_full", "target_full"),
+            (None, "target_failing", "target_failing"),
+            (None, None, "upload_failed"),
+            ("error: config_invalid", None, "config_invalid"),
+            (None, "checksum", "upload_failed"),
+        ],
+    )
+    def test_failing_reason(self, problem: str | None, kind: str | None, reason: str) -> None:
+        """The Upload Worker's word first, then the kind of the newest failure."""
+        assert failing_reason(problem, kind) == reason
+
+    def test_error_kind(self) -> None:
+        """Only a JSON object's text ``kind`` counts."""
+        assert error_kind('{"kind": "target_full", "error": "quota"}') == "target_full"
+        assert error_kind('{"error": "denied"}') is None
+        assert error_kind('{"kind": 3}') is None
+        assert error_kind("plain text") is None
+        assert error_kind("[1]") is None
+        assert error_kind(None) is None
