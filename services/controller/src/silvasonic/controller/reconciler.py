@@ -24,7 +24,7 @@ from silvasonic.controller.container_spec import (
     build_recorder_spec,
     generate_workspace_name,
 )
-from silvasonic.controller.device_scanner import DeviceScanner
+from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.podman_client import PodmanUnavailableError
 from silvasonic.controller.profile_matcher import ProfileMatcher
@@ -190,6 +190,8 @@ class ReconciliationLoop:
         self._redis_url = redis_url
         self._stale_timeout_s = stale_timeout_s
         self._missing_microphones: dict[str, float] = {}
+        # USB-Audio cards the last scan could not identify (logged on change)
+        self._unknown_cards: list[int] = []
         # Container name → monotonic time it was first seen unhealthy
         self._unhealthy_since: dict[str, float] = {}
         # Analysis workers kept although their heartbeat reports an error,
@@ -349,9 +351,15 @@ class ReconciliationLoop:
 
     async def _reconcile_once(self) -> None:
         """Execute a single reconciliation cycle."""
-        # Step 1: Rescan hardware → persist to DB
+        # Step 1: Rescan hardware → persist to DB.  A card list that cannot
+        # be read is unknown, not empty: taking it for "nothing plugged in"
+        # would mark every microphone disconnected and stop its Recorder.
         if self._scanner is not None:
-            await self._rescan_hardware()
+            try:
+                await self._rescan_hardware()
+            except DeviceScanError as e:
+                log.warning("reconciler.device_scan_failed", error=str(e)[:200])
+                raise CycleAbortedError from None
 
         # Step 2: Evaluate desired state from DB
         desired: list[Tier2ServiceSpec] = []
@@ -658,18 +666,34 @@ class ReconciliationLoop:
 
         Returns the number of devices found.  Reusable for both initial
         scan (during ``load_config``) and periodic rescans.
+
+        A card the scan could not identify may be any connected microphone,
+        so while one is unknown no microphone is marked disconnected and no
+        grace period runs on: its Recorder keeps recording.
+
+        Raises:
+            DeviceScanError: The card list could not be read; nothing was
+                changed in the database.
         """
         if self._scanner is None:
             return 0
 
-        devices = await asyncio.to_thread(self._scanner.scan_all)
+        scan = await asyncio.to_thread(self._scanner.scan)
+        devices = scan.devices
+        if scan.unknown_cards != self._unknown_cards:
+            self._unknown_cards = list(scan.unknown_cards)
+            if scan.unknown_cards:
+                log.warning("reconciler.cards_unknown", unknown_cards=scan.unknown_cards)
+            else:
+                log.info("reconciler.cards_known_again")
 
         async with get_session() as session:
             await self._upsert_detected_devices(devices, session)
-            await self._mark_disconnected_microphones(
-                {d.stable_device_id for d in devices},
-                session,
-            )
+            if not scan.unknown_cards:
+                await self._mark_disconnected_microphones(
+                    {d.stable_device_id for d in devices},
+                    session,
+                )
             await session.commit()
 
         return len(devices)
