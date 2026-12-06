@@ -120,6 +120,30 @@ class TestRescuedSegmentNames:
         assert rescued.name.endswith("_00000042_unsynced.wav")
         assert _INDEXED_NAME.match(rescued.name)
 
+    def test_an_unfinalised_orphan_is_read_and_logged_once(self, tmp_path: Path) -> None:
+        """Gate run 30: one orphan logged ``segment.header_unfinalized`` twice."""
+        from unittest.mock import patch
+
+        from silvasonic.recorder import ffmpeg_pipeline
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        self._orphans(tmp_path)
+        for wav in (tmp_path / ".buffer").rglob("*.wav"):
+            data = bytearray(wav.read_bytes())
+            data[40:44] = (0xFFFFFFFF).to_bytes(4, "little")  # FFmpeg died: no trailer
+            wav.write_bytes(bytes(data))
+            os.utime(wav, (1_795_640_414, 1_795_640_414))
+
+        with patch.object(ffmpeg_pipeline, "log") as log:
+            ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: True)
+
+        unfinalised = [
+            c for c in log.warning.call_args_list if c.args[0] == "segment.header_unfinalized"
+        ]
+        assert len(unfinalised) == 2  # one per stream
+        expected = "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000042.wav"
+        assert [p.name for p in (tmp_path / "data" / "raw").iterdir()] == [expected]
+
     def test_naming_failure_never_stops_the_start(self, tmp_path: Path) -> None:
         """If naming fails the orphan still leaves .buffer/ under its own name."""
         from silvasonic.recorder.workspace import ensure_workspace

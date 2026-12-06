@@ -463,10 +463,19 @@ def segment_start_time(path: Path, nominal_duration_s: float) -> datetime.dateti
     Returns:
         Timezone-aware UTC datetime of the first sample.
     """
+    return segment_start_from(path, wav_duration_s(path), nominal_duration_s)
+
+
+def segment_start_from(
+    path: Path, duration_s: float | None, nominal_duration_s: float
+) -> datetime.datetime:
+    """:func:`segment_start_time` for a duration the caller has read already.
+
+    ``duration_s`` is :func:`wav_duration_s`'s result, ``None`` for a header
+    that cannot be read.
+    """
     end = datetime.datetime.fromtimestamp(path.stat().st_mtime_ns / 1e9, datetime.UTC)
-    duration = wav_duration_s(path)
-    if duration is None:
-        duration = float(nominal_duration_s)
+    duration = float(nominal_duration_s) if duration_s is None else duration_s
     return end - datetime.timedelta(seconds=duration)
 
 
