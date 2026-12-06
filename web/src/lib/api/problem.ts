@@ -3,6 +3,8 @@
 // branches on `code`, a person reads `title`, and `request_id` joins both to
 // the server log.
 
+import type { Schemas } from "./client.ts";
+
 /** A problem answer of /api/v1, or one the client made up for an answer that carried none. */
 export interface Problem {
   /** Stable snake_case code from the registry (conventions section 2.1) or a feature. */
@@ -75,15 +77,13 @@ export function problemReason(problem: Problem): string | null {
   return typeof reason === "string" ? reason : null;
 }
 
-/** One invalid value of a 422 `validation_failed` problem (conventions section 2). */
-export interface FieldIssue {
-  /** JSON Pointer into the body, such as `/site/address/postal_code`. */
-  pointer: string;
-  /** Pydantic's error type or a shared code such as `unknown_code`. */
-  code: string;
-  /** One sentence about the value, in English. */
-  message: string;
-}
+/**
+ * One invalid value of a 422 `validation_failed` problem (conventions
+ * section 2), as `Problem.errors[]` has it. `detail` is the station's English
+ * sentence about the value; it may repeat what was sent, so a page names the
+ * field by `pointer` and `code` and never shows `detail` as it is.
+ */
+export type FieldIssue = NonNullable<Schemas["Problem"]["errors"]>[number];
 
 /** The `errors[]` of a 422 problem; empty for any other problem. Entries of another shape are skipped. */
 export function problemErrors(problem: Problem): FieldIssue[] {
@@ -97,7 +97,7 @@ export function problemErrors(problem: Problem): FieldIssue[] {
     issues.push({
       pointer: entry.pointer,
       code: entry.code,
-      message: typeof entry.message === "string" ? entry.message : "",
+      ...(typeof entry.detail === "string" ? { detail: entry.detail } : {}),
     });
   }
   return issues;

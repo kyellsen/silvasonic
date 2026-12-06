@@ -1,9 +1,16 @@
 // The words for the enum values of the contract. Enums are open (contract,
-// Conventions): a value the app does not know is shown as it came.
+// Conventions): a value the app does not know is shown as it came. Each table
+// of a contract enum `satisfies WordsFor<…>` of the generated type, so a value
+// the contract gains, or a key it does not know, fails the build
+// (`pnpm run check`) instead of reaching a page raw.
 import type { Schemas } from "#lib/api/client.ts";
+import type { FleetSchemas } from "#lib/api/fleet.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 type Words = Record<string, () => string>;
+
+/** Words for every value of one enum of the contract, and for nothing else. */
+type WordsFor<Value extends string> = Record<Value, () => string>;
 
 function word(words: Words, value: string): string {
   return words[value]?.() ?? value;
@@ -15,7 +22,7 @@ const RECORDING: Words = {
   stopped: () => m.recording_state_stopped(),
   failed: () => m.recording_state_failed(),
   unknown: () => m.recording_state_unknown(),
-};
+} satisfies WordsFor<Schemas["RecordingActivity"]["state"]>;
 
 /** A microphone's recording state. */
 export function recordingStateLabel(state: string): string {
@@ -25,7 +32,7 @@ export function recordingStateLabel(state: string): string {
 const CONNECTION: Words = {
   connected: () => m.connection_connected(),
   disconnected: () => m.connection_disconnected(),
-};
+} satisfies WordsFor<Schemas["ConnectionState"]>;
 
 export function connectionLabel(state: string): string {
   return word(CONNECTION, state);
@@ -35,7 +42,7 @@ const ENROLLMENT: Words = {
   pending: () => m.enrollment_pending(),
   enrolled: () => m.enrollment_enrolled(),
   ignored: () => m.enrollment_ignored(),
-};
+} satisfies WordsFor<Schemas["EnrollmentState"]>;
 
 export function enrollmentLabel(state: string): string {
   return word(ENROLLMENT, state);
@@ -45,7 +52,7 @@ const REVIEW: Words = {
   unreviewed: () => m.review_unreviewed(),
   confirmed: () => m.review_confirmed(),
   rejected: () => m.review_rejected(),
-};
+} satisfies WordsFor<Schemas["ReviewState"]>;
 
 export function reviewLabel(state: string): string {
   return word(REVIEW, state);
@@ -56,7 +63,7 @@ const RETENTION: Words = {
   warning: () => m.retention_warning(),
   critical: () => m.retention_critical(),
   emergency: () => m.retention_emergency(),
-};
+} satisfies WordsFor<Schemas["RetentionLevel"]>;
 
 export function retentionLabel(level: string): string {
   return word(RETENTION, level);
@@ -69,7 +76,7 @@ const SYNC: Words = {
   uploading: () => m.sync_state_uploading(),
   waiting_for_window: () => m.sync_state_waiting(),
   failing: () => m.sync_state_failing(),
-};
+} satisfies WordsFor<Schemas["SyncStatus"]["state"]>;
 
 export function syncStateLabel(state: string): string {
   return word(SYNC, state);
@@ -82,7 +89,7 @@ const COMPONENT: Words = {
   stopped: () => m.component_stopped(),
   failed: () => m.component_failed(),
   unknown: () => m.component_unknown(),
-};
+} satisfies WordsFor<Schemas["ComponentStatus"]["state"]>;
 
 export function componentStateLabel(state: string): string {
   return word(COMPONENT, state);
@@ -91,7 +98,7 @@ export function componentStateLabel(state: string): string {
 const MODULE_STATE: Words = {
   disabled: () => m.module_state_disabled(),
   unavailable: () => m.module_state_unavailable(),
-};
+} satisfies WordsFor<Exclude<Schemas["Module"]["state"], Schemas["ComponentStatus"]["state"]>>;
 
 /** What a module is doing; a state the app does not know shows as it is. */
 export function moduleStateLabel(state: string): string {
@@ -104,7 +111,7 @@ const MODULE_CATEGORY: Words = {
   environment: () => m.module_category_environment(),
   audio: () => m.module_category_audio(),
   network: () => m.module_category_network(),
-};
+} satisfies WordsFor<Schemas["Module"]["category"]>;
 
 export function moduleCategoryLabel(category: string): string {
   return word(MODULE_CATEGORY, category);
@@ -113,8 +120,9 @@ export function moduleCategoryLabel(category: string): string {
 const MODULE_NAME: Words = {
   cloud_sync: () => m.component_kind_sync(),
   weather: () => m.component_kind_weather(),
-  livesound: () => m.component_kind_live_audio(),
-};
+  live_audio: () => m.component_kind_live_audio(),
+  remote_access: () => m.module_remote_access(),
+} satisfies WordsFor<Exclude<Schemas["ModuleId"], Schemas["Analyzer"]>>;
 
 /** A module by name: an analyzer under its maker's name, the others in the app's words. */
 export function moduleLabel(id: string): string {
@@ -132,7 +140,7 @@ const COMPONENT_KIND: Words = {
   api: () => m.component_kind_api(),
   weather: () => m.component_kind_weather(),
   live_audio: () => m.component_kind_live_audio(),
-};
+} satisfies WordsFor<Schemas["ComponentStatus"]["kind"]>;
 
 export function componentKindLabel(kind: string): string {
   return word(COMPONENT_KIND, kind);
@@ -154,7 +162,7 @@ const STATION_STATE: Words = {
   error: () => m.station_state_error(),
   // Only a fleet server says it of a station (fleet-openapi.yaml, `FleetStationState`).
   silent: () => m.station_state_silent(),
-};
+} satisfies WordsFor<Schemas["StationStatus"]["state"] | FleetSchemas["FleetStationState"]>;
 
 export function stationStateLabel(state: string): string {
   return word(STATION_STATE, state);
@@ -163,7 +171,7 @@ export function stationStateLabel(state: string): string {
 const DELETION: Words = {
   retention: () => m.deletion_retention(),
   manual: () => m.deletion_manual(),
-};
+} satisfies WordsFor<NonNullable<Schemas["Recording"]["deletion_reason"]>>;
 
 /** What deleted the audio of a recording. */
 export function deletionLabel(reason: string): string {
@@ -171,7 +179,11 @@ export function deletionLabel(reason: string): string {
 }
 
 /** The kinds of upload target under the names of their protocols; they are not translated. */
-const SYNC_TARGETS: Record<string, string> = { webdav: "WebDAV", s3: "S3", sftp: "SFTP" };
+const SYNC_TARGETS: Record<string, string> = {
+  webdav: "WebDAV",
+  s3: "S3",
+  sftp: "SFTP",
+} satisfies Record<Schemas["SyncTarget"]["type"], string>;
 
 export function syncTargetLabel(type: string): string {
   return SYNC_TARGETS[type] ?? type;
@@ -186,7 +198,7 @@ const SPECIES_CATEGORY: Words = {
   human: () => m.species_category_human(),
   environment: () => m.species_category_environment(),
   other: () => m.species_category_other(),
-};
+} satisfies WordsFor<Schemas["SpeciesCategory"]>;
 
 /** The group a species belongs to; `human` and `environment` are sound classes, not species. */
 export function speciesCategoryLabel(category: string): string {
@@ -217,7 +229,7 @@ const ANALYSIS: Words = {
   done: () => m.analysis_done(),
   failed: () => m.analysis_failed(),
   skipped: () => m.analysis_skipped(),
-};
+} satisfies WordsFor<Schemas["AnalysisState"]["state"]>;
 
 /** How far an analyzer is with a recording. */
 export function analysisStateLabel(state: string): string {
@@ -270,12 +282,13 @@ export function syncReasonLabel(reason: string): string {
 }
 
 const BUDGET_PHASE: Words = {
+  none: () => m.sync_budget_phase_none(),
   not_started: () => m.sync_budget_phase_not_started(),
   running: () => m.sync_budget_phase_running(),
   ahead_of_pace: () => m.sync_budget_phase_ahead_of_pace(),
   exhausted: () => m.sync_budget_phase_exhausted(),
   ended: () => m.sync_budget_phase_ended(),
-};
+} satisfies WordsFor<Schemas["SyncArchive"]["phase"]>;
 
 /** Where the archive's budget stands (`SyncArchive.phase`, an open enum). */
 export function budgetPhaseLabel(phase: string): string {
@@ -283,7 +296,10 @@ export function budgetPhaseLabel(phase: string): string {
 }
 
 /** The analyzers under the names their makers give them; they are not translated. */
-const ANALYZERS: Record<string, string> = { birdnet: "BirdNET", bats: "BatDetect" };
+const ANALYZERS: Record<string, string> = {
+  birdnet: "BirdNET",
+  bats: "BatDetect",
+} satisfies Record<Schemas["Analyzer"], string>;
 
 export function analyzerLabel(analyzer: string): string {
   return ANALYZERS[analyzer] ?? analyzer;
