@@ -8,11 +8,14 @@
 // - The value is formatted by the unit its name ends in (contract,
 //   Conventions; ADR-0033): `_percent`, `_bytes_per_s`, `_bytes`, `_s`, `_h`,
 //   `_days`, `_hz`, `_db`; a `confidence` is 0–1. A daily window `{start,
-//   end}` reads as a span, a nested object as its own rows.
+//   end}` reads as a span, a day (`2026-12-06`) as a date, a nested object as
+//   its own rows. Where `null`, `0` or `""` has a meaning of its own, the
+//   tables below say it.
 import type { Schemas } from "#lib/api/client.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDays, formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatConfidence, formatPercent } from "#lib/format/number.ts";
+import { formatDate } from "#lib/format/time.ts";
 import { messageByKey } from "#lib/i18n/locale.svelte.ts";
 import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -45,12 +48,17 @@ const SECTION_TITLES: Record<string, () => string> = {
 
 /** A section's title: the app's words, an analyzer under its maker's name. */
 export function sectionTitle(name: string): string {
-  return SECTION_TITLES[name]?.() ?? analyzerLabel(name);
+  return own(SECTION_TITLES, name)?.() ?? analyzerLabel(name);
 }
 
 /** A field's label, or its path as it came. */
 export function fieldLabel(section: string, path: string[]): string {
   return messageByKey(`settings_field_${section}_${path.join("_")}`) ?? path.join(" › ");
+}
+
+/** The entry of `table` for `key`, never one `Object.prototype` lends it (`constructor`). */
+function own<T>(table: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
 }
 
 const WORDS: Record<string, () => string> = {
@@ -65,6 +73,14 @@ const NULL_WORDS: Record<string, () => string> = {
   "storage.detection_max_age_days": () => m.settings_value_keep(),
   "sync.archive.budget_bytes": () => m.settings_value_no_budget(),
 };
+
+/** What `0` means for a field, where it is no quantity. */
+const ZERO_WORDS: Record<string, () => string> = {
+  "storage.wal_checkpoint_interval_s": () => m.settings_value_never(),
+};
+
+/** A day without a time (`2026-12-06`), as the station stores a date. */
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 function isWindow(value: unknown): value is { start: string; end: string } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -117,10 +133,21 @@ function number(name: string, value: number, locale: string): string {
 export function formatSetting(where: string, value: unknown, locale: string): string {
   const name = where.split(".").at(-1) ?? where;
   if (value === null || value === undefined)
-    return NULL_WORDS[where]?.() ?? m.settings_value_not_set();
+    return own(NULL_WORDS, where)?.() ?? m.settings_value_not_set();
+  // An empty text is no value either; Facts would drop its row otherwise.
+  if (value === "") return m.settings_value_not_set();
   if (typeof value === "boolean") return value ? m.settings_value_yes() : m.settings_value_no();
-  if (typeof value === "number") return number(name, value, locale);
-  if (typeof value === "string") return WORDS[value]?.() ?? value;
+  if (typeof value === "number") {
+    const zero = value === 0 ? own(ZERO_WORDS, where) : undefined;
+    return zero?.() ?? number(name, value, locale);
+  }
+  if (typeof value === "string") {
+    const day = DAY.test(value) ? new Date(value) : null;
+    // A day that does not exist (`2026-02-30`) rolls over in Date; it stays as it came.
+    if (day && !Number.isNaN(day.getTime()) && day.toISOString().startsWith(value))
+      return formatDate(day, locale, "UTC");
+    return own(WORDS, value)?.() ?? value;
+  }
   if (Array.isArray(value)) {
     return value.length === 0
       ? m.settings_value_none()
@@ -176,14 +203,14 @@ export function settingsSections(settings: Schemas["Settings"], locale: string):
 }
 
 /**
- * The rejected fields of an unreadable section, one row per field: what the
- * station says is wrong with it (in its own words, like a problem's detail).
+ * The rejected fields of an unreadable section, one row per field: what is
+ * wrong with it, in the app's words for the code, else the station's detail.
  */
 export function problemRows(section: string, problem: Schemas["Problem"]): SettingRow[] {
   const byField = new Map<string, string[]>();
   for (const error of problem.errors ?? []) {
     const reasons = byField.get(error.pointer) ?? [];
-    reasons.push(error.detail ?? error.code);
+    reasons.push(messageByKey(`settings_error_${error.code}`) ?? error.detail ?? error.code);
     byField.set(error.pointer, reasons);
   }
   return [...byField].map(([pointer, reasons]) => ({
