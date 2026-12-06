@@ -86,12 +86,16 @@ Deletions are limited to `cleanup_batch_files` (default: **50**) files per clean
 
 *Amended 2026-12-02:* `cleanup_batch_files` is the size of one deletion batch, booked in one short transaction (ADR-0037). Housekeeping deletes one batch per cycle. Defensive and Panic go on batch after batch until the disk is below the Defensive threshold or a time budget is spent, because one batch per cycle can fall behind an ultrasonic microphone on a full disk. The cadence is in the [Processor Service Documentation](../services/processor.md).
 
+*Amended 2026-12-06:* Panic also deletes past a **working** database. Files the Indexer has not booked (it is behind or stopped, or does not index one workspace) are invisible to the database, so Panic alone could leave the disk full while the Recorder stops. When the Panic pass runs out of deletable recordings and the disk is still at or above the emergency threshold, the Janitor deletes the oldest finished segments by file mtime, batch after batch down to below that threshold, as it already did when the database is unusable. Only finished segments in `data/` are touched, never the one being written, and nothing is deleted when the finished segments together cannot free enough, because then something else fills the disk. The rows of the files it deleted are booked at once, with their analyzer clips removed, as the database pass books its own; a row with a file still on disk stays live. This is not oldest-first across indexed and unindexed data: the database pass runs first and, while an unindexed backlog keeps the disk above the threshold, deletes every indexed recording, of every microphone, before the fallback reaches the backlog's older files.
+
 ### Upload-Fallback (Pre-v0.6.0)
 
 When upload is not enabled (the `cloud_sync` row of the `modules` table is switched off or missing), the `uploaded_at` condition in Housekeeping and Defensive modes is skipped. This prevents the Janitor from remaining idle until the Panic threshold is reached. The fallback is logged at `WARNING` level with the key `janitor.cloud_sync_fallback_active`.
 If upload *is* enabled, the `uploaded_at` condition is strictly interpreted as meaning the file has been successfully uploaded to the configured remote target.
 
 *Amended 2026-12-05 ([ADR-0040](0040-storage-classes.md)):* `uploaded_at` means **settled**: the archive owes nothing more for the recording, because every file the archive wanted is uploaded or it wanted none. A file the archive does not want is released to the Janitor as if it were uploaded. The fallback also applies when the `cloud_sync` module is on but no target (`sync.remote_type`) is set.
+
+*Amended 2026-12-06:* the warning comes once when the fallback starts, `janitor.cloud_sync_fallback_cleared` once when it ends; `cloud_sync_fallback` in the cycle's own log lines says it every cycle.
 
 The exact implementation details, thresholds, and deletion rules are maintained authoritatively in the **[Processor Service Documentation](../services/processor.md)**.
 
