@@ -69,6 +69,9 @@ For details see [controller.md](../services/controller.md) and [Messaging Patter
 *   **Web-Interface** → Subscribes to Redis, displays live dashboard.
 *   **Podman** → Restart policy (`on-failure`) as the last safety net.
 
+> [!NOTE]
+> **Amended 2026-12-06 (AS-IS):** Podman's restart policy is the last safety net for the Recorders only; the analysis workers have none and are restarted by the Controller's reconciler alone ([ADR-0013](0013-tier2-container-management.md) §2.4).
+
 A dedicated Monitor service was rejected as over-engineering for a single-node edge device. External alerting (e-mail on failure) can be a future Web-Interface feature.
 
 ## 3. Options Considered
