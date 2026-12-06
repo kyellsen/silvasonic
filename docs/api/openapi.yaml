@@ -713,7 +713,7 @@ paths:
       tags: [Recordings]
       operationId: getRecordingAudio
       summary: The audio of a recording
-      description: Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted.
+      description: Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted, and for a stream whose file is gone or empty (never an empty WAV).
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -2383,7 +2383,7 @@ components:
       type: object
       required: [available, size_bytes, sample_rate_hz]
       properties:
-        available: {type: boolean, description: '`false` once the local file is deleted'}
+        available: {type: boolean, description: 'This stream on its own: `false` once the recording is deleted, or when this stream''s file is not booked or empty; the other stream may still be available'}
         size_bytes: {type: integer, format: int64}
         sample_rate_hz: {type: integer}
         audio_url: {type: [string, 'null'], format: uri-reference, description: '`null` when not available'}
@@ -2421,7 +2421,7 @@ components:
         detection_count: {type: integer}
         uploaded_at: {$ref: '#/components/schemas/NullableTimestamp'}
         deleted_at: {$ref: '#/components/schemas/NullableTimestamp', description: When the local audio was deleted}
-        deletion_reason: {type: [string, 'null'], enum: [retention, manual, null], description: Open enum}
+        deletion_reason: {type: [string, 'null'], enum: [retention, manual, missing, null], description: 'Open enum. `missing`: the Processor found the audio gone or empty on disk, as after a power cut'}
     RecordingPage:
       type: object
       required: [items, next_cursor]

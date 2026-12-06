@@ -89,6 +89,35 @@ class TestRecordings:
         assert body["processed"] is None
         assert body["deletion_reason"] == "retention"
 
+    async def test_available_per_stream(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Each stream is available on its own; a deleted recording has neither."""
+        mic = microphone()
+        no_processed = recording(mic, T0, processed_size_bytes=0)
+        no_raw = recording(mic, T0 + timedelta(seconds=10), raw_size_bytes=0)
+        missing = recording(
+            mic,
+            T0 + timedelta(seconds=20),
+            deleted_at=T0 + timedelta(hours=1),
+            deletion_reason="missing",
+        )
+        await station.add(mic)
+        await station.add(no_processed, no_raw, missing)
+
+        body = (await client.get(f"/api/v1/recordings/{no_processed.id}")).json()
+        assert (body["raw"]["available"], body["processed"]["available"]) == (True, False)
+        assert body["raw"]["audio_url"] == f"/api/v1/recordings/{no_processed.id}/audio?stream=raw"
+        assert body["processed"]["audio_url"] is None
+
+        body = (await client.get(f"/api/v1/recordings/{no_raw.id}")).json()
+        assert (body["raw"]["available"], body["processed"]["available"]) == (False, True)
+        assert body["raw"]["audio_url"] is None
+        assert body["processed"]["audio_url"] is not None
+
+        body = (await client.get(f"/api/v1/recordings/{missing.id}")).json()
+        assert (body["raw"]["available"], body["processed"]["available"]) == (False, False)
+        assert (body["raw"]["audio_url"], body["processed"]["audio_url"]) == (None, None)
+        assert body["deletion_reason"] == "missing"
+
     async def test_filters(self, client: httpx.AsyncClient, station: Station) -> None:
         """Microphone, window, detections, upload and clock filters."""
         first, second = microphone(), microphone()

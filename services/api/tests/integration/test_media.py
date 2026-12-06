@@ -144,6 +144,14 @@ class TestRecordingAudio:
         response = await client.get(f"/api/v1/recordings/{vanished.id}/audio?stream=raw")
         assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
 
+        for stream in ("raw", "processed"):
+            empty = await stored_recording(station, workspace)
+            path = empty.raw_path if stream == "raw" else empty.processed_path
+            assert path is not None
+            (workspace / "recorder" / path).write_bytes(b"")
+            response = await client.get(f"/api/v1/recordings/{empty.id}/audio?stream={stream}")
+            assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
+
         unknown = "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f"
         response = await client.get(f"/api/v1/recordings/{unknown}/audio")
         assert (response.status_code, response.json()["code"]) == (404, "not_found")
