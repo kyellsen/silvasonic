@@ -73,20 +73,28 @@ async def _workspace_name_taken(session: AsyncSession, microphone: Microphone, n
 async def _claim_workspace_name(
     session: AsyncSession, microphone: Microphone, device_info: DeviceInfo
 ) -> None:
-    """Number the workspace name of an enrolled microphone if another one holds it.
+    """Store the workspace name of a microphone with a profile, numbered if taken.
+
+    The name is the Recorder's container name and workspace directory, and
+    the Processor's Indexer resolves ``microphone_id`` from it; the Controller
+    starts no Recorder before it is stored (``MicrophoneStateEvaluator``).
 
     ``workspace_name`` is UNIQUE. Two microphones of one profile can derive
     the same name (two models with one dummy serial under ``generic_usb``,
     serials ending in the same 4 characters, an old 4-character hub name),
     and the commit would then fail the scan for every device (K-02). The
-    numbered name is stored here; ``generate_workspace_name`` keeps it.
+    numbered name is stored here.
+
+    A name is claimed once.  After that it is the microphone's identity:
+    a changed or removed profile never moves or frees it, so the Recorder's
+    container, its workspace and the Indexer's lookup stay where its
+    segments are (``generate_workspace_name``).
     """
-    if not microphone.profile_slug:
+    if not microphone.profile_slug or microphone.workspace_name:
         return
     name = generate_workspace_name(microphone.profile_slug, microphone)
-    if name == microphone.workspace_name:
-        return
     if not await _workspace_name_taken(session, microphone, name):
+        microphone.workspace_name = name
         return
     for number in range(2, 100):
         candidate = f"{name}-{number}"
@@ -129,7 +137,10 @@ async def upsert_microphone(
       ``name`` set to the model.
     - **Known microphone:** updates ``connection_state=connected``,
       ``last_seen_at=now()``.
-    - If ``profile_slug`` is provided, sets it on the microphone.
+    - If ``profile_slug`` is provided, sets it, with ``enrollment_state``, on
+      a new microphone or on a known one still ``pending`` without a profile;
+      an ``ignored`` set through the Station API stays.
+    - A microphone with a profile gets its workspace name stored.
 
     The microphone is found by its ``hardware_id`` (the Stable Device ID).
 
@@ -180,7 +191,11 @@ async def upsert_microphone(
         existing.hardware = updated_hardware
         # --------------------------------------------
 
-        if profile_slug and not existing.profile_slug:  # pragma: no cover — integration-tested
+        # A profile is matched only onto a row nobody has decided on yet:
+        # `ignored` (set by the Station API) and `enrolled` stay as they are.
+        if (
+            profile_slug and not existing.profile_slug and existing.enrollment_state == "pending"
+        ):  # pragma: no cover — integration-tested
             existing.profile_slug = profile_slug
             existing.enrollment_state = enrollment_state
         await _claim_workspace_name(session, existing, device_info)

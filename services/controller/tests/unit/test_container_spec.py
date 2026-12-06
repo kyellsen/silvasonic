@@ -36,13 +36,13 @@ class TestWorkspaceNameSuffix:
         mic = _mic("1-1.2", workspace_name="generic-usb-p1d1")
         assert generate_workspace_name("generic_usb", mic) == "generic-usb-p1d1"
 
-    def test_stored_name_of_other_profile_is_not_kept(self) -> None:
-        """A profile change still yields the new profile's name."""
+    def test_a_stored_name_is_the_identity(self) -> None:
+        """A changed profile keeps the stored name: it is never derived again."""
         mic = _mic("1-1.2", workspace_name="old-profile-p1d1")
-        assert generate_workspace_name("generic_usb", mic) == "generic-usb-p1d1d2"
+        assert generate_workspace_name("generic_usb", mic) == "old-profile-p1d1"
 
     def test_stored_numbered_name_is_kept(self) -> None:
         """A name the scan numbered because another microphone held it stays."""
         mic = _mic("1-1", workspace_name="generic-usb-p1d1-2")
         assert generate_workspace_name("generic_usb", mic) == "generic-usb-p1d1-2"
-        assert generate_workspace_name("rode_nt_usb", mic) == "rode-nt-usb-p1d1"
+        assert generate_workspace_name("rode_nt_usb", mic) == "generic-usb-p1d1-2"
