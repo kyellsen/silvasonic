@@ -1,6 +1,6 @@
 """Which operations of the contract the service implements, pinned.
 
-``docs/api/openapi.yaml`` defines 85 operations.  The service serves a slice
+``docs/api/openapi.yaml`` defines 86 operations.  The service serves a slice
 of them.  These tests fail when an operation is added to or removed from the
 service, or the contract changes under it, until the lists below say so:
 the gap to the contract stays visible and changes only on purpose.
@@ -47,6 +47,7 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/stats/summary"),
         ("GET", "/stats/detections/timeline"),
         ("GET", "/stats/detections/heatmap"),
+        ("GET", "/stats/detections/confidence"),
         ("GET", "/stats/recordings/coverage"),
         ("GET", "/storage"),
         ("GET", "/sync"),

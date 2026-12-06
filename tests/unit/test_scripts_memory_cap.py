@@ -17,11 +17,14 @@ import pytest
 from memory_cap import (
     DEFAULT_MEMORY_MAX,
     DEFAULT_RUNTIME_MAX_S,
+    GRACE_S,
     MEMORY_MAX_VAR,
     RUNTIME_MAX_VAR,
+    STOP_TIMEOUT_S,
     cap_available,
     run_capped,
     scope_prefix,
+    scope_result,
     unit_name,
 )
 
@@ -94,8 +97,13 @@ class TestScope:
         assert f"MemoryMax={DEFAULT_MEMORY_MAX}" in prefix
         assert "MemorySwapMax=0" in prefix
         assert f"RuntimeMaxSec={DEFAULT_RUNTIME_MAX_S}" in prefix
+        assert f"TimeoutStopSec={STOP_TIMEOUT_S}" in prefix
         assert "--unit=u" in prefix
         assert prefix[-1] == "--"
+
+    def test_a_failed_scope_is_kept_until_its_result_is_read(self) -> None:
+        """--collect would drop the scope before ``Result=oom-kill`` can be read."""
+        assert "--collect" not in scope_prefix("u")
 
     def test_limits_come_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(MEMORY_MAX_VAR, "12G")
@@ -134,34 +142,37 @@ class TestRunCapped:
         end.assert_called_once()
         assert end.call_args.args[0] == 4242
 
-    def test_capped_prefixes_the_scope_and_stops_it(self, tmp_path: Path) -> None:
+    def test_capped_reads_the_result_then_ends_the_scope(self, tmp_path: Path) -> None:
         proc = _popen(0)
+        order: list[str] = []
         with (
             patch("memory_cap.cap_available", return_value=True),
             patch("memory_cap.subprocess.Popen", return_value=proc) as popen,
-            patch("memory_cap.subprocess.run", return_value=_done(0)) as run,
+            patch("memory_cap.scope_result", side_effect=lambda u: order.append("result") or ""),
+            patch("memory_cap._end_scope", side_effect=lambda u: order.append("end")),
         ):
             result = run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         assert result.returncode == 0
         unit = unit_name("Unit Tests")
-        command = popen.call_args.args[0]
-        assert command == [*scope_prefix(unit), "pytest"]
+        assert popen.call_args.args[0] == [*scope_prefix(unit), "pytest"]
         # In the scope the stage keeps the terminal's group and gets Ctrl-C itself.
         assert popen.call_args.kwargs["start_new_session"] is False
-        assert run.call_args.args[0] == ["systemctl", "--user", "stop", f"{unit}.scope"]
+        assert order == ["result", "end"]
 
-    def test_scope_is_stopped_when_the_run_is_interrupted(self, tmp_path: Path) -> None:
-        """Ctrl-C in the script must not leave workers in the scope."""
+    def test_scope_is_ended_after_a_grace_when_interrupted(self, tmp_path: Path) -> None:
+        """Ctrl-C: pytest gets a moment for its summary, then the scope is stopped."""
         proc = _popen()
-        proc.wait.side_effect = [KeyboardInterrupt, 0]
+        proc.wait.side_effect = [KeyboardInterrupt, 0, 0]
         with (
             patch("memory_cap.cap_available", return_value=True),
             patch("memory_cap.subprocess.Popen", return_value=proc),
-            patch("memory_cap.subprocess.run", return_value=_done(0)) as run,
+            patch("memory_cap.scope_result", return_value=""),
+            patch("memory_cap._end_scope") as end,
             pytest.raises(KeyboardInterrupt),
         ):
             run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
-        run.assert_called_once()
+        assert proc.wait.call_args_list[1].kwargs == {"timeout": GRACE_S}
+        end.assert_called_once()
 
     def test_group_gets_ctrl_c_and_is_ended_when_interrupted(self, tmp_path: Path) -> None:
         """Without a scope the terminal's Ctrl-C is passed on, then the group ends."""
@@ -177,24 +188,170 @@ class TestRunCapped:
             run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         killpg.assert_called_once_with(4242, signal.SIGINT)
         end.assert_called_once()
-        assert end.call_args.args[0] == 4242
 
-    @pytest.mark.parametrize(("returncode", "words"), [(-9, "memory cap"), (-15, "runtime cap")])
+    @pytest.mark.parametrize(
+        ("returncode", "reason", "words"),
+        [
+            # One xdist worker killed, the rest stopped with SIGTERM: exit -15.
+            (-15, "oom-kill", "memory cap"),
+            (-9, "oom-kill", "memory cap"),
+            (-15, "timeout", "runtime cap"),
+            (-15, "success", "by a signal"),
+        ],
+    )
     def test_a_stopped_stage_says_why(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
         returncode: int,
+        reason: str,
         words: str,
     ) -> None:
+        """The reason comes from systemd, not from the exit code."""
         with (
             patch("memory_cap.cap_available", return_value=True),
             patch("memory_cap.subprocess.Popen", return_value=_popen(returncode)),
-            patch("memory_cap.subprocess.run", return_value=_done(0)),
+            patch("memory_cap.scope_result", return_value=reason),
+            patch("memory_cap._end_scope"),
         ):
             result = run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
         assert result.returncode == returncode
         assert words in capsys.readouterr().out
+
+    def test_a_passing_stage_says_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch("memory_cap.cap_available", return_value=True),
+            patch("memory_cap.subprocess.Popen", return_value=_popen(0)),
+            patch("memory_cap.scope_result", return_value="success"),
+            patch("memory_cap._end_scope"),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert capsys.readouterr().out == ""
+
+
+def _signalling(signum: int, proc: MagicMock) -> object:
+    """A stand-in for Popen that gets ``signum`` while it is still starting."""
+
+    def _start(*_args: object, **_kwargs: object) -> MagicMock:
+        signal.raise_signal(signum)
+        return proc
+
+    return _start
+
+
+@pytest.fixture
+def _python_ctrl_c() -> Iterator[None]:
+    """Python's own Ctrl-C handler, whatever the test runner installed."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.unit
+class TestSignalsDuringStartAndCleanup:
+    """A signal while the stage starts or is cleaned up still ends all of it.
+
+    Raised during Popen, the exception left no process to clean up, and the
+    stage's group lived on (seen once on 2026-12-06: rc 143, grandchild alive).
+    """
+
+    def test_sigterm_while_starting_ends_the_group(self, tmp_path: Path) -> None:
+        proc = _popen(0)
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGTERM, proc)),
+            patch("memory_cap.end_process_group") as end,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        end.assert_called_once()
+        assert end.call_args.args[0] == 4242
+        # The stage itself was never waited for as if it had run.
+        assert proc.wait.call_args_list[0].kwargs == {"timeout": GRACE_S}
+
+    def test_sigterm_while_starting_ends_the_scope(self, tmp_path: Path) -> None:
+        with (
+            patch("memory_cap.cap_available", return_value=True),
+            patch(
+                "memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGTERM, _popen(0))
+            ),
+            patch("memory_cap.scope_result", return_value=""),
+            patch("memory_cap._end_scope") as end,
+            pytest.raises(SystemExit),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        end.assert_called_once_with(unit_name("Unit Tests"))
+
+    @pytest.mark.usefixtures("_python_ctrl_c")
+    def test_ctrl_c_while_starting_reaches_the_group(self, tmp_path: Path) -> None:
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", side_effect=_signalling(signal.SIGINT, _popen())),
+            patch("memory_cap.os.killpg") as killpg,
+            patch("memory_cap.end_process_group") as end,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        killpg.assert_called_once_with(4242, signal.SIGINT)
+        end.assert_called_once()
+
+    def test_sigterm_during_the_cleanup_lets_it_finish(self, tmp_path: Path) -> None:
+        """The cleanup runs to its end; the signal ends the script afterwards."""
+        proc = _popen(0)
+        with (
+            patch("memory_cap.cap_available", return_value=True),
+            patch("memory_cap.subprocess.Popen", return_value=proc),
+            patch(
+                "memory_cap.scope_result",
+                side_effect=lambda _unit: signal.raise_signal(signal.SIGTERM) or "",
+            ),
+            patch("memory_cap._end_scope") as end,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert exit_info.value.code == 128 + signal.SIGTERM
+        end.assert_called_once()
+
+    def test_the_previous_handlers_come_back(self, tmp_path: Path) -> None:
+        before = signal.getsignal(signal.SIGTERM)
+        with (
+            patch("memory_cap.cap_available", return_value=False),
+            patch("memory_cap.subprocess.Popen", return_value=_popen(0)),
+            patch("memory_cap.end_process_group"),
+        ):
+            run_capped(["pytest"], stage="Unit Tests", cwd=tmp_path)
+        assert signal.getsignal(signal.SIGTERM) is before
+
+
+def _shown(state: str, result: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=f"ActiveState={state}\nResult={result}\n"
+    )
+
+
+@pytest.mark.unit
+class TestScopeResult:
+    """systemd's word on why a scope ended."""
+
+    def test_waits_while_the_scope_is_being_stopped(self) -> None:
+        shown = [_shown("deactivating", "success"), _shown("failed", "oom-kill")]
+        with (
+            patch("memory_cap.subprocess.run", side_effect=shown),
+            patch("memory_cap.time.sleep"),
+        ):
+            assert scope_result("u") == "oom-kill"
+
+    def test_an_unknown_scope_reads_success(self) -> None:
+        """A scope that ended cleanly is gone; systemctl show reports the defaults."""
+        with patch("memory_cap.subprocess.run", return_value=_shown("inactive", "success")):
+            assert scope_result("u") == "success"
+
+    def test_gives_up_after_the_settle_time(self) -> None:
+        with patch("memory_cap.subprocess.run", return_value=_shown("deactivating", "success")):
+            assert scope_result("u", settle_s=0.0) == "success"
 
 
 def _alive(marker: str) -> str:
