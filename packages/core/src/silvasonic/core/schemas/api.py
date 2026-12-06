@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from silvasonic.core.schemas.alerts import Severity
+from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
 
 #: ``info.version`` of the contract these shapes implement.
 API_VERSION = "1.0.0-draft.1"
@@ -280,6 +281,19 @@ class Microphone(BaseModel):
     hardware: dict[str, Any]
 
 
+class MicrophoneProfile(ProfileConfig):
+    """A capture profile as the station holds it (``MicrophoneProfile``).
+
+    Every field of the profile model the Recorder runs on, so a field added
+    there is served without a change here, plus what only the station knows.
+    """
+
+    #: Shipped with the software; read-only.
+    built_in: bool
+    #: A microphone names this profile.
+    in_use: bool
+
+
 # --- Recordings ----------------------------------------------------------------
 
 
@@ -435,6 +449,23 @@ class DetectionHeatmap(BaseModel):
 
     timezone: str
     items: list[HeatmapCell]
+
+
+class ConfidenceBand(BaseModel):
+    """Detections in one tenth of confidence (``DetectionConfidence.items[]``).
+
+    ``confidence_to`` is exclusive, but the last band holds 1.0 as well.
+    """
+
+    confidence_from: float = Field(ge=0, le=1)
+    confidence_to: float = Field(ge=0, le=1)
+    detection_count: int
+
+
+class DetectionConfidence(BaseModel):
+    """Detections per tenth of confidence, the ten bands lowest first (``DetectionConfidence``)."""
+
+    items: list[ConfidenceBand]
 
 
 class CoverageBucket(BaseModel):
@@ -600,3 +631,19 @@ class Alert(BaseModel):
     acknowledged_at: AwareDatetime | None
     acknowledged_by: uuid.UUID | None
     resolved_at: AwareDatetime | None
+
+
+# --- Logs ----------------------------------------------------------------------
+
+#: The contract's ``LogLevel``, lowest first.
+LogLevel = Literal["debug", "info", "warning", "error", "critical"]
+
+
+class LogLine(BaseModel):
+    """One log line of a component (``LogLine``)."""
+
+    time: AwareDatetime
+    component_id: str
+    level: LogLevel
+    message: str
+    fields: dict[str, Any] = Field(default_factory=dict)

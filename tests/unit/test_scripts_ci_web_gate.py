@@ -1,0 +1,233 @@
+"""Unit tests for scripts/ci.py and scripts/pipeline.py: the Web Gate and missing tools.
+
+``just ci`` runs the Station app's gate (``pnpm run gate`` in web/) as a stage
+of its own. Without pnpm or node it fails; skipping it takes SILVASONIC_WEB_GATE=skip,
+which the summary names. A stage whose tool may be missing (hadolint for the
+Containerfile Lint) says so as WARN instead of passing without having checked
+anything.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import ci
+import pytest
+from memory_cap import Stopped
+from pipeline import StageNote, run_pipeline
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+
+
+def _done(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode)
+
+
+def _which(*missing: str):  # noqa: ANN202 - a stand-in for shutil.which
+    return lambda tool: None if tool in missing else f"/usr/bin/{tool}"
+
+
+@pytest.fixture(autouse=True)
+def _web_gate_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Locally, not skipped; GitHub's own GITHUB_ACTIONS must not leak in."""
+    monkeypatch.delenv(ci.WEB_GATE_VAR, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+
+@pytest.mark.unit
+class TestWebGateStage:
+    """The stage runs the app's gate, or says why it did not."""
+
+    def test_runs_install_offline_then_the_gate(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci._tracked_state", return_value=""),
+            patch("ci.run_capped", return_value=_done(0)) as run,
+        ):
+            assert ci._stage_web_gate() is None
+        commands = [c.args[0] for c in run.call_args_list]
+        assert commands == [
+            ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"],
+            ["pnpm", "run", "gate"],
+        ]
+        assert all(c.kwargs["cwd"] == ci.WEB_DIR for c in run.call_args_list)
+
+    @pytest.mark.parametrize("tool", ["pnpm", "node"])
+    def test_a_missing_tool_fails(self, tool: str, capsys: pytest.CaptureFixture[str]) -> None:
+        """A gate that cannot run is red, not a warning one learns to read past."""
+        with (
+            patch("ci.shutil.which", side_effect=_which(tool)),
+            patch("ci.run_capped") as run,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            ci._stage_web_gate()
+        assert exit_info.value.code == 1
+        out = capsys.readouterr().out
+        assert tool in out
+        assert ci.WEB_GATE_VAR in out
+        run.assert_not_called()
+
+    def test_a_failing_install_is_a_failure_not_a_warning(self) -> None:
+        """Pnpm and node are there, but the install fails: red."""
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci._tracked_state", return_value=""),
+            patch("ci.run_capped", return_value=_done(1)) as run,
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            ci._stage_web_gate()
+        assert exit_info.value.code == 1
+        assert run.call_count == 1
+
+    def test_a_failing_gate_is_a_failure(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci._tracked_state", return_value=""),
+            patch("ci.run_capped", side_effect=[_done(0), _done(2)]),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            ci._stage_web_gate()
+        assert exit_info.value.code == 2
+
+    def test_a_gate_that_changes_tracked_files_fails(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci._tracked_state", side_effect=["", " M web/pnpm-lock.yaml\n"]),
+            patch("ci.run_capped", return_value=_done(0)),
+            pytest.raises(SystemExit),
+        ):
+            ci._stage_web_gate()
+
+    def test_skip_hands_the_gate_to_the_web_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On GitHub the job `web` runs the same gate."""
+        monkeypatch.setenv(ci.WEB_GATE_VAR, "skip")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        with patch("ci.run_capped") as run:
+            note = ci._stage_web_gate()
+        assert note == StageNote("runs in the web job", elsewhere=True)
+        run.assert_not_called()
+
+    def test_a_local_skip_is_a_named_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Skipped on purpose outside GitHub: WARN, and the summary says by what."""
+        monkeypatch.setenv(ci.WEB_GATE_VAR, "skip")
+        with patch("ci.run_capped") as run:
+            note = ci._stage_web_gate()
+        assert isinstance(note, StageNote)
+        assert not note.elsewhere
+        assert f"{ci.WEB_GATE_VAR}=skip" in note.text
+        run.assert_not_called()
+
+    def test_only_the_manifests_are_compared(self) -> None:
+        """A neighbour session editing web/src meanwhile must not turn it red."""
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci._tracked_state", return_value="") as state,
+            patch("ci.run_capped", return_value=_done(0)),
+        ):
+            ci._stage_web_gate()
+        compared = {path.name for call in state.call_args_list for path in call.args[0]}
+        assert compared == set(ci.WEB_MANIFESTS)
+        assert all(path.parent == ci.WEB_DIR for path in state.call_args.args[0])
+
+
+@pytest.mark.unit
+class TestContainerfileLintWithoutHadolint:
+    def test_missing_hadolint_is_a_named_warning(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which("hadolint")),
+            patch("ci.subprocess.run", return_value=_done(0)),
+        ):
+            note = ci._stage_containerfile_lint()
+        assert note == StageNote("hadolint not found")
+
+    def test_with_every_tool_the_stage_passes(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", return_value=_done(0)),
+        ):
+            assert ci._stage_containerfile_lint() is None
+
+
+@pytest.mark.unit
+class TestSummary:
+    """A missing tool never reads as PASS."""
+
+    def test_a_note_is_a_warning_with_the_tools_name(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        passed = run_pipeline([("Lint", lambda: StageNote("hadolint not found"))])
+        out = capsys.readouterr().out
+        summary = out[out.index("FULL PIPELINE SUMMARY") :]
+        line = next(row for row in summary.splitlines() if "Lint" in row)
+        assert "WARN" in line
+        assert "hadolint not found" in line
+        assert "PASS" not in line
+        assert "1 non-critical warning" in summary
+        assert passed is True
+
+    def test_a_check_run_elsewhere_is_no_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
+        passed = run_pipeline(
+            [("Web Gate", lambda: StageNote("runs in the web job", elsewhere=True))]
+        )
+        summary = capsys.readouterr().out.split("FULL PIPELINE SUMMARY")[1]
+        line = next(row for row in summary.splitlines() if "Web Gate" in row)
+        assert "WARN" not in line
+        assert "runs in the web job" in line
+        assert "warning" not in summary
+        assert passed is True
+
+
+@pytest.mark.unit
+class TestStoppedBySigterm:
+    def test_a_sigterm_ends_the_run_with_143(self) -> None:
+        """Not an ordinary failure that goes on to exit 1."""
+        ran: list[str] = []
+
+        def _stopped() -> None:
+            raise Stopped(143)
+
+        with pytest.raises(SystemExit) as exit_info:
+            run_pipeline(
+                [("Unit Tests", _stopped), ("Never", lambda: ran.append("never"))],
+                non_critical_stages={"Unit Tests"},
+            )
+        assert exit_info.value.code == 143
+        assert ran == []
+
+    def test_a_command_that_exits_143_is_a_failed_stage(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """E.g. uv after systemd stopped its scope: the summary still comes."""
+
+        def _exited() -> None:
+            raise SystemExit(143)
+
+        assert run_pipeline([("Unit Tests", _exited)]) is False
+        assert "FULL PIPELINE SUMMARY" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+class TestWhereTheWebGateRuns:
+    """Only `just ci` runs it; `just c` and `just v` stay quick and need no node."""
+
+    def test_ci_runs_it_after_ty_and_before_the_unit_tests(self) -> None:
+        source = (_SCRIPTS / "ci.py").read_text(encoding="utf-8")
+        order = [source.index(f'("{label}",') for label in ("ty", "Web Gate", "Unit Tests")]
+        assert order == sorted(order)
+
+    def test_check_has_no_web_gate(self) -> None:
+        assert "Web Gate" not in (_SCRIPTS / "check.py").read_text(encoding="utf-8")
+
+    def test_the_ci_job_skips_it_and_the_web_job_runs_it(self) -> None:
+        workflow = (_SCRIPTS.parent / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        ci_job = workflow[workflow.index("  ci:") : workflow.index("  web:")]
+        web_job = workflow[workflow.index("  web:") :]
+        assert f"{ci.WEB_GATE_VAR}: skip" in ci_job
+        assert ci.WEB_GATE_VAR not in web_job
+        assert "pnpm run gate" in web_job
+        # Its fresh checkout checks every tracked file, not only the manifests.
+        assert "git diff --exit-code -- ." in web_job

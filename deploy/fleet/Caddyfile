@@ -3,10 +3,28 @@
 #
 # Stations deliver without a login; everything else needs one. Make the
 # hash with:  podman run --rm docker.io/library/caddy:2-alpine caddy hash-password
+#
+# A client gets a few seconds for its headers and its body, and a body
+# larger than a report is refused here. Caddy bounds the headers, which the
+# server alone does not. A slow upload is passed on as it arrives and holds
+# one of the server's connections for up to 15 seconds (review P1).
+
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+			idle 2m
+		}
+	}
+}
 
 fleet.example.org {  # <- the server's DNS name
 	@station path /api/v1/reports /api/v1/info /api/v1/health
 	handle @station {
+		request_body {
+			max_size 256KiB
+		}
 		reverse_proxy 127.0.0.1:8000
 	}
 	handle {

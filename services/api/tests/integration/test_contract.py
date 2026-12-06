@@ -6,7 +6,9 @@ Schema of the operation's response for that status, or of its ``default``
 (the problem document) where the contract names no schema for the status.
 Formats are checked too: ``date-time`` must be RFC 3339 in UTC (``Z``),
 ``uuid`` a UUID, ``date`` a date.  A media response (audio, a picture) is
-checked for its declared media type, ``image/*`` included, and its headers.
+checked for its declared media type, ``image/*`` included, and its headers;
+a text file (the detections export) for its media type, its headers and
+that it is UTF-8.
 """
 
 import re
@@ -115,6 +117,10 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
         assert response.content, f"{response.request.url}: empty {media_type}"
         assert response.headers["content-length"] == str(len(response.content))
         return
+    if schema.get("type") == "string":
+        # A text file (CSV, NDJSON): the contract describes it in prose.
+        response.content.decode("utf-8")
+        return
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "components": contract["components"],
@@ -143,6 +149,8 @@ async def _populate(station: Station, workspace: Path, status: StaticStatus) -> 
             },
         )
     )
+    # A section the model rejects: answered as settings_invalid, never a 500.
+    await station.add(SettingsSection(section="birdnet", value={"overlap_s": 5.0}))
     await station.add(profile())
     mic = microphone(profile_slug="ultramic_384_evo")
     blackbird = species(
@@ -254,6 +262,9 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/detections", {"category": "bird,bat"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}", {}, de
     yield "/detections", {"review_state": "maybe"}, none
+    yield "/detections/export", {"format": "csv"}, de
+    yield "/detections/export", {"format": "ndjson", "category": "bird"}, none
+    yield "/detections/export", {"format": "xlsx"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, {"Range": "bytes=-10"}
     yield "/species", {}, de
@@ -272,6 +283,11 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/stats/detections/timeline", {}, none
     yield "/stats/detections/heatmap", {}, none
     yield "/stats/detections/heatmap", {"from": "2026-11-09T06:30:00Z"}, none
+    yield "/stats/detections/heatmap", {"category": "bird"}, none
+    yield "/stats/detections/confidence", {}, none
+    yield "/stats/detections/confidence", {"category": "bird,bat"}, none
+    yield "/stats/detections/confidence", {"to": "2026-11-09T06:30:00Z"}, none
+    yield "/species", {"sort": "detection_count"}, none
     yield "/stats/recordings/coverage", {"bucket": "hour", "from": "2026-11-09T05:00:00Z"}, none
     yield "/stats/recordings/coverage", {"bucket": "day", "timezone": "Europe/Berlin"}, none
     yield "/stats/recordings/coverage", {"bucket": "minute"}, none
@@ -284,6 +300,10 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/modules/weather", {}, none
     yield "/alerts", {}, none
     yield "/alerts", {"state": "active", "min_severity": "warning", "limit": 1}, none
+    yield "/microphone-profiles", {}, none
+    yield "/settings", {}, none
+    for section in ("recording", "storage", "sync", "birdnet", "bats", "weather", "no-such"):
+        yield f"/settings/{section}", {}, none
 
 
 @pytest.mark.integration
@@ -306,7 +326,7 @@ class TestContract:
             assert response.status_code < 500, response.text
             assert_conforms(contract, response)
             statuses.add(response.status_code)
-        assert statuses == {200, 206, 404, 410, 416, 422}
+        assert statuses == {200, 206, 404, 409, 410, 416, 422}
 
     async def test_empty_station(self, client: httpx.AsyncClient, contract: dict[str, Any]) -> None:
         """On a fresh database every response conforms too, the 503 of /station included."""

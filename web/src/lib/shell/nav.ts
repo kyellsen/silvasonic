@@ -174,6 +174,20 @@ export function speciesPath(id: string): string {
   return `${SPECIES_PATH}/${encodeURIComponent(id)}`;
 }
 
+/** Where the statistics of Discover are. */
+export const DISCOVER_STATISTICS_PATH = "/discover/statistics";
+
+/**
+ * The tabs of Discover under its group switch (§8, "tabs per group"): the
+ * detections as a list, the species heard as cards (their index, above the
+ * pages of the species), and the statistics.
+ */
+export const DISCOVER_TABS = [
+  { path: "/discover", label: () => m.discover_tab_detections() },
+  { path: SPECIES_PATH, label: () => m.discover_tab_species() },
+  { path: DISCOVER_STATISTICS_PATH, label: () => m.discover_tab_statistics() },
+] as const;
+
 /**
  * What a page lets the user select, for the inspector with nothing selected
  * (§4): it says so and never shows filler. An empty list means nothing.
@@ -184,6 +198,9 @@ export function selectables(pathname: string): string[] {
   }
   if (pathname === "/discover" || pathname.startsWith(`${SPECIES_PATH}/`)) {
     return [m.inspector_hint_discover()];
+  }
+  if (pathname === DISCOVER_STATISTICS_PATH) {
+    return [m.inspector_hint_timeline(), m.inspector_hint_heatmap()];
   }
   if (pathname === "/timeline") return [m.inspector_hint_coverage(), m.inspector_hint_recording()];
   if (pathname === "/station") return [m.inspector_hint_microphone()];

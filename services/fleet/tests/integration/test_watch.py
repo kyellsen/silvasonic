@@ -8,15 +8,19 @@ minute and after every report.
 import asyncio
 import copy
 import time
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
+from silvasonic.fleet import alerting as alerting_module
+from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet import models
 from silvasonic.fleet import watch as watch_module
 from silvasonic.fleet.messages import Message
+from silvasonic.fleet.notify import NotifyError
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from sqlalchemy import func, select
@@ -646,13 +650,19 @@ class TestAMessageThatDoesNotLeave:
         assert "UTC" in message.body
 
     async def test_a_segment_outside_the_calendar_in_its_zone_does_not_hold_the_message(
-        self, fleet: Fleet, watch: Watch, outbox: Outbox, example: dict[str, Any]
+        self, fleet: Fleet, sessions: Sessions, watch: Watch, outbox: Outbox
     ) -> None:
-        for part in ("station", "detection_timeline"):
-            example[part]["timezone"] = "Etc/GMT+12"
-        microphones = copy.deepcopy(example["microphones"])
-        microphones[0]["recording"]["last_segment_at"] = "0001-01-01T05:00:00Z"
-        await fleet.add("Garten Nord", microphones=microphones)
+        """A report stored before the server refused such times (review P2) is still told."""
+        station = await fleet.add("Garten Nord")
+        async with sessions() as session:
+            row = await session.get(models.Station, uuid.UUID(station.id))
+            assert row is not None
+            stored = copy.deepcopy(row.report)
+            for part in ("station", "detection_timeline"):
+                stored[part]["timezone"] = "Etc/GMT+12"
+            stored["microphones"][0]["recording"]["last_segment_at"] = "0001-01-01T05:00:00Z"
+            row.report = stored
+            await session.commit()
 
         await watch.run_once()
 
@@ -863,3 +873,185 @@ class TestTheTask:
         assert stalled.status_code == 503
         contract.assert_conforms(stalled)
         assert stalled.json()["code"] == "watch_stalled"
+
+
+async def _store_into_report(
+    sessions: Sessions, station_id: str, change: Callable[[dict[str, Any]], None]
+) -> None:
+    """Change a station's stored report, as one stored before a check existed."""
+    async with sessions() as session:
+        row = await session.get(models.Station, uuid.UUID(station_id))
+        assert row is not None
+        stored = copy.deepcopy(row.report)
+        change(stored)
+        row.report = stored
+        await session.commit()
+
+
+@pytest.mark.integration
+class TestOneStationCannotSilenceTheFleet:
+    """What one token's reports may do to the watch (review P2, P4)."""
+
+    async def test_a_station_that_cannot_be_judged_leaves_the_others_judged(
+        self, fleet: Fleet, sessions: Sessions, clock: FakeClock, watch: Watch, outbox: Outbox
+    ) -> None:
+        broken = await fleet.add("Garten Nord")
+        await fleet.add("Garten Süd")
+
+        def year_one(stored: dict[str, Any]) -> None:
+            stored["microphones"][0]["recording"]["last_segment_at"] = "0001-01-01T00:00:00+05:00"
+
+        await _store_into_report(sessions, broken.id, year_one)
+        clock.advance(minutes=15)
+
+        with capture_logs() as logs:
+            await watch.run_once()
+
+        assert "Garten Süd is silent" in [message.title for message in outbox.take()]
+        assert "fleet.station_unjudged" in [entry["event"] for entry in logs]
+        assert not watch.stalled()
+
+    async def test_a_station_raises_a_bounded_number_of_stalls_an_hour(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Microphones that stall and recover by turns would send a message for every turn."""
+        limit = alerting_module.MAX_STALLS_PER_HOUR
+
+        def microphones() -> list[dict[str, Any]]:
+            """``limit + 2`` microphones, each without a segment for 20 minutes."""
+            first = example["microphones"][0]
+            made = []
+            for number in range(limit + 2):
+                microphone = copy.deepcopy(first)
+                microphone["id"] = str(uuid.UUID(int=number + 1))
+                microphone["name"] = f"Mikrofon {number}"
+                microphone["recording"]["last_segment_at"] = iso(clock() - STALE)
+                made.append(microphone)
+            return made
+
+        station = await fleet.add("Garten Nord", microphones=microphones())
+
+        with capture_logs() as logs:
+            await watch.run_once()
+        first_hour = len(outbox.take())
+        clock.advance(hours=1, minutes=1)
+        await fleet.report(station, microphones=microphones())
+        await watch.run_once()
+
+        assert first_hour == limit
+        assert "fleet.stalls_held" in [entry["event"] for entry in logs]
+        assert len(outbox.take()) == 2
+
+    async def test_a_message_every_channel_refuses_holds_up_no_other(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A message too long for every channel, say; the ones after it still leave."""
+        sent: list[str] = []
+
+        class Picky:
+            async def send(self, message: Message) -> None:
+                if message.title.startswith("Garten Nord"):
+                    raise NotifyError("every channel refused it")
+                sent.append(message.title)
+
+        monkeypatch.setattr(watch, "_notifier", Picky())
+        await fleet.add("Garten Nord")
+        await fleet.add("Garten Süd")
+        clock.advance(minutes=15)
+
+        await watch.run_once()
+        clock.advance(seconds=watch_module.UNDELIVERED_AFTER_S)
+        health = await client.get(HEALTH)
+
+        assert sent == ["Garten Süd is silent"]
+        assert health.status_code == 503, "the refused one still counts as undelivered"
+
+    async def test_a_plain_sentence_that_fails_too_shows_in_health_and_waits(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Wanted, not accidental: the round stops, health says so, the messages wait (M1)."""
+        broken = True
+        real_silent, real_other = messages_module._silent, messages_module._other
+
+        def failing(real: Callable[..., tuple[str, str]]) -> Callable[..., tuple[str, str]]:
+            def build(*args: Any) -> tuple[str, str]:
+                if broken:
+                    raise KeyError("a sentence nobody wrote")
+                return real(*args)
+
+            return build
+
+        monkeypatch.setattr(messages_module, "_silent", failing(real_silent))
+        monkeypatch.setattr(messages_module, "_other", failing(real_other))
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        await fleet.add("Garten Nord")
+        await fleet.add("Garten Süd")
+        clock.advance(minutes=15)
+        with capture_logs() as logs:
+            watch.start()
+            try:
+                await _until(lambda: any(e["event"] == "fleet.sending_failed" for e in logs))
+                clock.advance(seconds=watch_module.UNDELIVERED_AFTER_S)
+                undelivered = await client.get(HEALTH)
+                broken = False
+                await _until(lambda: len(outbox.messages) == 2)
+                # The round clears the wait once it has marked what it sent.
+                await _until(lambda: not watch.undelivered())
+                delivered = await client.get(HEALTH)
+            finally:
+                await watch.stop()
+
+        assert undelivered.status_code == 503
+        assert undelivered.json()["code"] == "messages_undelivered"
+        assert sorted(message.title for message in outbox.take()) == [
+            "Garten Nord is silent",
+            "Garten Süd is silent",
+        ]
+        assert delivered.status_code == 200
+
+    async def test_a_pass_during_a_round_is_sent_without_waiting_for_the_interval(
+        self, fleet: Fleet, clock: FakeClock, watch: Watch, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The round goes once more when it ends (145277b), not after INTERVAL_S."""
+        release = asyncio.Event()
+        sent: list[str] = []
+
+        class Slow:
+            async def send(self, message: Message) -> None:
+                if not sent:
+                    await release.wait()
+                sent.append(message.title)
+
+        monkeypatch.setattr(watch, "_notifier", Slow())
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 3600.0)
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        watch.start()
+        try:
+            await _until(lambda: watch._sending is not None)
+            clock.advance(minutes=5)
+            await fleet.report(station)
+            await _until(lambda: watch._send_again)
+            release.set()
+            await _until(lambda: len(sent) == 2, timeout_s=2.0)
+        finally:
+            await watch.stop()
+
+        assert sent == ["Garten Nord is silent", "Garten Nord reports again"]

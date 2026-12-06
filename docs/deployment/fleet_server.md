@@ -16,7 +16,7 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 | --- | --- | --- |
 | Directory | One directory with `compose.yml`, `.env`, `data/` and, with the proxy, `Caddyfile` and `caddy/` | Everything the server keeps. Copied while stopped, it moves the server ([README, Moving](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine)) |
 | Image | `localhost/silvasonic-fleet:latest` | Built from the checkout of a tag, for the machine's architecture |
-| Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet |
+| Port 8000 | Public listener: reports, info, health | VM: `127.0.0.1`, Caddy in front. Home machine: `0.0.0.0`, reached in the LAN or the tailnet; a firewall keeps it from the internet. Without a proxy only where every device that reaches it is the operator's ([Before a public address](#before-the-server-goes-to-a-public-address)) |
 | Port 8001 | Reading and administration | `127.0.0.1` always, or a private address such as the tailnet's; never public |
 | Ports 80, 443 | Caddy, profile `proxy` | VM only. Rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` |
 | Variables | `SILVASONIC_FLEET_SERVER_*` in `.env` | The table in the [service README §5](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment). `NOTIFY_URLS` holds secrets and comes from where the machine keeps its secrets |
@@ -48,16 +48,30 @@ The second listener asks nobody for a password. It listens on loopback behind th
 
 ### Before the server goes to a public address
 
-**TO-BE.** The server is not ready for a public address yet. In the LAN or the tailnet the faults below wait; on a public address the server does not run until each is fixed and tested. All four are reached with a station token or without one, and a station token lives on a device in the field:
+**TO-BE.** The server is not ready for a public address. Before a VM, these are fixed or decided; the first four come from the second review of 2026-12-06, which read the limits below:
 
-| Fault | What it allows | The fix |
+*   **One token holds every connection.** The public listener serves 64 connections at once, and a valid token may hold each of them for 15 seconds with a slow upload and open the next at once. Every other station then gets `503`, and after 15 minutes the whole fleet is reported silent. Planned: one upload at a time per token, the rate limit before the body, and `Connection: close` on an early refusal.
+*   **Without the proxy the public listener is open.** Uvicorn with httptools bounds neither the size nor the time of the headers: one client without a token can exhaust the server's memory with a single endless header, or hold the connections with unfinished ones. Until the listener uses h11, port 8000 sits behind a proxy with header and body timeouts wherever a client the operator does not control can reach it, a home machine's guest network included.
+*   **Update the server before its stations.** A server refuses the report of a newer station whose `status` holds a value it does not know yet, and that station falls silent. ADR-0047 §4 does not say so yet.
+*   **Resolved alerts are kept for good.** Names are kept short now, so a row is small; with full names the review counted about 72 MB a day per token within the stall budget. Deleting resolved alerts after a long horizon is open.
+*   Public `GET /health` tells anyone `watch_stalled` or `messages_undelivered`, that is when alarms do not leave, and `GET /info` shows the software version. A bare status on the public listener and the problem codes on the admin listener would say less.
+*   A wall clock stepped back hides a real silence for as long as the step: the stored time of the last report lies ahead of the clock.
+*   A channel that rests or refuses beside one that works shows in the log only; health stays `200`.
+*   The server warns about a trusted proxy list of exactly `*` only; `0.0.0.0/0` and `::/0` trust everyone as well, without a warning.
+*   A message sent and then not marked, because the database was locked, is sent once more in the next round.
+
+Smaller, known and open: Uvicorn's `503` at the connection limit is plain text without `Retry-After`, not a problem document; a day whose midnight falls into a daylight-saving change, in the few zones that change at 00:00, and every day of a zone the server's tz database does not know but UTC, are left out of the daily counts; `fleet.stalls_held` is logged on every pass; a message every channel refuses is asked again in every round; a client that disconnects during its body, or a report that waits too long for the write lock, gets `500`; whether Caddy's timeouts hold for HTTP/3 is not verified.
+
+**AS-IS.** The four faults the review of 2026-12-06 found, reached with a station token or without one (a station token lives on a device in the field):
+
+| Fault | What it allowed | How the server holds now |
 | --- | --- | --- |
-| The body of a report is read before its token is looked up, without a time limit, and Uvicorn and Caddy limit neither connections nor bodies | A client without a token opens about a thousand slow uploads and the container runs out of memory; every restart starts the listening anew, so no station is ever reported silent | Look the token up before the body, a time limit on reading it, `limit_concurrency` on the public listener, and body size and timeouts in the Caddyfile |
-| A time near year 1 with an offset is accepted and then breaks the judging | One token stops the judging of every station | Judge each station on its own, and accept times only in a sensible range |
-| `detection_timeline` has no limit on its days, and daily counts are never pruned | One token fills the disk | Take only the last eight days or so, and check `start` |
-| No limit on microphones, station names or new alerts per station, and a message every channel refuses holds up the ones after it | One token floods the channels or blocks every message | Cap names and microphones, limit new alerts per station, and go on to the next message after a refusal |
+| The body of a report was read before its token was looked up, without a time limit, and neither Uvicorn nor Caddy limited connections or bodies | A client without a token opened about a thousand slow uploads and the container ran out of memory; every restart started the listening anew, so no station was ever reported silent | Behind the proxy of `deploy/fleet` only: the token is looked up before the body; the body has 15 seconds (`408`); the public listener serves 64 connections at once (`503` beyond); the Caddyfile bounds the headers, limits a station's body to 256 KiB and gives 10 seconds for headers and 15 for a body. One token can still hold every connection (above) |
+| A time near year 1 with an offset was accepted and then broke the judging | One token stopped the judging of every station | Times outside 1970 to 2200 and documents nested deeper than 64 levels are refused (`422`), and each station is judged on its own |
+| `detection_timeline` had no limit on its days | One token filled the disk with daily counts, about 30 million rows a day | Only days that start at midnight in the timeline's zone, from nine days before the server's clock to one after, at most ten, each once |
+| No limit on microphones, names or new alerts, and a message every channel refused held up the ones after it | One token flooded the channels or blocked every message | The first 32 microphones that should record are judged, and a report with more is taken; names are kept and shown on one line, without control or format characters, at most 80 characters; twelve stalls a station an hour; the round goes on after a refusal and stops only when every channel rests |
 
-The six faults the review of 2026-12-05 found first are fixed. Each is covered by a test; the healthcheck's test runs its shell command, and the container was also tried by hand:
+The six faults the review of 2026-12-05 found first. Each fix of both tables is covered by a test, except the Caddyfile's limits, which were tried by hand (`caddy validate` and `caddy adapt`); the healthcheck's test runs its shell command, and the container was also tried by hand:
 
 | Fault | What it allowed | How the server holds now |
 | --- | --- | --- |

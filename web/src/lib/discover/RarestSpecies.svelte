@@ -1,0 +1,72 @@
+<script lang="ts">
+// The species heard least in the range, fewest first (`GET /species` with
+// `sort=detection_count`): the rare guests beside the most heard. Only those
+// the most heard do not list already, so that a range with few species (a new
+// station, the bats) does not show the same species twice in reverse. A row
+// links to the species' page.
+import type { Schemas } from "#lib/api/client.ts";
+import type { QueryState } from "#lib/api/query.svelte.ts";
+import Panel from "#lib/components/Panel.svelte";
+import QueryView from "#lib/components/QueryView.svelte";
+import { formatNumber } from "#lib/format/number.ts";
+import { formatDateTime } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
+import { speciesPath } from "#lib/shell/nav.ts";
+import { beyondTop } from "./stats.ts";
+
+let {
+  species,
+  top,
+}: {
+  species: QueryState<Schemas["SpeciesPage"]>;
+  /** The most heard species, read beside this list. */
+  top: QueryState<Schemas["SpeciesPage"]>;
+} = $props();
+
+// Waits for the most heard as well: shown before them, the list would shrink
+// a moment later.
+let shown = $derived(species.kind === "ok" && top.kind === "loading" ? top : species);
+let topItems = $derived(top.kind === "ok" ? top.data.items : []);
+</script>
+
+<Panel title={m.discover_rarest()} follows="range">
+  <QueryView state={shown} lines={5}>
+    {#snippet children(page)}
+      {@const rare = beyondTop(page.items, topItems)}
+      {#if page.items.length === 0}
+        <p class="text-sm text-muted-foreground">{m.overview_top_species_none()}</p>
+      {:else if rare.length === 0}
+        <p class="text-sm text-muted-foreground" data-testid="rarest-species-none">{m.discover_rarest_all_top()}</p>
+      {:else}
+        <ol class="-mx-2 divide-y" data-testid="rarest-species">
+          {#each rare as entry (entry.id)}
+            <li>
+              <a
+                href={range.href(speciesPath(entry.id))}
+                class="flex min-h-11 items-baseline gap-3 rounded-md px-2 py-1.5 hover:bg-muted"
+              >
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-base">{entry.common_name}</span>
+                  {#if entry.stats?.last_detected_at}
+                    <span class="block text-xs text-muted-foreground">
+                      {m.species_last()}: {formatDateTime(
+                        new Date(entry.stats.last_detected_at),
+                        i18n.locale,
+                        range.zone,
+                      )}
+                    </span>
+                  {/if}
+                </span>
+                <span class="num shrink-0 text-sm font-medium">
+                  {formatNumber(entry.stats?.detection_count ?? 0, i18n.locale)}
+                </span>
+              </a>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+    {/snippet}
+  </QueryView>
+</Panel>

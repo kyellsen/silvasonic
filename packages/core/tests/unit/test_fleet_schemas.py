@@ -16,6 +16,7 @@ from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
+from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas import fleet
 
 API_DIR = Path(__file__).resolve().parents[4] / "docs" / "api"
@@ -242,3 +243,10 @@ class TestFleetSchemas:
         """A token without a name cannot be told from the next one."""
         with pytest.raises(ValidationError):
             fleet.StationTokenCreate(name="")
+
+    @pytest.mark.parametrize("name", ["severity", "state", "subject"])
+    def test_an_alert_takes_its_shapes_from_the_station_contract(self, name: str) -> None:
+        """``FleetAlert`` is the station's ``Alert`` plus a station, with the same types."""
+        assert (
+            fleet.FleetAlert.model_fields[name].annotation == v1.Alert.model_fields[name].annotation
+        )

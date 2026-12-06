@@ -1,4 +1,4 @@
-"""Dependencies the routes share: the read session, the settings, the live status."""
+"""Dependencies the routes share: the read session, the settings, the live status, the logs."""
 
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -7,6 +7,7 @@ from fastapi import Depends, Request, Response
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
+from silvasonic.api.logs import LogHub
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.spectrogram import SpectrogramRenderer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -62,6 +63,12 @@ def get_renderer(request: Request) -> SpectrogramRenderer:
     return renderer
 
 
+def get_log_hub(request: Request) -> LogHub:
+    """The API's one subscription to the live log lines."""
+    hub: LogHub = request.app.state.log_hub
+    return hub
+
+
 def vary_on_language(response: Response) -> None:
     """Mark a response whose content depends on ``Accept-Language``."""
     response.headers.add_vary_header("Accept-Language")
@@ -83,6 +90,7 @@ Host = Annotated[HostProbe, Depends(get_host)]
 Renderer = Annotated[SpectrogramRenderer, Depends(get_renderer)]
 AlertsSeen = Annotated[FirstSeen, Depends(get_first_seen)]
 Outcomes = Annotated[OutcomeCache, Depends(get_outcome_cache)]
+LogLines = Annotated[LogHub, Depends(get_log_hub)]
 
 
 def recording_audio_url(recording_id: object, stream: str) -> str:

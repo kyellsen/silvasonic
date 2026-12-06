@@ -5,12 +5,32 @@ summary output used by `just ci`, `just check`, and `just verify`.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
-from common import Colors, fmt_duration, print_error, print_success
+from common import Colors, fmt_duration, print_error, print_success, print_warning
+from memory_cap import Stopped
 
-# Result type: (label, passed_or_none, elapsed, critical, skipped_count)
-StageResult = tuple[str, bool | None, float, bool, int]
+
+@dataclass(frozen=True)
+class StageNote:
+    """What a stage returns when it did not run its check.
+
+    ``elsewhere=False``: a tool is missing here. The summary shows WARN with
+    the text, counted as a non-critical warning, never as PASS.
+    ``elsewhere=True``: another job runs the check (the web job on GitHub);
+    the summary says so without a warning.
+    """
+
+    text: str
+    elsewhere: bool = False
+
+
+# What a stage function may return: tests skipped, a note, or nothing.
+StageReturn = int | StageNote | None
+
+# Result type: (label, passed_or_none, elapsed, critical, skipped_count, note)
+StageResult = tuple[str, bool | None, float, bool, int, StageNote | None]
 
 
 def _stage_header(num: int, label: str, total_stages: int) -> None:
@@ -25,37 +45,48 @@ def _stage_header(num: int, label: str, total_stages: int) -> None:
 def _run_stage(
     num: int,
     label: str,
-    func: Callable[[], int | None],
+    func: Callable[[], StageReturn],
     total_stages: int,
     critical: bool,
 ) -> StageResult:
     """Run a pipeline stage, measure time, catch failures.
 
-    Returns (label, passed, elapsed_seconds, critical, skipped_count).
+    Returns (label, passed, elapsed_seconds, critical, skipped_count, note).
     """
     _stage_header(num, label, total_stages)
     start = time.monotonic()
     skipped_count = 0
+    note: StageNote | None = None
     try:
         res = func()
-        if isinstance(res, int):
+        if isinstance(res, StageNote):
+            note = res
+        elif isinstance(res, int):
             skipped_count = res
         elapsed = time.monotonic() - start
-        warn_msg = f" ({skipped_count} skipped)" if skipped_count > 0 else ""
-        print_success(f"{label}{warn_msg} — {fmt_duration(elapsed)}")
-        return label, True, elapsed, critical, skipped_count
+        if note is not None and not note.elsewhere:
+            print_warning(f"{label}: {note.text} — {fmt_duration(elapsed)}")
+        else:
+            warn_msg = f" ({skipped_count} skipped)" if skipped_count > 0 else ""
+            print_success(f"{label}{warn_msg} — {fmt_duration(elapsed)}")
+        return label, True, elapsed, critical, skipped_count, note
     except SystemExit as e:
         elapsed = time.monotonic() - start
         if e.code == 0 or e.code is None:
             warn_msg = f" ({skipped_count} skipped)" if skipped_count > 0 else ""
             print_success(f"{label}{warn_msg} — {fmt_duration(elapsed)}")
-            return label, True, elapsed, critical, skipped_count
+            return label, True, elapsed, critical, skipped_count, None
         print_error(f"{label} FAILED (exit {e.code}) — {fmt_duration(elapsed)}")
-        return label, False, elapsed, critical, skipped_count
+        if isinstance(e, Stopped):
+            # This script was sent SIGTERM: the whole run ends here, with the
+            # status a shell expects. A command that exited 143 itself is
+            # only a failed stage.
+            raise
+        return label, False, elapsed, critical, skipped_count, None
     except Exception as e:
         elapsed = time.monotonic() - start
         print_error(f"{label} FAILED — {e} — {fmt_duration(elapsed)}")
-        return label, False, elapsed, critical, skipped_count
+        return label, False, elapsed, critical, skipped_count, None
 
 
 def _print_summary(
@@ -78,12 +109,22 @@ def _print_summary(
     skipped_count_total = 0
 
     # Find max elapsed for bar normalization (longest stage = full bar)
-    max_elapsed = max((e for _, p, e, _c, _s in stages if p is not None), default=1.0) or 1.0
-    max_label = max((len(label) for label, _, _, _, _ in stages), default=10)
+    max_elapsed = max((e for _, p, e, _c, _s, _n in stages if p is not None), default=1.0) or 1.0
+    max_label = max((len(label) for label, *_ in stages), default=10)
     max_pad = max_label + 12
 
-    for label, passed, elapsed, critical, tests_skipped in stages:
-        if passed is None:
+    for label, passed, elapsed, critical, tests_skipped, note in stages:
+        if passed and note is not None:
+            if note.elsewhere:
+                icon = f"{Colors.OKBLUE}↪️  ELSE{Colors.ENDC}"
+                passed_count += 1
+            else:
+                icon = f"{Colors.WARNING}⚠️  WARN{Colors.ENDC}"
+                warned_count += 1
+            label_display = f"{label} ({note.text})"
+            bar_str = f"  {'·' * bar_width}"
+            time_str = f"  {fmt_duration(elapsed)}"
+        elif passed is None:
             icon = f"{Colors.WARNING}⏭️  SKIP{Colors.ENDC}"
             skipped_count_total += 1
             bar_str = f"  {'·' * bar_width}"
@@ -154,7 +195,7 @@ def _print_summary(
 
 
 def run_pipeline(
-    all_stages: list[tuple[str, Callable[[], int | None]]],
+    all_stages: Sequence[tuple[str, Callable[[], StageReturn]]],
     non_critical_stages: set[str] | None = None,
     always_run_stages: set[str] | None = None,
     skipped_by_default: set[str] | None = None,
@@ -175,7 +216,7 @@ def run_pipeline(
     total_stages = len(all_stages)
     stages: list[StageResult] = []
 
-    def record(label: str, num: int, func: Callable[[], int | None]) -> bool:
+    def record(label: str, num: int, func: Callable[[], StageReturn]) -> bool:
         """Run a stage and record the result. Returns True if passed."""
         critical = label not in non_critical_stages
         result = _run_stage(num, label, func, total_stages, critical)
@@ -188,7 +229,7 @@ def run_pipeline(
         if label in skipped_by_default:
             _stage_header(num, label, total_stages)
             print(f"  ⏩  {label} skipped by default (SKIPPED_BY_DEFAULT).")
-            stages.append((label, None, 0.0, True, 0))
+            stages.append((label, None, 0.0, True, 0, None))
             continue
         passed = record(label, num, func)
         if not passed:
@@ -198,7 +239,7 @@ def run_pipeline(
             elif label not in non_critical_stages:
                 # Hard abort for other critical stages.
                 for skip_label, _ in all_stages[idx + 1 :]:
-                    stages.append((skip_label, None, 0.0, True, 0))
+                    stages.append((skip_label, None, 0.0, True, 0, None))
                 break
 
         # After leaving the always-run group, abort if any member failed.
@@ -208,7 +249,7 @@ def run_pipeline(
             and (idx + 1 >= len(all_stages) or all_stages[idx + 1][0] not in always_run_stages)
         ):
             for skip_label, _ in all_stages[idx + 1 :]:
-                stages.append((skip_label, None, 0.0, True, 0))
+                stages.append((skip_label, None, 0.0, True, 0, None))
             break
 
     pipeline_elapsed = time.monotonic() - pipeline_start
@@ -216,4 +257,4 @@ def run_pipeline(
 
     # Return False if any CRITICAL stage failed.
     # Non-critical stages are reported but do not block.
-    return not any(passed is False and critical for _, passed, _, critical, _ in stages)
+    return not any(passed is False and critical for _, passed, _, critical, *_ in stages)
