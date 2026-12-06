@@ -31,8 +31,6 @@ station:
   # without committing, create a config/defaults.override.yml file.
   latitude: null
   longitude: null
-  # Metres above sea level; null when unknown.
-  elevation_m: null
   # IANA time zone for local days and hours in the app (e.g. "Europe/Berlin").
   # Default is null (local views use UTC). Stored times are always UTC.
   timezone: null
