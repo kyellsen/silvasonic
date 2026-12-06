@@ -28,6 +28,11 @@
     # a dated name and the stack starts with an empty one; without it no
     # database file is ever moved.
     silvasonic_fresh_database: false
+    # Wi-Fi is the station's network by default; false turns the radio off.
+    # The country (ISO 3166-1 alpha-2) has no default, because the channels
+    # and transmit power a station may use depend on it. The network itself,
+    # its name and password, is never part of the play (README).
+    silvasonic_wifi: true
     # What the exit codes of silvasonic.core.database.migrate mean.
     silvasonic_migrate_exits:
       1: the migration failed and the database is at its previous version
@@ -76,6 +81,18 @@
           Expected Raspberry Pi OS Lite 64-bit on Debian 13 (Trixie), found
           {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
           on {{ ansible_facts['architecture'] }}.
+
+    - name: Refuse Wi-Fi without the country the station runs in
+      ansible.builtin.assert:
+        that:
+          - silvasonic_wifi_country is defined
+          - silvasonic_wifi_country is match('^[A-Z]{2}$')
+        fail_msg: >-
+          silvasonic_wifi is on, so silvasonic_wifi_country must name the
+          country the station runs in as two capital letters (ISO 3166-1
+          alpha-2, as in inventory.example.yml), or set silvasonic_wifi: false.
+      when: silvasonic_wifi | bool
+      tags: [wifi]
 
     # The last task counts the audio the Recorders lost from here on.
     - name: Note when the rollout began
@@ -157,6 +174,118 @@
         scope: user
         enabled: true
         state: started
+
+    # --- Wi-Fi --------------------------------------------------------------
+
+    # The radio and the country are the station's; the network it joins is
+    # the operator's, entered on the station (README). Nothing here stops a
+    # service or touches the wired connection, and the country reaches the
+    # kernel's command line for the next boot without a reboot now: the
+    # running kernel gets it from `iw reg set`.
+    - name: Find the Wi-Fi device NetworkManager knows
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          nmcli -t -f DEVICE,TYPE,STATE device | awk -F: '$2 == "wifi" {print $1 ":" $3; exit}'
+      register: silvasonic_wifi_device
+      changed_when: false
+      check_mode: false
+      tags: [wifi]
+
+    - name: Refuse Wi-Fi on a station without a Wi-Fi device
+      ansible.builtin.assert:
+        that: silvasonic_wifi_device.stdout | length > 0
+        fail_msg: NetworkManager knows no Wi-Fi device; set silvasonic_wifi to false.
+      when: silvasonic_wifi | bool
+      tags: [wifi]
+
+    - name: Let NetworkManager manage the Wi-Fi device
+      become: true
+      ansible.builtin.command:
+        argv: [nmcli, device, set, "{{ silvasonic_wifi_device.stdout.split(':')[0] }}", managed, "yes"]
+      when:
+        - silvasonic_wifi | bool
+        - silvasonic_wifi_device.stdout.split(':')[1] == 'unmanaged'
+      changed_when: true
+      tags: [wifi]
+
+    - name: Remove another Wi-Fi country from the kernel's command line
+      become: true
+      ansible.builtin.replace:
+        path: /boot/firmware/cmdline.txt
+        regexp: '\s+cfg80211\.ieee80211_regdom=(?!{{ silvasonic_wifi_country }}(?:\s|$))\S*'
+        replace: ""
+      when: silvasonic_wifi | bool
+      tags: [wifi]
+
+    - name: Keep the Wi-Fi country on the kernel's command line
+      become: true
+      ansible.builtin.replace:
+        path: /boot/firmware/cmdline.txt
+        regexp: '^(?!.*\bcfg80211\.ieee80211_regdom={{ silvasonic_wifi_country }}\b)(.*\S)[ \t]*$'
+        replace: '\1 cfg80211.ieee80211_regdom={{ silvasonic_wifi_country }}'
+      when: silvasonic_wifi | bool
+      tags: [wifi]
+
+    - name: Read the country the running kernel uses
+      ansible.builtin.command:
+        argv: [/usr/sbin/iw, reg, get]
+      register: silvasonic_wifi_regdom
+      when: silvasonic_wifi | bool
+      changed_when: false
+      check_mode: false
+      tags: [wifi]
+
+    - name: Set the country in the running kernel
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/sbin/iw, reg, set, "{{ silvasonic_wifi_country }}"]
+      when:
+        - silvasonic_wifi | bool
+        - ('country ' ~ silvasonic_wifi_country ~ ':') not in silvasonic_wifi_regdom.stdout
+      changed_when: true
+      tags: [wifi]
+
+    - name: Read whether the Wi-Fi radio is on
+      ansible.builtin.command:
+        argv: [nmcli, radio, wifi]
+      register: silvasonic_wifi_radio
+      changed_when: false
+      check_mode: false
+      tags: [wifi]
+
+    # NetworkManager keeps this in its state file across boots and lifts or
+    # sets the soft block of rfkill with it.
+    - name: Switch the Wi-Fi radio on or off
+      become: true
+      ansible.builtin.command:
+        argv: [nmcli, radio, wifi, "{{ 'on' if silvasonic_wifi | bool else 'off' }}"]
+      when: silvasonic_wifi_radio.stdout | trim != ('enabled' if silvasonic_wifi | bool else 'disabled')
+      changed_when: true
+      tags: [wifi]
+
+    # systemd-rfkill restores the block it saved at the last shutdown before
+    # NetworkManager starts; the saved state follows the setting too.
+    - name: Find the saved rfkill state of the Wi-Fi device
+      ansible.builtin.find:
+        paths: /var/lib/systemd/rfkill
+        patterns: "*:wlan"
+      register: silvasonic_wifi_rfkill
+      tags: [wifi]
+
+    - name: Save the rfkill state that matches the setting
+      become: true
+      ansible.builtin.copy:
+        dest: "{{ item.path }}"
+        content: "{{ '0' if silvasonic_wifi | bool else '1' }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ silvasonic_wifi_rfkill.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      tags: [wifi]
 
     # --- Code ---------------------------------------------------------------
 
@@ -649,6 +778,34 @@
           'For the stop itself, on the station in a minute: python3 ' ~ silvasonic_home
           ~ '/measure_station.py --workspace ' ~ silvasonic_workspace
           ~ ' --audio-loss-since ' ~ silvasonic_rollout_began.stdout] }}
+
+    - name: Read the station's Wi-Fi connections
+      ansible.builtin.command:
+        argv: [nmcli, -t, -f, "NAME,TYPE,DEVICE", connection, show]
+      register: silvasonic_wifi_connections
+      changed_when: false
+      check_mode: false
+      tags: [wifi]
+
+    - name: Show the station's Wi-Fi
+      vars:
+        silvasonic_wifi_profiles: >-
+          {{ silvasonic_wifi_connections.stdout_lines
+             | select('search', ':802-11-wireless:') | list }}
+        silvasonic_wifi_ifname: "{{ silvasonic_wifi_device.stdout.split(':')[0] }}"
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['Wi-Fi radio: ' ~ ('on' if silvasonic_wifi | bool else 'off')
+              ~ ('; country ' ~ silvasonic_wifi_country if silvasonic_wifi | bool else '')]
+             + (silvasonic_wifi_profiles
+                | map('regex_replace', '^.*:802-11-wireless:(.*)$', 'Wi-Fi profile: \1')
+                | map('regex_replace', ': $', ': saved, not connected')
+                | map('regex_replace', ': (\S+)$', ': connected on \1')
+                | list)
+             + (['No Wi-Fi profile. The operator enters the network on the station: sudo nmcli --ask device wifi connect <network> ifname '
+                 ~ silvasonic_wifi_ifname]
+                if silvasonic_wifi | bool and not silvasonic_wifi_profiles else []) }}
+      tags: [wifi]
 
   handlers:
     - name: Reboot the station
