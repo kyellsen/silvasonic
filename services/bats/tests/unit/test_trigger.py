@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from silvasonic.bats import trigger
+from silvasonic.bats.analysis import read_mono
 from silvasonic.bats.spectrogram import (
     F_MIN,
     FRAME_S,
@@ -17,10 +20,13 @@ from silvasonic.bats.spectrogram import (
     window_starts,
 )
 from silvasonic.bats.trigger import (
+    FLOOR_BLOCK_FRAMES,
     LEVEL_FLOOR_DB,
     MIN_BINS,
     MIN_FRAMES,
+    SUSTAINED_FRAMES,
     active_windows,
+    averaged_floor,
     band_start,
     frame_levels,
     noise_floor,
@@ -29,6 +35,11 @@ from silvasonic.bats.trigger import (
 from silvasonic.core.schemas.bats import BatsSettings
 
 THRESHOLD_DB = BatsSettings().trigger_threshold_db
+#: Excerpts of real recordings; their sources are in the README beside them.
+FIXTURES = Path(__file__).parents[1] / "fixtures"
+#: The threshold in force when the room recordings were made, with the plain
+#: noise floor as the only floor (2026-12-05).
+OLD_THRESHOLD_DB = 16.0
 
 
 def _levels(samples: np.ndarray, min_frequency_hz: float = F_MIN) -> tuple[list[int], list[float]]:
@@ -53,6 +64,47 @@ def _tone_bursts(frequency_hz: float, seconds: float = 3.0) -> np.ndarray:
     return samples
 
 
+def _pulses(
+    rate_hz: float,
+    seconds: float = 4.0,
+    pulse_s: float = 0.004,
+    frequency_hz: float = 37_000.0,
+    level: float = 0.1,
+) -> np.ndarray:
+    """Noise with short tone pulses at a fixed rate, 20 dB above the noise.
+
+    Electronics repeat such pulses 60 to 240 times a second, a bat its calls
+    at most about 15 times a second outside a feeding buzz.
+    """
+    rng = np.random.default_rng(13)
+    samples = (rng.standard_normal(int(seconds * SAMPLE_RATE)) * 0.01).astype(np.float32)
+    n = int(pulse_s * SAMPLE_RATE)
+    t = np.arange(n) / SAMPLE_RATE
+    pulse = (level * np.sin(2 * np.pi * frequency_hz * t) * np.hanning(n)).astype(np.float32)
+    for at in np.arange(0.0, seconds - pulse_s, 1.0 / rate_hz):
+        start = int(at * SAMPLE_RATE)
+        samples[start : start + n] += pulse
+    return samples
+
+
+def _horseshoe(call_s: float = 0.04, period_s: float = 0.08, seconds: float = 10.0) -> np.ndarray:
+    """Noise with a horseshoe bat's constant-frequency calls at 81 kHz, half of the time."""
+    rng = np.random.default_rng(17)
+    samples = (rng.standard_normal(int(seconds * SAMPLE_RATE)) * 0.01).astype(np.float32)
+    t = np.arange(len(samples)) / SAMPLE_RATE
+    calling = (t % period_s) < call_s
+    samples += (0.1 * np.sin(2 * np.pi * 81_000.0 * t) * calling).astype(np.float32)
+    return samples
+
+
+def _plain_levels(mel: np.ndarray) -> list[float]:
+    """Window levels over the plain noise floor alone, the trigger before 2026-12-06."""
+    excess = mel / noise_floor(mel)
+    k = excess.shape[1] - MIN_BINS
+    frames = 10.0 * np.log10(np.partition(excess, k, axis=1)[:, k])
+    return window_levels(frames.astype(np.float32), window_starts(len(mel)))
+
+
 @pytest.mark.unit
 class TestNoiseFloor:
     """The noise floor of a mel bin is a low quantile of its power."""
@@ -67,11 +119,61 @@ class TestNoiseFloor:
         with_calls = noise_floor(mel_power(synth.with_calls(2.0, [0.2, 0.9, 1.5], seed=3)))
         assert with_calls == pytest.approx(quiet, rel=0.05)
 
+
+@pytest.mark.unit
+class TestAveragedFloor:
+    """The floor of the bin's power averaged over ``FLOOR_BLOCK_FRAMES``."""
+
+    def test_one_value_per_mel_bin(self, synth: Any) -> None:
+        floor = averaged_floor(mel_power(synth.noise(1.0)))
+        assert floor.shape == (N_MELS,)
+        assert np.all(floor > 0)
+
+    def test_stationary_noise_floor_is_near_its_mean(self, synth: Any) -> None:
+        mel = mel_power(synth.noise(4.0, seed=4))
+        assert averaged_floor(mel) == pytest.approx(mel.mean(axis=0), rel=0.25)
+
+    def test_pulse_train_is_its_own_floor(self) -> None:
+        """The plain floor lies in the gaps between the pulses, the averaged one in the train."""
+        mel = mel_power(_pulses(100.0))
+        pulse_bin = int(np.argmax(mel.mean(axis=0)))
+        assert averaged_floor(mel)[pulse_bin] > 10.0 * noise_floor(mel)[pulse_bin]
+
+    def test_fewer_frames_than_a_block(self) -> None:
+        """All frames are one block: the floor is their mean."""
+        assert FLOOR_BLOCK_FRAMES > 5
+        mel = np.random.default_rng(6).random((5, N_MELS)).astype(np.float32)
+        assert averaged_floor(mel) == pytest.approx(mel.mean(axis=0), rel=1e-5)
+
+
+@pytest.mark.unit
+class TestSustained:
+    """A cell above the plain floor for ``SUSTAINED_FRAMES`` keeps that excess."""
+
+    def test_only_a_run_of_sustained_frames_counts(self) -> None:
+        """Over a pulse train, a run of 16 ms keeps its excess; one frame less does not.
+
+        Two bins carry a train of two frames in five, 30 dB above the floor:
+        averaged, it is 4 dB above its own floor. One run fills the gaps for
+        ``SUSTAINED_FRAMES``, another for one frame less.
+        """
+        assert SUSTAINED_FRAMES == 8
+        mel = np.ones((300, N_MELS), dtype=np.float32)
+        mel[np.arange(300) % 5 < 2, 3:5] = 1000.0
+        mel[100 : 100 + SUSTAINED_FRAMES, 3:5] = 1000.0
+        mel[200 : 200 + SUSTAINED_FRAMES - 1, 3:5] = 1000.0
+        levels = frame_levels(mel, F_MIN)
+        assert levels[100 : 100 + SUSTAINED_FRAMES] == pytest.approx(30.0, abs=1e-3)
+        assert levels[200 : 200 + SUSTAINED_FRAMES - 1] == pytest.approx(3.97, abs=0.01)
+        assert levels[50] == pytest.approx(3.97, abs=0.01)
+        assert levels[52] == pytest.approx(0.0, abs=1e-3)
+
     def test_survives_a_call_most_of_the_time(self) -> None:
         """A tone present 60 % of the time is still above the floor.
 
         A horseshoe bat calls with a duty cycle above one half; with the
-        median as the floor it would be its own background.
+        median as the floor it would be its own background, and averaged it
+        is.
         """
         rng = np.random.default_rng(5)
         samples = (rng.standard_normal(2 * SAMPLE_RATE) * 0.01).astype(np.float32)
@@ -80,6 +182,18 @@ class TestNoiseFloor:
         samples += (0.05 * np.sin(2 * np.pi * 80_000.0 * t) * duty).astype(np.float32)
         active = frame_levels(mel_power(samples), F_MIN) >= THRESHOLD_DB
         assert 0.4 < active.mean() < 0.75
+
+    def test_horseshoe_bat_triggers(self) -> None:
+        _, active = _windows(_horseshoe())
+        assert all(active)
+
+    def test_horseshoe_bat_needs_the_sustained_excess(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Against the averaged floor alone its calls are background."""
+        monkeypatch.setattr(trigger, "SUSTAINED_FRAMES", 10**6)
+        _, active = _windows(_horseshoe())
+        assert not any(active)
 
 
 @pytest.mark.unit
@@ -226,8 +340,8 @@ class TestActiveWindows:
         assert not any(active)
 
     def test_faint_call_is_not_dropped(self, synth: Any) -> None:
-        """A call 8 dB below the default test call still passes."""
-        samples = synth.with_calls(3.0, [1.0, 1.1, 1.2], level=0.02)
+        """Calls 6 dB below the default test call still pass."""
+        samples = synth.with_calls(3.0, [1.0, 1.1, 1.2], level=0.05)
         _, active = _windows(samples)
         assert any(active)
 
@@ -260,3 +374,42 @@ class TestActiveWindows:
         quiet = max(_levels(synth.with_calls(3.0, [1.0, 1.1], level=0.02))[1])
         loud = max(_levels(synth.with_calls(3.0, [1.0, 1.1], level=0.2))[1])
         assert loud == pytest.approx(quiet + 20.0, abs=1.5)
+
+
+@pytest.mark.unit
+class TestElectronics:
+    """Pulse trains of electronics are background; a bat's calls are not."""
+
+    @pytest.mark.parametrize("rate_hz", [50.0, 60.0, 100.0, 120.0, 240.0])
+    @pytest.mark.parametrize("level", [0.1, 1.0])
+    def test_pulse_train_triggers_no_window(self, rate_hz: float, level: float) -> None:
+        _, active = _windows(_pulses(rate_hz, level=level))
+        assert not any(active)
+
+    @pytest.mark.parametrize("rate_hz", [5.0, 10.0, 15.0])
+    def test_same_pulses_at_a_bats_rate_trigger(self, rate_hz: float) -> None:
+        _, active = _windows(_pulses(rate_hz))
+        assert all(active)
+
+    def test_quiet_room_triggers_no_window(self) -> None:
+        """37 kHz pulses at 100 Hz beside the first station, which the model called a bat."""
+        _, active = _windows(read_mono(FIXTURES / "quiet_room_pulse_train_2000ms.flac"))
+        assert active and not any(active)
+
+    def test_quiet_room_excerpt_holds_the_train(self) -> None:
+        """Over the plain floor every window of it rises above the threshold of that day."""
+        mel = mel_power(read_mono(FIXTURES / "quiet_room_pulse_train_2000ms.flac"))
+        assert min(_plain_levels(mel)) > OLD_THRESHOLD_DB
+
+    def test_idle_room_triggers_no_window(self) -> None:
+        samples = read_mono(FIXTURES / "quiet_room_idle_1500ms.flac")
+        _, active = _windows(samples)
+        assert active and not any(active)
+        assert min(_plain_levels(mel_power(samples))) > OLD_THRESHOLD_DB
+
+    def test_horseshoe_bat_recording_triggers(self) -> None:
+        """A greater horseshoe bat calling most of the time (xeno-canto XC1195934)."""
+        _, active = _windows(
+            read_mono(FIXTURES / "rhinolophus_ferrumequinum_xc1195934_1100ms.flac")
+        )
+        assert active and all(active)

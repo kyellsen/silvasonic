@@ -1,6 +1,6 @@
 # BSG-BAT Model Check 2026-12
 
-> **Status:** Checked on the workstation, 2026-12-05. The results are AS-IS; what still needs the Raspberry Pi is marked **Open**. Every proposal for Silvasonic is TO-BE until an ADR or a milestone document takes it up.
+> **Status:** Checked on the workstation, 2026-12-05; the activity trigger revised on 2026-12-06 after a quiet room at the first station ([Revision](#revision-quiet-room-2026-12-06)). The results are AS-IS; what still needs the Raspberry Pi is marked **Open**. Every proposal for Silvasonic is TO-BE until an ADR or a milestone document takes it up.
 
 *Milestone [v0.15.0](../milestones/milestone_0_15_0.md), Phase 1. Scripts and raw results: [`prototypes/bat-model-check/`](https://github.com/kyellsen/silvasonic/blob/main/prototypes/bat-model-check/README.md). Worker: [`services/bats/`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/README.md).*
 
@@ -15,7 +15,7 @@
 | One checkpoint or the ensemble | **One, `r1`.** Both name 8 of 11 known species; the ensemble reports fewer extra species, at six times the time and 2.3 times the memory |
 | Cost, workstation, one thread | 24 ms per window; a 10 s recording with every window active takes 0.46 s (real-time factor 0.05); the worker's whole path peaks at about 370 MB |
 | Cost on the Raspberry Pi | **Open** |
-| Activity trigger on real recordings | Every bat recording triggers at the defaults (16 dB, 9 kHz) but one, which most likely holds no bat. A grasshopper triggers every window and gets no detection; the defaults stay |
+| Activity trigger on real recordings | Revised 2026-12-06: electronics in a quiet room made every window active, and the model named bats. The floor is now averaged over 40 ms, the threshold 23 dB. The room's electronics leave 7 of 513 windows active, every bat recording still triggers. [Revision](#revision-quiet-room-2026-12-06) |
 | Golden fixtures | Front end and trigger in every test run; the model when its file is present |
 | Which profiles record at 384 kHz | `ultramic_384_evo`, `pettersson_m500`, `audiomoth_usb`; `ultramic_192k` does not |
 | Rust kernel (ADR-0045) | None: NumPy runs the loop natively |
@@ -141,7 +141,7 @@ Batching hardly speeds the model up and costs memory, so the worker sends **four
 
 ## The activity trigger
 
-The first stage of the worker, never of the Recorder ([`trigger.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py)). It reads the mel power the model would get anyway:
+The first stage of the worker, never of the Recorder ([`trigger.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py)). It reads the mel power the model would get anyway. This section describes the first rule, as checked on 2026-12-05; the [revision](#revision-quiet-room-2026-12-06) changed the floor and the threshold:
 
 - The noise floor of a mel bin is the lower quartile of its power over the recording. Calls are short, so a low quantile is the background, a steady carrier included. The lower quartile rather than the median, because a horseshoe bat calls more than half of the time.
 - The level of a frame is the excess over the floor, in decibels, that at least two of its cells reach; the level of a window is the level that at least two of its frames reach.
@@ -152,7 +152,7 @@ The first stage of the worker, never of the Recorder ([`trigger.py`](https://git
 The trigger started as a cost saver. Since 2026-12-05 it also decides what a station keeps (ADR-0040, proposed): the archive on the NAS holds 2 to 3 TB for three months and two stations, continuous ultrasound is 64 GB a day and microphone, so a 384 kHz recording is kept when the trigger fired, whether or not the model names a species in it. A later model can then analyse what today's misses. What the trigger drops is gone, so it errs towards letting through, and its result is recorded apart from the model's.
 
 - **Per recording**, in the worker's `analysis_state` entry (`silvasonic.core.schemas.bats.BatsAnalysisState`): `ultrasonic_activity` (the trigger fired), `activity_db` (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), `windows`, `windows_active` and `trigger_min_frequency_hz` (the band edge the recording was analysed with). The storage rule reads `ultrasonic_activity`. No column is needed; the keys sit in the JSON the entry already is.
-- **Two settings**, section `bats`: `trigger_threshold_db` (default 16) and `trigger_min_frequency_hz` (default 9000, the lower edge of the model's band).
+- **Two settings**, section `bats`: `trigger_threshold_db` (default 16, 23 since the revision) and `trigger_min_frequency_hz` (default 9000, the lower edge of the model's band).
 - **Countable per night.** A recording keeps its row after its audio is deleted. The trigger rate of a night is a `GROUP BY` over those rows, and `activity_db` tells how many recordings another threshold would have kept, without the audio. That is the number a cap on bush-cricket nights has to be argued from; the service README has the query.
 
 ### Checked on synthetic audio
@@ -195,6 +195,48 @@ Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on a
 
 - **A cap.** If bush-cricket nights exceed the archive's budget, the recorded levels and window counts of those nights say what a higher threshold or a share of active windows would have kept. That decision needs a season of numbers and is not taken here.
 - **Level and band.** `activity_db` answers for another threshold only. A recording analysed with another band edge has a level for that band; the entry names the edge it was analysed with, so levels are compared within one band only.
+
+### Revision: quiet room, 2026-12-06
+
+**What happened.** The worker ran six minutes on the first station (b042f41) in a quiet room. Every window of every recording was active, and the model reported bats in nearly every recording. The 40 recordings of that evening (UltraMic 384 EVO) are the data of this revision; the results below come from the workstation with checkpoint r1 (`min_confidence` 0.5).
+
+**Cause.** Electronics near the microphone, seen in the spectrograms and in the autocorrelation of each bin's power:
+
+- Pulses of 2 to 6 ms at 36 to 40 kHz, repeated exactly 100 times a second, in two recordings 94 times.
+- Weaker trains at 60, 120 and 240 Hz between 12 and 17 kHz and between 26 and 33 kHz, as displays emit.
+- The plain floor, a quartile of the power, lies in the gaps between the pulses, so every pulse rose 20 to 25 dB above it. The model named the 37 kHz pulses *Pipistrellus kuhlii*.
+
+Beside the electronics the room held real sound. Three recordings between 18:33 and 18:37 have clicks and typing between 10 and 20 kHz. Five of the ten later recordings have broadband clicks of 20 to 30 ms between 9 and 40 kHz, often in pairs, perhaps steps or a door; nobody listened to them.
+
+**The rule now** ([`trigger.py`](https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py), [service README](https://github.com/kyellsen/silvasonic/blob/main/services/bats/README.md#activity-trigger)):
+
+- **Averaged floor.** The lower quartile of the bin's power averaged over 40 ms. A pulse train is as steady as a carrier at that scale. A bat calling up to about 15 times a second leaves more than a quarter of the blocks free.
+- **Sustained excess.** A cell that stays above the plain floor for 16 ms counts against the plain floor. Without it, a horseshoe bat calling half of the time is its own averaged floor. No electronic pulse seen lasts that long.
+- **Unchanged.** At least two cells per frame, two frames per window, the band from 9 kHz.
+- **Threshold 23 dB**, from 16.
+
+**Checked.** The old column is the plain floor at 16 dB, the new one the rule now at 23 dB.
+
+| Data | Old | New |
+| --- | --- | --- |
+| Room, electronics only (27 recordings, 513 windows) | 509 windows active, in 27 recordings | 7 windows, in 1 recording. In that recording the 37 kHz train switches on and off. The others reach 17.9 to 20.9 dB |
+| Room, clicks and typing (3 recordings, 57 windows) | 57 windows | 24 windows |
+| Room, later evening (10 recordings, 190 windows) | 129 windows, in 10 recordings | 26 windows, in the 5 recordings with broadband clicks (33 to 41 dB) |
+| Windows of the room in which r1 names a species, among those the trigger passes | 154, in 35 of 40 recordings | 17, in 4 recordings. 13 lie in the recording with typing (*Tadarida teniotis*, 10 to 20 kHz). 2 lie in the switching train (*P. kuhlii*, 23.5 and 24.7 dB). 1 lies on a click (*Hypsugo savii*), 1 near clicks (*P. kuhlii*, 24.2 dB) |
+| References: positive windows dropped (55 windows, r1 at 0.5, sound 1804853 left out) | 1 | 2, both from the tail of the horseshoe bat XC1195934 (18.9 and 11.7 dB). Its recording still triggers. The weakest positive window elsewhere reaches 25.9 dB |
+| Grasshopper XC1156336 (41 windows) | 41 active | 34 active |
+| White noise, 50 recordings of 10 s | Median 14.7 dB (2000 recordings) | Strongest window median 10.2 dB, maximum 11.1 dB |
+| Synthetic horseshoe bats, 81 kHz, calls of 30 to 60 ms half of the time, 20 dB above the noise | Active | All 19 windows active. With the averaged floor alone none |
+| Synthetic passes of 5 to 6 ms calls through a whole recording, 20 dB above the noise, levels varying by ±6 dB | — | Up to 20 calls a second, every window active. At 30 a second, calls ending in a constant frequency like a pipistrelle's keep 13 of 19 windows: they raise the averaged floor themselves |
+
+**Why 23 dB.** The strongest window of a recording with nothing but electronics reaches 20.9 dB. The weakest positive window of the references, apart from the horseshoe bat's tail, reaches 25.9 dB. 23 dB leaves about 2 dB to the first and 3 dB to the second. Requiring four frames per window instead of two kept the room as quiet at 22 dB, but it never let a single call through and needed a pair of calls 5 dB louder.
+
+**What it costs.**
+
+- **Sparse passes need to be louder.** Against the first rule at 16 dB, a pass of one to five short calls needs about 10 dB more to trigger (synthetic sweeps of 5 ms). Most of it is the threshold. The first rule stood 1.3 dB above the median of white noise, the rule now stands 13 dB above it. Real passes lost less: the weakest positive window of each reference recording fell by 0 to 4 dB.
+- **What the electronics leave sets the threshold.** Synthetic pulse trains fall to the level of noise (about 9 dB). The real ones in the room still reach 18 to 21 dB, perhaps because two trains beat against each other. A floor that removed that residue would allow a lower threshold. Nothing here says how much lower.
+- **What passes the trigger and is no bat** is the model's to reject, as before: clicks, typing, a grasshopper. In the room r1 named *Tadarida teniotis* in typing at 10 to 20 kHz. That is a question of the model, not of the trigger.
+- **Levels are not comparable.** An `activity_db` written by the first rule is on another scale than one written now. The entry carries no version of the rule.
 
 ## Golden fixtures
 

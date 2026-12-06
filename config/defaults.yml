@@ -153,7 +153,7 @@ bats:
   # as an input of sync.archive.release_silent (ADR-0040), with which a
   # microphone may leave silent Raw files out of the archive upload; the
   # Janitor does not read it.
-  trigger_threshold_db: 16.0
+  trigger_threshold_db: 23.0
   # Activity trigger: lower edge (Hz, 9000-100000) of the band it listens in.
   # 9000 is the lower edge of the model's band.
   trigger_min_frequency_hz: 9000.0
