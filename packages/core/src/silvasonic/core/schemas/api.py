@@ -320,6 +320,9 @@ class AnalysisState(BaseModel):
     detection_count: int | None = None
     #: The analyzer's activity trigger fired; ``None`` without a trigger or a result.
     activity: bool | None = None
+    #: The model that gave up (its ``model`` setting key), on ``failed`` with
+    #: ``attempts_exhausted`` only; ``None`` otherwise and for older entries.
+    model: str | None = None
 
 
 class Recording(BaseModel):

@@ -1,0 +1,116 @@
+"""The contract's settings schemas say what the core settings models accept.
+
+The core model is the source (ADR-0039): the station validates a stored
+section with it, and the app builds its forms from the contract.  So a value
+at a bound, or one step past it, must be accepted or refused by both alike,
+and both name the same fields, defaults and choices.
+
+The ``storage`` and ``sync`` schemas follow with the storage work; ``recording``
+with its model's lower bound on ``max_microphones``.
+"""
+
+import math
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from jsonschema import Draft202012Validator
+from pydantic import BaseModel, ValidationError
+from silvasonic.core.schemas.bats import BatsSettings
+from silvasonic.core.schemas.settings import BirdnetSettings
+
+CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
+
+#: Contract schema name per core model.
+SECTIONS: dict[str, type[BaseModel]] = {
+    "BirdnetSettings": BirdnetSettings,
+    "BatsSettings": BatsSettings,
+}
+
+BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+
+
+@cache
+def contract_schemas() -> dict[str, Any]:
+    """The contract's component schemas."""
+    return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))["components"]["schemas"]
+
+
+def contract_properties(name: str) -> dict[str, Any]:
+    """The property schemas of one contract schema."""
+    return contract_schemas()[name]["properties"]
+
+
+def model_properties(model: type[BaseModel]) -> dict[str, Any]:
+    """The property schemas of one core model, as pydantic writes them."""
+    return model.model_json_schema()["properties"]
+
+
+def beyond(bound: str, value: float, integer: bool) -> float:
+    """The next value past ``bound``, on the side the bound shuts out."""
+    upward = bound in ("maximum", "exclusiveMaximum")
+    if integer:
+        return value + 1 if upward else value - 1
+    return math.nextafter(value, math.inf if upward else -math.inf)
+
+
+def model_accepts(model: type[BaseModel], field: str, value: object) -> bool:
+    """Whether the model takes ``value`` for ``field``, the other fields at their defaults."""
+    try:
+        model.model_validate({field: value})
+    except ValidationError:
+        return False
+    return True
+
+
+def bound_cases() -> list[Any]:
+    """One case per field and bound named by the contract or the model."""
+    cases = []
+    for name, model in SECTIONS.items():
+        ours, theirs = contract_properties(name), model_properties(model)
+        for field in sorted(ours.keys() & theirs.keys()):
+            for bound in BOUNDS:
+                for side in (ours[field], theirs[field]):
+                    if bound in side:
+                        case = (name, field, bound, side[bound])
+                        cases.append(
+                            pytest.param(*case, id=f"{name}.{field}.{bound}={side[bound]}")
+                        )
+    return cases
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", list(SECTIONS))
+class TestFields:
+    """Same fields, defaults and choices."""
+
+    def test_same_fields(self, name: str) -> None:
+        """The contract names every model field and no other."""
+        assert set(contract_properties(name)) == set(model_properties(SECTIONS[name]))
+
+    def test_same_defaults(self, name: str) -> None:
+        """A field left out of the stored section reads as the contract's default."""
+        defaults = {
+            field: schema.get("default") for field, schema in contract_properties(name).items()
+        }
+        assert defaults == SECTIONS[name]().model_dump()
+
+    def test_same_choices_and_types(self, name: str) -> None:
+        """Enums and JSON types agree."""
+        theirs = model_properties(SECTIONS[name])
+        for field, schema in contract_properties(name).items():
+            assert schema.get("enum") == theirs.get(field, {}).get("enum"), field
+            assert schema.get("type") == theirs.get(field, {}).get("type"), field
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("name", "field", "bound", "value"), bound_cases())
+def test_values_at_a_bound(name: str, field: str, bound: str, value: float) -> None:
+    """A value at the bound and one past it: the contract decides as the model does."""
+    model, schema = SECTIONS[name], contract_properties(name)[field]
+    validator = Draft202012Validator(schema)
+    integer = schema.get("type") == "integer"
+    for stored in (value, beyond(bound, value, integer)):
+        assert validator.is_valid(stored) == model_accepts(model, field, stored), stored

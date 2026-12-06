@@ -30,6 +30,7 @@ from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import (
     ANALYZER_MODULES,
+    REASON_ATTEMPTS_EXHAUSTED,
     REASON_FILE_MISSING,
 )
 from silvasonic.core.schemas.analysis import AnalysisState as StoredAnalysisState
@@ -103,6 +104,8 @@ def analysis_of(
     *   A worker's claim (``running``, ADR-0037): ``pending`` — the contract
         has no state for "being analysed".
     *   An analyzer that is not enabled has no entry (contract).
+    *   ``model`` only on an entry given up (``attempts_exhausted``); the API
+        does not guess one for an older entry that does not name it.
     """
     result: dict[str, v1.AnalysisState] = {}
     for analyzer in sorted(enabled):
@@ -128,8 +131,14 @@ def analysis_of(
             finished_at=state.finished_at,
             detection_count=state.detection_count,
             activity=activity_of(analyzer, entry) if state.state == "done" else None,
+            model=state.model if exhausted(state) else None,
         )
     return result
+
+
+def exhausted(state: StoredAnalysisState) -> bool:
+    """The entry was given up after repeated worker deaths, so it names its model."""
+    return state.state == "failed" and state.reason == REASON_ATTEMPTS_EXHAUSTED
 
 
 def activity_of(analyzer: str, entry: Mapping[str, Any]) -> bool | None:
