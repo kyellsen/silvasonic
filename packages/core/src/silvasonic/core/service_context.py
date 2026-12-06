@@ -57,6 +57,7 @@ from silvasonic.core.heartbeat import (
 from silvasonic.core.logging import configure_logging
 from silvasonic.core.redis import get_redis_connection
 from silvasonic.core.resources import ResourceCollector
+from silvasonic.core.runtime_status import RuntimeSettings, StatusFileWriter
 
 logger = structlog.get_logger()
 
@@ -69,6 +70,10 @@ _REDIS_RETRY_MAX_S = 15.0
 """Backoff cap: keeps the heartbeat gap after Redis returns well below the
 Controller's heartbeat-missing window (45 s), so it never removes a healthy
 container only because Redis was late at start."""
+
+REDIS_CLOSE_TIMEOUT_S = 1.0
+"""How long ``teardown()`` waits for the Redis client to close: a Redis that
+hangs must not stretch a Recorder's shutdown."""
 
 
 class ServiceContext:
@@ -84,7 +89,9 @@ class ServiceContext:
     Args:
         service_name: Canonical service name (e.g. ``"web-interface"``).
         service_port: TCP port for the ``/healthy`` endpoint.
-        instance_id: Unique instance identifier (default ``"default"``).
+        instance_id: Unique instance identifier; ``"default"`` stands for
+            the service name, so that two services left at the default never
+            share a status (ADR-0041: one directory per instance).
         workspace_path: Optional path for NVMe storage monitoring.
         redis_url: Redis connection URL.
         heartbeat_interval: Seconds between heartbeat publishes.
@@ -103,7 +110,7 @@ class ServiceContext:
         """Initialize the service context (does not connect yet — call setup())."""
         self.service_name = service_name
         self.service_port = service_port
-        self.instance_id = instance_id
+        self.instance_id = service_name if instance_id == "default" else instance_id
         self.workspace_path = workspace_path
         self.redis_url = redis_url
         self.heartbeat_interval = heartbeat_interval
@@ -115,6 +122,7 @@ class ServiceContext:
         self._heartbeat: HeartbeatPublisher | None = None
         self._health_server: HTTPServer | None = None
         self._redis_retry_task: asyncio.Task[None] | None = None
+        self._redis: Redis | None = None
         self._meta_fn: StatusProvider | None = None
 
     # ------------------------------------------------------------------
@@ -123,10 +131,11 @@ class ServiceContext:
 
     @property
     def heartbeat(self) -> HeartbeatPublisher | None:
-        """The active HeartbeatPublisher, or None while Redis is unavailable.
+        """The active HeartbeatPublisher, or None before setup.
 
-        If Redis was unreachable at start, a background retry creates and
-        starts the publisher once Redis answers.
+        It runs from setup on, writing the status file at once; if Redis was
+        unreachable at start, a background retry attaches it once Redis
+        answers.
         """
         return self._heartbeat
 
@@ -173,44 +182,53 @@ class ServiceContext:
         # 3. Per-process resource monitoring (CPU, memory, optional NVMe)
         self._resource_collector = ResourceCollector(workspace_path=self.workspace_path)
 
-        # 4. Redis + Heartbeat — best-effort, never blocks the service start.
-        #    If Redis is unreachable now, a background task keeps retrying
-        #    and starts the heartbeat once Redis answers (K-04).
+        # 4. Heartbeat — best-effort, never blocks the service start.  It
+        #    starts at once and writes the status file (ADR-0041 §5) whether
+        #    or not Redis answers; if Redis is unreachable now, a background
+        #    task keeps retrying and attaches it once Redis answers (K-04).
         redis = await get_redis_connection(self.redis_url)
-        if redis is not None:
-            self._heartbeat = self._build_heartbeat(redis)
-            self._heartbeat.start(self._resource_collector)
-        else:
+        self._redis = redis
+        self._heartbeat = self._build_heartbeat(redis)
+        self._heartbeat.start(self._resource_collector)
+        if redis is None:
             try:
                 # No I/O here: the client connects on its first command.
                 lazy_redis = Redis.from_url(
                     self.redis_url, decode_responses=True, socket_connect_timeout=5.0
                 )
             except Exception as exc:
-                logger.warning("heartbeat_disabled", reason="invalid_redis_url", error=str(exc))
+                logger.warning(
+                    "heartbeat_redis_disabled", reason="invalid_redis_url", error=str(exc)
+                )
             else:
-                logger.warning("heartbeat_deferred", reason="redis_unavailable")
+                self._redis = lazy_redis
+                logger.warning("heartbeat_redis_deferred", reason="redis_unavailable")
                 self._redis_retry_task = asyncio.create_task(
-                    self._start_heartbeat_when_reachable(lazy_redis)
+                    self._attach_redis_when_reachable(self._heartbeat, lazy_redis)
                 )
 
         logger.info("service_infrastructure_ready", service=self.service_name)
 
-    def _build_heartbeat(self, redis: Redis) -> HeartbeatPublisher:
+    def _build_heartbeat(self, redis: Redis | None) -> HeartbeatPublisher:
         """Create the heartbeat publisher wired to this context's health."""
         heartbeat = HeartbeatPublisher(
             redis=redis,
             service_name=self.service_name,
             instance_id=self.instance_id,
             interval=self.heartbeat_interval,
+            status_file=StatusFileWriter.for_instance(
+                RuntimeSettings().SILVASONIC_RUNTIME_PATH, self.instance_id
+            ),
         )
         heartbeat.set_health_provider(self.health.get_status)
         if self._meta_fn is not None:
             heartbeat.set_meta_provider(self._meta_fn)
         return heartbeat
 
-    async def _start_heartbeat_when_reachable(self, redis: Redis) -> None:
-        """Ping Redis with capped exponential backoff, then start the heartbeat."""
+    async def _attach_redis_when_reachable(
+        self, heartbeat: HeartbeatPublisher, redis: Redis
+    ) -> None:
+        """Ping Redis with capped exponential backoff, then attach it to the heartbeat."""
         delay = _REDIS_RETRY_INITIAL_S
         while True:
             await asyncio.sleep(delay)
@@ -220,11 +238,8 @@ class ServiceContext:
                 delay = min(delay * 2, _REDIS_RETRY_MAX_S)
                 logger.debug("redis_retry_failed", error=str(exc), next_delay_s=delay)
                 continue
-            if self._resource_collector is not None:
-                heartbeat = self._build_heartbeat(redis)
-                heartbeat.start(self._resource_collector)
-                self._heartbeat = heartbeat
-                logger.info("heartbeat_started", reason="redis_reachable")
+            heartbeat.attach_redis(redis)
+            logger.info("heartbeat_redis_attached", reason="redis_reachable")
             return
 
     async def teardown(self) -> None:
@@ -238,7 +253,18 @@ class ServiceContext:
                 await self._redis_retry_task
         if self._heartbeat:
             await self._heartbeat.stop()
+        await self._close_redis()
         logger.info("service_stopped", service=self.service_name)
+
+    async def _close_redis(self) -> None:
+        """Close the Redis client of ``setup()``, waiting at most ``REDIS_CLOSE_TIMEOUT_S``."""
+        redis, self._redis = self._redis, None
+        if redis is None:
+            return
+        try:
+            await asyncio.wait_for(redis.aclose(), timeout=REDIS_CLOSE_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("redis_close_failed", error=str(exc) or type(exc).__name__)
 
     async def publish_dying_gasp(self, exc: Exception) -> None:
         """Publish a final error heartbeat before an unexpected crash.

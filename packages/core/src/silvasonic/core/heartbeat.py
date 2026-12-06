@@ -1,17 +1,17 @@
-"""Redis heartbeat publisher for Silvasonic services (ADR-0019).
+"""Heartbeat publisher for Silvasonic services (ADR-0019, ADR-0041).
 
-Publishes periodic heartbeat payloads to a Redis Pub/Sub channel so the
-Web-Interface can display live service status via SSE (Read+Subscribe
-pattern, ADR-0017).
+Each heartbeat goes out on up to two ways, each on its own:
 
-Each heartbeat performs two Redis operations:
+1. The status file ``<runtime>/<instance_id>/status.json``
+   (:class:`~silvasonic.core.runtime_status.StatusFileWriter`), replaced
+   atomically, when the service has a runtime directory (ADR-0041 §5).
+2. Redis, while a client is attached: ``SET silvasonic:status:<instance_id>``
+   with a TTL of ``interval * HEARTBEAT_TTL_MULTIPLIER`` (at least 30 s),
+   the snapshot the Controller's watchdog reads, and ``PUBLISH
+   silvasonic:status`` for live readers (Read+Subscribe pattern, ADR-0017).
 
-1. ``SET silvasonic:status:<instance_id> <payload> EX <TTL>`` — snapshot
-   readable anytime (TTL: ``interval * HEARTBEAT_TTL_MULTIPLIER``).
-2. ``PUBLISH silvasonic:status <payload>`` — live push notification.
-
-Heartbeats are best-effort, fire-and-forget.  A failed publish does NOT
-affect the service's operation.
+Heartbeats are best-effort, fire-and-forget: a failure of either way
+affects neither the service nor the other way.
 """
 
 from __future__ import annotations
@@ -24,23 +24,27 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 import structlog
-from pydantic import BaseModel
 from redis.asyncio import Redis
+from silvasonic.core.runtime_status import StatusFileWriter
+from silvasonic.core.schemas.status import (
+    DEFAULT_HEARTBEAT_INTERVAL_S,
+    HEARTBEAT_TTL_MIN_S,
+    HEARTBEAT_TTL_MULTIPLIER,
+    HeartbeatPayload,
+)
 
 logger = structlog.get_logger()
 
-DEFAULT_HEARTBEAT_INTERVAL_S: float = 10.0
-"""Default seconds between heartbeat publishes.
-
-Override per service via ``SILVASONIC_HEARTBEAT_INTERVAL_S``.
-Lower values (e.g. 5) improve dashboard responsiveness but increase
-Redis traffic.  Higher values (e.g. 30) save resources on
-battery-powered deployments.
-"""
-
-HEARTBEAT_TTL_MULTIPLIER: int = 3
-"""TTL = interval * multiplier.  Ensures the Redis key survives
-at least 2 missed heartbeats before expiring."""
+# The payload and its timing live in ``silvasonic.core.schemas.status``, the
+# one schema of writers and readers; they stay importable from here.
+__all__ = [
+    "DEFAULT_HEARTBEAT_INTERVAL_S",
+    "HEARTBEAT_TTL_MULTIPLIER",
+    "HeartbeatPayload",
+    "HeartbeatPublisher",
+    "ResourceCollectorProtocol",
+    "StatusProvider",
+]
 
 
 StatusProvider = Callable[[], dict[str, Any]]
@@ -55,42 +59,32 @@ class ResourceCollectorProtocol(Protocol):
         ...
 
 
-class HeartbeatPayload(BaseModel):
-    """Heartbeat JSON payload schema (ADR-0019 §2.4, ADR-0012).
-
-    All heartbeats use this schema.  Service-specific fields are added
-    via the ``meta`` dict (e.g. ``meta.db_level``, ``meta.host_resources``).
-    """
-
-    service: str
-    instance_id: str
-    timestamp: float
-    health: dict[str, Any]
-    activity: str
-    meta: dict[str, Any]
-
-
 class HeartbeatPublisher:
-    """Publishes periodic heartbeat payloads to Redis.
+    """Publishes periodic heartbeat payloads to a status file and to Redis.
 
     Args:
-        redis: Async Redis client.
+        redis: Async Redis client, or ``None`` until Redis is reachable
+            (:meth:`attach_redis`).
         service_name: Canonical service name (e.g. ``recorder``).
         instance_id: Unique instance identifier (e.g. ``ultramic-01``).
         channel: Redis Pub/Sub channel for heartbeats.
         interval: Seconds between heartbeats.
+        status_file: Writer of this instance's status file, or ``None``
+            without a runtime directory.
     """
 
     def __init__(
         self,
-        redis: Redis,
+        redis: Redis | None,
         service_name: str,
         instance_id: str = "default",
         channel: str = "silvasonic:status",
         interval: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+        status_file: StatusFileWriter | None = None,
     ) -> None:
         """Initialize the heartbeat publisher."""
         self._redis = redis
+        self._status_file = status_file
         self._service_name = service_name
         self._instance_id = instance_id
         self._channel = channel
@@ -99,6 +93,18 @@ class HeartbeatPublisher:
         self._health_fn: StatusProvider | None = None
         self._meta_fn: StatusProvider | None = None
         self._activity: str = "idle"
+        # Set to cut the loop's wait short: the next heartbeat goes out now.
+        self._wake = asyncio.Event()
+
+    @property
+    def redis(self) -> Redis | None:
+        """The Redis client heartbeats go to, or ``None`` while there is none."""
+        return self._redis
+
+    def attach_redis(self, redis: Redis) -> None:
+        """Send heartbeats to ``redis`` as well, the next one at once."""
+        self._redis = redis
+        self._wake.set()
 
     def set_health_provider(self, fn: StatusProvider) -> None:
         """Register a callable that returns the health dict."""
@@ -142,20 +148,31 @@ class HeartbeatPublisher:
             health=health,
             activity=self._activity,
             meta=meta,
+            interval_s=self._interval,
         )
 
     async def publish_once(self, resources: dict[str, Any]) -> None:
         """Publish a single heartbeat. Best-effort, fire-and-forget.
 
-        Performs two Redis operations (ADR-0017 Read+Subscribe pattern):
+        The status file first (a write to memory), then, if a client is
+        attached, the two Redis operations (ADR-0017 Read+Subscribe pattern):
         1. ``SET silvasonic:status:<instance_id> <payload> EX <TTL>``
         2. ``PUBLISH silvasonic:status <payload>``
         """
         payload = self._build_payload(resources)
         json_payload = json.dumps(payload.model_dump())
+        if self._status_file is not None:
+            # The writer logs its own OS errors; anything else must not cost
+            # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
+            try:
+                self._status_file.write(json_payload)
+            except Exception as exc:
+                logger.warning("status_file_write_error", error=str(exc))
+        if self._redis is None:
+            return
         key = f"silvasonic:status:{self._instance_id}"
         try:
-            ttl = max(30, int(self._interval * HEARTBEAT_TTL_MULTIPLIER))
+            ttl = max(int(HEARTBEAT_TTL_MIN_S), int(self._interval * HEARTBEAT_TTL_MULTIPLIER))
             await self._redis.set(key, json_payload, ex=ttl)
             await self._redis.publish(self._channel, json_payload)
         except Exception as exc:
@@ -171,7 +188,9 @@ class HeartbeatPublisher:
                 break
             except Exception as exc:
                 logger.warning("heartbeat_loop_error", error=str(exc))
-            await asyncio.sleep(self._interval)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
+            self._wake.clear()
 
     def start(self, resource_collector: ResourceCollectorProtocol) -> asyncio.Task[None]:
         """Start the heartbeat loop as a background async task.

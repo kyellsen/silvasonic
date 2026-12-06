@@ -40,7 +40,15 @@ See [ADR-0017](../adr/0017-service-state-management.md) for the full decision.
 | Dimension                  | Storage                                    | Written By                        | Read By       |
 | -------------------------- | ------------------------------------------ | --------------------------------- | ------------- |
 | **Desired State** (config) | `modules` table (DB)              | Admin / Web-Interface             | Controller    |
-| **Actual State** (runtime) | Redis: `SET` with TTL + `PUBLISH` (see §3) | Each service (via `SilvaService`) | API (ADR-0032) |
+| **Actual State** (runtime) | Status file `<runtime>/<instance_id>/status.json` (§2.1), and Redis: `SET` with TTL + `PUBLISH` (see §3) | Each service (via `SilvaService`) | API from the files (ADR-0032), Controller watchdog from Redis |
+
+### 2.1. Status Files (ADR-0041 §5, first stage)
+
+> **Status:** AS-IS since the first stage of ADR-0041; the watchdog moves onto them in the second.
+
+*   **Writer:** `silvasonic.core.heartbeat` writes each heartbeat to `<runtime>/<instance_id>/status.json` before the Redis `SET`, by a rename onto the name, so a reader never sees half a file. The write is best-effort: a failure is logged once and costs neither the service nor its Redis heartbeat. Instance ids are those of §3.
+*   **Directory:** `SILVASONIC_RUNTIME_PATH`, a tmpfs (`$XDG_RUNTIME_DIR/silvasonic` on the host, `/run/silvasonic` in a container; [Filesystem Governance](filesystem_governance.md) §1). Without it nothing is written or read, and status stays in Redis alone.
+*   **Readers:** `silvasonic.core.runtime_status` lists the directory and judges each file by when it last changed (`Freshness`): its modification time, bounded by the reader's own monotonic clock (never negative; a change since the last look no older than that look); a status unchanged for three of its writer's intervals (`interval_s` in the payload, at least 30 s) counts as gone. The API reads status this way.
 
 ---
 
@@ -52,7 +60,7 @@ Redis serves exactly **four purposes** for Silvasonic:
 
 | Mechanism                     | Redis Command                             | Purpose                                                     |
 | :---------------------------- | :---------------------------------------- | :---------------------------------------------------------- |
-| **Current Status** (snapshot) | `SET silvasonic:status:<id> <json> EX <TTL>` | Readable anytime. TTL auto-expires key if service stops (see `DEFAULT_HEARTBEAT_TTL_S` in `heartbeat.py`) |
+| **Current Status** (snapshot) | `SET silvasonic:status:<id> <json> EX <TTL>` | Readable anytime. TTL auto-expires key if service stops (`HEARTBEAT_TTL_MIN_S`, `HEARTBEAT_TTL_MULTIPLIER` in `silvasonic.core.schemas.status`) |
 | **Live Updates** (push)       | `PUBLISH silvasonic:status <json>`        | Real-time notification for UI subscribers      |
 | **Live Logs** (push)          | `PUBLISH silvasonic:logs <json>`          | Container log streaming for UI subscribers (ADR-0022)        |
 | **State Reconciliation** (nudge)| `PUBLISH silvasonic:nudge "reconcile"` | Wake-up signal for the Controller (ADR-0017)                |
@@ -89,7 +97,7 @@ This solves the inherent problem of Pub/Sub (fire-and-forget): if the UI subscri
 
 > **Status:** Implemented (since v0.2.0)
 
-**Every** service uses the same JSON schema, published by the `SilvaService` base class. The canonical schema definition is in [ADR-0019 §2.4](../adr/0019-unified-service-infrastructure.md). All payloads **MUST** be valid JSON and validated via Pydantic models ([ADR-0012](../adr/0012-use-pydantic.md)).
+**Every** service uses the same JSON schema, published by the `SilvaService` base class. The canonical schema definition is in [ADR-0019 §2.4](../adr/0019-unified-service-infrastructure.md); the model is `HeartbeatPayload` in `silvasonic.core.schemas.status`, which adds `interval_s`, the seconds until the next heartbeat, for a reader to judge freshness by. All payloads **MUST** be valid JSON and validated via Pydantic models ([ADR-0012](../adr/0012-use-pydantic.md)).
 
 ---
 

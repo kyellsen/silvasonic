@@ -45,6 +45,7 @@ from check import (
     exit_on_pytest_failure,
 )
 from common import Colors, ensure_initialized
+from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
 from test import cmd_e2e, cmd_integration, cmd_smoke, cmd_system, cmd_unit
@@ -283,6 +284,9 @@ def _stage_containerfile_lint() -> StageNote | None:
             result = subprocess.run(
                 ["podman-compose", "-f", compose_file, *switched_on, "config", "--quiet"],
                 cwd=PROJECT_ROOT,
+                # compose() exports the runtime directory before podman-compose
+                # runs; unset, its mounts would read ":/run/silvasonic".
+                env={RUNTIME_VAR: "/run/user/0/silvasonic", **os.environ},
             )
             if result.returncode != 0:
                 failed = True

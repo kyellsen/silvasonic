@@ -93,6 +93,22 @@ The script prints a summary and writes every sample to a JSON file in the curren
 
 Measure each ref twice: recording only, and recording with BirdNET analysing.
 
+## Check the Status Files
+
+Before a ref with the status files of ADR-0041 §5 (first stage) is rolled out further, it is proven on the station; the gate cannot, since a Recorder the Controller starts needs a real microphone. The first start of such a ref recreates every Recorder once (its `config_hash` gains the runtime mount); wait a minute after `just start` before checking. On the station, from the checkout, with every microphone plugged in:
+
+```bash
+cd ~/silvasonic && H=$(podman inspect silvasonic-controller --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SILVASONIC_RUNTIME_HOST_PATH=//p') && echo "runtime directory: $H" && podman ps --filter label=io.silvasonic.service=recorder --format '{{.Names}}|{{index .Labels "io.silvasonic.device_id"}}|{{index .Labels "io.silvasonic.runtime_source"}}|{{index .Labels "io.silvasonic.runtime_mount"}}' | while IFS='|' read -r name device source absent; do f="$H/$device/status.json"; age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) )); echo "$name source=$source mount_absent=${absent:-no} file_age_s=$age"; done && curl -s "http://127.0.0.1:${SILVASONIC_API_PORT:-8000}/api/v1/station/status" | python3 -c 'import json, sys; [print(c["id"], c["state"], c.get("message")) for c in json.load(sys.stdin)["components"] if c["kind"] == "capture"]'
+```
+
+It passes when, for every Recorder:
+
+*   `source` is the runtime directory printed first (`$XDG_RUNTIME_DIR/silvasonic`, `/run/user/<uid>/silvasonic`, unless `.env` sets `SILVASONIC_RUNTIME_PATH`), and `mount_absent` is `no`;
+*   `file_age_s` is below 30 (its heartbeat writes every 10 s);
+*   its `capture:` line is not `failed` or `unknown`, and its message is not `no_heartbeat`.
+
+The API reads status from the files alone once `SILVASONIC_RUNTIME_PATH` is set, as `compose.yml` sets it, so a passing `capture:` line comes from the file. If a check fails, change nothing on the station and report the output with `podman logs silvasonic-controller 2>&1 | grep -E 'optional_mount_skipped|start_without_optional_mounts|refused_start'`: a Recorder without its runtime mount still records, and only its status is missing.
+
 ## What It Leaves Out
 
 *   Quadlets, updates and rollback: the stack runs under `podman-compose`, as in development.
