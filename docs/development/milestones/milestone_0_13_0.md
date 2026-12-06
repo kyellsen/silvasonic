@@ -72,6 +72,14 @@ The privilege gain only holds if the Controller does not start units itself: a C
 
 ---
 
+## Carried over from v0.9.0
+
+A task that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and that this milestone carries.
+
+- [ ] The one-shot migration step as a unit, ordered before the database clients (ADR-0039 §5, question 3). Until then `compose.yml` orders it before every client (`service_completed_successfully`), and the prototype playbook runs it before it swaps the stacks
+
+---
+
 ## Out of Scope (Deferred)
 
 | Item                                   | Target Version |

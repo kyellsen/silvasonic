@@ -1,6 +1,6 @@
 # Silvasonic — Roadmap
 
-> **Status:** v0.8.0 — BirdNET ✅ · in progress: v0.8.1 — Field Hardening
+> **Status:** v0.9.0 — Station Data Foundation ✅ · in progress: v0.10.0 — Station API
 
 ---
 
@@ -19,15 +19,16 @@
 | **v0.6.0** | Processor Cloud Sync — Single-target Upload Worker (FLAC compression, rclone/rsync). Internal async worker within Processor (KISS, single-target)                                                                                                        | ✅ Done     |
 | **v0.7.0** | Gateway (Caddy reverse proxy, HTTPS termination, internal routing)                                                                                                                                                                                                        | ✅ Done        |
 | **v0.7.1** | DB-Viewer — Database inspector, Data Export UI & Custom SQL Execution                                                                                                                                                                                                     | ✅ Done        |
-| **v0.8.0** | BirdNET — On-device avian species classification (Worker Pull via DB, ADR-0018)                                                                                                                                                                                           | ✅ Current     |
-| v0.8.1     | Field Hardening (patch) — analysis gaps closed, true segment start times, clock-sync marker, flat Indexer cost, heartbeat grace period, OOM order under rootless Podman, internal ports off the network, per-installation Gateway login                                   | 🔨 In Progress |
-| v0.9.0     | Station Data Foundation — one name per concept and global identifiers (ADR-0033), SQLite station database (ADR-0037), versioned schema migrations from this release on (ADR-0039), BirdNET+ V3.0 with model provenance (ADR-0046)                                         | 🔨 In Progress |
-| v0.10.0    | Station API — one versioned HTTP API as the only way clients read or change a station (ADR-0032), sessions, tokens and roles (ADR-0034), service status and logs without Redis (ADR-0041)                                                                                 | ⏳ Planned     |
-| v0.11.0    | Web-Interface — Svelte single-page app on the Station API (ADR-0036): dashboard, recordings, detections, settings, service control. Replaces `web-mock`                                                                                                                   | ⏳ Planned     |
+| **v0.8.0** | BirdNET — On-device avian species classification (Worker Pull via DB, ADR-0018)                                                                                                                                                                                           | ✅ Done        |
+| **v0.8.1** | Field Hardening — analysis gaps closed, true segment start times, clock-sync marker, flat Indexer cost, heartbeat grace period, OOM order under rootless Podman, internal ports off the network, per-installation Gateway login. Shipped inside v0.9.0, without a tag of its own | ✅ Done        |
+| **v0.9.0** | Station Data Foundation — one name per concept and global identifiers (ADR-0033), SQLite station database (ADR-0037), versioned schema migrations from this release on (ADR-0039), the model of every detection on record (ADR-0046)                                      | ✅ Current     |
+| v0.10.0    | Station API — one versioned HTTP API as the only way clients read or change a station (ADR-0032), sessions, tokens and roles (ADR-0034), service status and logs without Redis (ADR-0041)                                                                                 | 🔨 In Progress |
+| v0.11.0    | Web-Interface — Svelte single-page app on the Station API (ADR-0036): dashboard, recordings, detections, settings, service control. Replaces `web-mock`                                                                                                                   | 🧩 Begun       |
+| *(next free)* | Fleet Stage 1 — stations report their status, a fleet server shows them in the Console and raises an alarm when one falls silent (ADR-0047). Takes its number when it is released                                                                                         | 🧩 Begun       |
 | v0.12.0    | Secure Access — HTTPS on every hostname (ADR-0035), remote access via Tailscale                                                                                                                                                                                           | ⏳ Planned     |
 | v0.13.0    | Supervisor & Quadlets — systemd runs every service: Quadlets for Tier 1, template units for Recorders and workers; recording starts without Controller and database (ADR-0042)                                                                                            | ⏳ Planned     |
 | v0.14.0    | Rollout & Updates — versioned images built by CI, a read-only A/B operating system image written to the NVMe over USB, update pulled by the station with backup, migration and rollback (ADR-0044)                                                                        | ⏳ Planned     |
-| v0.15.0    | Bats — on-device bat classification with a permissive model, BSG-BAT by default (ADR-0046); needs v0.9.0 and v0.10.0, built beside v0.12.0 to v0.14.0                                                                                                                     | ⏳ Planned     |
+| v0.15.0    | Bats — on-device bat classification with a permissive model, BSG-BAT by default (ADR-0046), and BirdNET+ V3.0 as the bird model's default after its measurement on the station; needs v0.9.0 and v0.10.0                                                                  | 🧩 Begun       |
 | v1.0.0     | MVP — a complete station that runs locally and autonomously, reachable on site and via Tailscale: hardening, security and licensing review, field trial on the reference hardware, operator documentation                                                                 | ⏳ Planned     |
 | v1.0.0+    |                                                                                                                                                                                                                                                                           |               |
 | v1.1.0     | Icecast — Live Opus audio stream from Recorder to Web-Interface                                                                                                                                                                                                           | ⏳ Planned     |
@@ -35,9 +36,33 @@
 | v1.4.0     | Metadata Export — Daily Parquet snapshot of recordings, detections, weather to cloud (Cloud-Sync extension, analytics-optimized)                                                                                                                                             | ⏳ Planned     |
 | v1.5.0     | Metered Uplinks — what a station uploads over LTE or satellite, by data tier and connection class (ADR-0038)                                                                                                                                                              | ⏳ Planned     |
 
-> **Pending decisions:** Accepted on 2026-12-02: ADR-0032 (API), ADR-0036 (web interface), ADR-0039 (migrations), ADR-0045 (Rust kernels) and ADR-0046 (analysis models). Still *Proposed*: 0034, 0035, 0038, 0041. Not yet written: 0040 (storage classes), 0042 (supervisor), 0044 (rollout). Decided by Kyell on 2026-12-05, to be recorded in ADR-0044: a station runs a read-only A/B operating system image from its first installation on, and is installed over USB without an SD card. The first task of each milestone is to accept or reject its ADRs; a rejection re-plans the milestone, not the code. Measurements on the Raspberry Pi 5 (8 GB, NVMe; available since 2026-12-02) feed the decisions of v0.9.0, v0.13.0 and v0.14.0.
+> **Status column:** `✅ Current` is the released version, `🔨 In Progress` the one milestone the next release closes, `🧩 Begun` a later milestone with work already in the tree, `⏳ Planned` one without.
 >
-> **Moved:** Tailscale was planned for v1.5.0 and is now part of v0.12.0, because v1.0.0 is reachable remotely. Bats were planned for v1.3.0 and are now v0.15.0, part of the MVP (ADR-0046). The marketing website (formerly v0.10.0) is its own project, `kyellsen/silvasonic.de`, and no longer a station version.
+> **Pending decisions:** Accepted on 2026-12-02: ADR-0032 (API), ADR-0036 (web interface), ADR-0039 (migrations), ADR-0045 (Rust kernels) and ADR-0046 (analysis models). Accepted on 2026-12-05: ADR-0040 (storage classes), but for its §2.6 on the SD card and the smallest RAM. Still *Proposed*: 0034, 0035, 0038, 0041, 0047. Not yet written: 0042 (supervisor), 0044 (rollout). Decided by Kyell on 2026-12-05, to be recorded in ADR-0044: a station runs a read-only A/B operating system image from its first installation on, and is installed over USB without an SD card. The first task of each milestone is to accept or reject its ADRs; a rejection re-plans the milestone, not the code. Measurements on the Raspberry Pi 5 (8 GB, NVMe; measured since 2026-12-05) feed the decisions of v0.13.0, v0.14.0 and v0.15.0.
+>
+> **Moved:** Tailscale was planned for v1.5.0 and is now part of v0.12.0, because v1.0.0 is reachable remotely. Bats were planned for v1.3.0 and are now v0.15.0, part of the MVP (ADR-0046). The marketing website (formerly v0.10.0) is its own project, `kyellsen/silvasonic.de`, and no longer a station version. With the release of v0.9.0 on 2026-12-06: v0.8.1 has no tag of its own, since its fixes reached `dev` together with the schema of v0.9.0; BirdNET+ V3.0 as the default bird model moved from v0.9.0 to v0.15.0, where it is measured on the station beside the bat worker; the other tasks v0.9.0 left open are named, each with its new milestone, in [Milestone v0.9.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md#moved-to-later-milestones).
+
+---
+
+## Target: Continuous Operation from 2027-01-01 (TO-BE)
+
+Two stations and the fleet view run without interruption from 2027-01-01 and collect a year of data. Until then the stations run at the desk, or outside for some hours, and losing data is accepted.
+
+When time is short the order is data before interface before fleet: identifiers, model provenance, migrations and the storage rule cannot be repaired once continuous operation has begun, while the supervisor, the operating system image, roles and HTTPS can follow during operation.
+
+| What the target needs                                                                                                              | Milestone      | State on 2026-12-06                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------ |
+| The station's data: schema, migrations, the model of every detection                                                               | v0.9.0         | Released                                                     |
+| The storage rule: every stream of every microphone is archived in full, the budget only raises an alarm (ADR-0040); the archive target is connected before any run of more than two or three days | beside v0.10.0 | ADR accepted; the Janitor's stages run, the archive target is not connected |
+| The API a person and the fleet need: login, sessions and the writes                                                                | v0.10.0        | 34 of 86 operations served, one write among them, no login   |
+| The interface: view and listen first, then settings and review                                                                     | v0.11.0        | 17 of 27 tasks; read-only, nothing plays on a real station   |
+| Fleet stage 1: both stations report, a silence reaches a person                                                                    | Fleet Stage 1  | 51 of 64 tasks; no server deployed, ADR-0047 *Proposed*      |
+| Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips                               | v0.15.0        | 8 of 14 tasks; the module is off on every station            |
+| The second station (Raspberry Pi 5, 4 GB)                                                                                          | —              | Expected in mid-December 2026                                |
+
+Secure Access (v0.12.0), Supervisor & Quadlets (v0.13.0) and Rollout & Updates (v0.14.0) follow during operation; the stations of the target are installed with the prototype playbook.
+
+**How releases are cut:** a release closes the milestone in progress, is tagged, and runs on a station before its final tag ([Release Checklist](https://github.com/kyellsen/silvasonic/blob/main/docs/development/release_checklist.md)). A task that does not block it moves, by name, to a later milestone. Work of later milestones may already be in the tree, switched off or marked incomplete; the release notes in the milestone document say what a station can do with the release. Version numbers follow the order of release: Fleet Stage 1 takes the next free number when it is cut, and a milestone released out of the planned order is renumbered then.
 
 ---
 
@@ -54,10 +79,11 @@ For concrete, phase-level implementation tasks see:
 - **[Milestone v0.7.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_7_0.md)** — Gateway (Caddy reverse proxy, HTTPS termination, internal routing)
 - **[Milestone v0.7.1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_7_1.md)** — DB-Viewer
 - **[Milestone v0.8.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_8_0.md)** — BirdNET (On-device Avian Inference)
-- **[Milestone v0.8.1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_8_1.md)** — Field Hardening (patch release)
+- **[Milestone v0.8.1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_8_1.md)** — Field Hardening (shipped inside v0.9.0)
 - **[Milestone v0.9.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md)** — Station Data Foundation (naming, SQLite, migrations)
 - **[Milestone v0.10.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md)** — Station API (contract, authentication, roles)
 - **[Milestone v0.11.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md)** — Web-Interface (Svelte single-page app)
+- **[Milestone Fleet Stage 1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md)** — Status reports, fleet server, Console (ADR-0047)
 - **[Milestone v0.12.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_12_0.md)** — Secure Access (HTTPS, Tailscale)
 - **[Milestone v0.13.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_13_0.md)** — Supervisor & Quadlets (systemd units)
 - **[Milestone v0.14.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_14_0.md)** — Rollout & Updates
