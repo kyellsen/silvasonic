@@ -89,6 +89,25 @@ def _default_database_guard() -> Iterator[_DefaultDatabaseGuard]:
 
 
 @pytest.fixture(autouse=True)
+def _no_runtime_directory_from_the_environment(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clear the runtime directory variables for unit and integration tests.
+
+    ``SILVASONIC_RUNTIME_PATH`` and ``SILVASONIC_RUNTIME_HOST_PATH`` name the
+    station's status-file directory (ADR-0041).  Where the shell or the gate
+    exports them, a Controller spec gains a runtime mount the test did not
+    ask for, and a service under test writes its ``status.json`` into the
+    real directory.  A test that needs them sets them itself; system, smoke
+    and end-to-end tests run against the environment on purpose.
+    """
+    if not any(request.node.get_closest_marker(tier) for tier in ("unit", "integration")):
+        return
+    monkeypatch.delenv("SILVASONIC_RUNTIME_PATH", raising=False)
+    monkeypatch.delenv("SILVASONIC_RUNTIME_HOST_PATH", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_station_database_in_unit_tests(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
