@@ -481,7 +481,13 @@ class TestStorage:
             "critical_percent": 80.0,
             "emergency_percent": 90.0,
         }
-        assert body["breakdown"] == {"recordings_raw_bytes": 0, "recordings_processed_bytes": 0}
+        breakdown = body["breakdown"]
+        assert (breakdown["recordings_raw_bytes"], breakdown["recordings_processed_bytes"]) == (
+            0,
+            0,
+        )
+        assert breakdown["clips_bytes"] == 0
+        assert 0 <= breakdown["other_bytes"] <= body["used_bytes"]
         assert body["growth_bytes_per_day"] is None
         assert body["days_until_cleanup"] is None
         assert body["oldest_recording_at"] is None
@@ -490,6 +496,19 @@ class TestStorage:
         writable = body["used_bytes"] + body["free_bytes"]
         assert body["used_percent"] == round(body["used_bytes"] * 100 / writable, 2)
         assert body["retention_level"] in {"normal", "warning", "critical", "emergency"}
+
+    async def test_clips_count_on_the_same_filesystem(
+        self, client: httpx.AsyncClient, workspace: Path
+    ) -> None:
+        """The analyzers' clip directories are summed; ``other_bytes`` is the rest of ``used``."""
+        clips = workspace / "birdnet" / "clips" / "2026-11-10"
+        clips.mkdir(parents=True)
+        (clips / "a.wav").write_bytes(b"\0" * 300)
+        (clips / "b.wav").write_bytes(b"\0" * 200)
+        body = await _get(client, "/api/v1/storage")
+        breakdown = body["breakdown"]
+        assert breakdown["clips_bytes"] == 500
+        assert breakdown["other_bytes"] == max(0, body["used_bytes"] - 500)
 
     async def test_breakdown_and_forecast(
         self, client: httpx.AsyncClient, station: Station
@@ -511,7 +530,11 @@ class TestStorage:
         )
         body = await _get(client, "/api/v1/storage")
         assert body["thresholds"]["warning_percent"] == 60
-        assert body["breakdown"] == {"recordings_raw_bytes": 1100, "recordings_processed_bytes": 10}
+        breakdown = body["breakdown"]
+        assert (breakdown["recordings_raw_bytes"], breakdown["recordings_processed_bytes"]) == (
+            1100,
+            10,
+        )
         assert body["oldest_recording_at"] == "2026-11-09T06:00:00Z"
         # 1000 bytes in a 10-second segment: 100 bytes a second, all day
         assert body["growth_bytes_per_day"] == pytest.approx(100 * DAY_S)
