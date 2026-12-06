@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analyse_file
+from silvasonic.bats.analysis import RecordingAnalysis, UnsupportedSampleRateError, analysis_steps
 from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
 from silvasonic.bats.detections import build_detection, clip_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier
@@ -251,11 +251,18 @@ class BatsService(SilvaService):
         """Analyse one recording and write the clips of its passes.
 
         No database transaction is open here. Spectrogram, trigger and model
-        run in a thread, so the heartbeat keeps beating.
+        run in a thread, one short step at a time, so the heartbeat keeps
+        beating. Before every step the event loop touches the liveness
+        watchdog: a long recording is many short steps, and the Controller
+        keeps a worker only while its watchdog does not lapse.
         """
         config = self.bats_config
         loop = asyncio.get_running_loop()
-        analysis = await loop.run_in_executor(None, analyse_file, audio_path, model, config)
+        steps = analysis_steps(audio_path, model, config)
+        analysis: RecordingAnalysis | None = None
+        while analysis is None:
+            self.health.touch()
+            analysis = await loop.run_in_executor(None, next, steps)
 
         detections: list[Detection] = []
         for bat_pass in analysis.passes:
@@ -265,6 +272,7 @@ class BatsService(SilvaService):
             name = clip_filename(
                 recording.id, clip_start_s, clip_end_s, LABELS[bat_pass.label_index]
             )
+            self.health.touch()
             written = await loop.run_in_executor(
                 None, write_clip, audio_path, self.clips_dir / name, clip_start_s, clip_end_s
             )
