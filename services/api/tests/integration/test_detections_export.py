@@ -466,6 +466,23 @@ class TestDetectionsExport:
         assert again.status_code == 200
         assert len(_csv(again)) == 5
 
+    async def test_a_failure_before_the_response_frees_the_slot(
+        self, api: Api, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An error after the count, before the response exists, gives the slot back."""
+        await _rows(station)
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the chunk reader cannot start")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(detections_route, "fetch_chunks", broken)
+            with pytest.raises(RuntimeError, match="cannot start"):
+                await api.client.get(EXPORT, params={"format": "csv"})
+        again = await api.client.get(EXPORT, params={"format": "csv"})
+        assert again.status_code == 200, again.text
+        assert len(_csv(again)) == 5
+
     async def test_limit(self, limited: httpx.AsyncClient, station: Station) -> None:
         """More matches than the limit: 422 before any byte; at the limit the file is whole."""
         await _rows(station)
