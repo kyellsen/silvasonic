@@ -874,7 +874,11 @@ paths:
       tags: [Species]
       operationId: listSpecies
       summary: Species with their detection statistics
-      description: With `from`/`to`, `stats` covers that window; without, the whole history. `detected=true` leaves out species never detected in the window.
+      description: >-
+        With `from`/`to`, `stats` covers that window; without, the whole history. `detected=true`
+        leaves out species never detected in the window. `detection_count` sorts the fewest
+        detections first (the rarest species); in every order but `name`, species never detected
+        in the window come last.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -886,7 +890,7 @@ paths:
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/MinConfidence'}
-        - {name: sort, in: query, schema: {type: string, enum: [-detection_count, -last_detected_at, -first_detected_at, name], default: -last_detected_at}}
+        - {name: sort, in: query, schema: {type: string, enum: [-detection_count, detection_count, -last_detected_at, -first_detected_at, name], default: -last_detected_at}}
         - {$ref: '#/components/parameters/Limit'}
         - {$ref: '#/components/parameters/Cursor'}
         - {$ref: '#/components/parameters/AcceptLanguage'}
@@ -965,6 +969,7 @@ paths:
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/Timezone'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
@@ -984,12 +989,35 @@ paths:
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/Timezone'}
         - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionHeatmap'}}}}
+        default: {$ref: '#/components/responses/Problem'}
+  /stats/detections/confidence:
+    get:
+      tags: [Statistics]
+      operationId: getDetectionConfidence
+      summary: Detections per tenth of confidence
+      description: >-
+        A histogram of the analyzers' confidence: the detections of the window in ten bands of a
+        tenth each, from the hourly counts that keep the confidence in tenths. Like the other
+        detection statistics it counts detections later rejected in review.
+      x-maturity: core
+      x-required-role: viewer
+      parameters:
+        - {$ref: '#/components/parameters/From'}
+        - {$ref: '#/components/parameters/To'}
+        - {$ref: '#/components/parameters/SpeciesFilter'}
+        - {$ref: '#/components/parameters/CategoryFilter'}
+        - {$ref: '#/components/parameters/AnalyzerFilter'}
+        - {$ref: '#/components/parameters/MicrophoneFilter'}
+        - {$ref: '#/components/parameters/ModelFilter'}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionConfidence'}}}}
         default: {$ref: '#/components/responses/Problem'}
   /stats/recordings/coverage:
     get:
@@ -2225,6 +2253,20 @@ components:
             properties:
               date: {type: string, format: date}
               hour: {type: integer, minimum: 0, maximum: 23}
+              detection_count: {type: integer}
+    DetectionConfidence:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: The ten bands, lowest first; a band without detections counts 0
+          items:
+            type: object
+            required: [confidence_from, confidence_to, detection_count]
+            properties:
+              confidence_from: {type: number, minimum: 0, maximum: 1, description: Lower edge, inclusive}
+              confidence_to: {type: number, minimum: 0, maximum: 1, description: 'Upper edge, exclusive; the last band holds a confidence of 1.0 as well'}
               detection_count: {type: integer}
     RecordingCoverage:
       type: object

@@ -256,6 +256,13 @@ class TestSpecies:
         assert await ids(min_confidence=0.8) == ["turdus-merula"]
         assert await ids(**{"to": "2026-11-10T00:00:00Z"}) == ["turdus-merula"]
         assert await ids(sort="-detection_count") == ["turdus-merula", "erithacus-rubecula"]
+        # The rarest first; one never detected still comes last.
+        assert await ids(sort="detection_count") == ["erithacus-rubecula", "turdus-merula"]
+        assert await ids(sort="detection_count", detected="false") == [
+            "erithacus-rubecula",
+            "turdus-merula",
+            "pipistrellus-pipistrellus",
+        ]
         assert await ids(analyzer="bats") == []
         assert await ids(watched="true") == []
 
@@ -270,6 +277,24 @@ class TestSpecies:
         body = response.json()
         assert body["common_name"] == "Common Blackbird"  # station language
         assert body["stats"]["first_ever_detected_at"] == "2026-11-09T06:00:01.500000Z"
+
+    async def test_paging_rarest_first(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Paging fewest detections first returns each species once, the never detected last."""
+        await _birds(station)
+        ids: list[str] = []
+        cursor = None
+        while True:
+            params: dict[str, Any] = {"limit": 1, "sort": "detection_count", "detected": "false"}
+            if cursor:
+                params["cursor"] = cursor
+            response = await client.get("/api/v1/species", params=params)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            ids += [item["id"] for item in body["items"]]
+            cursor = body["next_cursor"]
+            if cursor is None:
+                break
+        assert ids == ["erithacus-rubecula", "turdus-merula", "pipistrellus-pipistrellus"]
 
     async def test_paging_by_name(self, client: httpx.AsyncClient, station: Station) -> None:
         """Paging by name in German returns each species once, in German order."""

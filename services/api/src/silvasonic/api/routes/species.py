@@ -60,7 +60,13 @@ from sqlalchemy import (
 
 router = APIRouter(tags=["Species"])
 
-SpeciesSort = Literal["-detection_count", "-last_detected_at", "-first_detected_at", "name"]
+SpeciesSort = Literal[
+    "-detection_count", "detection_count", "-last_detected_at", "-first_detected_at", "name"
+]
+
+#: The count a species never detected in the window sorts by in ``detection_count``
+#: (fewest first): above any real count, so that it comes last there as well.
+NEVER_DETECTED = 2**62
 
 #: ``Slug`` in the contract.
 SLUG_PATTERN = r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
@@ -134,6 +140,9 @@ def sort_order(sort: str, stats: Subquery, languages: Sequence[str]) -> SortOrde
             (False, False),
             (str, str),
         )
+    if sort == "detection_count":
+        fewest = func.coalesce(stats.c.detection_count, NEVER_DETECTED)
+        return SortOrder(sort, (fewest, Species.id), (False, False), (int, str))
     column = {
         "-detection_count": func.coalesce(stats.c.detection_count, 0),
         "-last_detected_at": func.coalesce(stats.c.last_us, -1),
@@ -157,6 +166,9 @@ def sort_key(sort: str, row: Any, languages: Sequence[str]) -> tuple[int | str, 
         return (name, species.id)
     value = {
         "-detection_count": row.detection_count or 0,
+        "detection_count": (
+            row.detection_count if row.detection_count is not None else NEVER_DETECTED
+        ),
         "-last_detected_at": row.last_us if row.last_us is not None else -1,
         "-first_detected_at": row.first_us if row.first_us is not None else -1,
     }[sort]
