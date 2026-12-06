@@ -102,7 +102,7 @@
 
 *   **ML Runtimes:** `ai-edge-litert` (Google's TFLite successor) for V2.4, `onnxruntime` for V3.0 — no TensorFlow, no `birdnet` package (it brings `pandas`). `soxr` resamples.
 *   **Audio I/O:** `soundfile` (WAV read/write, clip extraction), `numpy` (spectrogram processing, 3-second chunk splitting).
-*   **HTTP:** `httpx` (Wikipedia lookups of the species enrichment).
+*   **HTTP:** `httpx` (Wikipedia lookups of the species enrichment), installed as `silvasonic-core`'s extra `enrichment`.
 *   **Python:** `silvasonic-core` (core lifecycle infrastructure, health monitoring, two-phase logging, heartbeats), `structlog` (JSON logging).
 *   **Models:** BirdNET Global 6K V2.4 — FP32 classifier (~30 MB) + FP16 meta-model (~10 MB) + labels file. Models are downloaded at container build time from the `birdnetlib` PyPI wheel. BirdNET+ V3.0 (Zenodo record 24362980) — 12K FP32 (345 MB) with the 14K range model, or BNL FP16 (68 MB) with its own range model; pinned in `silvasonic.birdnet.models`. **TO-BE:** the Containerfile fetches the V3.0 files against the same pins.
 *   **Base Image:** `python:3.14-slim-trixie` (Containerfile).
@@ -138,11 +138,11 @@ The detections of a recording, their hourly counts in `detection_rollups` and th
 
 ### Species Enrichment Task
 
-The Wikipedia lookups (`wiki_enricher`) run in one asyncio task beside the analysis loop (`enrichment_task.EnrichmentTask`). The two share an in-memory queue and nothing else.
+The Wikipedia lookups (`wiki_enricher`) run in one asyncio task beside the analysis loop (`enrichment_task.EnrichmentTask`). The two share an in-memory queue and nothing else. Both modules are in `silvasonic.core.enrichment`, shared with the Bats worker: each analyzer runs its own task for its own species (`species.analyzer`), and keeps their pictures in its own workspace. BirdNET looks up the rows with `analyzer = "birdnet"` only, so a station without BirdNET still gets its bat species described.
 
 | Aspect       | Behaviour                                                                                                                                                                                                 |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Queue**    | Labels whose species still lacks a description or a picture. Seeded once at start from the `species` table, so what an earlier run could not look up is tried again; afterwards the analysis loop adds the labels of each analysed recording. Adding is a set insert: no I/O, nothing to await. Kept in memory only — a restart rebuilds it from the table. |
+| **Queue**    | Labels whose species still lacks a description or a picture. Seeded once at start from BirdNET's rows in the `species` table, so what an earlier run could not look up is tried again; afterwards the analysis loop adds the labels of each analysed recording. Adding is a set insert: no I/O, nothing to await. Kept in memory only — a restart rebuilds it from the table. |
 | **Order**    | One species at a time, with a pause between requests (Wikimedia etiquette).                                                                                                                              |
 | **Database** | One short read and at most one short write per lookup, never a transaction across a network call (ADR-0037). A complete species is not queued again while the service runs, an incomplete one (no article, no usable picture) not before six hours have passed: a species detected in every recording costs no read. |
 | **Offline**  | When Wikimedia gives no usable answer (no route, DNS failure, timeout, a server error or a rate limit, from Wikipedia, Commons or the picture download), the lookup does not count: the label goes to the end of the queue and the task pauses, one minute, doubling up to one hour, back to one minute after the first lookup that gets through. Descriptions that came through before Commons or the picture failed are written; otherwise nothing is. One species is given five minutes at most. |
