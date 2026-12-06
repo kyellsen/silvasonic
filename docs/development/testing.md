@@ -100,8 +100,12 @@ the stage returns, so no worker outlives it; a stage over the cap ends with a
 message instead of the whole session being ended by systemd-oomd. The cap is
 off on CI, whose runner limits the job, and wherever `systemd-run --user
 --scope` does not work; there the stage leads a process group of its own,
-which is ended the same way, on Ctrl-C and on SIGTERM too. Run pytest by
-hand the same way:
+which is ended the same way, on Ctrl-C and on SIGTERM too.
+`tests/integration/test_memory_cap_scope.py` reads the cap from the scope's
+cgroup; its two tests that have the kernel kill a scope run only with
+`SILVASONIC_TEST_MEMORY_CAP_KILL=1`, since every OOM kill raises a desktop
+notification. Run them after a change to `scripts/memory_cap.py`. Run pytest
+by hand the same way:
 
 ```bash
 systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 -- timeout -k 30 <seconds> uv run pytest …
