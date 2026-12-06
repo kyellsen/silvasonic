@@ -96,6 +96,12 @@ async def claim_next(
     claim counts the attempts (``attempt``, see :func:`claim_attempt`), so
     that the caller can give up on a recording it keeps dying on.
 
+    The candidate is found in a snapshot, without the write lock
+    (:func:`get_read_session`), so that an idle poll writes nothing. The
+    claim is then written by its id, under the same condition: a recording
+    claimed or changed since the snapshot is left, and the next candidate
+    is looked for.
+
     Args:
         analyzer: Key of the analyzer in ``analysis_state``.
         newest_first: Take the newest recording instead of the oldest.
@@ -105,33 +111,41 @@ async def claim_next(
         The claimed recording, or ``None`` when none is waiting.
     """
     now = datetime.now(UTC)
+    claimable = and_(
+        Recording.deleted_at.is_(None),
+        *where,
+        or_(
+            _entry(analyzer).is_(None),
+            and_(
+                _field(analyzer, "state") == "running",
+                _field(analyzer, "claimed_at") < AnalysisClaim.timestamp(now - CLAIM_LEASE),
+            ),
+        ),
+    )
     candidate = (
         select(Recording.id)
-        .where(Recording.deleted_at.is_(None), *where)
-        .where(
-            or_(
-                _entry(analyzer).is_(None),
-                and_(
-                    _field(analyzer, "state") == "running",
-                    _field(analyzer, "claimed_at") < AnalysisClaim.timestamp(now - CLAIM_LEASE),
-                ),
-            )
-        )
+        .where(claimable)
         .order_by(Recording.started_at.desc() if newest_first else Recording.started_at.asc())
         .limit(1)
-        .scalar_subquery()
     )
-    statement = (
-        update(Recording)
-        .where(Recording.id == candidate)
-        .values(analysis_state=_set_claim(analyzer, AnalysisClaim.at(now).to_json_text()))
-        .returning(Recording)
-        .execution_options(synchronize_session=False)
-    )
-    async with get_session() as session:
-        recording = (await session.execute(statement)).scalar_one_or_none()
-        await session.commit()
-    return recording
+    while True:
+        async with get_read_session() as session:
+            recording_id = (await session.execute(candidate)).scalar_one_or_none()
+            await session.commit()
+        if recording_id is None:
+            return None
+        statement = (
+            update(Recording)
+            .where(Recording.id == recording_id, claimable)
+            .values(analysis_state=_set_claim(analyzer, AnalysisClaim.at(now).to_json_text()))
+            .returning(Recording)
+            .execution_options(synchronize_session=False)
+        )
+        async with get_session() as session:
+            recording = (await session.execute(statement)).scalar_one_or_none()
+            await session.commit()
+        if recording is not None:
+            return recording
 
 
 async def release(analyzer: str, recording_id: uuid.UUID) -> None:
@@ -302,16 +316,31 @@ async def mark_skipped(
 
     Returns:
         How many recordings were marked; ``limit`` means more may be waiting.
+
+    The recordings are found in a snapshot, without the write lock
+    (:func:`get_read_session`); only a batch that found some writes, by
+    their ids and under the same condition.
     """
-    candidates = (
-        select(Recording.id)
-        .where(Recording.deleted_at.is_(None), _entry(analyzer).is_(None), *where)
-        .order_by(Recording.started_at.asc())
-        .limit(limit)
-    )
+    unhandled = and_(Recording.deleted_at.is_(None), _entry(analyzer).is_(None), *where)
+    async with get_read_session() as session:
+        ids = list(
+            (
+                await session.execute(
+                    select(Recording.id)
+                    .where(unhandled)
+                    .order_by(Recording.started_at.asc())
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await session.commit()
+    if not ids:
+        return 0
     statement = (
         update(Recording)
-        .where(Recording.id.in_(candidates))
+        .where(Recording.id.in_(ids), unhandled)
         .values(
             analysis_state=_set_entry(analyzer, json.dumps(AnalysisState.skipped(reason).to_json()))
         )
@@ -325,11 +354,11 @@ async def mark_skipped(
 
 
 async def count_pending(analyzer: str, *, where: Sequence[Condition] = ()) -> int:
-    """Count the recordings on disk the analyzer has not handled yet."""
+    """Count the recordings on disk the analyzer has not handled yet, in a snapshot."""
     statement = (
         select(func.count())
         .select_from(Recording)
         .where(Recording.deleted_at.is_(None), _entry(analyzer).is_(None), *where)
     )
-    async with get_session() as session:
+    async with get_read_session() as session:
         return int((await session.execute(statement)).scalar_one())
