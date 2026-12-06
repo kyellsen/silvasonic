@@ -9,8 +9,10 @@ Strictly relies on the Python Standard Library (no .venv required).
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from common import load_env_value, print_error, run_command
@@ -60,21 +62,60 @@ def runtime_path() -> Path:
     return Path(base) / "silvasonic"
 
 
+def _fallback_runtime_paths() -> list[Path]:
+    """Where the runtime directory goes when the configured one cannot be made.
+
+    First the temporary directory (a tmpfs on Debian and Fedora), under a
+    name of this user; then the checkout's own ``.tmp/``, which exists
+    wherever compose runs. Both lose the directory's guarantee of memory
+    only, never a start.
+    """
+    return [
+        Path(tempfile.gettempdir()) / f"silvasonic-runtime-{os.getuid()}",
+        PROJECT_ROOT / ".tmp" / "runtime",
+    ]
+
+
+def _make_runtime_dir(path: Path) -> None:
+    """Make ``path`` and the Tier 1 subdirectories; refuse a path not this user's own.
+
+    Raises:
+        OSError: the directory cannot be made, or is a link or another user's.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError(f"{path} is not a directory of this user")
+    for name in RUNTIME_SUBDIRS:
+        (path / name).mkdir(exist_ok=True)
+
+
 def prepare_runtime_dir() -> Path:
     """Create the runtime directory and its Tier 1 subdirectories; export its path.
 
-    compose.yml reads the path from the environment. A directory that cannot
-    be made is reported here and left to Podman to refuse, so that a command
-    that mounts nothing (``down``, ``logs``) still runs.
+    compose.yml mounts the path from the environment, and Podman refuses a
+    mount whose source is missing. So a runtime directory that cannot be
+    made must never keep the stack from starting: the status files go to a
+    fallback directory instead (``_fallback_runtime_paths``), and that is
+    reported. Only if none can be made is the configured path exported
+    anyway, so that a command that mounts nothing (``down``, ``logs``) runs.
     """
-    path = runtime_path()
-    try:
-        for name in RUNTIME_SUBDIRS:
-            (path / name).mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        print_error(f"Runtime directory {path} cannot be made: {exc}")
-    os.environ[RUNTIME_VAR] = str(path)
-    return path
+    configured = runtime_path()
+    for path in [configured, *_fallback_runtime_paths()]:
+        try:
+            _make_runtime_dir(path)
+        except OSError as exc:
+            print_error(f"Runtime directory {path} cannot be made: {exc}")
+            continue
+        if path != configured:
+            print_error(
+                f"Status files go to {path} instead of {configured}; "
+                "every service starts, the status files of ADR-0041 lie elsewhere"
+            )
+        os.environ[RUNTIME_VAR] = str(path)
+        return path
+    os.environ[RUNTIME_VAR] = str(configured)
+    return configured
 
 
 def compose(*args: str, check: bool = True, quiet: bool = False) -> int:

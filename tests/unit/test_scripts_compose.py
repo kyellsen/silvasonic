@@ -13,6 +13,7 @@ from compose import (
     RUNTIME_VAR,
     TIER1_OOM_SCORE_ADJ,
     compose,
+    prepare_runtime_dir,
     runtime_path,
 )
 
@@ -92,6 +93,50 @@ class TestRuntimeDirectory:
         ):
             compose("down")
         run.assert_called_once()
+
+    def test_an_unmakeable_directory_falls_back_to_the_temporary_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3: the stack starts anyway; the status files go elsewhere."""
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setenv(RUNTIME_VAR, str(blocker / "rt"))
+        with patch("compose.tempfile.gettempdir", return_value=str(tmp_path / "tmp")):
+            path = prepare_runtime_dir()
+        assert path == tmp_path / "tmp" / f"silvasonic-runtime-{os.getuid()}"
+        assert sorted(p.name for p in path.iterdir()) == sorted(RUNTIME_SUBDIRS)
+        assert os.environ[RUNTIME_VAR] == str(path)
+
+    def test_a_foreign_or_linked_temporary_directory_is_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name in /tmp someone else made is not used; the checkout's .tmp is."""
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setenv(RUNTIME_VAR, str(blocker / "rt"))
+        temporary = tmp_path / "tmp"
+        temporary.mkdir()
+        (temporary / f"silvasonic-runtime-{os.getuid()}").symlink_to(tmp_path)
+        with (
+            patch("compose.tempfile.gettempdir", return_value=str(temporary)),
+            patch("compose.PROJECT_ROOT", tmp_path / "checkout"),
+        ):
+            path = prepare_runtime_dir()
+        assert path == tmp_path / "checkout" / ".tmp" / "runtime"
+        assert (path / "api").is_dir()
+
+    def test_with_no_directory_at_all_the_configured_path_is_exported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nothing can be made: ``down`` and ``logs`` still get a path to run with."""
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setenv(RUNTIME_VAR, str(blocker / "rt"))
+        with (
+            patch("compose.tempfile.gettempdir", return_value=str(blocker)),
+            patch("compose.PROJECT_ROOT", blocker),
+        ):
+            assert prepare_runtime_dir() == blocker / "rt"
 
     def test_every_compose_subdirectory_is_made(self) -> None:
         """Each runtime subdirectory compose.yml mounts is one compose() creates."""
