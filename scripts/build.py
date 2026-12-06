@@ -54,6 +54,22 @@ def services_to_build(*, db_viewer: bool, fleet: bool) -> list[str]:
     return [*services, *MANAGED_SERVICES]
 
 
+def _prune_earlier_builds() -> None:
+    """Remove the images that earlier ``just ci`` runs left without a name.
+
+    Each run labels its images with a new build ID, so the previous run's
+    ``:latest`` images lose their names. Only dangling images with the build
+    label go: never a named image, and never a builder layer, which carries
+    no label, so the build cache stays.
+    """
+    subprocess.run(
+        ["podman", "image", "prune", "--force", "--filter", f"label={BUILD_LABEL}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _check_dangling_images() -> None:
     """Warn about dangling (<none>) images without auto-pruning.
 
@@ -130,6 +146,8 @@ def main() -> None:
     print(f"\n  {'TOTAL':<{max_name}}  {'─' * 30}  {fmt_duration(total_elapsed)}")
 
     # Check for dangling images (warn only, don't auto-prune)
+    if os.environ.get(BUILD_ID_VAR):
+        _prune_earlier_builds()
     _check_dangling_images()
 
     print_success("All images built! 🎉")

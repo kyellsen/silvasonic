@@ -24,6 +24,7 @@ from silvasonic.test_utils.built_images import (
     BUILT_SERVICES_VAR,
     check_built_images,
     image_of,
+    require_image,
 )
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -103,6 +104,53 @@ class TestCheckBuiltImages:
 
 
 @pytest.mark.unit
+class TestRequireImage:
+    """A test's own guard: inside `just ci` an image of another build counts as not built."""
+
+    def test_a_missing_image_skips(self) -> None:
+        with (
+            patch.object(built_images, "build_label", return_value=None),
+            pytest.raises(pytest.skip.Exception, match="not found"),
+        ):
+            require_image("localhost/silvasonic_fleet-agent:latest")
+
+    @pytest.mark.parametrize(("label", "named"), [("run-0", "run-0"), ("", "no build ID")])
+    def test_an_image_of_another_build_skips_with_its_name(
+        self, monkeypatch: pytest.MonkeyPatch, label: str, named: str
+    ) -> None:
+        """Fleet-agent left over from a fleet build is not tested as if it were new."""
+        monkeypatch.setenv(BUILD_ID_VAR, "run-7")
+        with (
+            patch.object(built_images, "build_label", return_value=label),
+            pytest.raises(pytest.skip.Exception) as skipped,
+        ):
+            require_image("localhost/silvasonic_fleet-agent:latest")
+        reason = str(skipped.value)
+        assert "silvasonic_fleet-agent" in reason
+        assert named in reason
+        assert "run-7" in reason
+
+    def test_this_runs_image_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(BUILD_ID_VAR, "run-8")
+        with patch.object(built_images, "build_label", return_value="run-8"):
+            require_image(image_of("api"))
+
+    def test_without_a_run_any_existing_image_runs(self) -> None:
+        with patch.object(built_images, "build_label", return_value="run-0"):
+            require_image(image_of("api"))
+
+
+@pytest.mark.unit
+class TestEveryGuardGoesThroughRequireImage:
+    """No test starts a built image behind a guard that only asks whether it exists."""
+
+    def test_no_test_asks_podman_whether_an_image_exists(self) -> None:
+        sources = [*(_ROOT / "tests/system").glob("*.py"), *(_ROOT / "tests/smoke").glob("*.py")]
+        asking = [p.name for p in sources if '"image", "exists"' in p.read_text(encoding="utf-8")]
+        assert asking == []
+
+
+@pytest.mark.unit
 class TestBuildLabel:
     @pytest.mark.parametrize(
         ("shown", "label"),
@@ -153,7 +201,18 @@ class TestTheRunLabelsItsImages:
             patch.object(build, "services_to_build", return_value=["controller", "bats"]),
             patch.object(build, "compose", return_value=0),
             patch.object(build, "_check_dangling_images"),
+            patch.object(build, "_prune_earlier_builds") as prune,
         ):
             build.main()
         expected = "controller,bats" if with_id else None
         assert os.environ.get(BUILT_SERVICES_VAR) == expected
+        # Only a labelled run leaves earlier runs' images behind to remove.
+        assert prune.called is with_id
+
+    def test_only_labelled_unnamed_images_are_removed(self) -> None:
+        with patch.object(build.subprocess, "run") as run:
+            build._prune_earlier_builds()
+        command = run.call_args.args[0]
+        assert command[:3] == ["podman", "image", "prune"]
+        assert f"label={BUILD_LABEL}" in command
+        assert "--all" not in command and "-a" not in command
