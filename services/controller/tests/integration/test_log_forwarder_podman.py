@@ -36,6 +36,15 @@ _CANDIDATE_IMAGES = (
     "docker.io/library/python:3.14-slim-bookworm",
 )
 
+# Budgets for a Podman that has company.  Alone, the first lines of a follow
+# arrive within about two seconds and a short container is followed to its end
+# in 1.6 s.  Beside a heavy run (load 16) following to the end took up to 16 s,
+# and the re-attach test was 36 s into its run when the 30 s pytest timeout of
+# that time ended it.  The budgets are a net for that case, not what a step takes.
+FIRST_LINES_BUDGET_S = 40
+READER_EXIT_BUDGET_S = 10
+FOLLOW_TO_END_BUDGET_S = 40
+
 
 def _socket_path() -> Path:
     configured = os.environ.get("SILVASONIC_CONTAINER_SOCKET")
@@ -151,6 +160,7 @@ async def _cancel(task: asyncio.Task[None]) -> None:
 class TestLogForwarderRealPodman:
     """The forwarder against the real libpod logs endpoint."""
 
+    @pytest.mark.timeout(120)  # two waits for lines and one for the reader thread
     @pytest.mark.parametrize("log_driver", ["k8s-file", "journald"])
     async def test_one_request_every_line_once_and_reattach_without_replay(
         self, podman: PodmanClient, shell_image: str, log_driver: str
@@ -171,10 +181,10 @@ class TestLogForwarderRealPodman:
             follow = {"name": container.name, "service": "t", "instance_id": "t", "redis": redis}
 
             first = asyncio.create_task(forwarder._follow_container(**follow))
-            await _wait_until(lambda: len(messages) >= 40, timeout=20)
+            await _wait_until(lambda: len(messages) >= 40, timeout=FIRST_LINES_BUDGET_S)
             reader = _reader_thread(container.name)
             await _cancel(first)
-            reader.join(timeout=3)
+            reader.join(timeout=READER_EXIT_BUDGET_S)
             assert not reader.is_alive(), "reader thread still blocked after cancel"
 
             # The first attach asks for a bounded tail: where the run starts
@@ -187,7 +197,9 @@ class TestLogForwarderRealPodman:
 
             await asyncio.sleep(1.0)  # lines written while nobody follows
             second = asyncio.create_task(forwarder._follow_container(**follow))
-            await _wait_until(lambda: len(messages) >= len(phase1) + 40, timeout=20)
+            await _wait_until(
+                lambda: len(messages) >= len(phase1) + 40, timeout=FIRST_LINES_BUDGET_S
+            )
             await _cancel(second)
 
             numbers = [int(m) for m in messages]
@@ -242,6 +254,7 @@ class TestLogForwarderRealPodman:
             assert messages == ["tb 1", "tb 2", "tb 3"]
             assert len(counting.logs_params) == 2
 
+    @pytest.mark.timeout(60)
     async def test_normal_container_stop_logs_no_warning(
         self, podman: PodmanClient, shell_image: str
     ) -> None:
@@ -255,7 +268,7 @@ class TestLogForwarderRealPodman:
                     forwarder._follow_container(
                         name=container.name, service="t", instance_id="t", redis=redis
                     ),
-                    timeout=20,
+                    timeout=FOLLOW_TO_END_BUDGET_S,
                 )
 
             assert messages == ["one", "two"]
