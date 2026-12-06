@@ -1,20 +1,42 @@
-"""Microphones: ``GET /microphones`` and ``GET /microphones/{microphone_id}``.
+"""Microphones: ``GET /microphones``, ``GET`` and ``PATCH /microphones/{microphone_id}``.
 
 The recording state comes from the database and the Recorders' heartbeats
 (``silvasonic.api.activity``).
+
+``PATCH`` is a write (``silvasonic.api.writes``): a merge patch of the four
+fields a client sets — name, ``enabled``, ``enrollment_state`` and
+``profile_slug`` — conditional on the ``ETag`` of ``GET``, a hash of those
+four (:func:`etag_of`).  The Controller reads the row in its one-second
+reconcile loop and starts or stops this microphone's Recorder; the API sends
+no nudge, as for ``PATCH /modules``.  Nothing else is written: the Controller
+owns the connection, the hardware facts and the workspace name.
+
+*   **A profile is assigned once.**  A microphone without one takes any
+    profile the station has.  One that has a profile keeps it: changing or
+    removing it is ``409 profile_assigned``.  The Recorder's workspace
+    directory is named after the profile (``generate_workspace_name``), so a
+    new profile would start a Recorder in a new directory, and the last
+    segments of the old one would lie in a directory the Indexer no longer
+    knows a microphone for.
+*   **Enrolled needs a profile.**  Enrolling a microphone that has no
+    profile, stored or sent along, is ``422 profile_required``: the
+    Controller records only enrolled microphones with a profile.
 """
 
+import hashlib
+import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Header, Query, Response
 from pydantic import ValidationError
 from silvasonic.api.activity import activity_of
 from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats
-from silvasonic.api.problems import not_found
+from silvasonic.api.problems import ApiError, invalid_parameter, not_found
 from silvasonic.api.routes.microphone_profiles import log_unreadable, profile_document
+from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
 from silvasonic.core.database.models import Microphone, MicrophoneProfile, Recording
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -114,13 +136,96 @@ async def list_microphones(
     return v1.Page[v1.Microphone](items=items, next_cursor=None)
 
 
+#: The fields a client writes, in the order :func:`etag_of` hashes them.
+WRITABLE = ("name", "enabled", "enrollment_state", "profile_slug")
+
+
+def etag_of(microphone: Microphone | v1.Microphone) -> str:
+    """A strong ETag of what a client can change on the microphone.
+
+    ``microphones`` keeps no revision, and the Controller's scan rewrites
+    the connection, ``last_seen_at`` and the hardware facts every second: a
+    tag over those would refuse nearly every change.  So the tag is a hash of
+    the four writable fields; another client's change to any of them
+    changes it.
+    """
+    values = [getattr(microphone, field) for field in WRITABLE]
+    digest = hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+    return f'"{digest[:20]}"'
+
+
 @router.get("/microphones/{microphone_id}", response_model=v1.Microphone)
 async def get_microphone(
-    session: Session, heartbeats: LiveStatus, microphone_id: uuid.UUID
+    session: Session, heartbeats: LiveStatus, microphone_id: uuid.UUID, response: Response
 ) -> v1.Microphone:
-    """One microphone with its recording state."""
+    """One microphone with its recording state, and the ``ETag`` a change names."""
     statement = _statement().where(Microphone.id == microphone_id)
     items = await _microphones(session, statement, heartbeats)
     if not items:
         raise not_found("microphone", microphone_id)
+    response.headers["ETag"] = etag_of(items[0])
     return items[0]
+
+
+def profile_assigned() -> ApiError:
+    """The microphone keeps the profile it has (409, ``profile_assigned``)."""
+    return ApiError(
+        409,
+        "profile_assigned",
+        "This microphone keeps the profile it has: its recordings are filed under it.",
+    )
+
+
+async def _judged(
+    writer: AsyncSession, microphone: Microphone, update: v1.MicrophoneUpdate
+) -> dict[str, Any]:
+    """The stored fields the merge patch changes, with their new values, once allowed."""
+    changes = {
+        field: getattr(update, field)
+        for field in WRITABLE
+        if field in update.model_fields_set and getattr(update, field) != getattr(microphone, field)
+    }
+    if "profile_slug" in changes:
+        if microphone.profile_slug is not None:
+            raise profile_assigned()
+        if await writer.get(MicrophoneProfile, changes["profile_slug"]) is None:
+            raise invalid_parameter(
+                "/profile_slug", "unknown_profile", "The station has no profile of this name."
+            )
+    profile = changes.get("profile_slug", microphone.profile_slug)
+    if changes.get("enrollment_state") == "enrolled" and profile is None:
+        raise invalid_parameter(
+            "/enrollment_state",
+            "profile_required",
+            "A microphone is enrolled with a profile; assign one in the same change.",
+        )
+    return changes
+
+
+@router.patch("/microphones/{microphone_id}", response_model=v1.Microphone)
+async def update_microphone(
+    update: v1.MicrophoneUpdate,
+    writers: Writers,
+    session: Session,
+    heartbeats: LiveStatus,
+    microphone_id: uuid.UUID,
+    response: Response,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> v1.Microphone:
+    """Rename a microphone, switch it on or off, enrol it or give it its profile."""
+    if if_match is None or not if_match.strip():
+        raise precondition_required()
+    now = datetime.now(UTC)
+    async with write(writers) as writer:
+        microphone = await writer.get(Microphone, microphone_id)
+        if microphone is None:
+            raise not_found("microphone", microphone_id)
+        require_match(if_match, etag_of(microphone))
+        old = {field: getattr(microphone, field) for field in WRITABLE}
+        changes = await _judged(writer, microphone, update)
+        for field, value in changes.items():
+            setattr(microphone, field, value)
+    for field, value in sorted(changes.items()):
+        audit("microphone", str(microphone_id), field, old[field], value, now)
+    # The read session has not read yet: its snapshot holds the change.
+    return await get_microphone(session, heartbeats, microphone_id, response)
