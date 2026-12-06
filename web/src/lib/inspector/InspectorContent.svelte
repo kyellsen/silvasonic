@@ -50,5 +50,6 @@ let selected = $derived(selection.current);
     window={selected.window}
     detectionCount={selected.detectionCount}
     speciesCount={selected.speciesCount}
+    scope={selected.scope}
   />
 {/if}
