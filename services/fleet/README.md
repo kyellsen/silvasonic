@@ -29,7 +29,7 @@
 ### Inputs
 
 *   `POST /api/v1/reports` from stations, each with its station token, on the public listener.
-*   Requests of people, scripts and (later) the Console under `/api/v1`, on the listener for reading and administration.
+*   Requests of people, scripts and (later) the Console under `/api/v1`, on the listener for reading and administration. One that changes something carries `X-Silvasonic-Csrf: 1`, as the Console sends it, or is refused with `403` (`csrf_rejected`): a browser sends the proxy's login with a foreign page's request too ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). `POST /api/v1/reports` carries a station token and is exempt.
 *   Its own database file.
 
 ### Processing

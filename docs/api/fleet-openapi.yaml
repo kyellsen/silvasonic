@@ -68,6 +68,14 @@ info:
     then the fleet server's reverse proxy asks for one login in front of
     everything but `POST /reports`, `GET /info` and `GET /health`, and that
     login holds every role.
+
+    A browser sends that login with every request, also with one a foreign
+    page starts. So the listener for reading and administration answers a
+    request with any method but `GET`, `HEAD` and `OPTIONS` with `403` and
+    code `csrf_rejected` unless it carries `X-Silvasonic-Csrf: 1`, as the
+    Console sends it and as a station does for a session (`openapi.yaml`).
+    `POST /reports` carries a station token and is exempt; the public
+    listener has no such check.
   license:
     name: See LICENCE in the repository
     url: https://github.com/kyellsen/silvasonic/blob/main/LICENCE
@@ -220,8 +228,10 @@ paths:
       description: Deletes the station with its reports, daily counts and alerts and revokes its tokens. A station that reports again needs a new token.
       x-maturity: core
       x-required-role: admin
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
       responses:
         '204': {description: Deleted}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
   /stations/{station_id}/reports:
@@ -290,9 +300,10 @@ paths:
       description: Reserved together with repeated reminders, which acknowledging stops. Stage 1 sends one message when an alert is raised and one when it is resolved.
       x-maturity: planned
       x-required-role: viewer
-      parameters: [{$ref: 'openapi.yaml#/components/parameters/AlertId'}]
+      parameters: [{$ref: 'openapi.yaml#/components/parameters/AlertId'}, {$ref: '#/components/parameters/Csrf'}]
       responses:
         '200': {description: Acknowledged, content: {application/json: {schema: {$ref: '#/components/schemas/FleetAlert'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
 
@@ -317,9 +328,11 @@ paths:
       description: The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start, which is how a station gets a second token before the first is revoked.
       x-maturity: core
       x-required-role: admin
+      parameters: [{$ref: '#/components/parameters/Csrf'}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreate'}}}}
       responses:
         '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreated'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
@@ -331,9 +344,10 @@ paths:
       description: The station's next report is refused with `401`. Its data stays.
       x-maturity: core
       x-required-role: admin
-      parameters: [{$ref: 'openapi.yaml#/components/parameters/TokenId'}]
+      parameters: [{$ref: 'openapi.yaml#/components/parameters/TokenId'}, {$ref: '#/components/parameters/Csrf'}]
       responses:
         '204': {description: Revoked}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
 
@@ -349,6 +363,12 @@ components:
 
   parameters:
     StationId: {name: station_id, in: path, required: true, description: The station's own identifier (`Station.id`), schema: {$ref: 'openapi.yaml#/components/schemas/Uuid'}}
+    Csrf: {name: X-Silvasonic-Csrf, in: header, required: true, description: Sent by the Console with every request that changes something, schema: {type: string, const: '1'}}
+
+  responses:
+    CsrfRejected:
+      description: '`X-Silvasonic-Csrf: 1` is missing (`csrf_rejected`)'
+      content: {application/problem+json: {schema: {$ref: 'openapi.yaml#/components/schemas/Problem'}}}
 
   schemas:
     # ───── what a station sends ─────

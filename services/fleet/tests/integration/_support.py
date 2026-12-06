@@ -26,6 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 PREFIX = "/api/v1"
 FLEET_URI = "fleet-openapi.yaml"
 
+#: The header the Console sends with every request (ADR-0034, :mod:`silvasonic.fleet.csrf`).
+CONSOLE = {"X-Silvasonic-Csrf": "1"}
+
 #: The moment the tests start at: the contract's example report was just sent.
 T0 = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
 
@@ -202,7 +205,9 @@ async def restarted(
     )
     try:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://fleet") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://fleet", headers=CONSOLE
+        ) as http:
             yield Server(http, app)
     finally:
         await reader.dispose()
