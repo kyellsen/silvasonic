@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for the contract file's status: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b), the system test with two stations and the desk check (Phase 7). ADR-0047 is accepted since 2026-12-06: the server goes onto `brain` as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
+> **Status:** 🚧 In progress — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for the contract file's status: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06: the server goes onto `brain` as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -185,7 +185,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ### Test
 
-- [ ] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves. So far `tests/system/test_fleet_reporting.py` runs one station against a fleet server container; the second station, its silence and the resolved alert are missing
+- [x] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves (`tests/system/test_fleet_two_stations.py`: the fleet server's image with a 20-second silence period; the test posts both stations' reports, since the Fleet-Agent reports once a minute at most; both stations carry the same name and stay apart by their ids; only the silent one's alert is raised and resolved. The Fleet-Agent in front of the real Station API: `tests/system/test_fleet_reporting.py`)
 - [ ] The desk check, step by step
 
 ---
@@ -204,7 +204,6 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 
 **Code**
 
-- The system test with two simulated stations (Phase 7). It is the first proof that the silence alarm works end to end with more than one station.
 - The station's own critical alerts in the report (Phase 6b), once Kyell decides ADR-0047 §2.6. A full disk or a lost clock alarms only through it; the silence alarm does not need it.
 - The Console's views (Phase 6, in the Station app's work). They do not block the run: messages are sent, and `GET /api/v1/stations` answers as JSON.
 
