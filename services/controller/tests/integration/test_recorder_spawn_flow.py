@@ -770,7 +770,7 @@ class TestRecorderSpecIntegrity:
         spec = matching[0]
 
         # ADR-0020: Resource limits must be present and correct
-        assert spec.memory_limit == "512m", "Default memory limit must be 512m"
+        assert spec.memory_limit == "256m", "Default memory limit must be 256m"
         assert spec.cpu_limit == 1.0, "Default CPU limit must be 1.0"
         assert spec.oom_score_adj == -999, "Recorder OOM score must be -999 (protected)"
 
@@ -791,7 +791,7 @@ class TestRecorderSpecIntegrity:
         mgr.start(spec)
 
         call_kwargs = mock_podman.create_and_start.call_args.kwargs
-        assert call_kwargs["mem_limit"] == "512m"
+        assert call_kwargs["mem_limit"] == "256m"
         assert call_kwargs["cpu_quota"] == 100_000  # 1.0 * 100_000
         assert call_kwargs["oom_score_adj"] == -999
 

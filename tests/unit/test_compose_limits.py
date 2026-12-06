@@ -3,7 +3,9 @@
 Tier 2 containers run with the limits of the Controller (``SYSTEM_WORKERS``,
 ``RecorderEnvConfig``); their ``managed`` blocks in ``compose.yml`` are
 templates and must say the same.  Tier 1 containers run with the limits in
-``compose.yml``.
+``compose.yml``.  Together the limits of a default station fit the default
+board, a Raspberry Pi 5 with 4 GB (Kyell, 2026-12-06), with room left for the
+kernel, Podman and the page cache.
 """
 
 from __future__ import annotations
@@ -17,6 +19,18 @@ from silvasonic.controller.container_spec import _RECORDER_OOM_SCORE_ADJ, Record
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 _COMPOSE_FILE = Path(__file__).resolve().parents[2] / "compose.yml"
+
+#: Development tools, not part of a station's budget; they need limits all the
+#: same while they run in the default profile (R11 retires them).
+_DEV_TOOLS = {"web-mock", "db-viewer"}
+#: A one-shot that ends before every service it precedes starts.
+_ONE_SHOTS = {"database-migrate"}
+#: Microphones of a default station: one at 48 kHz, one ultrasonic.
+_RECORDERS_ON_A_DEFAULT_STATION = 2
+#: What the limits of a default station may add up to on a 4 GB board.  The
+#: board shows about 4030 MiB (the 8 GB one shows 8062 MiB); about 1.4 GiB is
+#: left for the kernel, systemd, the Podman service, conmon and the page cache.
+_DEFAULT_STATION_BUDGET_MIB = 2560
 
 
 def _services() -> dict[str, dict[str, Any]]:
@@ -68,3 +82,27 @@ class TestTemplatesSayWhatTheControllerRuns:
     def test_every_managed_block_has_a_controller_source(self) -> None:
         managed = {name for name, service in _services().items() if _managed(service)}
         assert managed == {"recorder"} | {worker.name for worker in SYSTEM_WORKERS}
+
+
+@pytest.mark.unit
+class TestDefaultStationFitsFourGigabytes:
+    """Limits are ceilings, not reservations; their sum still has to fit the board."""
+
+    def test_sum_of_limits_fits_the_budget(self) -> None:
+        services = _services()
+        tier1 = {
+            name: _mib(service["mem_limit"])
+            for name, service in services.items()
+            if not _managed(service) and name not in _DEV_TOOLS | _ONE_SHOTS
+        }
+        recorders = _RECORDERS_ON_A_DEFAULT_STATION * _mib(
+            RecorderEnvConfig().RECORDER_MEMORY_LIMIT
+        )
+        workers = sum(_mib(worker.memory_limit) for worker in SYSTEM_WORKERS)
+
+        total = sum(tier1.values()) + recorders + workers
+
+        assert total <= _DEFAULT_STATION_BUDGET_MIB, (
+            f"{total} MiB of limits on a default station: Tier 1 {tier1}, "
+            f"{_RECORDERS_ON_A_DEFAULT_STATION} Recorders {recorders}, workers {workers}"
+        )
