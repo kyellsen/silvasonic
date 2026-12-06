@@ -44,6 +44,7 @@ let selected = $derived(selection.key === `recording:${recording.id}`);
   type="button"
   class="flex min-h-14 w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-muted aria-pressed:bg-primary-soft"
   aria-pressed={selected}
+  data-recording={recording.id}
   onclick={() => selection.select({ kind: "recording", recording })}
 >
   <span class="min-w-0 flex-1">

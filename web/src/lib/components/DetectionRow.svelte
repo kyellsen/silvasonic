@@ -39,6 +39,7 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
   type="button"
   class="flex min-h-14 w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-muted aria-pressed:bg-primary-soft"
   aria-pressed={selected}
+  data-detection={detection.id}
   onclick={() => selection.select({ kind: "detection", detection })}
 >
   <span class="min-w-0 flex-1">
