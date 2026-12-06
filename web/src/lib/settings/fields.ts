@@ -81,6 +81,8 @@ const NULL_WORDS: Record<string, () => string> = {
 /** What `0` means for a field, where it is no quantity. */
 const ZERO_WORDS: Record<string, () => string> = {
   "storage.wal_checkpoint_interval_s": () => m.settings_value_never(),
+  // 0 days keeps every detection, as `null` does (openapi.yaml, `StorageSettings`).
+  "storage.detection_max_age_days": () => m.settings_value_keep(),
 };
 
 /** A day without a time (`2026-12-06`), as the station stores a date. */
