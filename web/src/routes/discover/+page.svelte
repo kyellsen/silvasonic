@@ -96,7 +96,7 @@ function load(): void {
   const to = range.window.to.toISOString();
   const category = categoryOf(chosen.group);
   loadSpecies(from, to, chosen);
-  void listing.load((cursor) =>
+  void listing.load((cursor, signal) =>
     call(
       api.GET("/detections", {
         params: {
@@ -112,6 +112,7 @@ function load(): void {
             cursor,
           },
         },
+        signal,
       }),
     ),
   );
@@ -124,6 +125,9 @@ $effect(() => {
   void key;
   untrack(load);
 });
+
+// Leaving the page calls off the list's request still under way.
+$effect(() => () => listing.abort());
 
 function hrefOf(change: Partial<Filters>): string {
   const search = withFilters(page.url.searchParams, { ...filters, ...change }).toString();
