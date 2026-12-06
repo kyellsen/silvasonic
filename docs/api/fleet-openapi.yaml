@@ -6,8 +6,12 @@ info:
   description: |
     **Status: partial — design draft of stage 1** (ADR-0047, Proposed). The
     fleet server (`services/fleet`) implements every `core` operation,
-    raises and resolves the alerts and sends their messages. No station
-    reports yet, and the Console does not exist.
+    raises and resolves the alerts and sends their messages, and its second
+    listener serves the Console's static build. The Console is the Station
+    app facing a fleet server: it generates a client from this contract,
+    knows a fleet server by the capability `fleet` in `GET /info` and opens
+    with the list of stations; a station's own view and the station tokens
+    are not built yet. No station reports yet.
 
     Stage 1 is overview and alarm: a station reports its status, the fleet
     server keeps it and tells when a station falls silent or a microphone
@@ -68,6 +72,18 @@ info:
     then the fleet server's reverse proxy asks for one login in front of
     everything but `POST /reports`, `GET /info` and `GET /health`, and that
     login holds every role.
+
+    A browser sends that login with every request, also with one a foreign
+    page starts. So the listener for reading and administration answers a
+    request with any method but `GET`, `HEAD` and `OPTIONS` with `403` and
+    code `csrf_rejected` unless it carries `X-Silvasonic-Csrf: 1`, as the
+    Console sends it, and comes from the same origin by `Sec-Fetch-Site`
+    or, without it, by `Origin`, as ADR-0034 sets for a station's session.
+    It answers only the host names its operator lists, and any other `Host`
+    with `400` and code `invalid_host`, so a page that reaches it under a
+    foreign name (DNS rebinding) gets nothing. `POST /reports` carries a
+    station token and is exempt from both; the public listener has neither
+    check.
   license:
     name: See LICENCE in the repository
     url: https://github.com/kyellsen/silvasonic/blob/main/LICENCE
@@ -222,6 +238,7 @@ paths:
       x-required-role: admin
       responses:
         '204': {description: Deleted}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
   /stations/{station_id}/reports:
@@ -293,6 +310,7 @@ paths:
       parameters: [{$ref: 'openapi.yaml#/components/parameters/AlertId'}]
       responses:
         '200': {description: Acknowledged, content: {application/json: {schema: {$ref: '#/components/schemas/FleetAlert'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
 
@@ -320,6 +338,7 @@ paths:
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreate'}}}}
       responses:
         '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreated'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
@@ -334,6 +353,7 @@ paths:
       parameters: [{$ref: 'openapi.yaml#/components/parameters/TokenId'}]
       responses:
         '204': {description: Revoked}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
 
@@ -349,6 +369,11 @@ components:
 
   parameters:
     StationId: {name: station_id, in: path, required: true, description: The station's own identifier (`Station.id`), schema: {$ref: 'openapi.yaml#/components/schemas/Uuid'}}
+
+  responses:
+    CsrfRejected:
+      description: '`X-Silvasonic-Csrf: 1` is missing, or the request comes from another origin (`csrf_rejected`)'
+      content: {application/problem+json: {schema: {$ref: 'openapi.yaml#/components/schemas/Problem'}}}
 
   schemas:
     # ───── what a station sends ─────

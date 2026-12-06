@@ -114,7 +114,8 @@ jobs:
           # during fixture setup (pytest-timeout = 30s).
           podman pull docker.io/library/redis:8-alpine &
           # The two stages of the gateway image (services/gateway/Containerfile),
-          # which `just build` builds and the gateway smoke tests run.
+          # which `just build` builds and the gateway smoke tests run. The
+          # fleet server's image builds the app with the same Node.
           podman pull docker.io/library/caddy:2-alpine &
           podman pull docker.io/library/node:26-alpine &
           # MinIO's own image is gone; the reference is test_rclone_minio.py's

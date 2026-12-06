@@ -103,11 +103,24 @@ class TestThePublicListener:
 def _settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: Any
 ) -> FleetServerSettings:
-    for name in ("HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT"):
+    for name in ("HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT", "ADMIN_HOSTNAMES", "CONSOLE_DIR"):
         monkeypatch.delenv(f"SILVASONIC_FLEET_SERVER_{name}", raising=False)
     # Port 0: the system picks a free port for each listener.
     defaults: dict[str, Any] = {"DB_PATH": tmp_path / "fleet.db", "PORT": 0, "ADMIN_PORT": 0}
     return FleetServerSettings(**(defaults | values))
+
+
+async def _raw(host: str, port: int, request: bytes) -> tuple[int, bytes]:
+    """Send ``request`` as it is, over a socket; the status and the first bytes of the answer."""
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(request)
+        await writer.drain()
+        answer = await asyncio.wait_for(reader.read(65536), 10)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return int(answer.split(b" ", 2)[1]), answer
 
 
 async def _started(listeners: Listeners) -> asyncio.Task[None]:
@@ -145,6 +158,36 @@ class TestTwoSockets:
         finally:
             listeners.stop()
             await task
+
+    async def test_the_admin_listener_refuses_a_foreign_name_and_a_raw_api_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Over the parser the listener runs, not only through ASGITransport."""
+        build = tmp_path / "console"
+        build.mkdir()
+        (build / "index.html").write_text("<!doctype html><title>Console</title>")
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1", CONSOLE_DIR=build)
+        listeners = Listeners(FleetServer(settings, notifier=Outbox()))
+        task = await _started(listeners)
+        try:
+            host, port = Listeners.address(listeners.admin)
+            page = await _raw(host, port, b"GET /stations HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            foreign = await _raw(
+                host, port, b"GET /stations HTTP/1.1\r\nHost: attacker.example:8001\r\n\r\n"
+            )
+            dots = await _raw(
+                host, port, b"GET /%2e%2e/api/v1/stations HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+        finally:
+            listeners.stop()
+            await task
+
+        assert page[0] == 200
+        assert b"text/html" in page[1]
+        assert foreign[0] == 400
+        assert b"invalid_host" in foreign[1]
+        assert dots[0] == 404
+        assert b"application/problem+json" in dots[1]
 
     async def test_the_public_listener_holds_a_bounded_number_of_connections(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

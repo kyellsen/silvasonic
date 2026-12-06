@@ -1,3 +1,26 @@
+# The fleet server with the Console's static build inside (ADR-0047).
+
+# Stage 1: build the app (web/) to static files, as the Gateway does
+# (services/gateway/Containerfile). The files are the same for every
+# platform, so this stage runs on the build machine's own platform: an arm64
+# image built on another machine needs no emulation for Node.
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26-alpine AS web
+
+WORKDIR /web
+
+# pnpm in the version web/package.json names (`packageManager`).
+RUN npm install --global pnpm@12.18.0
+
+# Dependencies first, so a change to the sources keeps this layer. The design
+# tokens are a linked package inside the tree (web/vendor/arbo-design).
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+COPY web/vendor/ vendor/
+RUN pnpm install --frozen-lockfile
+
+COPY web/ ./
+RUN pnpm run build
+
+# Stage 2: the server.
 FROM python:3.14-slim-trixie
 
 WORKDIR /app
@@ -27,6 +50,11 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 # The database lives here, on a volume or a bind mount (deploy/fleet/).
 RUN mkdir -p /data/fleet
+
+# The Console, served by the listener for reading and administration
+# (SILVASONIC_FLEET_SERVER_CONSOLE_DIR). Last, so a change to web/ keeps the
+# Python layers.
+COPY --from=web /web/build /srv/console
 
 # 8000: reports, info, health (public). 8001: reading and administration.
 EXPOSE 8000 8001
