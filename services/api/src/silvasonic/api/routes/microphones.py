@@ -50,9 +50,9 @@ from pydantic import ValidationError
 from silvasonic.api.activity import activity_of
 from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats
-from silvasonic.api.problems import ApiError, invalid_parameter, not_found
 from silvasonic.api.routes.microphone_profiles import log_unreadable, profile_document
 from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
+from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.database.models import Microphone, MicrophoneProfile, Recording
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1

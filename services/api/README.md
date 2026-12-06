@@ -92,7 +92,7 @@
 
 ## 6. Technology Stack
 
-*   **Framework:** `fastapi` on Uvicorn, with the `ServiceContext` lifespan (ADR-0019) for logging, heartbeat and resource metrics.
+*   **Framework:** `fastapi` on Uvicorn, with the `ServiceContext` lifespan (ADR-0019) for logging, heartbeat and resource metrics. Problem documents, request ids, paging and parameters come from the `silvasonic-apikit` package (`packages/apikit`), which the fleet server shares.
 *   **Database:** `sqlalchemy` async with `aiosqlite`, through `silvasonic.core.database` (read-only engine).
 *   **Spectrograms:** `numpy` (short-time FFT); WAV read with the standard library's `wave`, PNG written with `zlib`.
 *   **Shapes:** the response models in `silvasonic.core.schemas.api` (AGENTS.md §8).

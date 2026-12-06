@@ -29,7 +29,7 @@ from typing import IO
 import anyio
 from anyio import to_thread
 from fastapi import Request
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from starlette.responses import Response, StreamingResponse
 
 #: Bytes read from disk per chunk of a response.

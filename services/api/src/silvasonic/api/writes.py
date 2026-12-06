@@ -24,7 +24,7 @@ from typing import Annotated, Any
 
 import structlog
 from fastapi import Depends, Request
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 

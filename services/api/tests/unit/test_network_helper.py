@@ -17,7 +17,7 @@ import pytest
 import structlog
 from pydantic import SecretStr
 from silvasonic.api.network_helper import NetworkHelper
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas import network
 from silvasonic.test_utils.network_helper import (
     FakeNetworkHelper,
