@@ -1,7 +1,7 @@
 // The words of the station's live state, as the station menu and the
 // accessible name of the status dot say them (web_interface_shell.md §2).
 import { m } from "#lib/paraglide/messages.js";
-import type { Dot } from "./station.svelte.ts";
+import type { Dot } from "./dot.ts";
 
 export function dotLabel(dot: Dot): string {
   switch (dot) {

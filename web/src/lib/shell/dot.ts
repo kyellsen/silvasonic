@@ -1,0 +1,20 @@
+// The status dot of a station: from its live status alone, so that the
+// Station app's header and the Console's list of stations judge alike.
+import type { Schemas } from "#lib/api/client.ts";
+
+/** The status dot of the header (web_interface_shell.md §2). `unknown`: the station does not report live status. */
+export type Dot = "ok" | "degraded" | "error" | "unknown";
+
+/**
+ * The dot for a live status: green while every expected microphone records
+ * and the clock is synchronised, amber when a microphone does not record or
+ * the clock is not synchronised, red when no microphone records. A station
+ * that expects no microphone records nothing either: red, never green.
+ */
+export function dotOf(status: Schemas["StationStatus"] | null): Dot {
+  if (!status) return "unknown";
+  const { recording_count, expected_count } = status.recording;
+  if (recording_count === 0) return "error";
+  if (recording_count < expected_count || status.clock.synced === false) return "degraded";
+  return "ok";
+}
