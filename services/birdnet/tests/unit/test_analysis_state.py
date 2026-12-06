@@ -219,7 +219,7 @@ class TestSpeciesEnrichment:
         """A station without internet: the lookup never returns, the recording is done."""
         lookup_started = asyncio.Event()
 
-        async def hang(*_args: Any) -> None:
+        async def hang(*_args: Any, **_kwargs: Any) -> None:
             lookup_started.set()
             await asyncio.Event().wait()
 

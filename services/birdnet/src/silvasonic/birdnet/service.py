@@ -24,7 +24,6 @@ from silvasonic.birdnet.engine import (
     load_range_model,
     resample,
 )
-from silvasonic.birdnet.enrichment_task import EnrichmentTask
 from silvasonic.birdnet.labels import LabelTable, read_label_table
 from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
@@ -33,6 +32,7 @@ from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.database.session import get_session
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
     CLAIM_LEASE,
     REASON_FILE_MISSING,
@@ -255,7 +255,9 @@ class BirdNETService(SilvaService):
         self.stats = BirdnetStats()
 
         # Wikipedia lookups run in a task of their own, never in the analysis loop
-        self.enrichment = EnrichmentTask(Path(env_settings.WORKSPACE_DIR))
+        self.enrichment = EnrichmentTask(
+            Path(env_settings.WORKSPACE_DIR), ANALYZER_KEY, label_species_id
+        )
 
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
