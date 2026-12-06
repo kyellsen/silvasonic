@@ -53,6 +53,8 @@ stream:
   segment_duration_s: 15
 """
 
+OTHER = PROFILE.replace("guard_test", "other_test").replace("gain_db: 0.0", "gain_db: 6.0")
+
 # Two models, one dummy-serial suffix: both derive "guard-test-tea".
 FIRST = DeviceInfo(
     alsa_card_index=60,
@@ -134,6 +136,7 @@ class Station:
         profiles = tmp_path / "profiles"
         profiles.mkdir()
         (profiles / "guard_test.yml").write_text(PROFILE)
+        (profiles / "other_test.yml").write_text(OTHER)
         async with self.sessions() as session:
             await ProfileBootstrapper(profiles_dir=profiles).seed(session)
             await upsert_microphone(
@@ -171,8 +174,12 @@ class Station:
 
 
 @pytest.fixture
-async def station(tmp_path: Path, station_db: Path) -> AsyncIterator[Station]:
+async def station(
+    tmp_path: Path, station_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Station]:
     """The seeded station after its first cycle: the first microphone records."""
+    monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(tmp_path / "workspace"))
+    monkeypatch.delenv("SILVASONIC_RECORDER_WORKSPACE_LOCAL", raising=False)
     engine = create_station_engine(station_db)
     built = Station(engine)
     await built.seed(tmp_path)
@@ -226,12 +233,12 @@ class TestAProfileFromTheApi:
 
 
 class TestAStaleName:
-    """A stored name that no longer fits the profile never takes another's (R4 case)."""
+    """A stored name of another profile is the microphone's own: it records under it."""
 
-    async def test_the_holder_keeps_its_recorder_and_the_other_waits(
+    async def test_it_records_under_its_stored_name_and_takes_nobody_elses(
         self, station: Station
     ) -> None:
-        # A name left from another profile: the derived name is the first's.
+        # The derived name would be the first microphone's.
         await station.write(
             CHEAP,
             profile_slug="guard_test",
@@ -239,31 +246,77 @@ class TestAStaleName:
             workspace_name="old-profile-tea",
         )
 
-        with patch("silvasonic.controller.reconciler.log") as log:
-            await station.cycle(scan=None)
-            await station.cycle(scan=False)
+        await station.cycle(scan=None)
+        await station.cycle(scan=False)
+        await station.cycle()
 
-        assert station.stopped == []
-        assert station.started_for(CHEAP) == []
+        assert await station.workspace_name(CHEAP) == "old-profile-tea"
+        assert station.started_for(CHEAP) == ["silvasonic-recorder-old-profile-tea"]
         assert station.started_for(FIRST) == [FIRST_RECORDER]
-        held = [
-            c.kwargs
-            for c in log.warning.call_args_list
-            if c.args[0] == "reconciler.workspace_name_unclaimed"
-        ]
-        assert held == [
-            {
-                "hardware_id": CHEAP.stable_device_id,
-                "stored": "old-profile-tea",
-                "container": FIRST_RECORDER,
-            }
-        ]
-
-        await station.cycle()  # the scan claims a name of its own
-
-        assert await station.workspace_name(CHEAP) == "guard-test-tea-2"
-        assert station.started_for(CHEAP) == [f"{FIRST_RECORDER}-2"]
         assert station.stopped == []
+
+
+def _record_a_segment(tmp_path: Path, workspace: str) -> Path:
+    """A segment the Indexer has not listed yet, as the Recorder leaves it."""
+    stream = tmp_path / "workspace" / "recorder" / workspace / "data" / "raw"
+    stream.mkdir(parents=True, exist_ok=True)
+    segment = stream / "2026-12-06T10-00-00Z_15s_1a2b3c4d_00000000.wav"
+    segment.write_bytes(b"RIFF")
+    return segment
+
+
+class TestAProfileChange:
+    """A changed profile never moves the name, and never leaves the microphone standing."""
+
+    async def _switch_off_change_switch_on(self, station: Station) -> None:
+        await station.write(FIRST, enabled=False)
+        await station.cycle()
+        assert station.stopped == [FIRST_RECORDER]
+        await station.write(FIRST, profile_slug="other_test")
+        await station.cycle()
+        await station.write(FIRST, enabled=True)
+        await station.cycle()
+
+    async def test_without_recordings(self, station: Station) -> None:
+        await self._switch_off_change_switch_on(station)
+
+        assert await station.workspace_name(FIRST) == "guard-test-tea"
+        assert station.started_for(FIRST) == [FIRST_RECORDER, FIRST_RECORDER]
+        assert station.started[-1].labels["io.silvasonic.profile"] == "other_test"
+        assert set(station.running) == {FIRST_RECORDER}
+
+    async def test_with_segments_not_indexed_yet(self, station: Station, tmp_path: Path) -> None:
+        segment = _record_a_segment(tmp_path, "guard-test-tea")
+
+        await self._switch_off_change_switch_on(station)
+
+        assert await station.workspace_name(FIRST) == "guard-test-tea"
+        assert station.started_for(FIRST) == [FIRST_RECORDER, FIRST_RECORDER]
+        assert segment.exists()  # still under the name the Indexer resolves
+
+    async def test_while_recording(self, station: Station) -> None:
+        """The race the API cannot see: the Recorder restarts with the new config."""
+        await station.write(FIRST, profile_slug="other_test")
+
+        for _ in range(3):
+            await station.cycle()
+
+        assert await station.workspace_name(FIRST) == "guard-test-tea"
+        assert station.stopped == [FIRST_RECORDER]
+        assert station.started_for(FIRST) == [FIRST_RECORDER, FIRST_RECORDER]
+        assert FIRST_RECORDER in station.running
+
+    async def test_a_removed_profile_keeps_the_name(self, station: Station) -> None:
+        await station.write(FIRST, enabled=False)
+        await station.cycle()
+        await station.write(FIRST, profile_slug=None, enrollment_state="pending")
+        await station.cycle()
+
+        assert await station.workspace_name(FIRST) == "guard-test-tea"
+        # Nobody else inherits the name and the segments under it.
+        await station.write(CHEAP, profile_slug="guard_test", enrollment_state="enrolled")
+        await station.cycle()
+        assert await station.workspace_name(CHEAP) == "guard-test-tea-2"
 
 
 class TestTheScanRespectsIgnored:

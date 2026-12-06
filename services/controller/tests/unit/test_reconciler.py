@@ -175,13 +175,13 @@ class TestMicrophoneStateEvaluator:
         # K-01: the reconciler keeps this microphone's running Recorder
         assert evaluator.failed_hardware_ids == {"broken-mic"}
 
-    async def test_a_name_the_scan_has_not_stored_is_held(self) -> None:
-        """No spec until the scan stored the spec's name: none yet, or another one."""
+    async def test_only_a_missing_name_is_held(self) -> None:
+        """No spec before the scan stored a name; a stored name of another profile is used."""
         profile = MagicMock()
         profile.slug = "p"
         evaluator = MicrophoneStateEvaluator()
 
-        for stored in (None, "old-profile-tea"):
+        for stored, held in ((None, True), ("old-profile-tea", False)):
             device = MagicMock()
             device.hardware_id = "mic-01"
             device.profile_slug = "p"
@@ -193,9 +193,43 @@ class TestMicrophoneStateEvaluator:
             ):
                 specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-            assert specs == []
-            # Held like a failed spec: a Recorder running for it is never stopped.
-            assert evaluator.failed_hardware_ids == {"mic-01"}
+            assert (specs == []) is held
+            assert evaluator.failed_hardware_ids == ({"mic-01"} if held else set())
+
+    async def test_each_hold_warns_once_it_outlasts_a_scan(self) -> None:
+        """Info on entry, a warning after a few cycles, and again after a release (M2, L5)."""
+        from silvasonic.controller.reconciler import HELD_WARN_CYCLES
+
+        profile = MagicMock()
+        profile.slug = "p"
+        device = MagicMock()
+        device.hardware_id = "mic-01"
+        device.profile_slug = "p"
+        evaluator = MicrophoneStateEvaluator()
+
+        async def cycle(stored: str | None) -> None:
+            device.workspace_name = stored
+            session = FakeSession(microphones=[device], profile=profile)
+            with patch(
+                "silvasonic.controller.reconciler.build_recorder_spec",
+                return_value=_make_spec(),
+            ):
+                await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        with patch("silvasonic.controller.reconciler.log") as log:
+            for stored in [None] * (HELD_WARN_CYCLES + 2) + ["p-tea"] + [None] * HELD_WARN_CYCLES:
+                await cycle(stored)
+
+        def calls(level: MagicMock, event: str) -> list[int]:
+            return [c.kwargs["cycles"] for c in level.call_args_list if c.args[0] == event]
+
+        unclaimed = "reconciler.workspace_name_unclaimed"
+        assert calls(log.warning, unclaimed) == [HELD_WARN_CYCLES, HELD_WARN_CYCLES]
+        assert calls(log.info, unclaimed) == [1, 1]
+        released = [
+            c for c in log.info.call_args_list if c.args[0] == "reconciler.microphone_released"
+        ]
+        assert len(released) == 1
 
     async def test_two_specs_of_one_name_are_never_merged(self) -> None:
         """A name claimed twice holds both microphones; neither replaces the other."""

@@ -83,13 +83,16 @@ async def _claim_workspace_name(
     the same name (two models with one dummy serial under ``generic_usb``,
     serials ending in the same 4 characters, an old 4-character hub name),
     and the commit would then fail the scan for every device (K-02). The
-    numbered name is stored here; ``generate_workspace_name`` keeps it.
+    numbered name is stored here.
+
+    A name is claimed once.  After that it is the microphone's identity:
+    a changed or removed profile never moves or frees it, so the Recorder's
+    container, its workspace and the Indexer's lookup stay where its
+    segments are (``generate_workspace_name``).
     """
-    if not microphone.profile_slug:
+    if not microphone.profile_slug or microphone.workspace_name:
         return
     name = generate_workspace_name(microphone.profile_slug, microphone)
-    if name == microphone.workspace_name:
-        return
     if not await _workspace_name_taken(session, microphone, name):
         microphone.workspace_name = name
         return
