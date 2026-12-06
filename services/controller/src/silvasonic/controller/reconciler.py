@@ -22,7 +22,7 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     Tier2ServiceSpec,
     build_recorder_spec,
-    generate_workspace_name,
+    generate_recorder_container_name,
 )
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
@@ -99,15 +99,30 @@ class MicrophoneStateEvaluator:
     - ``enabled == True``
     - ``enrollment_state == "enrolled"``
     - ``profile_slug IS NOT NULL``
+
+    Two more conditions keep a Recorder out of another microphone's container
+    name and workspace directory:
+
+    - The spec's name is the one the scan stored in ``workspace_name``:
+      the scan claims it, numbered if another microphone holds the derived
+      name (K-02).  A profile written by the Station API in its own
+      transaction, a first one or a changed one, waits for the next scan,
+      about a second.
+    - No two specs share a name.  With the rule above and the UNIQUE
+      ``workspace_name`` this cannot happen; if it does, every claimant is
+      logged and held, never merged into one spec.
     """
 
-    # Hardware ids of the eligible microphones whose spec failed to build in
-    # the latest `evaluate()`; the reconciler leaves their Recorders running.
+    # Hardware ids of the eligible microphones the latest `evaluate()` gave no
+    # spec: their spec failed to build, their workspace name is not claimed
+    # yet, or another microphone holds their name.  The reconciler leaves
+    # their running Recorders as they are, never stops them.
     failed_hardware_ids: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
-        """Initialize with empty rate-limiting set for missing profiles."""
+        """Initialize with empty rate-limiting sets for warnings."""
         self._warned_profiles: set[str] = set()
+        self._warned_held: set[str] = set()
 
     async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
         """Query eligible microphones and build Tier2ServiceSpecs.
@@ -126,7 +141,7 @@ class MicrophoneStateEvaluator:
         result = await session.execute(stmt)
         microphones = result.scalars().all()
 
-        specs: list[Tier2ServiceSpec] = []
+        built: list[tuple[Microphone, Tier2ServiceSpec]] = []
         failed: set[str] = set()
 
         for microphone in microphones:
@@ -151,7 +166,6 @@ class MicrophoneStateEvaluator:
 
             try:
                 spec = build_recorder_spec(microphone, profile)
-                specs.append(spec)
             except Exception:
                 # A profile whose config no longer validates must not stop a
                 # Recorder still running on an earlier config (K-01)
@@ -160,10 +174,61 @@ class MicrophoneStateEvaluator:
                     "reconciler.spec_build_failed",
                     hardware_id=microphone.hardware_id,
                 )
+                continue
 
+            stored = microphone.workspace_name
+            if not stored or spec.name != generate_recorder_container_name(stored):
+                failed.add(microphone.hardware_id)
+                self._warn_held(
+                    "reconciler.workspace_name_unclaimed",
+                    microphone,
+                    stored=stored,
+                    container=spec.name,
+                )
+                continue
+            built.append((microphone, spec))
+
+        specs = self._one_spec_per_name(built, failed)
         self.failed_hardware_ids = frozenset(failed)
         log.debug("reconciler.evaluated", eligible_count=len(specs))
         return specs
+
+    def _one_spec_per_name(
+        self, built: list[tuple[Microphone, Tier2ServiceSpec]], held: set[str]
+    ) -> list[Tier2ServiceSpec]:
+        """Never two Recorders under one container name and workspace.
+
+        ``sync_state`` keys the desired state by name, so a second spec of a
+        name would silently replace the first: another microphone's audio in
+        this one's workspace, and its Recorder restarted.  Every spec here
+        carries the name its microphone stored, and ``workspace_name`` is
+        UNIQUE, so a name twice means the database cannot tell the owner:
+        all claimants are added to ``held``, and their Recorders keep running.
+        """
+        by_name: dict[str, list[tuple[Microphone, Tier2ServiceSpec]]] = {}
+        for microphone, spec in built:
+            by_name.setdefault(spec.name, []).append((microphone, spec))
+        specs: list[Tier2ServiceSpec] = []
+        for name, claimants in by_name.items():
+            if len(claimants) == 1:
+                specs.append(claimants[0][1])
+                continue
+            for microphone, _spec in claimants:
+                held.add(microphone.hardware_id)
+                self._warn_held(
+                    "reconciler.workspace_name_claimed_twice",
+                    microphone,
+                    container=name,
+                    claimants=sorted(m.hardware_id for m, _ in claimants),
+                )
+        return specs
+
+    def _warn_held(self, event: str, microphone: Microphone, **facts: object) -> None:
+        """Log a held microphone once per reason, then at debug level."""
+        key = f"{event}:{microphone.hardware_id}"
+        emit = log.debug if key in self._warned_held else log.warning
+        self._warned_held.add(key)
+        emit(event, hardware_id=microphone.hardware_id, **facts)
 
 
 class ReconciliationLoop:
@@ -502,12 +567,16 @@ class ReconciliationLoop:
         # Removed after the sync: a worker's stop never delays a Recorder's start
         worker_removals, self._worker_removals = self._worker_removals, []
 
-        # Step 3.6: A microphone whose spec failed to build has no desired
-        # spec, so `sync_state` would stop its Recorder as orphaned. Hide that
-        # Recorder from the sync instead: it keeps recording (K-01).
+        # Step 3.6: A microphone the evaluator held (spec failed to build,
+        # workspace name not claimed or held by another) has no desired spec,
+        # so `sync_state` would stop its Recorder as orphaned. Hide that
+        # Recorder from the sync instead: it keeps recording (K-01).  A
+        # container under a name another microphone's spec wants stays in the
+        # sync, so that name goes back to its owner.
         kept = self._evaluator.failed_hardware_ids
         if kept:
-            actual = [c for c in actual if _device_id(c) not in kept]
+            wanted = {spec.name for spec in desired}
+            actual = [c for c in actual if _device_id(c) not in kept or c.get("name") in wanted]
         # Without a card list nothing says a microphone is gone: a running
         # Recorder without a desired spec is hidden from the sync, not
         # stopped as orphaned.
@@ -829,19 +898,13 @@ class ReconciliationLoop:
                 profile_slug = None
                 enrollment = "pending"
 
-            microphone = await upsert_microphone(
+            # Also claims the workspace name the Processor's Indexer resolves.
+            await upsert_microphone(
                 device_info,
                 session,
                 profile_slug=profile_slug,
                 enrollment_state=enrollment,
             )
-
-            # Persist workspace_name for the Processor Indexer cross-service contract.
-            # Only set when a profile is assigned (enrolled microphones get workspace dirs).
-            if microphone.profile_slug:
-                ws = generate_workspace_name(microphone.profile_slug, microphone)
-                if microphone.workspace_name != ws:
-                    microphone.workspace_name = ws
 
     async def _mark_disconnected_microphones(
         self,
