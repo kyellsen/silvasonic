@@ -261,3 +261,48 @@ class TestLogForwarderRealPodman:
             assert messages == ["one", "two"]
             mock_log.warning.assert_not_called()
             assert mock_log.info.call_args.args[0] == "log_forwarder.stream_ended"
+
+
+def _capturing_payloads() -> tuple[AsyncMock, list[dict[str, Any]]]:
+    payloads: list[dict[str, Any]] = []
+
+    async def capture(channel: str, data: str) -> int:
+        payloads.append(json.loads(data))
+        return 0
+
+    redis = AsyncMock()
+    redis.publish = capture
+    return redis, payloads
+
+
+@pytest.mark.integration
+class TestLongLinesRealPodman:
+    """A JSON line longer than conmon's 8 KiB buffer, through the real logs endpoint."""
+
+    @pytest.mark.parametrize("log_driver", ["k8s-file", "journald"])
+    async def test_a_20_kib_json_line_arrives_as_one_structured_line(
+        self, podman: PodmanClient, shell_image: str, log_driver: str
+    ) -> None:
+        size = 20 * 1024
+        script = (
+            f"sleep 1; head -c {size} /dev/zero | tr '\\0' A > /tmp/pad; "
+            'printf \'{"event":"big","level":"error","pad":"\'; cat /tmp/pad; '
+            'printf \'"}\\n\'; printf \'{"event":"after","level":"info"}\\n\''
+        )
+        with _throwaway_container(podman, shell_image, script, log_driver) as container:
+            forwarder, _ = _forwarder_for(container)
+            redis, payloads = _capturing_payloads()
+            await asyncio.wait_for(
+                forwarder._follow_container(
+                    name=container.name, service="t", instance_id="t", redis=redis
+                ),
+                timeout=30,
+            )
+
+        assert [p["message"] for p in payloads] == ["big", "after"], [
+            str(p["message"])[:60] for p in payloads
+        ]
+        big = payloads[0]
+        assert big["level"] == "error"
+        assert big["fields"]["truncated_fields"] == ["pad"]
+        assert not any(p["level"] == "raw" for p in payloads)

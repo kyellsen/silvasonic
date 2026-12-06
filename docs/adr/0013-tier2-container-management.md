@@ -59,6 +59,9 @@ Tier 2 containers join the **same custom network** as Tier 1 services (`SILVASON
 *   **Controller crash or restart:** Tier 2 containers **keep running** independently. On restart, the Controller reconciles via label query, adopts existing containers without restarting them.
 *   **Priority:** Data Capture Integrity > Clean Shutdown. A Recorder must never be interrupted by a Controller restart.
 
+> [!NOTE]
+> **Amended 2026-12-06 (AS-IS):** the Recorders keep `on-failure` with 5 retries. The analysis workers have the restart policy `no`: the reconciler is the only one that restarts them, and it holds back a worker that keeps ending soon after its start (start backoff). Measured on 2026-12-06, Podman restarted an ended container five times at once before the reconciler first saw it gone, so a hold followed a series of six runs, and a worker whose runs last about 20 s or more would never have been held. The price: while the Controller is down, a worker that ends stays down. See the [Controller README](../../services/controller/README.md), *Who restarts a container that ends*.
+
 ### 2.5. Resource Limits & QoS
 
 Every `containers.run()` call **MUST** include resource limit parameters (`memory_limit`, `cpu_quota`, `oom_score_adj`). See [ADR-0020](0020-resource-limits-qos.md) for the full resource budget and OOM priority hierarchy.

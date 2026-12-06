@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from silvasonic.core.schemas.alerts import Severity
@@ -230,7 +230,11 @@ class StationStatus(BaseModel):
     analysis: AnalysisSummary
     sync: SyncSummary
     alerts: AlertCounts
-    components: list[ComponentStatus]
+    # A list of models that a station's report carries stops validating at its
+    # first invalid item (fail_fast): a quarter MiB of invalid items made over
+    # a million errors and held the fleet server for seconds (2026-12-06).  A
+    # comment, not the docstring: that is the Station API's schema description.
+    components: Annotated[list[ComponentStatus], Field(fail_fast=True)]
 
 
 # --- Microphones ---------------------------------------------------------------
@@ -316,6 +320,9 @@ class AnalysisState(BaseModel):
     detection_count: int | None = None
     #: The analyzer's activity trigger fired; ``None`` without a trigger or a result.
     activity: bool | None = None
+    #: The model that gave up (its ``model`` setting key), on ``failed`` with
+    #: ``attempts_exhausted`` only; ``None`` otherwise and for older entries.
+    model: str | None = None
 
 
 class Recording(BaseModel):
@@ -434,7 +441,8 @@ class DetectionTimeline(BaseModel):
 
     bucket: str
     timezone: str
-    items: list[TimelineBucket]
+    # Stops at the first invalid item, like StationStatus.components.
+    items: Annotated[list[TimelineBucket], Field(fail_fast=True)]
 
 
 class HeatmapCell(BaseModel):

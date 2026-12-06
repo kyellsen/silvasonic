@@ -42,6 +42,15 @@ class RestartPolicy(BaseModel):
     max_retry_count: int = Field(default=5, description="Maximum restart attempts")
 
 
+#: Workers are restarted by the reconciler only, which holds back one that
+#: keeps ending soon after its start (``start_backoff.py``).  Podman's
+#: ``on-failure`` would restart it at once, up to five times, before the
+#: reconciler sees it gone, and a series of runs that long counts as a long
+#: run, so the hold would never apply.  The price: while the Controller is
+#: down, an ended worker stays down.  A Recorder keeps ``on-failure``.
+WORKER_RESTART_POLICY = RestartPolicy(name="no", max_retry_count=0)
+
+
 # ---------------------------------------------------------------------------
 # Tier2ServiceSpec
 # ---------------------------------------------------------------------------
@@ -85,7 +94,11 @@ class Tier2ServiceSpec(BaseModel):
     )
     restart_policy: RestartPolicy = Field(
         default_factory=RestartPolicy,
-        description="Restart policy (on-failure, max 5)",
+        description=(
+            "Podman's restart policy. Default on-failure, max 5: the Recorder's "
+            "(RECORDER_RESTART_MAX_RETRIES). A worker has 'no' (WORKER_RESTART_POLICY): "
+            "only the reconciler restarts it"
+        ),
     )
 
     # Resource Limits — MANDATORY (ADR-0020)
@@ -106,6 +119,11 @@ class Tier2ServiceSpec(BaseModel):
         payload = json.dumps(data, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
+
+# Every Tier 2 container logs structlog JSON (``silvasonic.core.logging``):
+# the log forwarder passes each line on with its level and fields, where the
+# console renderer's lines would arrive as ``raw`` text.  Fixed, not a setting.
+TIER2_DEVELOPMENT_MODE = "false"
 
 # What `podman run --group-add` takes to keep the host user's supplementary
 # groups in a rootless container. It is not a group name.
@@ -287,6 +305,9 @@ def build_recorder_spec(
             "SILVASONIC_RECORDER_CONFIG_JSON": runtime_payload.model_dump_json(),
             "SILVASONIC_REDIS_URL": env.REDIS_URL,
             "SILVASONIC_INSTANCE_ID": device_id,
+            # structlog JSON lines, which the log forwarder passes on with
+            # their level and fields; the console renderer is for a terminal
+            "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
             # Force PortAudio to use raw ALSA (not PulseAudio/PipeWire).
             # Prevents "Invalid sample rate" errors on hosts with desktop
             # audio stacks that cannot handle high sample rates (384kHz).
@@ -341,8 +362,6 @@ class WorkerEnvConfig(BaseSettings):
     WORKER_WORKSPACE_LOCAL: str | None = None
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    WORKER_RESTART_MAX_RETRIES: int = 5
-
 
 def build_worker_spec(
     worker: BackgroundWorker,
@@ -370,6 +389,7 @@ def build_worker_spec(
     environment = {
         "SILVASONIC_INSTANCE_ID": worker.name,
         "SILVASONIC_REDIS_URL": env.REDIS_URL,
+        "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
         "SILVASONIC_DB_PATH": str(DEFAULT_DB_PATH),
     }
 
@@ -423,7 +443,7 @@ def build_worker_spec(
             "io.silvasonic.device_id": worker.name,  # Unique singleton identifier
         },
         mounts=mounts,
-        restart_policy=RestartPolicy(max_retry_count=env.WORKER_RESTART_MAX_RETRIES),
+        restart_policy=WORKER_RESTART_POLICY,
         memory_limit=worker.memory_limit,
         cpu_limit=worker.cpu_limit,
         oom_score_adj=worker.oom_score_adj,

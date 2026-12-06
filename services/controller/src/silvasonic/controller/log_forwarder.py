@@ -35,6 +35,14 @@ How a container's log is followed:
   fails.  An empty listing therefore cancels no follow task (a stream ends
   by itself when its container stops), and resume points outlive a
   container's absence from the listing for ``RESUME_GRACE_S``.
+- A line longer than conmon's buffer (8 KiB) arrives in pieces, each a
+  frame of its own with a timestamp of its own; every piece but the last
+  lacks the final newline.  The reader puts the pieces together into one
+  line, with the first piece's timestamp, up to ``MAX_LINE_BYTES``; the rest
+  of a longer line is dropped, and the line goes out raw with its length in
+  ``fields.truncated_line``.  A JSON traceback longer than 8 KiB thus arrives
+  as one structured line, never as JSON pieces passed off as lines
+  (measured with k8s-file and journald, 2026-12-06).
 - Cancelling a follow task shuts the request's socket down, which wakes the
   blocked reader; the reader thread then closes the response and ends.
 - The request waits for its response headers at most ``_REQUEST_TIMEOUT_S``;
@@ -74,12 +82,14 @@ import re
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 import structlog
 from podman import api as podman_api
 from silvasonic.core.constants import RECONNECT_DELAY_S
+from silvasonic.core.schemas.logs import FORWARDER_NOTES, LOGGED_NOTE_PREFIX, RAW_LEVEL
 
 log = structlog.get_logger()
 
@@ -101,8 +111,38 @@ RESUME_GRACE_S: float = 600.0
 # Lines buffered between a reader thread and its follow task.
 _QUEUE_MAX_LINES: int = 1000
 
+# Longest line put together from the pieces Podman delivers a long line in;
+# the rest of a longer line is dropped and the line goes out raw, cut.
+MAX_LINE_BYTES: int = 128 * 1024
+
 # (connect, response headers) bound of a logs request, in seconds.
 _REQUEST_TIMEOUT_S: tuple[float, float] = (5.0, 10.0)
+
+# Longest JSON text of one value of a payload's ``fields`` (and of its
+# message): a longer value is replaced by its JSON text, cut, and named in
+# ``fields.truncated_fields``.
+MAX_FIELD_BYTES: int = 8 * 1024
+
+# Longest published payload: the largest entries of ``fields`` are dropped
+# until it fits, and named in ``fields.dropped_fields``.  The Station API
+# drops a payload above 64 KiB unread.
+MAX_PAYLOAD_BYTES: int = 32 * 1024
+
+# Keys of a structlog JSON line that the payload carries as fields of its
+# own; every other key goes into ``fields``.  ``service`` comes from the
+# container's label instead.
+_PAYLOAD_KEYS = frozenset(
+    {"event", "level", "timestamp", "service", "logger", "exc_info", "stack_info"}
+)
+
+# The texts of the payload itself that are cut like a value of ``fields``.
+_PAYLOAD_TEXTS = ("message", "exc_info", "stack_info")
+
+# ``truncated_fields`` and ``dropped_fields`` name at most this many keys,
+# each cut to this length, and the room kept for them in a payload.
+_MAX_NOTED_NAMES: int = 20
+_MAX_NOTED_NAME_CHARS: int = 100
+_NOTES_RESERVE_BYTES: int = 2 * (_MAX_NOTED_NAMES + 1) * (_MAX_NOTED_NAME_CHARS + 4) + 64
 
 # ``2026-12-05T22:26:17.026658000+01:00 <line>`` (libpod ``timestamps=true``)
 _TIMESTAMP_RE = re.compile(
@@ -122,7 +162,12 @@ def _parse_log_line(
 
     Attempts to parse as JSON (structlog output).  If parsing fails
     (e.g. Python traceback, startup banner), wraps the line in a
-    fallback structure with ``level: "raw"``.
+    fallback structure with ``level: "raw"``.  The keys of a structlog
+    line beside event, level, timestamp, service, logger, exc_info and
+    stack_info go into ``fields`` (``exception`` among them), unbounded
+    here: :func:`encode_payload` applies the limits.  A logged key named
+    like one of the forwarder's notes (``FORWARDER_NOTES``) is renamed
+    ``logged_<name>``.
 
     Returns:
         Dict matching the ADR-0022 log payload schema.
@@ -137,14 +182,23 @@ def _parse_log_line(
         parsed = json.loads(raw_line)
         if isinstance(parsed, dict):
             base["level"] = parsed.get("level", "info")
-            base["message"] = parsed.get("event", parsed.get("message", raw_line))
+            message_key = "event" if "event" in parsed else "message"
+            base["message"] = parsed.get(message_key, raw_line)
             base["timestamp"] = parsed.get("timestamp", _iso_now())
-            # Preserve any extra structlog fields
             for key in ("logger", "exc_info", "stack_info"):
                 if key in parsed:
                     base[key] = parsed[key]
+            fields = {
+                # A logged key may not pose as one of the forwarder's notes
+                (LOGGED_NOTE_PREFIX + key if key in FORWARDER_NOTES else key): value
+                for key, value in parsed.items()
+                if key not in _PAYLOAD_KEYS and key != message_key
+            }
+            if fields:
+                base["fields"] = fields
             return base
-    except json.JSONDecodeError, TypeError, ValueError:
+    except ValueError, TypeError, RecursionError:
+        # Not JSON, or nested deeper than the parser goes
         pass
 
     # Fallback: non-JSON line → wrap as raw
@@ -152,6 +206,176 @@ def _parse_log_line(
     base["message"] = raw_line
     base["timestamp"] = _iso_now()
     return base
+
+
+def encode_cut_line(
+    raw_line: str, line_bytes: int, *, service: str, instance_id: str, container_name: str
+) -> str:
+    """The start of a line the reader had to cut, as the JSON text to publish.
+
+    Never parsed: it goes out raw, with its full length in bytes in
+    ``fields.truncated_line``.
+    """
+    return encode_payload(
+        {
+            "service": service,
+            "instance_id": instance_id,
+            "container_name": container_name,
+            "level": RAW_LEVEL,
+            "message": raw_line,
+            "timestamp": _iso_now(),
+            "fields": {"truncated_line": line_bytes},
+        }
+    )
+
+
+def encode_line(raw_line: str, *, service: str, instance_id: str, container_name: str) -> str:
+    """One log line as the JSON text to publish; never raises.
+
+    A line that cannot be parsed or encoded at all goes out raw, cut.
+    """
+    try:
+        payload = _parse_log_line(
+            raw_line, service=service, instance_id=instance_id, container_name=container_name
+        )
+    except Exception:
+        payload = {
+            "service": service,
+            "instance_id": instance_id,
+            "container_name": container_name,
+            "level": RAW_LEVEL,
+            "message": raw_line,
+            "timestamp": _iso_now(),
+        }
+    return encode_payload(payload)
+
+
+# One encoder for every line: ``json.dumps`` with any non-default argument
+# builds a new encoder per call.
+_STRICT_JSON = json.JSONEncoder(allow_nan=False)
+
+
+def _json(value: Any) -> str | None:
+    """Strict JSON of ``value``, or ``None`` where it has none (NaN, too deep)."""
+    try:
+        return _STRICT_JSON.encode(value)
+    except ValueError, TypeError, RecursionError:
+        return None
+
+
+def _as_text(value: Any) -> str:
+    """``value`` as text for a reader, whatever it is; never raises."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str)
+    except Exception:
+        return f"<{type(value).__name__} that cannot be shown>"
+
+
+def _cut(text: str, limit: int) -> str:
+    """``text`` cut so that its JSON is at most ``limit`` bytes, ``…`` marking the cut."""
+    if len(text) <= limit // 6:  # JSON escapes a character into at most 6
+        return text
+    keep = min(len(text), limit)
+    while keep > 0:
+        candidate = text[:keep] + "…" if keep < len(text) else text
+        size = len(json.dumps(candidate))
+        if size <= limit:
+            return candidate
+        keep = keep * limit // size - 1
+    return "…"
+
+
+def _bounded(value: Any) -> tuple[Any, int, bool]:
+    """``value``, or its text cut to ``MAX_FIELD_BYTES``; its JSON size; whether it changed."""
+    encoded = _json(value)
+    if encoded is not None and len(encoded) <= MAX_FIELD_BYTES:
+        return value, len(encoded), False
+    text = _cut(encoded if encoded is not None else _as_text(value), MAX_FIELD_BYTES)
+    return text, len(json.dumps(text)), True
+
+
+def encode_payload(payload: dict[str, Any]) -> str:
+    """The payload as the JSON text to publish, within the limits; never raises.
+
+    A payload of at most ``MAX_FIELD_BYTES`` holds no value over a limit
+    and is published as it is, serialised once, as before.  A larger one:
+    every value of ``fields`` and every text of the payload above
+    ``MAX_FIELD_BYTES`` becomes its JSON text, cut; values without JSON
+    (NaN) become text; then the largest entries of ``fields`` are dropped
+    until the payload fits ``MAX_PAYLOAD_BYTES``.  What was cut or dropped
+    is named in ``fields.truncated_fields`` and ``fields.dropped_fields``.
+    """
+    encoded = _json(payload)
+    if encoded is not None and len(encoded) <= MAX_FIELD_BYTES:
+        return encoded
+    try:
+        return _encode_bounded(payload)
+    except Exception:
+        # Nothing a line holds may stop the forwarder: its routing and a cut text
+        message = _cut(_as_text(payload.get("message", "")), MAX_FIELD_BYTES)
+        fallback = {key: payload.get(key) for key in ("service", "instance_id", "container_name")}
+        fallback.update(level=RAW_LEVEL, message=message, timestamp=_iso_now())
+        return json.dumps(fallback, default=str)
+
+
+def _names(keys: list[str]) -> list[str]:
+    """At most ``_MAX_NOTED_NAMES`` key names, each cut, the rest counted."""
+    names = [key[:_MAX_NOTED_NAME_CHARS] for key in keys[:_MAX_NOTED_NAMES]]
+    if len(keys) > _MAX_NOTED_NAMES:
+        names.append(f"… {len(keys) - _MAX_NOTED_NAMES} more")
+    return names
+
+
+def _encode_bounded(payload: dict[str, Any]) -> str:
+    """The slow path of :func:`encode_payload`."""
+    bounded = {key: value for key, value in payload.items() if key != "fields"}
+    truncated: list[str] = []
+    for key in _PAYLOAD_TEXTS:
+        if key in bounded:
+            bounded[key], _, cut = _bounded(bounded[key])
+            if cut:
+                truncated.append(key)
+    for key in ("level", "timestamp", "logger"):
+        if key in bounded and _json(bounded[key]) is None:
+            bounded[key] = _cut(_as_text(bounded[key]), MAX_FIELD_BYTES)
+    fields: dict[str, Any] = {}
+    sizes: dict[str, int] = {}
+    raw_fields = payload.get("fields")
+    for key, value in raw_fields.items() if isinstance(raw_fields, dict) else ():
+        fields[key], size, cut = _bounded(value)
+        # ``"key": value, `` in the payload's JSON
+        sizes[key] = len(json.dumps(key)) + size + 4
+        if cut:
+            truncated.append(key)
+    # Drop the largest entries until the payload, with room for the notes, fits
+    budget = MAX_PAYLOAD_BYTES - len(json.dumps(bounded)) - _NOTES_RESERVE_BYTES
+    total = sum(sizes.values())
+    dropped: list[str] = []
+    for key in sorted(fields, key=lambda name: sizes[name], reverse=True):
+        if total <= budget:
+            break
+        total -= sizes[key]
+        del fields[key]
+        dropped.append(key)
+    notes: dict[str, Any] = {}
+    if truncated:
+        notes["truncated_fields"] = _names(truncated)
+    if dropped:
+        notes["dropped_fields"] = _names(dropped)
+    if fields or notes:
+        bounded["fields"] = {**fields, **notes}
+    encoded = json.dumps(bounded)
+    if len(encoded) <= MAX_PAYLOAD_BYTES:
+        return encoded
+    # The payload's own texts are each within MAX_FIELD_BYTES; without the
+    # fields and with the message cut to a quarter of that it fits
+    bounded["message"] = _cut(_as_text(bounded.get("message", "")), MAX_FIELD_BYTES // 4)
+    bounded.pop("exc_info", None)
+    bounded.pop("stack_info", None)
+    bounded["fields"] = {"dropped_fields": _names(list(sizes)), "truncated_fields": ["message"]}
+    return json.dumps(bounded)
 
 
 def _iso_now() -> str:
@@ -229,7 +453,9 @@ class _LogStream:
         name: str,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
-        self.queue: asyncio.Queue[str | _StreamEnd] = asyncio.Queue(maxsize=_QUEUE_MAX_LINES)
+        self.queue: asyncio.Queue[str | _CutLine | _StreamEnd] = asyncio.Queue(
+            maxsize=_QUEUE_MAX_LINES
+        )
         self.dropped = 0
         self._container = container
         self._params = params
@@ -289,12 +515,16 @@ class _LogStream:
             if not closed:
                 response.raise_for_status()
                 self._lift_read_timeout(response)
+                joiner = _LineJoiner()
                 for frame in podman_api.stream_frames(response):
                     if self._closed:
                         break
                     if not isinstance(frame, bytes):  # only with demux=True
                         continue
-                    for line in _frame_lines(frame):
+                    for line in joiner.feed(frame):
+                        self._hand_over(line)
+                if not self._closed:
+                    for line in joiner.flush():
                         self._hand_over(line)
         except Exception as exc:
             if not self._closed:
@@ -319,12 +549,12 @@ class _LogStream:
                 read_timeout_s=_REQUEST_TIMEOUT_S[1],
             )
 
-    def _hand_over(self, item: str | _StreamEnd) -> None:
+    def _hand_over(self, item: str | _CutLine | _StreamEnd) -> None:
         """Pass an item to the event loop (from the reader thread)."""
         with contextlib.suppress(RuntimeError):  # loop already closed
             self._loop.call_soon_threadsafe(self._offer, item)
 
-    def _offer(self, item: str | _StreamEnd) -> None:
+    def _offer(self, item: str | _CutLine | _StreamEnd) -> None:
         """Queue an item (in the event loop); drop a line when full."""
         if self.queue.full():
             if not isinstance(item, _StreamEnd):
@@ -334,6 +564,72 @@ class _LogStream:
             self.queue.get_nowait()
             self.dropped += 1
         self.queue.put_nowait(item)
+
+
+@dataclass(frozen=True)
+class _CutLine:
+    """A line longer than ``MAX_LINE_BYTES``: its start, and its full length."""
+
+    text: str
+    line_bytes: int
+
+
+class _LineJoiner:
+    r"""Put a long line together from the frames Podman delivers it in.
+
+    conmon writes a line longer than its buffer as several entries; libpod
+    sends each as a frame of its own, with its own timestamp prefix, and
+    every one but the last without the final ``\n``.  A frame without it
+    leaves its last line open; the next frame's first line continues it,
+    without its own timestamp.  At most ``max_bytes`` of a line are kept.
+    """
+
+    def __init__(self, max_bytes: int = MAX_LINE_BYTES) -> None:
+        """Start with no open line."""
+        self._max_bytes = max_bytes
+        self._pieces: list[str] = []
+        self._kept = 0
+        self._total = 0
+        self._open = False
+
+    def feed(self, frame: bytes) -> list[str | _CutLine]:
+        """The lines this frame completes."""
+        lines = _frame_lines(frame)
+        complete = frame.endswith(b"\n")
+        done: list[str | _CutLine] = []
+        for index, line in enumerate(lines):
+            if index == 0 and self._open:
+                line = _split_timestamp(line)[1]
+            self._add(line)
+            if index < len(lines) - 1 or complete:
+                done.append(self._take())
+        return done
+
+    def flush(self) -> list[str | _CutLine]:
+        """The open line, if any, at the end of the stream."""
+        return [self._take()] if self._open else []
+
+    def _add(self, piece: str) -> None:
+        self._open = True
+        encoded = piece.encode("utf-8", errors="replace")
+        self._total += len(encoded)
+        room = self._max_bytes - self._kept
+        if room <= 0:
+            return
+        if len(encoded) > room:
+            piece = encoded[:room].decode("utf-8", errors="ignore")
+            encoded = encoded[:room]
+        self._pieces.append(piece)
+        self._kept += len(encoded)
+
+    def _take(self) -> str | _CutLine:
+        text = "".join(self._pieces)
+        cut = self._total > self._kept
+        line: str | _CutLine = _CutLine(text, self._total) if cut else text
+        self._pieces = []
+        self._kept = self._total = 0
+        self._open = False
+        return line
 
 
 def _frame_lines(frame: bytes) -> list[str]:
@@ -607,7 +903,10 @@ class LogForwarder:
                             )
                         return
 
-                    line_ns, raw_line = _split_timestamp(item)
+                    line_bytes = item.line_bytes if isinstance(item, _CutLine) else None
+                    line_ns, raw_line = _split_timestamp(
+                        item.text if isinstance(item, _CutLine) else item
+                    )
                     if overlap.drop(line_ns):
                         continue  # forwarded before the re-attach
                     if line_ns is not None:
@@ -618,17 +917,14 @@ class LogForwarder:
                     if not raw_line:
                         continue
 
-                    payload = _parse_log_line(
-                        raw_line,
-                        service=service,
-                        instance_id=instance_id,
-                        container_name=name,
+                    route = {"service": service, "instance_id": instance_id, "container_name": name}
+                    message = (
+                        encode_line(raw_line, **route)
+                        if line_bytes is None
+                        else encode_cut_line(raw_line, line_bytes, **route)
                     )
                     try:
-                        await redis.publish(
-                            LOGS_CHANNEL,
-                            json.dumps(payload),
-                        )
+                        await redis.publish(LOGS_CHANNEL, message)
                     except Exception:
                         log.debug(
                             "log_forwarder.publish_failed",

@@ -481,24 +481,32 @@ class TestArchiveAlerts:
         (failing,) = [item for item in items if item["code"] == "sync.failing"]
         assert failing["params"]["reason"] == reason
 
-    @pytest.mark.parametrize("worker_said", [False, True], ids=["own flag", "worker's word"])
+    @pytest.mark.parametrize(
+        "worker_said",
+        [None, "error: config_invalid", "error: connection_error"],
+        ids=["own flag", "worker's word", "an older word"],
+    )
     async def test_a_refused_sync_section_raises_config_invalid(
-        self, client: httpx.AsyncClient, station: Station, status: StaticStatus, worker_said: bool
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        worker_said: str | None,
     ) -> None:
-        """Only the archive is broken: no upload, and ``sync.failing`` says why."""
+        """Only the archive is broken: no upload, and ``sync.failing`` says why, first."""
         await self._archive(station, budget_bytes=1000)
         mic = microphone()
         await station.add(mic)
         await station.add(recording(mic, T0))
         status.beats = [heartbeat("controller")]
-        if worker_said:
+        if worker_said is not None:
             status.beats.append(
                 heartbeat(
                     "processor",
                     components={
                         "upload_worker": {
                             "healthy": False,
-                            "details": "error: config_invalid",
+                            "details": worker_said,
                             "required": False,
                         }
                     },
@@ -507,6 +515,37 @@ class TestArchiveAlerts:
         items = (await client.get(ALERTS)).json()["items"]
         (failing,) = [item for item in items if item["code"] == "sync.failing"]
         assert failing["params"] == {"pending_count": 1, "reason": "config_invalid"}
+
+    @pytest.mark.parametrize(
+        "value",
+        [["sftp"], {"remote_type": 7, "remote_config": {"host": "nas"}}],
+        ids=["not a mapping", "remote_type refused"],
+    )
+    async def test_a_refused_section_without_a_target_still_raises(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus, value: Any
+    ) -> None:
+        """No target can be read, the state is failing, and the alert says so.
+
+        An old failed upload is not its start: the API's first sight is.
+        """
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(cloud_sync=True)
+        await station.add(SettingsSection(section="sync", value=value))
+        mic = microphone()
+        await station.add(mic)
+        rec = recording(mic, T0)
+        await station.add(rec)
+        await station.add(upload(rec, T0 + timedelta(hours=1), success=False))
+        status.beats = [heartbeat("controller")]
+
+        sync = (await client.get("/api/v1/sync")).json()
+        assert (sync["target_state"], sync["state"]) == ("no_target", "failing")
+        before = datetime.now(UTC)
+        items = (await client.get(ALERTS)).json()["items"]
+        (failing,) = [item for item in items if item["code"] == "sync.failing"]
+        assert failing["params"] == {"pending_count": None, "reason": "config_invalid"}
+        raised_at = datetime.fromisoformat(failing["raised_at"])
+        assert raised_at >= before - timedelta(seconds=5)
 
     async def test_budget_ahead_of_pace(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
