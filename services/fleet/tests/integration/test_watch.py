@@ -16,6 +16,7 @@ import httpx
 import pytest
 from silvasonic.fleet import models
 from silvasonic.fleet import watch as watch_module
+from silvasonic.fleet.messages import Message
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
 from sqlalchemy import func, select
@@ -290,6 +291,49 @@ class TestRestart:
 
         assert (at_start, before) == ([], [])
         assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_a_clock_set_forward_after_the_start_raises_no_silence(
+        self,
+        fleet: Fleet,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+    ) -> None:
+        """A Pi without a real-time clock starts at its shutdown time; NTP then steps it."""
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=1)
+        async with restarted(settings, engine, clock, outbox) as server:
+            await server.watch.run_once()
+            clock.advance(minutes=1)
+            clock.step(hours=3)
+            await server.watch.run_once()
+            after_step = outbox.take()
+            shown = await _station(server.client)
+            clock.advance(minutes=15)
+
+            await server.watch.run_once()
+
+        assert after_step == []
+        assert shown["state"] != "silent"
+        assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
+
+    async def test_a_clock_set_forward_while_running_raises_no_silence(
+        self, fleet: Fleet, watch: Watch, clock: FakeClock, outbox: Outbox
+    ) -> None:
+        """Stations reporting through the step are not silent by the new time."""
+        station = await fleet.add("Garten Nord")
+        await watch.run_once()
+        clock.step(hours=2)
+        await watch.run_once()
+        after_step = outbox.take()
+        for _ in range(4):
+            clock.advance(minutes=5)
+            await fleet.report(station)
+            await watch.run_once()
+
+        assert after_step == []
+        assert outbox.take() == []
 
     async def test_an_alert_from_before_the_restart_holds_and_is_told_once(
         self,
@@ -586,6 +630,73 @@ class TestAMessageThatDoesNotLeave:
         ]
         assert [message.title for message in outbox.take()] == ["Garten Nord is silent"]
 
+    async def test_a_time_zone_the_server_cannot_load_does_not_hold_the_message(
+        self, fleet: Fleet, clock: FakeClock, watch: Watch, outbox: Outbox, example: dict[str, Any]
+    ) -> None:
+        """A name too long for a file made every round fail before any message (review M1)."""
+        for part in ("station", "detection_timeline"):
+            example[part]["timezone"] = "x" * 300
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title == "Garten Nord is silent"
+        assert "UTC" in message.body
+
+    async def test_a_segment_outside_the_calendar_in_its_zone_does_not_hold_the_message(
+        self, fleet: Fleet, watch: Watch, outbox: Outbox, example: dict[str, Any]
+    ) -> None:
+        for part in ("station", "detection_timeline"):
+            example[part]["timezone"] = "Etc/GMT+12"
+        microphones = copy.deepcopy(example["microphones"])
+        microphones[0]["recording"]["last_segment_at"] = "0001-01-01T05:00:00Z"
+        await fleet.add("Garten Nord", microphones=microphones)
+
+        await watch.run_once()
+
+        [message] = outbox.take()
+        assert message.title.endswith("records nothing")
+        assert message.body == "No segment since an unknown time."
+
+    async def test_a_round_that_fails_counts_as_alarms_that_do_not_leave(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Health turns 503 instead of staying 200 while nothing can be sent (review M1)."""
+        broken = True
+        real = watch_module.due_messages
+
+        async def due(*args: Any, **kwargs: Any) -> Any:
+            if broken:
+                raise RuntimeError("a message that cannot be read")
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(watch_module, "due_messages", due)
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        failed: list[str] = []
+        with capture_logs() as logs:
+            watch.start()
+            try:
+                await _until(lambda: any(e["event"] == "fleet.sending_failed" for e in logs))
+                clock.advance(seconds=watch_module.UNDELIVERED_AFTER_S)
+                undelivered = await client.get(HEALTH)
+                broken = False
+                await _until(lambda: not watch.undelivered())
+                delivered = await client.get(HEALTH)
+            finally:
+                await watch.stop()
+            failed = [e["event"] for e in logs if e["event"] == "fleet.sending_failed"]
+
+        assert failed
+        assert undelivered.status_code == 503
+        assert undelivered.json()["code"] == "messages_undelivered"
+        assert delivered.status_code == 200
+
     async def test_a_forgotten_station_sends_nothing_any_more(
         self,
         client: httpx.AsyncClient,
@@ -683,7 +794,7 @@ class TestTheTask:
             if passes == ["failed"]:
                 raise RuntimeError("the database went away")
 
-        monkeypatch.setattr(watch, "run_once", flaky)
+        monkeypatch.setattr(watch, "judge_once", flaky)
         monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
         watch.start()
         try:
@@ -692,6 +803,44 @@ class TestTheTask:
             await watch.stop()
 
         assert passes[:3] == ["failed", "passed", "passed"]
+
+    async def test_a_message_that_hangs_keeps_no_station_from_being_judged(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The passes go on while a round of messages waits (review finding 4)."""
+        never = asyncio.Event()
+        asked: list[str] = []
+
+        class Hanging:
+            async def send(self, message: Message) -> None:
+                asked.append(message.title)
+                await never.wait()
+
+        monkeypatch.setattr(watch, "_notifier", Hanging())
+        monkeypatch.setattr(watch_module, "INTERVAL_S", 0.01)
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        watch.start()
+        try:
+            await _until(lambda: asked == ["Garten Nord is silent"])
+            await fleet.add("Garten Süd")
+            clock.advance(minutes=15)
+
+            deadline = time.monotonic() + 5
+            while await _count(sessions, models.Alert) < 2:
+                assert time.monotonic() < deadline, "the second silence was not judged"
+                await asyncio.sleep(0.01)
+            stalled = watch.stalled()
+        finally:
+            await watch.stop()
+
+        assert not stalled
+        assert asked == ["Garten Nord is silent"], "a round was started while one still ran"
 
     async def test_health_says_when_nobody_judges_any_more(
         self,

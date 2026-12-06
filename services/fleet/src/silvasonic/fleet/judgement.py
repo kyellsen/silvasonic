@@ -57,10 +57,16 @@ class SilenceRule:
     listened: bool
 
     @classmethod
-    def at(cls, now: datetime, *, started_at: datetime, silent_after: timedelta) -> SilenceRule:
-        """The rule at ``now`` for a server that started at ``started_at``."""
+    def at(
+        cls, now: datetime, *, listening_since: datetime, silent_after: timedelta
+    ) -> SilenceRule:
+        """The rule at ``now`` for a server that has listened since ``listening_since``.
+
+        That is its start, or the last step of its wall clock
+        (:class:`~silvasonic.fleet.listening.Listening`).
+        """
         cutoff = now - silent_after
-        return cls(cutoff=cutoff, listened=started_at <= cutoff)
+        return cls(cutoff=cutoff, listened=listening_since <= cutoff)
 
     def judge(self, last_report_at: datetime) -> bool | None:
         """Whether a station is silent; ``None`` while the server cannot tell."""
@@ -111,14 +117,10 @@ def dig(document: dict[str, Any] | None, *path: str) -> Any:
     return node
 
 
-def status_value(report: StationReport, *path: str) -> Any:
-    """A value of the report's ``status`` document, ``None`` if it is not there."""
-    return dig(report.status, *path)
-
-
 def report_state(report: StationReport, *, clock_offset_s: float, stalled_after: timedelta) -> str:
     """What a report says about its station: ``ok``, ``degraded`` or ``error``."""
-    own_state = status_value(report, "state")
+    status = report.status
+    own_state = status.state if status is not None else None
     not_recording = any(
         expected_to_record(microphone) and microphone.recording.state in _NOT_RECORDING
         for microphone in report.microphones or []
@@ -134,7 +136,7 @@ def report_state(report: StationReport, *, clock_offset_s: float, stalled_after:
     if (
         own_state == DEGRADED
         or part_missing
-        or status_value(report, "clock", "synced") is False
+        or (status is not None and status.clock.synced is False)
         or abs(clock_offset_s) > CLOCK_OFFSET_LIMIT_S
         or (report.storage is not None and report.storage.retention_level in _DISK_PRESSURE)
     ):

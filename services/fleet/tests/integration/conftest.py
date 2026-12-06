@@ -65,7 +65,14 @@ async def app(
     """
     reader = create_fleet_engine(settings.DB_PATH, read_only=True)
     clock.advance(days=-1)
-    app = create_app(settings, engine=engine, reader=reader, clock=clock, notifier=outbox)
+    app = create_app(
+        settings,
+        engine=engine,
+        reader=reader,
+        clock=clock,
+        monotonic=clock.monotonic,
+        notifier=outbox,
+    )
     clock.advance(days=1)
     yield app
     await reader.dispose()
