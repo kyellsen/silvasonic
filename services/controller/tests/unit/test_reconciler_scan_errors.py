@@ -116,6 +116,15 @@ class TestScanErrors:
         scanner = MagicMock()
         scanner.scan.side_effect = DeviceScanError("/proc/asound/cards: permission denied")
         loop, mgr, microphone = _setup(scanner, workers=[WORKER])
+        # The worker runs once started (the start itself is mocked below).
+        # Both listings: the strict one comes with the Podman timeout wagon.
+        podman: Any = mgr._podman
+        for listing in (podman.list_containers_or_raise, podman.list_managed_containers):
+            listing.side_effect = [
+                [_running(RECORDER)],
+                [_running(RECORDER), _running(WORKER)],
+                [_running(RECORDER), _running(WORKER)],
+            ]
         loop._missing_microphones[MIC_ID] = 0.0  # missing long past the grace period
         health = HealthMonitor()
         loop.set_health(health)
@@ -131,7 +140,7 @@ class TestScanErrors:
                 await loop._run_cycle_once()
 
         assert microphone.connection_state == "connected"
-        assert [call.args[0].name for call in start.call_args_list] == [WORKER.name] * 3
+        assert [call.args[0].name for call in start.call_args_list] == [WORKER.name]
         stop.assert_not_called()
         for call in sync.call_args_list:
             desired, actual = call.args
