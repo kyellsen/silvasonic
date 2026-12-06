@@ -7,10 +7,17 @@ and should be called via ``asyncio.to_thread()`` from async code.
 **An unknown answer is never "nothing there".**  A listing that fails raises
 (``list_managed``); an inspect that fails skips the start in this cycle
 instead of creating over a container that may run.  A container that a
-timed-out create or start may have left behind half started (``created``,
-``configured``, ``initialized``, ``stopping``) is left alone for
-``IN_PROGRESS_S`` after its creation, so it is not killed in the middle of
-its start; after that it counts as stuck and is replaced.
+timed-out create may have left behind in ``created`` (or ``configured``)
+with its current config is started, unless this process is sending it a
+create or start right now: nobody else would.  One in ``initialized`` or
+``stopping`` is left alone for ``IN_PROGRESS_S`` after its creation, so it
+is not killed in the middle of its start; after that it counts as stuck and
+is replaced.
+
+**A start that could not be tried is not a start.**  ``sync_state`` returns
+the names whose start was deferred (Podman not connected or unreachable,
+the inspect failed, a start in progress, a request that timed out), so the start
+backoff does not count a short run for a container that never ran.
 """
 
 from __future__ import annotations
@@ -29,6 +36,8 @@ from silvasonic.controller.podman_client import (
     container_info,
     created_age_s,
     exit_reason,
+    is_connection_failure,
+    is_timeout,
 )
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
@@ -38,6 +47,8 @@ log = structlog.get_logger()
 IN_PROGRESS_S = 120.0
 #: States a container passes through while Podman creates, starts or stops it.
 _IN_PROGRESS_STATES = frozenset({"created", "configured", "initialized", "stopping"})
+#: Of those, the states of a container that nobody has sent a start yet.
+_NEVER_STARTED_STATES = frozenset({"created", "configured"})
 #: Services ``sync_state`` handles after the others (the Recorders) are started.
 _WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
@@ -63,15 +74,32 @@ class ContainerManager:
         """
         self._podman = podman_client
         self._owner_profile = owner_profile
+        # Names whose start was deferred during the current ``sync_state``
+        self._deferred_starts: set[str] = set()
 
     def start(self, spec: Tier2ServiceSpec) -> dict[str, object] | None:
         """Start a Tier 2 container from a spec.
 
-        Returns container info dict on success, None on failure.
+        Returns container info dict on success, None on failure.  A start
+        that was deferred (see the module docstring) is noted for
+        ``sync_state`` to return.
+        """
+        info, deferred = self._start(spec)
+        if deferred:
+            self._deferred_starts.add(spec.name)
+        return info
+
+    def _start(self, spec: Tier2ServiceSpec) -> tuple[dict[str, object] | None, bool]:
+        """Start a container from ``spec``.
+
+        Returns:
+            The container's info, or ``None`` when it was not started; and
+            whether the start was deferred: not tried, or its answer is
+            unknown (see the module docstring).
         """
         if not self._podman.is_connected:
             log.warning("container_manager.start.not_connected")
-            return None
+            return None, True
 
         # Check if container already exists
         try:
@@ -81,7 +109,7 @@ class ContainerManager:
             log.warning(
                 "container_manager.start.inspect_failed", name=spec.name, error=str(e)[:200]
             )
-            return None
+            return None, True
         if existing is not None:
             status = existing.get("status", "")
             if status == "running":
@@ -89,7 +117,18 @@ class ContainerManager:
                     "container_manager.start.already_running",
                     name=spec.name,
                 )
-                return existing
+                return existing, False
+            labels = existing.get("labels", {})
+            current = isinstance(labels, dict) and (
+                labels.get("io.silvasonic.config_hash") == spec.config_hash
+            )
+            # A start in flight from this process waits like any start in progress
+            if (
+                status in _NEVER_STARTED_STATES
+                and current
+                and not self._podman.is_starting(spec.name)
+            ):
+                return self._start_created(spec, age_s)
             if status in _IN_PROGRESS_STATES and age_s is not None and 0 <= age_s < IN_PROGRESS_S:
                 log.info(
                     "container_manager.start.in_progress",
@@ -97,7 +136,7 @@ class ContainerManager:
                     status=status,
                     age_s=round(age_s, 1),
                 )
-                return None
+                return None, True
 
             # Container exists but is not running (exited/dead) — remove
             # and fall through to recreate.  This prevents restart loops
@@ -125,12 +164,34 @@ class ContainerManager:
                 oom_score_adj=spec.oom_score_adj,
             )
 
-            return container_info(container)
+            return container_info(container), False
         except Exception as e:
             log.exception(
                 "container_manager.start.failed", name=spec.name, error_type=type(e).__name__
             )
-            return None
+            return None, _unknown_outcome(e)
+
+    def _start_created(
+        self, spec: Tier2ServiceSpec, age_s: float | None
+    ) -> tuple[dict[str, object] | None, bool]:
+        """Send the start a container left in ``created`` never got."""
+        log.info(
+            "container_manager.start.starting_created",
+            name=spec.name,
+            age_s=None if age_s is None else round(age_s, 1),
+        )
+        try:
+            container = self._podman.start_existing(spec.name)
+        except Exception as e:
+            log.warning(
+                "container_manager.start.failed",
+                name=spec.name,
+                error_type=type(e).__name__,
+                timed_out=is_timeout(e),
+            )
+            return None, _unknown_outcome(e)
+        log.info("container_manager.started", name=spec.name, image=spec.image, created=True)
+        return container_info(container), False
 
     @staticmethod
     def _ensure_mount_dirs(spec: Tier2ServiceSpec) -> None:
@@ -265,11 +326,15 @@ class ContainerManager:
         return self.remove(name)
 
     def get(self, name: str) -> dict[str, object] | None:
-        """Get container info by name, or None if not found or unreadable."""
-        try:
-            return self._inspect(name)[0]
-        except PodmanUnavailableError:
-            return None
+        """Get container info by name, or None if Podman says there is none.
+
+        No production code calls it (the tests do).
+
+        Raises:
+            PodmanUnavailableError: Not connected, or the inspect failed or
+                timed out: whether the container exists is unknown.
+        """
+        return self._inspect(name)[0]
 
     def _inspect(
         self, name: str
@@ -312,7 +377,7 @@ class ContainerManager:
         self,
         desired: list[Tier2ServiceSpec],
         actual: list[dict[str, object]],
-    ) -> None:
+    ) -> set[str]:
         """Synchronize desired vs. actual container state (ADR-0017).
 
         - Start containers that are desired but not running.
@@ -327,9 +392,14 @@ class ContainerManager:
         Args:
             desired: Specs for containers that should be running.
             actual: Info dicts for containers currently running.
+
+        Returns:
+            The names whose start was deferred (not tried, or its answer
+            unknown); the start backoff counts no short run for them.
         """
         desired_specs_by_name = {spec.name: spec for spec in desired}
         actual_containers_by_name = {str(c.get("name", "")): c for c in actual}
+        self._deferred_starts = set()
 
         # Start missing or drifted containers, the Recorders before the workers
         ordered = sorted(
@@ -367,3 +437,15 @@ class ContainerManager:
             if name not in desired_specs_by_name:
                 log.info("container_manager.stopping_orphaned", name=name)
                 self.stop_and_remove(name)
+        return set(self._deferred_starts)
+
+
+def _unknown_outcome(exc: BaseException) -> bool:
+    """Whether a failed create or start was not tried, or may still have worked.
+
+    A timeout, a connection that failed or no connection at all, also when
+    podman-py wraps it in an ``APIError``.  A refusal by Podman (an
+    ``APIError`` of its own, ``ImageNotFound``) is a definite failure and
+    counts for the backoff.
+    """
+    return isinstance(exc, PodmanUnavailableError) or is_timeout(exc) or is_connection_failure(exc)

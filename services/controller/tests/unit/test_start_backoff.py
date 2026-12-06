@@ -262,3 +262,29 @@ class TestStartBackoff:
         assert backoff.short_runs() == {spec.name: 1}, "100 s from 2 s is not long yet"
         backoff.admit([spec], {spec.name}, 122.0)
         assert backoff.short_runs() == {}
+
+
+@pytest.mark.unit
+class TestDefer:
+    """A start let through but never tried counts nothing (L1)."""
+
+    def test_a_deferred_start_is_no_short_run(self) -> None:
+        backoff = StartBackoff()
+        spec = _spec()
+        assert backoff.admit([spec], set(), now=0.0).specs == [spec]
+        backoff.defer([spec.name])
+        admission = backoff.admit([spec], set(), now=1.0)
+        assert admission.specs == [spec]
+        assert admission.short_runs == []
+
+    def test_defer_never_releases_a_held_start(self) -> None:
+        backoff = StartBackoff()
+        spec = _spec()
+        backoff.admit([spec], set(), now=0.0)
+        held = backoff.admit([spec], set(), now=1.0)  # gone at once: held
+        assert held.specs == []
+        backoff.defer([spec.name])
+        assert backoff.admit([spec], set(), now=2.0).specs == []
+
+    def test_defer_of_an_unknown_name_does_nothing(self) -> None:
+        StartBackoff().defer(["never-seen"])

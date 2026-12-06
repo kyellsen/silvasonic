@@ -25,7 +25,11 @@ from silvasonic.controller.controller_stats import ControllerStats
 from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.log_forwarder import LogForwarder
 from silvasonic.controller.nudge_subscriber import NudgeSubscriber
-from silvasonic.controller.podman_client import RETRY_DELAY_SECONDS, SilvasonicPodmanClient
+from silvasonic.controller.podman_client import (
+    RETRY_DELAY_SECONDS,
+    PodmanUnavailableError,
+    SilvasonicPodmanClient,
+)
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.seeder import run_all_seeders
@@ -168,18 +172,21 @@ class ControllerService(SilvaService):
 
     async def _emit_status_summary(self, summary: dict[str, object]) -> None:
         """Collect live state and emit a periodic controller status summary."""
-        # Collect current container list
+        # Collect current container list; a listing that fails is unknown, not 0
+        containers_running: int | str
+        container_names: list[str] | str
         try:
             containers = await asyncio.to_thread(
                 self._container_manager.list_managed,
             )
             container_names = [str(c.get("name", "")) for c in containers]
+            containers_running = len(container_names)
         except Exception:
-            container_names = []
+            containers_running = container_names = "unknown"
 
         log.info(
             "controller.summary",
-            containers_running=len(container_names),
+            containers_running=containers_running,
             container_names=container_names,
             db_connected=self._db_was_connected,
             podman_connected=self._podman_was_connected,
@@ -250,11 +257,15 @@ class ControllerService(SilvaService):
         while not self._shutdown_event.is_set():
             # Reconnects by itself while no client exists.
             is_alive = await asyncio.to_thread(self._podman_client.ping)
-            self.health.update_status(
-                "podman",
-                is_alive,
-                "Connected" if is_alive else "Socket unreachable",
-            )
+            failed = self._podman_client.ping_failures
+            if not is_alive:
+                details = "Socket unreachable"
+            elif failed:
+                # Tolerated: one slow ping is a stall, not a lost engine (L4)
+                details = f"Connected; {failed} ping(s) failed in a row"
+            else:
+                details = "Connected"
+            self.health.update_status("podman", is_alive, details)
             # Log state changes
             if self._podman_was_connected is not None and is_alive != self._podman_was_connected:
                 if is_alive:
@@ -269,14 +280,17 @@ class ControllerService(SilvaService):
             self._podman_was_connected = is_alive
 
             if is_alive:
-                containers = await asyncio.to_thread(
-                    self._podman_client.list_managed_containers,
-                )
-                self.health.update_status(
-                    "containers",
-                    True,
-                    f"{len(containers)} managed containers",
-                )
+                # A listing that fails says nothing about the containers: the
+                # component stays healthy (it is required, and red would turn
+                # /healthy false on a Podman stall) and says "unknown".
+                try:
+                    containers = await asyncio.to_thread(
+                        self._podman_client.list_managed_containers_or_raise,
+                    )
+                    details = f"{len(containers)} managed containers"
+                except PodmanUnavailableError:
+                    details = "unknown: the listing failed"
+                self.health.update_status("containers", True, details)
                 retry_s = RETRY_DELAY_SECONDS
                 delay_s = poll_s
             else:

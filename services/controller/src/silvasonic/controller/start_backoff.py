@@ -27,6 +27,11 @@ What starts the count again:
     rebuilding the image does **not** change it;
 *   a restart of the Controller: the state lives in memory only.
 
+A start that was let through but could not be tried, or whose answer is
+unknown (Podman stalled, the inspect failed, a start still in progress), is
+not a start: the reconciler reports it with :meth:`StartBackoff.defer`, and
+the next cycle lets the container through again without a short run.
+
 **Only a worker is ever held** (``HELD_SERVICES``, the registry's workers).
 A Recorder's start is cheap and any delay costs recording (Data Capture
 Integrity).  A spec whose ``io.silvasonic.service`` label is missing or names
@@ -105,6 +110,8 @@ class _Track:
     short_runs: int = 0
     #: While held: the monotonic time from which it may start again.
     retry_at: float | None = None
+    #: The last start let through was deferred: nothing ran, nothing to count.
+    deferred: bool = False
 
 
 def _service(spec: Tier2ServiceSpec) -> str:
@@ -191,6 +198,13 @@ class StartBackoff:
                 admitted.append(spec)
                 continue
 
+            if track.deferred:
+                # The start let through last time was never tried
+                track.deferred = False
+                track.started_at = now
+                admitted.append(spec)
+                continue
+
             if track.retry_at is None:
                 # It was started and is gone again
                 ran_s = now - track.started_at
@@ -221,6 +235,17 @@ class StartBackoff:
         for name in set(self._tracks) - seen:
             del self._tracks[name]
         return Admission(admitted, short_runs, held)
+
+    def defer(self, names: Iterable[str]) -> None:
+        """Mark the starts let through for ``names`` as not tried.
+
+        Called after the sync with the names whose start was deferred: their
+        next cycle is no short run.  A held start is never released by it.
+        """
+        for name in names:
+            track = self._tracks.get(name)
+            if track is not None and track.retry_at is None:
+                track.deferred = True
 
     def short_runs(self) -> dict[str, int]:
         """Short runs in a row per container, for those with at least one."""

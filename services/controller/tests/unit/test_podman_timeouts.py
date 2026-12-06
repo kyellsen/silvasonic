@@ -19,6 +19,7 @@ import requests
 from podman.errors import APIError, ImageNotFound
 from silvasonic.controller.podman_client import (
     DEFAULT_TIMEOUT,
+    PING_FAILURES_TO_DISCONNECT,
     PING_TIMEOUT,
     START_TIMEOUT,
     PodmanUnavailableError,
@@ -130,11 +131,39 @@ class TestSingleFlightPing:
         client._client.api.head.assert_not_called()
         assert [e["event"] for e in logs] == ["podman.ping_in_flight"]
 
-    def test_a_timed_out_ping_is_a_lost_connection(self) -> None:
+    def test_one_slow_ping_keeps_the_connection(self) -> None:
+        """A stalled Podman (a 19-s ``podman ps``) refuses no start: L4."""
         client = _connected()
         client._client.api.head.side_effect = requests.exceptions.ReadTimeout("slow")
-        assert client.ping() is False
+        assert client.ping() is True
+        assert client.is_connected
+        assert client.ping_failures == 1
+
+    def test_timed_out_pings_in_a_row_are_a_lost_connection(self) -> None:
+        client = _connected()
+        client._client.api.head.side_effect = requests.exceptions.ReadTimeout("slow")
+        results = [client.ping() for _ in range(PING_FAILURES_TO_DISCONNECT)]
+        assert results == [True] * (PING_FAILURES_TO_DISCONNECT - 1) + [False]
         assert not client.is_connected
+
+    def test_a_good_ping_resets_the_count(self) -> None:
+        client = _connected()
+        client._client.api.head.side_effect = [
+            requests.exceptions.ReadTimeout("slow"),
+            requests.exceptions.ReadTimeout("slow"),
+            MagicMock(ok=True),
+            requests.exceptions.ReadTimeout("slow"),
+            requests.exceptions.ReadTimeout("slow"),
+        ]
+        assert [client.ping() for _ in range(5)] == [True] * 5
+        assert client.ping_failures == 2
+
+    def test_a_lost_connection_comes_back_with_one_good_ping(self) -> None:
+        client = _connected(ping_failures_to_disconnect=1)
+        client._client.api.head.side_effect = [ConnectionError("gone"), MagicMock(ok=True)]
+        assert client.ping() is False
+        assert client.ping() is True
+        assert client.is_connected
 
 
 @pytest.mark.unit
@@ -240,3 +269,53 @@ class TestHelpers:
     def test_created_age_never_raises(self, created: object) -> None:
         assert created_age_s(MagicMock(attrs={"Created": created})) is None
         assert created_age_s(object()) is None
+
+
+@pytest.mark.unit
+class TestStartExisting:
+    """L1: the start a container left in ``created`` never got."""
+
+    def test_starts_on_the_start_client_and_reloads(self) -> None:
+        client = _connected()
+        container = client._start_client.containers.get.return_value
+        assert client.start_existing("rec") is container
+        client._start_client.containers.get.assert_called_once_with("rec")
+        container.start.assert_called_once_with()
+        container.reload.assert_called_once_with()
+
+    def test_is_in_flight_while_it_runs(self) -> None:
+        client = _connected()
+        seen: list[bool] = []
+        container = client._start_client.containers.get.return_value
+        container.start.side_effect = lambda: seen.append(client.is_starting("rec"))
+        client.start_existing("rec")
+        assert seen == [True]
+        assert not client.is_starting("rec")
+
+    def test_a_refused_start_removes_it(self) -> None:
+        client = _connected()
+        container = client._start_client.containers.get.return_value
+        container.start.side_effect = APIError("OCI runtime error")
+        with pytest.raises(APIError):
+            client.start_existing("rec")
+        container.remove.assert_called_once_with(force=True)
+        assert not client.is_starting("rec")
+
+    def test_a_start_that_times_out_leaves_it(self) -> None:
+        client = _connected()
+        container = client._start_client.containers.get.return_value
+        container.start.side_effect = requests.exceptions.ReadTimeout("slow")
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            client.start_existing("rec")
+        container.remove.assert_not_called()
+
+    def test_create_and_start_is_in_flight_too(self) -> None:
+        client = _connected()
+        seen: list[bool] = []
+        client._start_client.containers.create.side_effect = lambda **kw: (
+            seen.append(client.is_starting("rec")),
+            MagicMock(),
+        )[1]
+        client.create_and_start(name="rec", image="x")
+        assert seen == [True]
+        assert not client.is_starting("rec")

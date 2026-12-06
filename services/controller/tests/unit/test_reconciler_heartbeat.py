@@ -371,8 +371,11 @@ class TestReconcilerHeartbeatHealth:
         loop._unhealthy_since[name] = time.monotonic() - 46.0
         mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
 
-        assert actual == [], case
+        # Kept for the sync, removed after it (L2): its stop never delays a Recorder
+        assert [c["name"] for c in actual] == [name], case
         mgr.stop_and_remove.assert_called_once_with(name)
+        names = [c[0] for c in mgr.mock_calls if c[0] in ("sync_state", "stop_and_remove")]
+        assert names == ["sync_state", "sync_state", "stop_and_remove"], case
 
     async def test_a_kept_error_is_forgotten_with_its_container(self) -> None:
         """A recreated worker held again is logged again."""
@@ -408,8 +411,10 @@ class TestReconcilerHeartbeatHealth:
 
         mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
 
-        assert actual == []
+        assert [c["name"] for c in actual] == [name], "kept for the sync"
         mgr.stop_and_remove.assert_called_once_with(name)
+        names = [c[0] for c in mgr.mock_calls if c[0] in ("sync_state", "stop_and_remove")]
+        assert names == ["sync_state", "stop_and_remove"]
 
     async def test_invalid_heartbeat_json_removes_container_after_grace(self) -> None:
         """Unparseable JSON → treated as unhealthy once it persists."""
