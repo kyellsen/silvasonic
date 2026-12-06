@@ -49,7 +49,17 @@ class FakeAudio extends EventTarget {
 
   /** The station answers: the length is known. */
   load(duration: number): void {
+    this.measure(duration);
+    this.announce();
+  }
+
+  /** The length is known; the element has not yet told anyone (a queued task). */
+  measure(duration: number): void {
     this.duration = duration;
+  }
+
+  /** The queued metadata event arrives. */
+  announce(): void {
     this.dispatchEvent(new Event("loadedmetadata"));
   }
 }
@@ -125,6 +135,20 @@ describe("starting partway into a file", () => {
     player.play(track("/c.wav"));
     element().load(10);
     expect(element().currentTime).toBe(0);
+  });
+
+  it("keeps a move made after the length is known but before the element says so", () => {
+    const player = new Player();
+    player.play(track("/a.wav"), 3);
+    element().measure(10);
+    player.seekTo(7);
+    element().announce();
+    expect(element().currentTime).toBe(7);
+    player.play(track("/b.wav"), 3);
+    element().measure(10);
+    player.seek(0.5);
+    element().announce();
+    expect(element().currentTime).toBe(5);
   });
 
   it("ignores a place that is no number", () => {
