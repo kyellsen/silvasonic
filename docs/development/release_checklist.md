@@ -131,7 +131,7 @@ git push origin vX.Y.Z-rc.1
 
 The candidate is rolled out to a station with real microphones, by its tag, and runs there for at least two hours beside running Recorders. It passes when:
 
-- the migration step ends at the schema version the release expects, with its backup written;
+- the migration step ends at the schema version the release expects, with its backup written where it migrated (a station already at that version has nothing to migrate and gets no backup);
 - every service reports healthy, on the images of the candidate;
 - no Recorder restarted, and no audio is lost outside the stop gap of the rollout itself;
 - the analysis backlog falls, and no service logs a locked database.
