@@ -80,7 +80,8 @@ sync:
   poll_interval_s: 30
   # Upload bandwidth limit in bytes per second (null = unlimited). 1048576 = 1 MiB/s.
   bandwidth_limit_bytes_per_s: 1048576
-  # Upload window (opt-in): restrict uploads to a daily window (UTC, "HH:MM").
+  # Upload window (opt-in): restrict uploads to a daily window ("HH:MM" on the
+  # wall clock of station.timezone; UTC while no time zone is set).
   # Default: null = upload continuously 24/7.
   # Example: {start: "22:00", end: "06:00"} uploads only between 22:00 and 06:00.
   window: null
