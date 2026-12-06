@@ -45,21 +45,28 @@ def _set_entry(analyzer: str, document: str) -> Any:
     return func.json_set(Recording.analysis_state, f"$.{analyzer}", func.json(document))
 
 
+def _released(analyzer: str) -> Any:
+    """Whether the analyzer's claim on a recording was given back before, as SQL."""
+    return func.coalesce(_field(analyzer, "released"), 0) == 1
+
+
 def _set_claim(analyzer: str, document: str) -> Any:
     """``analysis_state`` with a new claim that counts the attempts.
 
     ``attempt`` is one more than the claim it replaces had, and 1 on a
     recording without an entry; a claim from before attempts were counted
-    was the first. SQLite evaluates the old value before it writes the new
-    entry.
+    was the first. ``released`` is carried over from the claim it replaces
+    (see :func:`release`). SQLite evaluates the old values before it writes
+    the new entry.
     """
     previous = func.coalesce(
         _field(analyzer, "attempt"), case((_entry(analyzer).is_(None), 0), else_=1)
     )
+    released = json.dumps({**json.loads(document), "released": True})
     return func.json_set(
         Recording.analysis_state,
         f"$.{analyzer}",
-        func.json(document),
+        func.json(case((_released(analyzer), released), else_=document)),
         f"$.{analyzer}.attempt",
         previous + 1,
     )
@@ -123,16 +130,22 @@ async def claim_next(
 
 
 async def release(analyzer: str, recording_id: uuid.UUID) -> None:
-    """Give the analyzer's claim on a recording back, without counting it.
+    """Give the analyzer's claim on a recording back, uncounted the first time.
 
     For an orderly stop in the middle of an analysis (a deploy, a
-    ``SIGTERM``): the claim is left already expired and one attempt lower,
-    so that the next claim takes the recording at once and counts the same
-    attempt again. A worker killed hard cannot call this; its claim runs out
-    and counts, which is what gives up a recording workers keep dying on.
-    Only a claim (``running``) changes; a result stored meanwhile stays.
+    ``SIGTERM``): the claim is left already expired, so that the next claim
+    takes the recording at once. The first release of a recording also sets
+    the attempt one lower, so that the next claim counts the same attempt
+    again, and marks the claim ``released``; every later release counts.
+    A recording whose analysis never returns would otherwise be released on
+    every stop of the stuck worker and never given up: the Controller
+    replaces a worker whose watchdog lapsed, with ``SIGTERM``. A worker
+    killed hard cannot call this at all; its claim runs out and counts.
+    Only a claim (``running``) changes; a result stored meanwhile stays,
+    and with it goes the mark.
     """
     expired = AnalysisClaim.timestamp(datetime(1970, 1, 1, tzinfo=UTC))
+    attempt = func.coalesce(_field(analyzer, "attempt"), 1)
     statement = (
         update(Recording)
         .where(Recording.id == recording_id, _field(analyzer, "state") == "running")
@@ -142,7 +155,9 @@ async def release(analyzer: str, recording_id: uuid.UUID) -> None:
                 f"$.{analyzer}.claimed_at",
                 expired,
                 f"$.{analyzer}.attempt",
-                func.coalesce(_field(analyzer, "attempt"), 1) - 1,
+                case((_released(analyzer), attempt), else_=attempt - 1),
+                f"$.{analyzer}.released",
+                func.json("true"),
             )
         )
         .execution_options(synchronize_session=False)
