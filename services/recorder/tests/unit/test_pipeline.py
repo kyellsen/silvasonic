@@ -765,6 +765,106 @@ class TestSegmentPromoter:
         assert call_args[0][2] > 0  # file_size_bytes > 0
 
 
+@pytest.mark.unit
+class TestOnePromoterPerBuffer:
+    """Never the segment FFmpeg still writes, never two promoters on one buffer (review H1)."""
+
+    def _dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        data_dir = tmp_path / "data" / "raw"
+        buffer_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        return buffer_dir, data_dir
+
+    def test_the_active_file_is_the_newest_of_the_running_run(self, tmp_path: Path) -> None:
+        """An earlier run's file that sorts last by name is complete, not active."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        left_over = buffer_dir / "ffffffff_00000007.wav"  # earlier run, sorts last
+        closed = buffer_dir / "1a2b3c4d_00000000.wav"
+        writing = buffer_dir / "1a2b3c4d_00000001.wav"
+        for path in (left_over, closed, writing):
+            path.write_text("audio")
+
+        promoter = SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d")
+
+        assert promoter.complete_segments() == [left_over, closed]
+        promoter._poll_and_promote()
+        assert writing.exists()
+        assert not left_over.exists() and not closed.exists()
+
+    def test_the_final_pass_takes_only_its_own_run(self, tmp_path: Path) -> None:
+        """A promoter stopping late never takes the file of the FFmpeg after it."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        own = buffer_dir / "1a2b3c4d_00000003.wav"
+        successor = buffer_dir / "0000beef_00000000.wav"
+        own.write_text("audio")
+        successor.write_text("being written")
+
+        SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d")._promote_all()
+
+        assert not own.exists()
+        assert successor.exists()
+
+    def test_a_successor_waits_for_its_predecessor(self, tmp_path: Path) -> None:
+        """A promoter started while the last one still runs touches nothing until it ends."""
+        import threading
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        earlier = buffer_dir / "ffffffff_00000009.wav"
+        earlier.write_text("audio")
+        (buffer_dir / "1a2b3c4d_00000000.wav").write_text("audio")
+        (buffer_dir / "1a2b3c4d_00000001.wav").write_text("being written")
+        release = threading.Event()
+        predecessor = threading.Thread(target=release.wait, args=(10,), daemon=True)
+        predecessor.start()
+
+        successor = SegmentPromoter(
+            buffer_dir, data_dir, run_id="1a2b3c4d", poll_interval=0.05, predecessor=predecessor
+        )
+        successor.start()
+        try:
+            import time
+
+            time.sleep(0.3)
+            assert earlier.exists(), "promoted while the predecessor still ran"
+            release.set()
+            deadline = time.monotonic() + 5
+            while earlier.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not earlier.exists()
+        finally:
+            release.set()
+            successor.stop()
+            successor.join(timeout=5)
+
+    def test_a_pass_waits_once_for_all_its_files(self, tmp_path: Path) -> None:
+        """Three closed files on a slow disk: the pass waits one timeout, not three."""
+        import time
+
+        from silvasonic.recorder.durable import DurableMover
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq in range(4):
+            (buffer_dir / f"1a2b3c4d_{seq:08d}.wav").write_text("audio")
+        synced: list[Path] = []
+
+        def slow(path: Path, *, directory: bool) -> None:
+            time.sleep(0.18)  # each sync below the timeout
+            synced.append(path)
+
+        mover = DurableMover("raw", timeout_s=0.2, fsync=slow)
+        promoter = SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d", mover=mover)
+
+        started = time.monotonic()
+        promoter._poll_and_promote()
+        took = time.monotonic() - started
+
+        assert took < 0.2 + 0.15  # six syncs would take 1.1 s
+        assert promoter.segments_promoted == 3
+        assert mover.wait_idle(5)
+        assert len([p for p in synced if p.suffix == ".wav"]) == 3
+
+
 # ===================================================================
 # FFmpegPipeline
 # ===================================================================

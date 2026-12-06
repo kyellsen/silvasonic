@@ -153,8 +153,89 @@ class TestOrphansAreDurable:
         def record(path: Path, *, directory: bool) -> None:
             synced.append((path.name, directory))
 
-        with patch.object(workspace, "DurableMover", lambda name: DurableMover(name, fsync=record)):
-            workspace.ensure_workspace(tmp_path)
+        mover = DurableMover("orphans", fsync=record)
+        with patch.object(workspace, "log"):
+            workspace.ensure_workspace(tmp_path, mover=mover)
+            assert mover.wait_idle(5)
 
         assert synced == [("orphan1.wav", False), ("raw", True)]
         assert (tmp_path / "data" / "raw" / "orphan1.wav").exists()
+
+    def test_a_slow_disk_does_not_delay_the_start(self, tmp_path: Path) -> None:
+        """Several orphans on a disk that takes 1 s per sync: the rescue waits for none."""
+        import time
+        from unittest.mock import patch
+
+        from silvasonic.recorder import workspace
+        from silvasonic.recorder.durable import DurableMover
+
+        for stream in ("raw", "processed"):
+            buffer_dir = tmp_path / ".buffer" / stream
+            buffer_dir.mkdir(parents=True)
+            for seq in range(4):
+                _write_wav(buffer_dir / f"1a2b3c4d_{seq:08d}.wav", 0.5)
+        synced: list[Path] = []
+
+        def slow(path: Path, *, directory: bool) -> None:
+            time.sleep(1.0)
+            synced.append(path)
+
+        mover = DurableMover("orphans", fsync=slow)
+        started = time.monotonic()
+        with patch.object(workspace, "log"):
+            workspace.ensure_workspace(tmp_path, clock_state=lambda: True, mover=mover)
+        took = time.monotonic() - started
+
+        assert took < 0.5  # eight orphans would take 16 s of syncs
+        assert len(list((tmp_path / "data").rglob("*.wav"))) == 8
+        assert not list((tmp_path / ".buffer").rglob("*.wav"))
+        assert mover.sync_pending  # the syncs go on in the background
+
+
+@pytest.mark.unit
+class TestEmptyOrphans:
+    """An orphan without audio is not passed on as a segment (review L5)."""
+
+    def test_zero_bytes_and_header_only_are_removed(self, tmp_path: Path) -> None:
+        import wave
+
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        buffer_dir.mkdir(parents=True)
+        (buffer_dir / "1a2b3c4d_00000001.wav").write_bytes(b"")
+        with wave.open(str(buffer_dir / "1a2b3c4d_00000002.wav"), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+        _write_wav(buffer_dir / "1a2b3c4d_00000003.wav", 0.5)
+
+        ensure_workspace(tmp_path, clock_state=lambda: True)
+
+        assert not list(buffer_dir.iterdir())
+        (kept,) = (tmp_path / "data" / "raw").iterdir()
+        assert kept.name.endswith("_00000003.wav")
+
+
+@pytest.mark.unit
+class TestRecordedName:
+    """A file whose move a power cut undid gets back the name it had (review L3)."""
+
+    def test_the_recorded_name_wins_over_the_clock(self, tmp_path: Path) -> None:
+        from silvasonic.recorder.durable import TARGET_XATTR
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        buffer_dir.mkdir(parents=True)
+        orphan = buffer_dir / "1a2b3c4d_00000042.wav"
+        _write_wav(orphan, 4.0)
+        listed = "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000042.wav"
+        try:
+            os.setxattr(orphan, TARGET_XATTR, listed.encode())
+        except OSError:
+            pytest.skip("filesystem without user xattrs")
+
+        # The clock is unsynchronised after the cut; the name was given before it.
+        ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: False)
+
+        assert [p.name for p in (tmp_path / "data" / "raw").iterdir()] == [listed]
