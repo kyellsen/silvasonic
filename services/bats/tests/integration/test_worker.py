@@ -8,6 +8,7 @@ setup, as the BirdNET tests do.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -175,6 +176,60 @@ class TestSettings:
             await session.commit()
         await service._refresh_config()
         assert service.bats_config.min_confidence == 0.9
+
+
+@pytest.mark.integration
+class TestIdleRound:
+    """A worker with nothing to do waits for no writer and holds none up."""
+
+    async def test_an_idle_round_opens_no_write_transaction(
+        self, tmp_path: Path, station: Any, station_db: Path, fake_classifier: Any
+    ) -> None:
+        """Settings check, housekeeping and claim all pass a write lock held by another.
+
+        Any of them in a write transaction would wait out the busy timeout
+        (5 s) behind that writer.
+        """
+        ultra = await station.microphone("ultra")
+        await station.recording(ultra, analysis_state={"bats": AnalysisState.done(0).to_json()})
+        async with get_session() as session:
+            session.add(SettingsSection(section="bats", value={"min_confidence": 0.5}))
+            await session.commit()
+        service = _service(tmp_path, fake_classifier())
+        rounds = 0
+
+        async def counted_claim(*args: Any, **kwargs: Any) -> Recording | None:
+            nonlocal rounds
+            rounds += 1
+            return await claim_next(*args, **kwargs)
+
+        async def until(count: int, timeout_s: float) -> None:
+            deadline = time.monotonic() + timeout_s
+            while rounds < count:
+                if task.done():
+                    task.result()
+                assert time.monotonic() < deadline, f"{rounds} rounds, waited for {count}"
+                await asyncio.sleep(0.01)
+
+        writer: sqlite3.Connection | None = None
+        with patch.object(service_module, "claim_next", new=counted_claim):
+            task = asyncio.create_task(service.run())
+            try:
+                # The model is registered and the settings loaded: both write or may
+                await until(1, 20.0)
+                writer = sqlite3.connect(station_db, isolation_level=None, timeout=0)
+                writer.execute("BEGIN IMMEDIATE")
+                service._housekeeping_due = 0.0
+                await until(rounds + 3, 2.0)
+            finally:
+                if writer is not None:
+                    writer.execute("ROLLBACK")
+                    writer.close()
+                service._shutdown_event.set()
+                await task
+
+        assert service.bats_config.min_confidence == 0.5
+        assert service.health.get_status()["components"]["bats"]["healthy"] is True
 
 
 @pytest.mark.integration
