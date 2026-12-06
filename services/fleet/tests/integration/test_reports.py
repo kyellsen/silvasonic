@@ -12,8 +12,9 @@ from typing import Any
 
 import httpx
 import pytest
+from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, MAX_REPORT_BYTES
 from silvasonic.fleet import models
-from silvasonic.fleet.reports import MAX_REPORT_BYTES, TIMELINE_AFTER, TIMELINE_BEFORE
+from silvasonic.fleet.reports import TIMELINE_AFTER, TIMELINE_BEFORE
 from silvasonic.fleet.routes import reports as reports_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
@@ -642,6 +643,7 @@ class TestClientsThatHoldTheServer:
         )
 
         assert response.status_code == 401
+        assert not sent.is_set()
         contract.assert_conforms(response)
 
     async def test_a_body_that_does_not_arrive_in_time_is_refused(
@@ -664,6 +666,23 @@ class TestClientsThatHoldTheServer:
         assert response.json()["code"] == "request_timeout"
         contract.assert_conforms(response)
         assert await _count(sessions, models.Station) == 0
+
+    async def test_a_body_that_trickles_is_refused_when_its_time_is_up(
+        self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The time is for the whole body: a byte now and then does not extend it."""
+        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 0.2)
+
+        async def trickle() -> AsyncIterator[bytes]:
+            while True:
+                yield b" "
+                await asyncio.sleep(0.05)
+
+        response = await asyncio.wait_for(
+            client.post(REPORTS, content=trickle(), headers=bearer(secret)), 5
+        )
+
+        assert response.status_code == 408
 
 
 def _post_raw(client: httpx.AsyncClient, secret: str, body: str | bytes) -> Any:
@@ -738,29 +757,35 @@ class TestWhatOneTokenMaySend:
         assert response.status_code == 422
         assert response.json()["detail"] == "The body is nested too deeply."
 
-    async def test_a_deep_document_the_parser_takes_is_checked_without_recursion(
-        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
-    ) -> None:
-        report = build_report(example, clock())
-        nested: dict[str, Any] = {}
-        for _ in range(900):
-            nested = {"n": nested}
-        report["microphones"][0]["hardware"] = nested
-
-        response = await client.post(REPORTS, json=report, headers=bearer(secret))
-
-        assert response.status_code == 204, response.text
-
-    @pytest.mark.parametrize(("count", "status"), [(32, 204), (33, 422)])
-    async def test_a_report_holds_32_microphones_at_most(
+    @pytest.mark.parametrize(("levels", "status"), [(60, 204), (61, 422), (1000, 422)])
+    async def test_a_report_is_nested_64_levels_at_most(
         self,
         client: httpx.AsyncClient,
         clock: FakeClock,
         secret: str,
         example: dict[str, Any],
-        count: int,
+        levels: int,
         status: int,
     ) -> None:
+        """Parser and validation take far deeper documents; SQLite stops at 1000 levels."""
+        report = build_report(example, clock())
+        nested: dict[str, Any] = {}
+        for _ in range(levels):
+            nested = {"n": nested}
+        # The report, its list of microphones, the microphone, ``hardware``: four levels.
+        report["microphones"][0]["hardware"] = nested
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == status, response.text
+        if status == 422:
+            assert response.json()["detail"] == "A report may be nested 64 levels deep at most."
+
+    async def test_a_report_with_more_microphones_than_are_judged_is_taken(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        """A station lists every microphone it has seen; refusing it would silence it (S2)."""
+        count = JUDGED_MICROPHONES + 8
         report = build_report(example, clock())
         first = report["microphones"][0]
         microphones = []
@@ -773,7 +798,7 @@ class TestWhatOneTokenMaySend:
 
         response = await client.post(REPORTS, json=report, headers=bearer(secret))
 
-        assert response.status_code == status, response.text
+        assert response.status_code == 204, response.text
 
     async def test_the_timeline_keeps_only_midnights_near_the_servers_clock(
         self,
