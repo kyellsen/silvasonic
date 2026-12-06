@@ -83,6 +83,11 @@ jobs:
           # runs is restarted to take it up, but never one this job runs
           # inside: that restart would end the job. Then the write stall's
           # test fails instead, naming the missing delegation.
+          # On GitHub's hosted runners the job runs outside the user session,
+          # in /system.slice/hosted-compute-agent.service, and the session
+          # then holds "cpuset cpu io memory pids" (run 47677801380,
+          # 2026-12-06, where test_write_stall_container passed). The log
+          # does not say whether a running user manager was restarted.
           sudo mkdir -p /etc/systemd/system/user@.service.d
           printf '[Service]\nDelegate=cpu cpuset io memory pids\n' \
             | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
