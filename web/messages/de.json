@@ -175,6 +175,8 @@
   "error_unauthenticated": "Eine Anmeldung ist nötig.",
   "error_validation_failed": "Die Station hat die Anfrage nicht angenommen.",
   "error_writes_disabled": "Diese Station nimmt von hier keine Änderungen an.",
+  "fleet_pending_text": "Seine Übersicht der Stationen kommt mit einer späteren Version der App.",
+  "fleet_pending_title": "Diese Adresse ist ein Flottenserver",
   "identity_api": "API-Version",
   "identity_architecture": "Architektur",
   "identity_created": "Eingerichtet am",
