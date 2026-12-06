@@ -2165,7 +2165,7 @@ components:
         category: {$ref: '#/components/schemas/SpeciesCategory'}
         analyzers: {type: array, items: {$ref: '#/components/schemas/Analyzer'}}
         description: {type: [string, 'null'], description: In the requested language}
-        descriptions: {$ref: '#/components/schemas/LocalizedText', description: Plain text, never HTML}
+        descriptions: {$ref: '#/components/schemas/LocalizedText', description: "Plain text, never HTML"}
         description_attribution: {type: [string, 'null'], description: Source and licence of the description in the requested language}
         image_url: {type: [string, 'null'], format: uri-reference}
         image_attribution: {type: [string, 'null'], description: Author and licence of the picture}
@@ -2240,7 +2240,7 @@ components:
             properties:
               start: {$ref: '#/components/schemas/Timestamp'}
               microphone_id: {$ref: '#/components/schemas/Uuid'}
-              recorded_s: {type: number, description: Seconds of the bucket covered by recordings, deleted audio included}
+              recorded_s: {type: number, description: "Seconds of the bucket covered by recordings, deleted audio included"}
               expected_s: {type: number, description: 'Seconds of the bucket in which the microphone was enrolled and switched on, the station running or not (see `getRecordingCoverage`)'}
               gap_count: {type: integer, description: Pauses longer than 2 s in the expected time; a pause spanning buckets counts in each}
 
