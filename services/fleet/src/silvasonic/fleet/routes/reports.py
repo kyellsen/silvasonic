@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,7 +20,7 @@ from silvasonic.core.schemas.fleet import (
 )
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Now, Session, Settings, WriteSession
-from silvasonic.fleet.reports import accept_report
+from silvasonic.fleet.reports import accept_report, too_soon
 from silvasonic.fleet.tokens import find_token
 
 logger = structlog.get_logger()
@@ -250,28 +251,64 @@ async def submit_report(
 
     The token is looked up through the reader before the body is read: a
     client without a token gets its answer before the server holds any of
-    its bytes (review P1).  The reader's snapshot ends before the body is
-    read, and the report is validated before the first statement of the
-    write session: the write lock is taken for a known token's valid report
-    only, never while the server waits for a client or for a stranger.
+    its bytes (review P1).  A token whose last body began less than ten
+    seconds ago, taken or refused, or whose last report is still being read,
+    is refused before the body too: one token holds one connection at most
+    and costs the event loop one body in ten seconds (review of 2026-12-06,
+    B1).  The reader's snapshot ends before the body is read, and the
+    report is validated before the first statement of the write session:
+    the write lock is taken for a known token's valid report only, never
+    while the server waits for a client or for a stranger.
+
+    Every refusal closes the connection: a refused client keeps nothing it
+    could go on feeding.
     """
+    try:
+        return await _submit(request, reader, session, settings, now)
+    except ApiError as exc:
+        exc.headers.setdefault("Connection", "close")
+        raise
+
+
+async def _submit(
+    request: Request, reader: Session, session: WriteSession, settings: Settings, now: Now
+) -> Response:
     secret = bearer_secret(request)
     found = await find_token(reader, secret)
-    # Read the id before the rollback, which expires the row.
-    token_id = found.id if found is not None else None
+    # Read the id and the last use before the rollback, which expires the row.
+    token_id, last_used_at = (found.id, found.last_used_at) if found is not None else (None, None)
     await reader.rollback()
     if token_id is None:
         raise unauthenticated()
-    body = await read_capped(request, MAX_REPORT_BYTES)
-    report, document = parse_report(body)
-    # The same token under the lock: it may have been revoked in between.
-    token = await session.get(models.Token, token_id)
-    if token is None:
-        raise unauthenticated()
-    accepted = await accept_report(
-        session, token, report, document, now=now, stalled_after=settings.stalled_after
-    )
-    await session.commit()
+    attempts: dict[uuid.UUID, datetime] = request.app.state.report_attempts
+    # The last body read counts, taken or refused: validation of a refused
+    # one may cost the event loop as much as a taken one.
+    last = max((at for at in (last_used_at, attempts.get(token_id)) if at), default=None)
+    if (refusal := too_soon(last, now)) is not None:
+        raise refusal
+    uploads: set[uuid.UUID] = request.app.state.uploads
+    if token_id in uploads:
+        raise ApiError(
+            429,
+            "rate_limited",
+            "This token is sending a report already.",
+            headers={"Retry-After": str(math.ceil(READ_TIMEOUT_S))},
+        )
+    uploads.add(token_id)
+    attempts[token_id] = now
+    try:
+        body = await read_capped(request, MAX_REPORT_BYTES)
+        report, document = parse_report(body)
+        # The same token under the lock: it may have been revoked in between.
+        token = await session.get(models.Token, token_id)
+        if token is None:
+            raise unauthenticated()
+        accepted = await accept_report(
+            session, token, report, document, now=now, stalled_after=settings.stalled_after
+        )
+        await session.commit()
+    finally:
+        uploads.discard(token_id)
     if accepted:
         logger.debug("fleet.report_accepted", station_id=report.station.id, report_id=report.id)
         # The report may end a silence or a stall: judge now, not in half a minute.

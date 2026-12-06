@@ -25,6 +25,7 @@ it raises and resolves alerts and sends their messages.
 """
 
 import time
+import uuid
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
@@ -106,6 +107,14 @@ class FleetServer:
             ValueError: If ``NOTIFY_URLS`` holds a URL that names no channel.
         """
         self.settings = settings or FleetServerSettings()
+        #: Tokens whose report is being read and taken: one at a time each, so
+        #: one token cannot hold every connection of the public listener
+        #: (review of 2026-12-06, B1).  The server is a single process.
+        self.uploads: set[uuid.UUID] = set()
+        #: When each token's last body began to be read, taken or refused: one
+        #: body in ten seconds each, so refused reports cost the event loop no
+        #: more than taken ones (2026-12-06).
+        self.report_attempts: dict[uuid.UUID, datetime] = {}
         self.notifier = notifier or notifier_from(self.settings.NOTIFY_URLS)
         self._owned = [candidate is None for candidate in (engine, reader)]
         self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
@@ -184,6 +193,8 @@ def _application(
     app.state.write_sessions = server.write_sessions
     app.state.sessions = server.read_sessions
     app.state.watch = server.watch
+    app.state.uploads = server.uploads
+    app.state.report_attempts = server.report_attempts
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
     app.exception_handler(OperationalError)(_database_unavailable)

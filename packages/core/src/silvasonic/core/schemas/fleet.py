@@ -14,7 +14,7 @@ and answers with the remaining models.
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -48,7 +48,9 @@ class StationReport(BaseModel):
     sent_at: AwareDatetime
     station: v1.Station
     status: v1.StationStatus | None
-    microphones: list[v1.Microphone] | None
+    #: Stops at the first invalid microphone, like the station's own lists
+    #: (``v1.StationStatus``): the errors of one item, not of every item.
+    microphones: Annotated[list[v1.Microphone], Field(fail_fast=True)] | None
     storage: v1.Storage | None
     detection_timeline: v1.DetectionTimeline | None
     dropped_count: int = Field(ge=0)

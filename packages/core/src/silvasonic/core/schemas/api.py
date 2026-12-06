@@ -21,7 +21,7 @@ and the field is left out of the JSON instead of being sent as ``null``.
 from __future__ import annotations
 
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from silvasonic.core.schemas.alerts import Severity
@@ -217,7 +217,12 @@ class ComponentStatus(BaseModel):
 
 
 class StationStatus(BaseModel):
-    """Is everything running — one snapshot for the dashboard (``StationStatus``)."""
+    """Is everything running — one snapshot for the dashboard (``StationStatus``).
+
+    A list of models that a station's report carries stops validating at its
+    first invalid item (``fail_fast``): a quarter MiB of invalid items made
+    over a million errors and held the fleet server for seconds (2026-12-06).
+    """
 
     state: StationState
     time: AwareDatetime
@@ -229,7 +234,7 @@ class StationStatus(BaseModel):
     analysis: AnalysisSummary
     sync: SyncSummary
     alerts: AlertCounts
-    components: list[ComponentStatus]
+    components: Annotated[list[ComponentStatus], Field(fail_fast=True)]
 
 
 # --- Microphones ---------------------------------------------------------------
@@ -433,7 +438,7 @@ class DetectionTimeline(BaseModel):
 
     bucket: str
     timezone: str
-    items: list[TimelineBucket]
+    items: Annotated[list[TimelineBucket], Field(fail_fast=True)]
 
 
 class HeatmapCell(BaseModel):
