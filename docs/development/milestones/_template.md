@@ -2,7 +2,7 @@
 
 > **Target:** vX.Y.Z — <Subtitle>
 >
-> **Status:** ⏳ Planned | 🔨 In Progress | ✅ Done
+> **Status:** ⏳ Planned | 🧩 Begun | 🔨 In Progress | ✅ Done
 >
 > **References:** [ADR-NNNN](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/NNNN-title.md), [VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >

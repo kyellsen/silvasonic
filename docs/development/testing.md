@@ -254,6 +254,7 @@ The `just ci` command runs these stages in order:
 | Ruff Lint          | Yes      | Linting + formatting                              |
 | Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
 | Test Tiers         | Yes      | One tier marker per test, in its directory (§2)   |
+| Release Consistency | Yes     | Version, ROADMAP, README, milestone statuses      |
 | ty                 | Yes      | Static type checking (`[tool.ty]`)                |
 | Web Gate           | Yes      | `pnpm run gate` in `web/` (Station app)           |
 | Unit Tests         | Yes      | `@pytest.mark.unit` (parallel, coverage)          |
