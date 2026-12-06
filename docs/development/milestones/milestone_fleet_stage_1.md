@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🚧 In progress — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for ADR-0047: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b), the system test with two stations and the desk check (Phase 7). ADR-0047 is still *Proposed*; each of its open questions is a setting until Kyell decides it. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
+> **Status:** 🚧 In progress — Phases 1 to 5 are built and tested, but for one item of Phase 1 that waits for the contract file's status: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b), the system test with two stations and the desk check (Phase 7). ADR-0047 is accepted since 2026-12-06: the server goes onto `brain` as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -20,7 +20,7 @@ Ten working days, one phase after the other. Every phase ends with tests that pa
 
 | Needed | From |
 | --- | --- |
-| ADR-0047 accepted, its open questions answered | Kyell |
+| ADR-0047 accepted (done on 2026-12-06), its remaining open questions answered | Kyell |
 | `GET /station/status` and `recording.state` from the Recorder's heartbeat in the `api` service | Station API work (branch `claude/eager-panini-53f966`), merged |
 | The Station app in `web/` with its generated client | Station app work (v0.11.0), merged, before Phase 6 |
 
@@ -36,7 +36,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [x] `StationReport.status` is typed with `silvasonic.core.schemas.api.StationStatus`
 - [x] One recorded report of the current station version becomes a fixture; later versions add theirs and none is removed
-- [ ] `docs/api/index.md` and the service documents lose "proposal" — waits for ADR-0047: while it is *Proposed*, `docs/api/index.md` rightly calls the contract a proposal
+- [ ] `docs/api/index.md` and the service documents lose "proposal" — ADR-0047 is accepted; `docs/api/index.md` changes together with the status of `docs/api/fleet-openapi.yaml`, which still says "design draft", a change to the contract file
 
 ### Test
 
@@ -154,7 +154,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ## Phase 6b: The Station's Critical Alerts (after Phase 5)
 
-**Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Proposed by the roadmap session in ADR-0047 §2.6, for Kyell to accept.
+**Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Proposed by the roadmap session in ADR-0047 §2.6; the ADR is accepted, but this point is still Kyell's to decide (§4).
 
 **AS-IS (2026-12-06):** nothing of it is built. Its precondition is met: the Station API serves `GET /alerts` on `dev` (`services/api/src/silvasonic/api/routes/alerts.py`). The report carries counts of the server's own alerts only (`AlertCounts`), and the Fleet-Agent does not read the station's.
 
@@ -180,7 +180,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 - [x] `deploy/fleet/`: compose file, Caddyfile, `.env.example` (424daf08; the admin listener's host names and the Console's origin in b0a04c4d)
 - [x] `services/fleet/Containerfile`; the image serves the Console's build (0c5e8e41 and 0ec7ae6a, merged in gate run 18). Its resource limits are set where the container runs, since a Containerfile cannot hold them: `mem_limit: 256m` and `cpus: 0.5` in `deploy/fleet/compose.yml`
 - [x] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
-- [ ] The documents ADR-0047 names under "On acceptance" — partly done: `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` carry the Fleet-Agent and the `fleet` profile. Waiting for acceptance: `VISION.md`, the glossary's entries (none of fleet server, Console, station report and station token exists yet), the sentences in ADR-0034 and ADR-0038, and the version in `ROADMAP.md`
+- [ ] The documents ADR-0047 names under "On acceptance" — partly done: `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` carry the Fleet-Agent and the `fleet` profile. The status labels beside the links to ADR-0047 are done. Still to change since the acceptance: `VISION.md`, the glossary's entries (none of fleet server, Console, station report and station token exists yet), the sentences in ADR-0034 and ADR-0038, and the version in `ROADMAP.md`
 - [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs. Not started
 
 ### Test
@@ -205,14 +205,14 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 **Code**
 
 - The system test with two simulated stations (Phase 7). It is the first proof that the silence alarm works end to end with more than one station.
-- The station's own critical alerts in the report (Phase 6b), once Kyell accepts ADR-0047 §2.6. A full disk or a lost clock alarms only through it; the silence alarm does not need it.
+- The station's own critical alerts in the report (Phase 6b), once Kyell decides ADR-0047 §2.6. A full disk or a lost clock alarms only through it; the silence alarm does not need it.
 - The Console's views (Phase 6, in the Station app's work). They do not block the run: messages are sent, and `GET /api/v1/stations` answers as JSON.
 
 **Operation (Kyell's decisions)**
 
-- Accept ADR-0047, or run on its recommendations: alarm channel, silence period, Console access and the rest of "Open: Kyell decides".
-- The server: a machine (a VM or a home machine), its DNS name and certificate, a backup of the database, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
-- Access to the listener for reading and administration: the tailnet only, or the proxy's login on the public name. That listener has no login of its own.
+- The open questions of ADR-0047 §4: the alarm channel, the station's critical alerts and the outside watcher; the rest runs on its recommendations.
+- The server on `brain` as a Podman Quadlet (decided on 2026-12-06), set up by the provisioning of that machine, outside this repository: its tailnet name, a backup of the database outside the house, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
+- Access to the listener for reading and administration: the tailnet only (decided on 2026-12-06). It gets no public address, since it has no login of its own.
 - One message channel that reaches Kyell, as an Apprise URL in the server's environment, outside every repository.
 - A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with the token on both stations with the `fleet` profile.
 - The desk check with the two stations (Phase 7), which needs the approval for hardware work.
@@ -223,7 +223,7 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 
 | Item | Target |
 | --- | --- |
-| The server itself: machine, DNS name, certificate, backup, watcher | The operator's infrastructure ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
+| The server itself on `brain`: Quadlet, backup, watcher | The provisioning of that machine, outside this repository ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
 | Results, clips or audio on the fleet server | Fleet stage 2 |
 | Sessions, accounts and roles on the fleet server | With ADR-0034 |
 | Reminders, acknowledging an alert, the history of reports as an API | Reserved in the contract (`planned`) |
