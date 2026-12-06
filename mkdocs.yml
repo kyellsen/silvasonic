@@ -86,6 +86,7 @@ nav:
       - "ADR-0046: Permissive Analysis Models": adr/0046-permissive-analysis-models.md
       - "ADR-0047: Fleet Stage 1 Status Reports": adr/0047-fleet-stage-1-status-reports.md
       - "ADR-0048: Network Setup of a Station — Wi-Fi": adr/0048-network-setup-wifi.md
+      - "ADR-0049: Reference Hardware, Storage Media and Platforms": adr/0049-reference-hardware-media-and-platforms.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md

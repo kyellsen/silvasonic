@@ -1,6 +1,6 @@
 # ADR-0015: NVMe-Only Storage Policy
 
-> **Status:** Accepted • **Date:** 2026-02-18
+> **Status:** Superseded by [ADR-0049](0049-reference-hardware-media-and-platforms.md) • **Date:** 2026-02-18
 
 ## 1. Context & Problem
 

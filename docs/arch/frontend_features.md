@@ -352,7 +352,7 @@ These features are essential but are **intentionally not** exposed in the fronte
 | **TLS Termination** (Caddy auto-cert) | US-GW02 | Gateway | Automatic certificate management — user sees lock in browser |
 | **Reverse Proxy Routing** | US-GW01 | Gateway | Transparent URL mapping — user only types one address |
 | **Icecast Mount-Point Management** | US-IC02 | Icecast | Internal stream management — UI only shows recorder selection |
-| **Store & Forward** (local NVMe Buffer) | VISION.md | Recorder | Architecture principle — works without network, invisible |
+| **Store & Forward** (local disk buffer) | VISION.md | Recorder | Architecture principle — works without network, invisible |
 | **Heartbeat Publisher** (fire-and-forget) | VISION.md | All Services | Internal status bus — user sees result as live status in dashboard |
 
 ---

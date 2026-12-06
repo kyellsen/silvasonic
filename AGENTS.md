@@ -12,7 +12,7 @@
 👤 **Human?** Read **[README.md](https://github.com/kyellsen/silvasonic/blob/main/README.md)** for overview, **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)** for vision/architecture, and **[ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)** for the milestone roadmap.
 
 ## 1. Core Directive: Data Capture Integrity
-Silvasonic is a robust, autonomous bioacoustic monitoring device (Raspberry Pi 5 + NVMe).
+Silvasonic is a robust, autonomous bioacoustic monitoring device (Raspberry Pi 5 with an SD card or an NVMe SSD, ADR-0049).
 *   **Primary Directive:** Silvasonic is a recording station, not just an analytics cluster. **Data Capture Integrity** is paramount.
 *   **CRITICAL RULE:** Any operation that risks the continuity of Sound Recording is **FORBIDDEN**.
 *   **Resource Limits & QoS:** You **MUST** specify memory, CPU limits, and `oom_score_adj` for every Tier 2 container. The Recorder is the most protected service, while analysis workers are expendable. See **[ADR-0020](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0020-resource-limits-qos.md)**.

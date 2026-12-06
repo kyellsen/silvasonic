@@ -2,7 +2,7 @@
 
 > **Status:** Implemented (since v0.4.0) · **Tier:** 2 (Application, Managed by Controller) · **Port:** 9500
 
-**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. It captures audio from USB microphones and writes segmented WAV files to local NVMe storage. Multiple Recorder instances may run concurrently, each managed by the Controller.
+**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. It captures audio from USB microphones and writes segmented WAV files to the local disk (SD card or SSD). Multiple Recorder instances may run concurrently, each managed by the Controller.
 **Target:** Implements the Dual Stream Architecture (Raw + Processed), with Triple Stream (+ Live Opus) 🔮 Future (v1.1.0).
 
 ---
@@ -45,7 +45,7 @@
 
 ### Outputs
 
-*   **Filesystem:** Segmented WAV files in `data/raw/` and `data/processed/` directories under the Recorder instance workspace on NVMe (moved there from `.buffer/`).
+*   **Filesystem:** Segmented WAV files in `data/raw/` and `data/processed/` directories under the Recorder instance workspace on the local disk (moved there from `.buffer/`).
 *   **Icecast Stream:** 🔮 Future (v1.1.0) — Pushes Opus audio directly to an Icecast mount point (e.g., `/mic-ultramic.opus`).
 *   **Redis Heartbeats:** Fire-and-forget heartbeats via `SilvaService` base class (ADR-0019). Zero coupling to the recording loop — if Redis is unavailable, heartbeats are silently skipped.
 
@@ -60,7 +60,7 @@
 | **Concurrency**  | Multi-process — audio capture is isolated in an FFmpeg subprocess, Python wrapper handles orchestration |
 | **State**        | Stateless (no DB) but manages ALSA hardware locks and file handles at runtime            |
 | **Privileges**   | Privileged (`privileged: true`) — `/dev/snd` ALSA access, Podman rootless is the sandbox (ADR-0007 §6) |
-| **Resources**    | Medium — continuous I/O to NVMe, FFmpeg resampling CPU usage scales with sample rate     |
+| **Resources**    | Medium — continuous I/O to the disk, FFmpeg resampling CPU usage scales with sample rate     |
 | **QoS Priority** | `oom_score_adj=-999` — **Protected**. OOM Killer kills this LAST. (ADR-0020)             |
 | **Retry Limit**  | Container restart limits apply to prevent infinite loops (managed by Controller)         |
 
@@ -79,7 +79,7 @@
 | `SILVASONIC_RECORDER_CONFIG_JSON`   | Full profile configuration parameters              | `{"audio":{"sample_rate_hz":384000,...}}`                               |
 | `SILVASONIC_ICECAST_URL`            | Target for Opus Stream                             | `icecast://user:pass@host:port/mount`                                  |
 | `/dev/snd`                          | ALSA audio device access                           | (device mapping)                                                       |
-| Workspace mount                     | NVMe recording workspace (instance-isolated)       | `${SILVASONIC_WORKSPACE_PATH}/recorder/{workspace_dir}:/app/workspace:z` |
+| Workspace mount                     | Recording workspace (instance-isolated)            | `${SILVASONIC_WORKSPACE_PATH}/recorder/{workspace_dir}:/app/workspace:z` |
 
 ### Application Settings (Dynamic)
 
