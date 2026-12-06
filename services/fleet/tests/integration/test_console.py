@@ -164,6 +164,9 @@ class TestTheApiStaysTheApi:
             "/API/v1/stations",
             "/a/../api/v1/nowhere",
             "/Healthy/x",
+            # A ".." above the root; Uvicorn decodes /%2e%2e/api/... to this.
+            "/../api/v1/stations",
+            "/a/../../api/v1/stations",
         ],
     )
     async def test_an_api_path_however_written_is_no_page(
@@ -200,6 +203,24 @@ class TestTheApiStaysTheApi:
         response = await admin.post("/stations")
 
         assert response.status_code == 405
+
+
+@pytest.mark.integration
+class TestTheHostCheckCoversTheBuild:
+    @pytest.mark.parametrize("path", ["/", "/stations", SCRIPT_PATH, "/healthy"])
+    async def test_a_foreign_name_gets_no_file_and_no_probe(
+        self, server: FleetServer, path: str
+    ) -> None:
+        """A rebound page could read the Console and its files otherwise."""
+        transport = httpx.ASGITransport(app=admin_app(server))
+        async with (
+            server.running(),
+            httpx.AsyncClient(transport=transport, base_url="http://attacker.example") as http,
+        ):
+            response = await http.get(path)
+
+        assert response.status_code == 400
+        assert response.json()["code"] == "invalid_host"
 
 
 @pytest.mark.integration

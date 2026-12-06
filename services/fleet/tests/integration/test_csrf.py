@@ -37,7 +37,7 @@ def _client(app: FastAPI, **headers: str) -> httpx.AsyncClient:
 @pytest.fixture
 async def browser(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     """A client on the admin listener that sends the proxy's login and no CSRF header."""
-    async with _client(app, Authorization="Basic a29uc29sZTpnZWhlaW0=") as http:
+    async with _client(app, Authorization="Basic b3BlcmF0b3I6c2VjcmV0=") as http:
         yield http
 
 
@@ -169,7 +169,12 @@ class TestTheOrigin:
 
     @pytest.mark.parametrize(
         ("origin", "status"),
-        [("http://fleet", 201), ("http://attacker.example", 403), ("null", 403)],
+        [
+            ("http://fleet", 201),
+            ("http://attacker.example", 403),
+            ("null", 403),
+            ("http://fleet:8001", 403),
+        ],
     )
     async def test_without_sec_fetch_site_the_origin_decides(
         self, app: FastAPI, origin: str, status: int

@@ -8,9 +8,10 @@ info:
     fleet server (`services/fleet`) implements every `core` operation,
     raises and resolves the alerts and sends their messages, and its second
     listener serves the Console's static build. The Console is the Station
-    app facing a fleet server: it generates a client from this contract and
-    knows a fleet server by the capability `fleet` in `GET /info`, but shows
-    a holding page until its views are built. No station reports yet.
+    app facing a fleet server: it generates a client from this contract,
+    knows a fleet server by the capability `fleet` in `GET /info` and opens
+    with the list of stations; a station's own view and the station tokens
+    are not built yet. No station reports yet.
 
     Stage 1 is overview and alarm: a station reports its status, the fleet
     server keeps it and tells when a station falls silent or a microphone

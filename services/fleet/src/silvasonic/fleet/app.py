@@ -42,7 +42,7 @@ from silvasonic.fleet.console import Console, has_build
 from silvasonic.fleet.csrf import CsrfMiddleware
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.deps import Clock
-from silvasonic.fleet.hosts import HostMiddleware, host_names
+from silvasonic.fleet.hosts import HostMiddleware
 from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.notify import Notifier, notifier_from
 from silvasonic.fleet.routes import admin_router, public_router
@@ -213,7 +213,7 @@ def _application(
         # Added before RequestIdMiddleware, so they run inside it and their
         # refusals carry the request id; the host check runs first.
         app.add_middleware(CsrfMiddleware)
-        app.add_middleware(HostMiddleware, allowed=host_names(server.settings.ADMIN_HOSTNAMES))
+        app.add_middleware(HostMiddleware, allowed=server.settings.admin_hostnames)
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
     app.exception_handler(OperationalError)(_database_unavailable)
@@ -244,6 +244,7 @@ def admin_app(server: FleetServer, *, lifespan: Lifespan | None = None) -> FastA
     if has_build(directory):
         app.router.default = Console(directory, fallback=app.router.default)
     logger.info("fleet.console", directory=str(directory), served=has_build(directory))
+    logger.info("fleet.admin_hosts", names=sorted(server.settings.admin_hostnames))
     return app
 
 
