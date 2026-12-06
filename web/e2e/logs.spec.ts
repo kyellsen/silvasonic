@@ -2,7 +2,8 @@
 // ones (`GET /logs/stream`, server-sent events), the filters in both reads,
 // a stream that breaks off, and a station that does not serve its logs.
 // The playback answers the stream with a body that ends, so every stream
-// here breaks off at once and the panel connects again after its wait.
+// here breaks off at once and the panel connects again after its wait; only
+// the hidden tab's test keeps one open, until the page calls it off.
 import { expect, type Page, type Route, test } from "@playwright/test";
 import { asked, playBack, type Schemas } from "./api.ts";
 
@@ -134,6 +135,43 @@ test("a paused list stays as it is and counts what arrives meanwhile", async ({ 
   await page.getByTestId("logs-pause").click();
   await expect(page.getByTestId("logs-missed")).toHaveCount(0);
   await expect(rows.last()).toContainText("a new line from the stream");
+});
+
+/** Sets whether the page's tab is visible, as the browser reports it, and tells the page. */
+async function showTab(page: Page, visible: boolean): Promise<void> {
+  await page.evaluate((visible) => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (visible ? "visible" : "hidden"),
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visible);
+}
+
+test("a hidden tab closes the stream, and a shown one connects again", async ({ page }) => {
+  await playBack(page, { "/logs": RECENT });
+  // The stream stays open, as the station keeps it, until the page calls it off.
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+  const opened = asked(page, "/logs/stream", {});
+  await page.goto("/station/diagnostics");
+  await opened;
+  const status = page.getByTestId("logs-status");
+  await expect(page.getByTestId("logs-lines").getByRole("listitem")).toHaveCount(2);
+
+  const closed = page.waitForEvent(
+    "requestfailed",
+    (request) => new URL(request.url()).pathname === "/api/v1/logs/stream",
+  );
+  await showTab(page, false);
+  await closed;
+  await expect(status).toContainText("Resting while the tab is hidden");
+
+  const recent = asked(page, "/logs", {});
+  const stream = asked(page, "/logs/stream", {});
+  await showTab(page, true);
+  await recent;
+  await stream;
+  await expect(status).not.toContainText("Resting while the tab is hidden");
 });
 
 test("a station that does not serve its logs says so once and is not asked again", async ({
