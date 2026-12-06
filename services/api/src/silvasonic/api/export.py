@@ -15,9 +15,17 @@ number.
 
 **Memory and the database.**  Rows are read in keyset chunks of
 :data:`CHUNK_ROWS`, each in a read transaction of its own: memory holds one
-chunk, and no WAL snapshot lives longer than one chunk's query, however
-slowly the client reads.  The file is therefore not a snapshot: a detection
-written or deleted while it streams may or may not be in it.
+chunk, and a slow client holds no WAL snapshot between chunks.  Two reads
+can still be long: the count before the first byte, over up to the limit
+plus one joined rows, and a chunk of a filter that keeps few rows of a long
+range.  The file is not one snapshot; what it guarantees is the route's
+fence (``routes/detections.py``): every detection that matched when the
+request arrived and was not deleted since.
+
+**Failure.**  A read that fails after the first byte, or finds more rows than
+the limit (:class:`~silvasonic.api.pagination.TooManyRowsError`), raises out of
+the stream: the server drops the connection without the terminating chunk,
+and the client reports a failed download instead of keeping a short file.
 """
 
 import csv
@@ -26,7 +34,11 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import structlog
+from silvasonic.api.pagination import TooManyRowsError
 from silvasonic.core.schemas import api as v1
+
+logger = structlog.get_logger()
 
 #: Detections read per chunk, in one short read transaction.
 CHUNK_ROWS = 1000
@@ -113,10 +125,19 @@ FORMATS: dict[str, FileFormat] = {
 async def encode_chunks(
     chunks: AsyncIterator[Sequence[v1.Detection]], file_format: FileFormat
 ) -> AsyncIterator[bytes]:
-    """The bytes of the file, one piece per chunk; a CSV header even without rows."""
+    """The bytes of the file, one piece per chunk; a CSV header even without rows.
+
+    Raises:
+        TooManyRowsError: More rows than the limit turned up while streaming; the
+            transfer must fail rather than end as a short file.
+    """
     header = True
-    async for chunk in chunks:
-        yield file_format.encode(chunk, header=header)
-        header = False
+    try:
+        async for chunk in chunks:
+            yield file_format.encode(chunk, header=header)
+            header = False
+    except TooManyRowsError as exc:
+        logger.warning("api.export_aborted", reason=str(exc))
+        raise
     if header:
         yield file_format.encode((), header=True)

@@ -3,7 +3,7 @@
 import csv
 import io
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -13,11 +13,14 @@ import httpx
 import pytest
 from silvasonic.api.app import create_app
 from silvasonic.api.export import CSV_COLUMNS
+from silvasonic.api.pagination import TooManyRowsError
 from silvasonic.api.routes import detections as detections_route
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import Detection, Microphone, Recording
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.test_utils.analysis_models import TEST_MODEL
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._factories import T0, StaticStatus, Station, detection, microphone, recording, species
 
@@ -74,6 +77,25 @@ async def _listed(client: httpx.AsyncClient, params: dict[str, Any]) -> list[str
     )
     assert response.status_code == 200, response.text
     return [item["id"] for item in response.json()["items"]]
+
+
+def _between_chunks(monkeypatch: pytest.MonkeyPatch, write: Callable[[], Awaitable[None]]) -> None:
+    """Read two rows per chunk and run ``write`` after the first chunk is sent."""
+    monkeypatch.setattr(detections_route, "CHUNK_ROWS", 2)
+    original = detections_route.fetch_chunks
+
+    def wrapped(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        async def chunks() -> AsyncIterator[Any]:
+            first = True
+            async for chunk in original(*args, **kwargs):
+                yield chunk
+                if first:
+                    first = False
+                    await write()
+
+        return chunks()
+
+    monkeypatch.setattr(detections_route, "fetch_chunks", wrapped)
 
 
 @pytest.fixture
@@ -207,6 +229,45 @@ class TestDetectionsExport:
         response = await client.get(EXPORT, params={"format": "ndjson"})
         lines = response.content.splitlines()
         assert [json.loads(line)["id"] for line in lines] == await _listed(client, {})
+
+    async def test_a_row_written_between_chunks_takes_no_place(
+        self, client: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A detection written mid-export inside the range: every earlier one is in the file."""
+        rows = await _rows(station)
+        before = await _listed(client, {})
+        late = detection(rows.rec_a, None, 3.0, 0.5)
+        late.species_id = rows.detections[0].species_id
+        late.label = rows.detections[0].label
+        _between_chunks(monkeypatch, lambda: station.detect(late))
+        response = await client.get(EXPORT, params={"format": "csv"})
+        assert response.status_code == 200, response.text
+        exported = [r["id"] for r in _csv(response)]
+        assert exported == before
+        assert str(late.id) not in exported
+        # The row is there now, and the next export has it.
+        assert str(late.id) in await _listed(client, {})
+
+    async def test_more_rows_than_the_limit_mid_export_fail_the_transfer(
+        self, limited: httpx.AsyncClient, station: Station, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A row that comes to match after the count, past the limit: no well-formed short file."""
+        rows = await _rows(station)
+        rejected = rows.detections[2]
+
+        async def review() -> None:
+            async with AsyncSession(station.engine) as session:
+                await session.execute(
+                    update(Detection)
+                    .where(Detection.id == rejected.id)
+                    .values(review_state="unreviewed")
+                )
+                await session.commit()
+
+        _between_chunks(monkeypatch, review)
+        params = {"format": "csv", "category": "bird", "review_state": "unreviewed"}
+        with pytest.raises(TooManyRowsError):
+            await limited.get(EXPORT, params=params)
 
     async def test_limit(self, limited: httpx.AsyncClient, station: Station) -> None:
         """More matches than the limit: 422 before any byte; at the limit the file is whole."""

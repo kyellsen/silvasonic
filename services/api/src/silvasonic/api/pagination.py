@@ -165,6 +165,10 @@ async def count_up_to(
     return (await session.execute(select(func.count()).select_from(bounded))).scalar_one()
 
 
+class TooManyRowsError(Exception):
+    """A chunked read found more rows than it may return."""
+
+
 async def fetch_chunks[T](
     sessions: async_sessionmaker[AsyncSession],
     statement: Select[*tuple[Any, ...]],
@@ -175,38 +179,45 @@ async def fetch_chunks[T](
     key_of: Callable[[Any], Sequence[KeyValue]],
     item_of: Callable[[Any], T],
 ) -> AsyncIterator[list[T]]:
-    """Every row of ``statement`` in ``order``, up to ``limit``, ``chunk`` at a time.
+    """Every row of ``statement`` in ``order``, ``chunk`` at a time, until none is left.
 
     Each chunk is one keyset page read in a session (a read transaction) of
     its own, closed before the chunk is yielded: memory holds one chunk, and
     a slow consumer holds no database snapshot.  The rows are therefore not
     one snapshot: a row written or deleted meanwhile may or may not appear.
+    The read never stops early: it ends only with a chunk that is not full.
 
     Args:
         sessions: Opens one read session per chunk.
         statement: The filtered query, without order or limit.
         order: The order to read in; its first column should have an index.
         chunk: Rows per chunk.
-        limit: Rows in all, at most.
+        limit: Rows in all, at most; more raises :class:`TooManyRowsError`.
         key_of: Returns the sort key of a result row, in ``order``'s columns.
         item_of: Turns a result row into an item, inside its session.
 
     Yields:
         The items of each chunk; never an empty chunk.
+
+    Raises:
+        TooManyRowsError: Before any row beyond ``limit`` is yielded.  In a
+            streamed response this aborts the transfer, so the client sees a
+            failed download, never a well-formed short file.
     """
     key: Sequence[KeyValue] | None = None
-    left = limit
-    while left > 0:
-        size = min(chunk, left)
+    read = 0
+    while True:
         page = statement if key is None else statement.where(order.from_key(key), order.after(key))
         async with sessions() as session:
-            rows = (await session.execute(page.order_by(*order.order_by()).limit(size))).all()
+            rows = (await session.execute(page.order_by(*order.order_by()).limit(chunk))).all()
             items = [item_of(row) for row in rows]
+        if read + len(items) > limit:
+            raise TooManyRowsError(f"more than {limit} rows")
         if items:
             yield items
-        if len(rows) < size:
+        read += len(items)
+        if len(rows) < chunk:
             return
-        left -= len(rows)
         key = key_of(rows[-1])
 
 
