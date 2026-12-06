@@ -41,3 +41,17 @@ export function withGrid(params: Params, choice: GridChoice): URLSearchParams {
   put(next, "q", search === "" ? null : search);
   return next;
 }
+
+/**
+ * The cards in the order they came, each species once. The list is ordered by
+ * counts that can change between two pages, so *Show more* can bring back a
+ * species already shown; the first card stays, the repeat is left out.
+ */
+export function oncePerSpecies<T extends { id: string }>(items: readonly T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+}

@@ -29,7 +29,7 @@ let last = $derived(species.stats?.last_detected_at ?? null);
 </script>
 
 <article
-  class="relative flex h-full flex-col overflow-hidden rounded-xl bg-card text-card-foreground ring-1 ring-foreground/10 focus-within:ring-2 focus-within:ring-ring hover:ring-foreground/25"
+  class="relative flex h-full flex-col overflow-hidden rounded-xl bg-card text-card-foreground ring-1 ring-foreground/10 hover:ring-foreground/25 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring"
   data-testid="species-card"
 >
   <div class="aspect-[4/3] w-full bg-muted">
@@ -55,7 +55,8 @@ let last = $derived(species.stats?.last_detected_at ?? null);
 
   <div class="flex flex-1 flex-col gap-0.5 p-3">
     <h3 class="line-clamp-2 text-base leading-snug font-medium">
-      <!-- The link covers the card; the picture credit sits above it. -->
+      <!-- The link covers the card; the picture credit sits above it. The
+           card's ring shows when the link has the keyboard's focus. -->
       <a {href} class="rounded-sm outline-none after:absolute after:inset-0 after:content-['']">
         {species.common_name}
       </a>
@@ -77,11 +78,14 @@ let last = $derived(species.stats?.last_detected_at ?? null);
   {#if picture && species.image_attribution}
     <details class="pointer-events-none absolute inset-x-1 top-1 z-10 flex flex-col items-end">
       <summary
-        class="pointer-events-auto flex size-11 cursor-pointer list-none items-center justify-center rounded-full [&::-webkit-details-marker]:hidden"
+        class="group/credit pointer-events-auto flex size-11 cursor-pointer list-none items-center justify-center rounded-full outline-none [&::-webkit-details-marker]:hidden"
         aria-label={m.species_image_credit()}
         title={m.species_image_credit()}
       >
-        <span class="flex size-7 items-center justify-center rounded-full bg-background/85 text-foreground shadow-sm">
+        <!-- Its own ring: the card's ring marks the link, this one the credit. -->
+        <span
+          class="flex size-7 items-center justify-center rounded-full bg-background/85 text-foreground shadow-sm group-focus-visible/credit:ring-2 group-focus-visible/credit:ring-ring"
+        >
           <Copyright class="size-4" aria-hidden="true" />
         </span>
       </summary>
