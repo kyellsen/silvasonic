@@ -61,7 +61,7 @@ The Processor does **not** track worker availability, assign jobs, or maintain a
     *   **No SPOF:** Workers operate autonomously. Processor failure does not block analysis of already-indexed recordings.
     *   **No Redis dependency:** Worker orchestration works with the database alone — no Redis Pub/Sub or notification channels required.
     *   **Atomic claims:** `FOR UPDATE SKIP LOCKED` prevents double-processing without application-level locking.
-    *   **Scalable:** Adding a second BirdNET instance (future) requires zero coordination changes — both poll the same table.
+    *   **Scalable:** Adding a second BirdNET instance (future) requires no change to the coordination — both poll the same table, and a worker stores its result or gives its claim back only while the claim it took (`claimed_at`) is still the one stored, so one whose claim was taken over after the lease stores nothing.
     *   **Simple:** No job queue, no dispatcher, no worker registry.
 *   **Negative:**
     *   Workers must poll periodically (e.g., every 30s), adding minor DB query load.
