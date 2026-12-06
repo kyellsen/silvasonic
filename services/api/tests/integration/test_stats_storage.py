@@ -19,6 +19,7 @@ from ._factories import T0, Station, detection, microphone, recording, species
 
 TIMELINE = "/api/v1/stats/detections/timeline"
 HEATMAP = "/api/v1/stats/detections/heatmap"
+CONFIDENCE = "/api/v1/stats/detections/confidence"
 SUMMARY = "/api/v1/stats/summary"
 
 
@@ -270,6 +271,93 @@ class TestHeatmap:
         assert explicit["timezone"] == "UTC"
 
 
+async def _with_a_bat(station: Station) -> None:
+    """The rollups of ``_rollups`` and a bat at 06 h on 11 Nov (confidence 0.95)."""
+    await _rollups(station)
+    bat = species("Pipistrellus pipistrellus", {"en": "Common Pipistrelle"}, category="bat")
+    mic = microphone()
+    await station.add(mic, bat)
+    late = recording(mic, T0 + timedelta(days=2))
+    await station.add(late)
+    await station.detect(detection(late, bat, 1.0, confidence=0.95))
+
+
+@pytest.mark.integration
+class TestCategory:
+    """A species category narrows the timeline, the heatmap and the confidence."""
+
+    async def test_birds_and_bats(self, client: httpx.AsyncClient, station: Station) -> None:
+        """Birds count the four bird detections, bats the one bat; an unknown category none."""
+        await _with_a_bat(station)
+        birds = await _get(client, TIMELINE, bucket="month", category="bird")
+        assert [item["detection_count"] for item in birds["items"]] == [4]
+        bats = await _get(client, HEATMAP, timezone="UTC", category="bat")
+        assert [(c["date"], c["hour"], c["detection_count"]) for c in bats["items"]] == [
+            ("2026-11-11", 6, 1)
+        ]
+        both = await _get(client, TIMELINE, bucket="month", category="bird,bat")
+        assert [item["detection_count"] for item in both["items"]] == [5]
+        assert (await _get(client, HEATMAP, category="dragon"))["items"] == []
+        confidence = await _get(client, CONFIDENCE, category="bat")
+        assert [band["detection_count"] for band in confidence["items"]] == [0] * 9 + [1]
+
+
+@pytest.mark.integration
+class TestConfidence:
+    """Detections per tenth of confidence, from the rollups' bands."""
+
+    async def test_empty(self, client: httpx.AsyncClient) -> None:
+        """No rollups: all ten bands, each with 0."""
+        body = await _get(client, CONFIDENCE)
+        assert [band["detection_count"] for band in body["items"]] == [0] * 10
+        assert [band["confidence_from"] for band in body["items"]] == [
+            band / 10 for band in range(10)
+        ]
+        assert body["items"][-1]["confidence_to"] == 1.0
+
+    async def test_bands_and_filters(self, client: httpx.AsyncClient, station: Station) -> None:
+        """A detection counts in the band of its tenth; 1.0 in the last; filters narrow."""
+        mic_a, mic_b = microphone(), microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"})
+        robin = species("Erithacus rubecula", {"en": "European Robin"})
+        first, second = recording(mic_a, T0), recording(mic_b, T0 + timedelta(hours=1))
+        await station.add(mic_a, mic_b, blackbird, robin)
+        await station.add(first, second)
+        await station.detect(
+            detection(first, blackbird, 1.0, confidence=0.7),
+            detection(first, blackbird, 2.0, confidence=0.6999999999999999),
+            detection(first, robin, 3.0, confidence=0.12),
+            detection(second, blackbird, 1.0, confidence=1.0),
+            detection(second, robin, 2.0, confidence=0.95, review_state="rejected"),
+        )
+        counts = [band["detection_count"] for band in (await _get(client, CONFIDENCE))["items"]]
+        assert counts == [0, 1, 0, 0, 0, 0, 1, 1, 0, 2]  # the rejected one counts too
+        by_species = await _get(client, CONFIDENCE, species_id="erithacus-rubecula")
+        assert [b["detection_count"] for b in by_species["items"]] == [0, 1] + [0] * 7 + [1]
+        by_mic = await _get(client, CONFIDENCE, microphone_id=str(mic_b.id))
+        assert sum(b["detection_count"] for b in by_mic["items"]) == 2
+        windowed = await _get(client, CONFIDENCE, to="2026-11-09T07:00:00Z")
+        assert sum(b["detection_count"] for b in windowed["items"]) == 3
+        of_bats = await _get(client, CONFIDENCE, analyzer="bats")
+        assert sum(b["detection_count"] for b in of_bats["items"]) == 0
+
+    @pytest.mark.parametrize(
+        ("params", "pointer"),
+        [
+            ({"from": "2026-11-09T06:15:00Z"}, "from"),
+            ({"to": "2026-11-09T06:00:00Z", "from": "2026-11-09T07:00:00Z"}, "to"),
+            ({"microphone_id": "a"}, "microphone_id"),
+        ],
+    )
+    async def test_invalid_parameters(
+        self, client: httpx.AsyncClient, params: dict[str, Any], pointer: str
+    ) -> None:
+        """Each invalid or unanswerable parameter is a 422 that names it."""
+        response = await client.get(CONFIDENCE, params=params)
+        assert response.status_code == 422
+        assert [error["pointer"] for error in response.json()["errors"]] == [pointer]
+
+
 @pytest.mark.integration
 class TestMinConfidence:
     """A whole tenth of confidence from the rollups' bands; the same as on the detections."""
@@ -364,7 +452,7 @@ class TestModels:
             detection(rec, blackbird, 1.0),
             detection(rec, blackbird, 1.0, model_id=newer),
         )
-        for path in (SUMMARY, TIMELINE, HEATMAP):
+        for path in (SUMMARY, TIMELINE, HEATMAP, CONFIDENCE):
             response = await client.get(path, params={"bucket": "day"})
             assert response.status_code == 422, path
             error = response.json()["errors"][0]
@@ -375,6 +463,8 @@ class TestModels:
             assert (summary["detection_count"], summary["new_species_count"]) == (1, 1)
             body = await _get(client, HEATMAP, model_id=model)
             assert [cell["detection_count"] for cell in body["items"]] == [1]
+            bands = await _get(client, CONFIDENCE, model_id=model)
+            assert sum(band["detection_count"] for band in bands["items"]) == 1
 
 
 @pytest.mark.integration
