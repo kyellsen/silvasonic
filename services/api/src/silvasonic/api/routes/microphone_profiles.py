@@ -31,7 +31,12 @@ def profile_of(row: Any) -> v1.MicrophoneProfile | None:
             {**config, "slug": profile.slug, "built_in": profile.built_in, "in_use": row.in_use}
         )
     except ValidationError as exc:
-        logger.warning("api.profile_unreadable", profile_slug=profile.slug, error=str(exc))
+        # The fields at fault, not the message: it may quote the stored values.
+        logger.warning(
+            "api.profile_unreadable",
+            profile_slug=profile.slug,
+            fields=[".".join(str(part) for part in error["loc"]) for error in exc.errors()],
+        )
         return None
 
 
