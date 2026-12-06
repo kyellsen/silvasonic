@@ -9,6 +9,20 @@ from pydantic import BaseModel, ConfigDict, Field
 #: it; the Station API reads it for ``last_connection_error_at``.
 CONNECTION_ERROR_KIND = "connection"
 
+#: ``kind`` of an attempt the target refused for lack of space (quota, full
+#: disk).  Like a connection error it says nothing about the recording.
+TARGET_FULL_KIND = "target_full"
+
+#: ``kind`` of the refusals of a streak that ended a batch: so many
+#: recordings in a row refused that the target, not each of them, is the
+#: fault (OpenSSH's SFTP server reports a full disk only as "Failure").  The
+#: Upload Worker writes it after the fact.
+TARGET_FAILING_KIND = "target_failing"
+
+#: Kinds of failed attempts that say nothing about the recording: they never
+#: count towards the failures that hold it back (ADR-0040).
+NEUTRAL_KINDS = (CONNECTION_ERROR_KIND, TARGET_FULL_KIND, TARGET_FAILING_KIND)
+
 
 class BaseRcloneConfig(BaseModel):
     """Base configuration for Rclone remotes."""

@@ -1,8 +1,10 @@
 <script lang="ts">
 // Station › Storage and Sync: the upload to the archive (`GET /sync`). What
 // it says depends on whether an archive exists (`target_state`): switched
-// off, on without a target, or set, and only then is there a queue.
+// off, on without a target, or set, and only then is there a queue and a
+// budget to show. The budget only warns; it never holds an upload back.
 import CloudOff from "@lucide/svelte/icons/cloud-off";
+import type { Schemas } from "#lib/api/client.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -10,9 +12,9 @@ import QueryView from "#lib/components/QueryView.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatNumber } from "#lib/format/number.ts";
-import { formatDateTime } from "#lib/format/time.ts";
+import { formatDate, formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { syncStateLabel, syncTargetLabel, type Tone } from "#lib/labels.ts";
+import { budgetPhaseLabel, syncStateLabel, syncTargetLabel, type Tone } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -26,6 +28,36 @@ const TONES: Record<string, Tone> = {
 
 function when(time: string | null | undefined): string | null {
   return time ? formatDateTime(new Date(time), i18n.locale, range.zone) : null;
+}
+
+/** A day of the budget (`2026-12-06`, UTC). */
+function day(value: string | null): string | null {
+  return value ? formatDate(new Date(`${value}T00:00:00Z`), i18n.locale, "UTC") : null;
+}
+
+function size(value: number | null): string | null {
+  return value === null ? null : formatBytes(value, i18n.locale);
+}
+
+/** The budget's rows; none while no budget is set. */
+function budgetRows(archive: Schemas["SyncArchive"] | undefined) {
+  if (!archive || archive.phase === "none") return [];
+  const budget = size(archive.budget_bytes);
+  const start = day(archive.budget_start);
+  const end = day(archive.budget_end);
+  return [
+    { term: m.sync_budget(), value: budgetPhaseLabel(archive.phase) },
+    {
+      term: m.sync_budget_used(),
+      value:
+        budget === null
+          ? null
+          : m.sync_budget_used_of({ used: formatBytes(archive.used_bytes, i18n.locale), budget }),
+    },
+    { term: m.sync_budget_allowance(), value: size(archive.allowance_bytes) },
+    { term: m.sync_budget_period(), value: start && end ? `${start}\u2013${end}` : null },
+    { term: m.sync_budget_runs_out(), value: day(archive.exhausted_on) },
+  ];
 }
 
 /** The target has not been reached since the last upload that worked. */
@@ -112,6 +144,11 @@ function unreachableSince(
                 { term: m.sync_target_user(), value: data.target?.username },
               ]}
             />
+            {#if budgetRows(data.archive).length > 0}
+              <div data-testid="sync-budget">
+                <Facts rows={budgetRows(data.archive)} />
+              </div>
+            {/if}
           </div>
         {/if}
       </div>

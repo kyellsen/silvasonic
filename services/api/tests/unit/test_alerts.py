@@ -2,7 +2,7 @@
 
 import asyncio
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -15,6 +15,13 @@ from silvasonic.api.station_status import MicrophoneRow
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import AlertCode, alert_id
+from silvasonic.core.schemas.settings import ArchiveSettings
+
+#: The archive block of a station without a budget.
+NO_BUDGET = v1.SyncArchive(
+    phase="none", budget_bytes=None, used_bytes=0, allowance_bytes=None,
+    budget_start=None, budget_end=None, exhausted_on=None,
+)  # fmt: skip
 
 NOW = datetime(2026, 11, 9, 6, tzinfo=UTC)
 STATION = uuid.UUID(int=7)
@@ -47,7 +54,7 @@ def facts(**values: Any) -> StationFacts:
         "sync": v1.SyncStatus(
             enabled=False, configured=False, target_state="off", state="disabled",
             pending_count=None, pending_bytes=None, last_success_at=None,
-            last_connection_error_at=None, last_error=None, target=None,
+            last_connection_error_at=None, last_error=None, target=None, archive=NO_BUDGET,
         ),
         "sync_failing_since": None,
         "location_missing": False,
@@ -131,6 +138,60 @@ class TestConditions:
         no_target = sync.model_copy(update={"target_state": "no_target"})
         assert conditions(facts(sync=no_target)) == []
 
+    def test_sync_failing_reason(self) -> None:
+        """The reason the station gives is passed on."""
+        sync = facts().sync.model_copy(update={"target_state": "set", "state": "failing"})
+        (found,) = conditions(facts(sync=sync, sync_failing_reason="target_full"))
+        assert found.params == {"pending_count": None, "reason": "target_full"}
+
+
+@pytest.mark.unit
+class TestBudget:
+    """The archive's budget warns while a target is set; it never holds anything back."""
+
+    def sync(self, target_state: str = "set", **archive: Any) -> v1.SyncStatus:
+        return facts().sync.model_copy(
+            update={
+                "enabled": True,
+                "configured": True,
+                "target_state": target_state,
+                "state": "uploading",
+                "archive": NO_BUDGET.model_copy(update=archive),
+            }
+        )
+
+    def test_ahead_of_pace(self) -> None:
+        """More used than the pace allows: ``sync.budget_ahead``, with the forecast."""
+        sync = self.sync(
+            phase="ahead_of_pace", budget_bytes=90, used_bytes=20, allowance_bytes=11,
+            exhausted_on=date(2027, 2, 15),
+        )  # fmt: skip
+        (found,) = conditions(facts(sync=sync))
+        assert found.code == AlertCode.SYNC_BUDGET_AHEAD
+        assert found.params == {
+            "used_bytes": 20,
+            "allowance_bytes": 11,
+            "exhausted_on": date(2027, 2, 15),
+        }
+        assert found.since is None
+
+    @pytest.mark.parametrize("phase", ["exhausted", "ended"])
+    def test_exhausted_or_ended(self, phase: str) -> None:
+        """Used up, or the period over: ``sync.budget_exhausted``, with the phase."""
+        (found,) = conditions(facts(sync=self.sync(phase=phase, budget_bytes=90, used_bytes=95)))
+        assert found.code == AlertCode.SYNC_BUDGET_EXHAUSTED
+        assert found.params == {"used_bytes": 95, "budget_bytes": 90, "phase": phase}
+
+    @pytest.mark.parametrize("phase", ["none", "not_started", "running"])
+    def test_calm_phases(self, phase: str) -> None:
+        assert conditions(facts(sync=self.sync(phase=phase))) == []
+
+    @pytest.mark.parametrize("target_state", ["off", "no_target"])
+    def test_without_a_target_nothing_warns(self, target_state: str) -> None:
+        """No archive, no budget warning, whatever the settings say."""
+        sync = self.sync(target_state, phase="exhausted", budget_bytes=90, used_bytes=95)
+        assert conditions(facts(sync=sync)) == []
+
 
 @pytest.mark.unit
 class TestAnalysisFailing:
@@ -213,9 +274,24 @@ class TestAnalysisLagging:
         assert found.subject == v1.ResourceRef(type="module", id="bats")
         assert found.since == oldest + alerts.ANALYSIS_LAG
         assert found.params == {"oldest_waiting_at": oldest, "lagging_count": 7}
-        assert alerts.ANALYSIS_LAG == alerts.ANALYSIS_WAIT / 2
         in_time = alerts.AnalyzerOutcomes("bats", 0, 0, None, None)
         assert conditions(facts(analysis=[in_time], read_at=NOW)) == []
+
+    def test_since_follows_the_archive_wait(self) -> None:
+        """The lag the facts carry dates the alert."""
+        oldest = NOW - timedelta(hours=15)
+        lagging = alerts.AnalyzerOutcomes(
+            "bats", 0, 0, None, None, oldest_lagging_at=oldest, lagging_count=1
+        )
+        lag = timedelta(hours=3)
+        (found,) = conditions(facts(analysis=[lagging], read_at=NOW, analysis_lag=lag))
+        assert found.since == oldest + lag
+
+    def test_lag_is_half_the_wait_never_less_than_the_stall(self) -> None:
+        """12 h at the default day; half of any wait; the stall as the floor."""
+        assert alerts.analysis_lag(ArchiveSettings()) == timedelta(hours=12)
+        assert alerts.analysis_lag(ArchiveSettings(analysis_wait_h=48)) == timedelta(hours=24)
+        assert alerts.analysis_lag(ArchiveSettings(analysis_wait_h=0)) == alerts.ANALYSIS_STALL
 
     def test_a_stalled_analyzer_is_not_also_lagging(self) -> None:
         """A dead worker lags too; only the stall is raised, as its remedy differs."""
@@ -323,6 +399,41 @@ class TestOutcomeCache:
         assert (await waiter).pending_count == 7
         with pytest.raises(asyncio.CancelledError):
             await reader
+
+    async def test_another_lag_reads_again(self) -> None:
+        """A changed archive wait is a different reading."""
+        reads: list[None] = []
+
+        async def read() -> alerts.AnalysisReading:
+            reads.append(None)
+            return alerts.AnalysisReading([], pending_count=0)
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        await cache.get({"bats"}, NOW, read, timedelta(hours=12))
+        await cache.get({"bats"}, NOW, read, timedelta(hours=12))
+        await cache.get({"bats"}, NOW, read, timedelta(hours=6))
+        assert len(reads) == 2
+
+    async def test_a_waiter_under_another_lag_does_not_take_the_failure(self) -> None:
+        """A failed reading fails only the waiters of its own key; another lag reads anew."""
+        release = asyncio.Event()
+
+        async def failing() -> alerts.AnalysisReading:
+            await release.wait()
+            raise TimeoutError("database is locked")
+
+        async def working() -> alerts.AnalysisReading:
+            return alerts.AnalysisReading([], pending_count=3)
+
+        cache = alerts.OutcomeCache(refresh_s=60)
+        reader = asyncio.create_task(cache.get({"bats"}, NOW, failing, timedelta(hours=12)))
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(cache.get({"bats"}, NOW, working, timedelta(hours=6)))
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(TimeoutError):
+            await reader
+        assert (await waiter).pending_count == 3
 
     async def test_zero_never_reuses(self) -> None:
         """``refresh_s=0`` reads on every request."""

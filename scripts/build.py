@@ -15,6 +15,7 @@ from common import (
     ensure_initialized,
     fmt_duration,
     load_env_value,
+    print_error,
     print_header,
     print_step,
     print_success,
@@ -38,20 +39,72 @@ BUILD_ID_VAR = "SILVASONIC_BUILD_ID"
 BUILT_SERVICES_VAR = "SILVASONIC_BUILT_SERVICES"
 BUILD_LABEL = "org.silvasonic.build"
 
+# The fleet server runs on a host of its own (deploy/fleet), never in the
+# station's stack, so compose.yml has no service for it and the Pi never
+# builds it. `just ci` builds it beside the Fleet-Agent, under the name the
+# tests start (built_images.image_of), so that its system stage tests both
+# images of this run (ADR-0047).
+FLEET_SERVER = "fleet"
 
-def services_to_build(*, db_viewer: bool, fleet: bool) -> list[str]:
-    """Return the compose services ``just build`` builds, in build order.
+# The Fleet-Agent's compose profile. compose() names it only where the agent
+# runs (SILVASONIC_FLEET_URL), and podman-compose knows no service of a
+# profile it was not given: `just ci` builds the agent everywhere, so it
+# names the profile itself, once (gate run 9, 2026-12-06).
+FLEET_AGENT = "fleet-agent"
+FLEET_PROFILE = "fleet"
+FLEET_SERVER_IMAGE = f"localhost/silvasonic_{FLEET_SERVER}:latest"
+FLEET_SERVER_CONTAINERFILE = "services/fleet/Containerfile"
+
+
+def services_to_build(*, db_viewer: bool, fleet: bool, ci: bool = False) -> list[str]:
+    """Return the services ``just build`` builds, in build order.
+
+    Each is a compose service, except :data:`FLEET_SERVER`.
 
     Args:
         db_viewer: Whether the DB-Viewer runs here (SILVASONIC_DB_VIEWER_RUN).
         fleet: Whether this station reports to a fleet server (ADR-0047).
+        ci: Whether this is a ``just ci`` run, which builds the Fleet-Agent
+            and the fleet server as well, so that it tests them.
     """
     services = list(SERVICES)
     if db_viewer:
         services.append("db-viewer")
-    if fleet:
-        services.append("fleet-agent")
-    return [*services, *MANAGED_SERVICES]
+    if fleet or ci:
+        services.append(FLEET_AGENT)
+    services += MANAGED_SERVICES
+    if ci:
+        services.append(FLEET_SERVER)
+    return services
+
+
+def build_compose_service(service: str) -> None:
+    """Build one compose service with the profile that makes it visible."""
+    if service in MANAGED_SERVICES:
+        compose("--profile", "managed", "build", service)
+    elif service == FLEET_AGENT and not fleet_agent_runs():
+        compose("--profile", FLEET_PROFILE, "build", service)
+    else:
+        compose("build", service)
+
+
+def _build_fleet_server() -> None:
+    """Build the fleet server's image with this run's build ID, as compose would."""
+    build_id = os.environ.get(BUILD_ID_VAR, "")
+    command = [
+        "podman",
+        "build",
+        "--tag",
+        FLEET_SERVER_IMAGE,
+        "--file",
+        FLEET_SERVER_CONTAINERFILE,
+        "--label",
+        f"{BUILD_LABEL}={build_id}",
+        ".",
+    ]
+    if subprocess.run(command, check=False).returncode != 0:
+        print_error(f"Building {FLEET_SERVER_IMAGE} failed")
+        sys.exit(1)
 
 
 def _prune_earlier_builds() -> None:
@@ -109,7 +162,11 @@ def main() -> None:
             "1",
             "yes",
         )
-        build_services = services_to_build(db_viewer=db_viewer_run, fleet=fleet_agent_runs())
+        build_services = services_to_build(
+            db_viewer=db_viewer_run,
+            fleet=fleet_agent_runs(),
+            ci=bool(os.environ.get(BUILD_ID_VAR)),
+        )
 
     if os.environ.get(BUILD_ID_VAR):
         # The stages after this one, in this process's environment, check these.
@@ -119,15 +176,16 @@ def main() -> None:
     total_start = time.monotonic()
 
     for service in build_services:
-        if service in MANAGED_SERVICES:
-            print_step(f"Building {service} (managed profile)...")
+        if service == FLEET_SERVER:
+            print_step(f"Building {service} (fleet server, own host)...")
             start = time.monotonic()
-            compose("--profile", "managed", "build", service)
+            _build_fleet_server()
             elapsed = time.monotonic() - start
         else:
-            print_step(f"Building {service}...")
+            profile = " (managed profile)" if service in MANAGED_SERVICES else ""
+            print_step(f"Building {service}{profile}...")
             start = time.monotonic()
-            compose("build", service)
+            build_compose_service(service)
             elapsed = time.monotonic() - start
         timings.append((service, elapsed))
 

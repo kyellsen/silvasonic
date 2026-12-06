@@ -364,7 +364,7 @@ components:
           description: '`GET /microphones`, every microphone'
         storage:
           anyOf: [{$ref: 'openapi.yaml#/components/schemas/Storage'}, {type: 'null'}]
-          description: '`GET /storage`'
+          description: '`GET /storage`. A station whose API predates `held_for_archive_bytes` reports without it; the server reads it as 0, which is true for every such station, since none archives.'
         detection_timeline:
           anyOf: [{$ref: 'openapi.yaml#/components/schemas/DetectionTimeline'}, {type: 'null'}]
           description: '`GET /stats/detections/timeline` with `bucket=day`: today and the seven days before, in the station''s time zone'
@@ -575,6 +575,7 @@ components:
           growth_bytes_per_day: 43000000000.0
           days_until_cleanup: 9.07
           oldest_recording_at: '2026-12-24T00:00:00Z'
+          held_for_archive_bytes: 0
         detection_timeline:
           bucket: day
           timezone: UTC

@@ -2,9 +2,10 @@
 // a subject and parameters; the detail under the title and the page of the
 // cause are the app's.
 import type { Schemas } from "#lib/api/client.ts";
+import { formatBytes } from "#lib/format/bytes.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
-import { formatRelative } from "#lib/format/time.ts";
-import { analyzerLabel, isKnownAlert } from "#lib/labels.ts";
+import { formatDate, formatRelative } from "#lib/format/time.ts";
+import { analyzerLabel, isKnownAlert, syncReasonLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 type Alert = Schemas["Alert"];
@@ -20,6 +21,9 @@ export function alertRemedy(code: string): string | null {
       return m.alert_remedy_analysis_stalled();
     case "analysis.lagging":
       return m.alert_remedy_analysis_lagging();
+    case "sync.budget_ahead":
+    case "sync.budget_exhausted":
+      return m.alert_remedy_sync_budget();
     default:
       return null;
   }
@@ -33,7 +37,7 @@ export function alertPath(code: string): string | null {
     case "storage.warning":
     case "storage.critical":
     case "sync.failing":
-      return "/station/storage";
+    case "sync.budget_ahead":
     case "sync.budget_exhausted":
       return "/station/storage";
     case "clock.unsynced":
@@ -49,6 +53,16 @@ export function alertPath(code: string): string | null {
 
 function count(value: unknown, locale: string): string | null {
   return typeof value === "number" ? formatNumber(value, locale) : null;
+}
+
+function size(value: unknown, locale: string): string | null {
+  return typeof value === "number" ? formatBytes(value, locale) : null;
+}
+
+/** A day of the budget (`2026-12-06`, UTC), for a person. */
+function day(value: unknown, locale: string): string | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  return formatDate(new Date(`${value}T00:00:00Z`), locale, "UTC");
 }
 
 /** A parameter of an alert the app has no words for, as the API sent it. */
@@ -79,8 +93,35 @@ export function alertDetail(
         ? m.alert_detail_used({ percent: formatPercent(params.used_percent, locale) })
         : null;
     case "sync.failing": {
+      const reason = typeof params.reason === "string" ? syncReasonLabel(params.reason) : null;
       const pending = count(params.pending_count, locale);
-      return pending === null ? null : m.alert_detail_pending({ count: pending });
+      return (
+        [reason, pending === null ? null : m.alert_detail_pending({ count: pending })]
+          .filter(Boolean)
+          .join(" · ") || null
+      );
+    }
+    case "sync.budget_ahead": {
+      const used = size(params.used_bytes, locale);
+      const allowance = size(params.allowance_bytes, locale);
+      const until = day(params.exhausted_on, locale);
+      return (
+        [
+          used === null || allowance === null
+            ? null
+            : m.alert_detail_budget_ahead({ used, allowance }),
+          until === null ? null : m.alert_detail_budget_runs_out({ date: until }),
+        ]
+          .filter(Boolean)
+          .join(" · ") || null
+      );
+    }
+    case "sync.budget_exhausted": {
+      const used = size(params.used_bytes, locale);
+      if (used === null) return null;
+      if (params.phase === "ended") return m.alert_detail_budget_ended({ used });
+      const budget = size(params.budget_bytes, locale);
+      return budget === null ? null : m.alert_detail_budget_used({ used, budget });
     }
     case "analysis.failing": {
       const failed = count(params.failed_count, locale);
