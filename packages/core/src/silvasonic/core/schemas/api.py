@@ -218,12 +218,7 @@ class ComponentStatus(BaseModel):
 
 
 class StationStatus(BaseModel):
-    """Is everything running — one snapshot for the dashboard (``StationStatus``).
-
-    A list of models that a station's report carries stops validating at its
-    first invalid item (``fail_fast``): a quarter MiB of invalid items made
-    over a million errors and held the fleet server for seconds (2026-12-06).
-    """
+    """Is everything running — one snapshot for the dashboard (``StationStatus``)."""
 
     state: StationState
     time: AwareDatetime
@@ -235,6 +230,10 @@ class StationStatus(BaseModel):
     analysis: AnalysisSummary
     sync: SyncSummary
     alerts: AlertCounts
+    # A list of models that a station's report carries stops validating at its
+    # first invalid item (fail_fast): a quarter MiB of invalid items made over
+    # a million errors and held the fleet server for seconds (2026-12-06).  A
+    # comment, not the docstring: that is the Station API's schema description.
     components: Annotated[list[ComponentStatus], Field(fail_fast=True)]
 
 
@@ -439,6 +438,7 @@ class DetectionTimeline(BaseModel):
 
     bucket: str
     timezone: str
+    # Stops at the first invalid item, like StationStatus.components.
     items: Annotated[list[TimelineBucket], Field(fail_fast=True)]
 
 
