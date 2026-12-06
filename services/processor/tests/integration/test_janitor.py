@@ -1141,8 +1141,34 @@ class TestJanitorBookkeeping:
         await engine.dispose()
 
 
+class _FakeDisk:
+    """A disk whose use is a fixed filler plus the WAV files under ``recordings_dir``.
+
+    Stands in for ``shutil.disk_usage`` (host-level I/O, testing.md §5.3), so
+    that deleting a file really lowers the measured use.
+    """
+
+    def __init__(self, recordings_dir: Path, total: int, filler: int) -> None:
+        self.recordings_dir, self.total, self.filler = recordings_dir, total, filler
+
+    def __call__(self, _path: object) -> Any:
+        from collections import namedtuple
+
+        files = sum(p.stat().st_size for p in self.recordings_dir.rglob("*.wav"))
+        used = self.filler + files
+        return namedtuple("usage", "total used free")(self.total, used, self.total - used)
+
+    def percent(self) -> float:
+        usage = self(None)
+        return usage.used * 100.0 / usage.total
+
+
+#: Bytes of one WAV of :func:`_create_wav` (1 s, 48 kHz, mono, 16 bit).
+WAV_BYTES = 96_044
+
+
 class TestNoDeletableRowsFallback:
-    """Panic past a healthy database that holds no deletable row (gap 3c).
+    """Panic past a healthy database that ran out of deletable rows (gap 3c).
 
     Each test has a database of its own: the shared ``station_db`` keeps rows
     of other tests, which would be deletable here.
@@ -1161,36 +1187,82 @@ class TestNoDeletableRowsFallback:
         _get_session_factory.cache_clear()
 
     @staticmethod
-    def _unindexed(recordings_dir: Path, count: int) -> list[Path]:
+    def _unindexed(recordings_dir: Path, count: int, workspace: str = "mic-a") -> list[Path]:
         """Finished segments the Indexer never booked, oldest first by mtime."""
         paths = []
         for i in range(count):
-            path = recordings_dir / "mic" / "data" / "raw" / f"2026-12-06T08-00-{i:02d}Z.wav"
+            path = recordings_dir / workspace / "data" / "raw" / f"2026-12-06T08-00-{i:02d}Z.wav"
             _create_wav(path)
             os.utime(path, (1_000_000 + i, 1_000_000 + i))
             paths.append(path)
         return paths
 
+    @staticmethod
+    async def _indexed(own_db: Path, recordings_dir: Path, workspace: str) -> tuple[Any, uuid.UUID]:
+        """One fresh, indexed segment pair of ``workspace``; return the factory and its id."""
+        raw = f"{workspace}/data/raw/2026-12-06T09-00-00Z.wav"
+        processed = f"{workspace}/data/processed/2026-12-06T09-00-00Z.wav"
+        _create_wav(recordings_dir / raw)
+        _create_wav(recordings_dir / processed)
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_microphone(factory, workspace)
+        rec_id = await _seed_recording(
+            factory,
+            hardware_id=workspace,
+            raw_path=raw,
+            processed_path=processed,
+            started_at=datetime(2026, 12, 6, 9, tzinfo=UTC),
+        )
+        return engine, rec_id
+
     async def test_files_without_rows_above_emergency(self, own_db: Path, tmp_path: Path) -> None:
-        """Real files, no rows, 95 % → the oldest batch goes by mtime; .buffer stays."""
+        """Real files, no rows, 95 % → oldest by mtime down to below 90 %; .buffer stays."""
         from silvasonic.processor.janitor import run_cleanup_safe
 
         recordings_dir = tmp_path / "recorder"
-        segments = self._unindexed(recordings_dir, 5)
-        writing = recordings_dir / "mic" / ".buffer" / "raw" / "run_00000005.wav"
+        segments = self._unindexed(recordings_dir, 6)
+        writing = recordings_dir / "mic-a" / ".buffer" / "raw" / "run_00000006.wav"
         _create_wav(writing)
         os.utime(writing, (1, 1))  # oldest of all, still never a candidate
+        # 7 files of WAV_BYTES; 95 % of 10 MB; 90 % needs 5 files gone
+        disk = _FakeDisk(recordings_dir, 10_000_000, 9_500_000 - 7 * WAV_BYTES)
 
-        settings = StorageSettings(cleanup_batch_files=3)
-        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
-            result = await run_cleanup_safe(recordings_dir, settings)
+        with patch("shutil.disk_usage", disk):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings(cleanup_batch_files=2))
 
         assert result.mode == RetentionMode.PANIC
-        assert (result.batches, result.error) == (0, None)
+        assert (result.batches, result.error, result.rows_exhausted) == (0, None, True)
         assert result.filesystem_fallback == "no_deletable_rows"
-        assert result.recordings_deleted == 3
-        assert [path.exists() for path in segments] == [False, False, False, True, True]
+        # Batches of 2: 93.1 %, 91.2 %, 89.2 % → six segments, the oldest first
+        assert result.recordings_deleted == 6
+        assert result.bytes_freed == 6 * WAV_BYTES
+        assert not any(path.exists() for path in segments)
         assert writing.exists()
+        assert disk.percent() < 90.0
+
+    async def test_one_microphone_indexed_one_not(self, own_db: Path, tmp_path: Path) -> None:
+        """The healthy microphone's fresh row does not hold off the fallback (review §1)."""
+        from silvasonic.processor.janitor import run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        backlog = self._unindexed(recordings_dir, 6, workspace="mic-a")
+        engine, rec_id = await self._indexed(own_db, recordings_dir, "mic-b")
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        # 8 files; 95 % of 10 MB; mic-b's pair gone → 93.1 %, still Panic
+        disk = _FakeDisk(recordings_dir, 10_000_000, 9_500_000 - 8 * WAV_BYTES)
+
+        with patch("shutil.disk_usage", disk):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings(cleanup_batch_files=2))
+
+        assert (result.batches, result.rows_exhausted) == (1, True)
+        assert result.filesystem_fallback == "no_deletable_rows"
+        assert await _deletion(factory, rec_id) == "retention"
+        # Then mic-a's backlog, oldest first, until below 90 %: 91.2 %, 89.2 %
+        assert [path.exists() for path in backlog] == [False] * 4 + [True] * 2
+        assert result.recordings_deleted == 1 + 4
+        assert disk.percent() < 90.0
+        await engine.dispose()
 
     async def test_below_emergency_no_fallback(self, own_db: Path, tmp_path: Path) -> None:
         """Real files, no rows, 85 % (Defensive) → nothing is deleted past the database."""
@@ -1198,41 +1270,86 @@ class TestNoDeletableRowsFallback:
 
         recordings_dir = tmp_path / "recorder"
         segments = self._unindexed(recordings_dir, 3)
+        disk = _FakeDisk(recordings_dir, 10_000_000, 8_500_000 - 3 * WAV_BYTES)
 
-        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=85.0):
+        with patch("shutil.disk_usage", disk):
             result = await run_cleanup_safe(recordings_dir, StorageSettings())
 
         assert result.mode == RetentionMode.DEFENSIVE
         assert result.filesystem_fallback is None
         assert all(path.exists() for path in segments)
 
-    async def test_deletable_rows_no_fallback(self, own_db: Path, tmp_path: Path) -> None:
-        """A deletable row at 95 % → deleted through the database; unindexed files stay."""
+    async def test_deletable_rows_free_enough_no_fallback(
+        self, own_db: Path, tmp_path: Path
+    ) -> None:
+        """Deleting the rows brings the disk below 90 % → unindexed files stay."""
         from silvasonic.processor.janitor import run_cleanup_safe
 
         recordings_dir = tmp_path / "recorder"
         unindexed = self._unindexed(recordings_dir, 2)  # older by mtime than the row
-        raw = "mic/data/raw/2026-12-06T09-00-00Z.wav"
-        processed = "mic/data/processed/2026-12-06T09-00-00Z.wav"
-        _create_wav(recordings_dir / raw)
-        _create_wav(recordings_dir / processed)
-        engine = create_station_engine(own_db)
+        engine, rec_id = await self._indexed(own_db, recordings_dir, "mic-b")
         factory = async_sessionmaker(engine, expire_on_commit=False)
-        await _seed_microphone(factory, "mic")
-        rec_id = await _seed_recording(
-            factory,
-            hardware_id="mic",
-            raw_path=raw,
-            processed_path=processed,
-            started_at=datetime(2026, 12, 6, 9, tzinfo=UTC),
-        )
+        # 4 files; 91 % of 10 MB; the pair gone → 89.1 %
+        disk = _FakeDisk(recordings_dir, 10_000_000, 9_100_000 - 4 * WAV_BYTES)
 
-        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=95.0):
+        with patch("shutil.disk_usage", disk):
             result = await run_cleanup_safe(recordings_dir, StorageSettings())
 
         assert result.filesystem_fallback is None
         assert (result.recordings_deleted, result.batches) == (1, 1)
         assert await _deletion(factory, rec_id) == "retention"
-        assert not (recordings_dir / raw).exists()
         assert all(path.exists() for path in unindexed)
+        await engine.dispose()
+
+    async def test_row_booked_during_the_fallback_is_healed(
+        self, own_db: Path, tmp_path: Path
+    ) -> None:
+        """The Indexer books a file the fallback then deletes; the next Panic pass books it."""
+        import silvasonic.processor.janitor as janitor
+        from silvasonic.processor.janitor import run_cleanup, run_cleanup_safe
+
+        recordings_dir = tmp_path / "recorder"
+        backlog = self._unindexed(recordings_dir, 3)
+        engine = create_station_engine(own_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        # 90.5 %: one segment gone → below 90 %
+        disk = _FakeDisk(recordings_dir, 10_000_000, 9_050_000 - 3 * WAV_BYTES)
+        real_fallback = janitor.filesystem_fallback
+        booked: list[uuid.UUID] = []
+
+        async def indexer_wins_the_race(*args: Any, **kwargs: Any) -> Any:
+            # The Indexer commits a row for the oldest file after the empty query
+            await _seed_microphone(factory, "mic-a")
+            booked.append(
+                await _seed_recording(
+                    factory,
+                    hardware_id="mic-a",
+                    raw_path=str(backlog[0].relative_to(recordings_dir)),
+                    processed_path=str(backlog[0].relative_to(recordings_dir)),
+                    started_at=datetime(2026, 12, 6, 8, tzinfo=UTC),
+                )
+            )
+            return await real_fallback(*args, **kwargs)
+
+        with (
+            patch("shutil.disk_usage", disk),
+            patch.object(janitor, "filesystem_fallback", indexer_wins_the_race),
+        ):
+            result = await run_cleanup_safe(recordings_dir, StorageSettings(cleanup_batch_files=1))
+
+        assert result.filesystem_fallback == "no_deletable_rows"
+        assert not backlog[0].exists()
+        assert await _deletion(factory, booked[0]) is None  # the row outlived its file
+
+        # The next Panic pass counts the missing file as removed and books it
+        async with factory() as session:
+            healed = await run_cleanup(
+                session,
+                recordings_dir,
+                StorageSettings(),
+                mode=RetentionMode.PANIC,
+                disk_pct=95.0,
+            )
+        assert (healed.recordings_deleted, healed.errors) == (1, 0)
+        assert await _deletion(factory, booked[0]) == "retention"
         await engine.dispose()
