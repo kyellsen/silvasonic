@@ -1,8 +1,9 @@
 """Integration tests: scripts/memory_cap.py against the real systemd user manager.
 
 The cap is only worth something if systemd enforces it: a stage that grows
-past MemoryMax ends, and nothing it started outlives the stage. Skipped
-where ``systemd-run --user --scope`` does not work, which includes CI.
+past MemoryMax ends, and nothing it started outlives the stage. Skipped on
+CI, where the cap is off whatever the runner could do, and where
+``systemd-run --user --scope`` does not work.
 """
 
 from __future__ import annotations
@@ -45,6 +46,9 @@ def _load() -> ModuleType:
 def memory_cap() -> ModuleType:
     module = _load()
     if not module.cap_available():
+        # Say which: on CI the cap is off before systemd-run is even tried
+        if module._on_ci():
+            pytest.skip("the memory cap is off on CI")
         pytest.skip("systemd-run --user --scope does not work here")
     return module
 

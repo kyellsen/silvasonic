@@ -19,6 +19,7 @@ from common import (
     ensure_dir,
     get_workspace_path,
     is_linked_worktree,
+    on_ci,
     print_banner,
     print_error,
     print_header,
@@ -195,6 +196,10 @@ def ensure_gateway_credentials(env_file: Path | None = None) -> None:
     with the Gateway's own ``caddy hash-password`` and printed once; only the
     bcrypt hash is stored. To set a new password, delete the hash from .env
     and run ``just setup`` again.
+
+    On CI the password is not printed: the log of a run is read by more
+    people than the terminal of an installation, and nothing there logs in
+    with it. It is written nowhere else either.
     """
     env_file = env_file or PROJECT_ROOT / ".env"
     if not env_file.exists():
@@ -236,6 +241,13 @@ def ensure_gateway_credentials(env_file: Path | None = None) -> None:
     user_match = _GATEWAY_USER.search(env_content)
     user = user_match.group(1) if user_match else "admin"
     print_success("Generated a Gateway password; .env holds only its hash.")
+    if on_ci():
+        print(
+            f"   Gateway login: {user} / (not shown on CI)\n"
+            "   For a login, delete SILVASONIC_GATEWAY_PASSWORD_HASH from .env"
+            " and run outside CI: just setup"
+        )
+        return
     print_warning(
         f"Gateway login: {user} / {password}\n"
         "   Shown only now - store it in your password manager.\n"
