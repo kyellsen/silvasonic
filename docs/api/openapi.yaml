@@ -1535,12 +1535,17 @@ paths:
         network while it stays on the first, so the password is proven only by
         `POST /network/wifi/networks/{network_id}/connect` or when the station next chooses a
         network. The password goes to NetworkManager and nowhere else (ADR-0048 §2.3).
+
+        While a trial runs (ADR-0048 §2.4) adding is refused with `409 conflict`: the trial's
+        checkpoint rolls back with `DELETE_NEW_CONNECTIONS`, so a profile added meanwhile would
+        be deleted by a rollback.
       x-maturity: core
       x-required-role: admin
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetworkCreate'}}}}
       responses:
         '201': {description: Stored, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetwork'}}}}
         '403': {$ref: '#/components/responses/WritesDisabled'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '503': {$ref: '#/components/responses/NetworkUnavailable'}
         default: {$ref: '#/components/responses/Problem'}
