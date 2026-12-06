@@ -294,11 +294,13 @@ class TestModelStart:
         assert "different license" in status["components"]["bats"]["details"]
         assert service.get_extra_meta()["model"] is None
 
-    @pytest.mark.parametrize("cause", ["self-test", "model row"])
-    async def test_a_held_worker_keeps_no_reference_to_the_failed_model(
-        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, cause: str
+    @pytest.mark.parametrize(
+        ("cause", "waits_in"), [("self-test", "hold"), ("model row", "hold"), ("runtime", "retry")]
+    )
+    async def test_a_waiting_worker_keeps_no_reference_to_the_failed_model(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace, cause: str, waits_in: str
     ) -> None:
-        """Its ONNX session would take up to 300 MB of the 512 MB for as long as it holds."""
+        """Its ONNX session would take up to 300 MB of the 512 MB for as long as it waits."""
         refs: list[weakref.ref[Any]] = []
 
         def open_model(*_: Any) -> Any:
@@ -309,12 +311,18 @@ class TestModelStart:
         def check(model: Any) -> SelfTestResult:
             if cause == "self-test":
                 raise SelfTestError("the logits miss the golden values")
+            if cause == "runtime":
+                raise RuntimeError("ONNX Runtime could not allocate the arena")
             return PASSED
 
-        alive: list[bool] = []
+        alive: dict[str, bool] = {}
 
         async def hold(component: str, details: str) -> None:
-            alive.append(any(ref() is not None for ref in refs))
+            alive["hold"] = any(ref() is not None for ref in refs)
+
+        async def wait(seconds: float) -> None:
+            alive["retry"] = any(ref() is not None for ref in refs)
+            service._shutdown_event.set()
 
         if cause == "model row":
             pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
@@ -324,11 +332,75 @@ class TestModelStart:
             patch.object(service_module, "BsgBatModel", new=open_model),
             patch.object(service_module, "self_test", new=check),
             patch.object(service, "hold_unhealthy", new=hold),
+            patch.object(service, "_wait_or_stop", new=wait),
         ):
             await service.run()
         assert len(refs) == 1
-        assert alive == [False]
+        assert alive == {waits_in: False}
         pull.claim.assert_not_called()
+
+    async def test_a_start_error_that_is_not_permanent_is_tried_again(
+        self,
+        tmp_path: Path,
+        fake_classifier: Any,
+        pull: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A read error of the weights at boot does not keep the worker down."""
+        monkeypatch.setattr(service_module, "INIT_RETRY_INTERVAL_S", 0.01)
+        service = _service(tmp_path)
+        _stop_after(service, pull.claim, 1)
+        with (
+            patch.object(
+                service_module,
+                "BsgBatModel",
+                side_effect=[OSError(5, "Input/output error"), fake_classifier()],
+            ) as open_model,
+            patch.object(service_module, "self_test", return_value=PASSED),
+        ):
+            await service.run()
+        assert open_model.call_count == 2
+        pull.model.assert_awaited_once()
+        pull.claim.assert_awaited()
+
+    async def test_a_retrying_worker_reports_the_error_and_stops_when_asked(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        service = _service(tmp_path)
+        with patch.object(
+            service_module, "BsgBatModel", side_effect=OSError(5, "Input/output error")
+        ) as open_model:
+            task = asyncio.create_task(service.run())
+            for _ in range(500):
+                status = service.health.get_status()["components"].get("bats", {})
+                if status.get("healthy") is False:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert (
+                "Input/output error" in service.health.get_status()["components"]["bats"]["details"]
+            )
+            assert open_model.call_count == 1, "the next attempt waits INIT_RETRY_INTERVAL_S"
+
+            service._shutdown_event.set()
+            await asyncio.wait_for(task, 5)
+        pull.model.assert_not_called()
+        pull.claim.assert_not_called()
+
+    async def test_the_retry_wait_touches_the_watchdog_and_ends_on_a_stop(
+        self, tmp_path: Path
+    ) -> None:
+        service = _service(tmp_path)
+        with patch.object(service.health, "touch") as touch:
+            started = time.monotonic()
+            await service._wait_or_stop(0.05)
+            assert time.monotonic() - started >= 0.05
+            touch.assert_called()
+            service._shutdown_event.set()
+            started = time.monotonic()
+            await service._wait_or_stop(60.0)
+            assert time.monotonic() - started < 1.0
 
     async def test_a_held_worker_stays_until_it_is_stopped(
         self, tmp_path: Path, pull: SimpleNamespace
