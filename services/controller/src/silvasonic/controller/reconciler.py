@@ -225,6 +225,8 @@ class ReconciliationLoop:
         self._stats: ControllerStats | None = None
         self._health: HealthMonitor | None = None
         self._failed_cycles = 0
+        # Podman listings that failed in a row (logged at 1, 2, 4, 8 …)
+        self._listing_failures = 0
         self._backoff = start_backoff or StartBackoff()
         # Monotonic start of the cycle that runs now; None between cycles
         self._cycle_started: float | None = None
@@ -466,11 +468,19 @@ class ReconciliationLoop:
         # stop no Recorder (sync_state only stops what is listed), but would
         # start every desired container again and count short runs that never
         # happened.  Leave everything as it is; the next cycle retries.
+        # Without Podman this fails every cycle: logged at the 1st, 2nd, 4th,
+        # 8th … failure in a row, and once when a listing works again.
         try:
             actual = await asyncio.to_thread(self._manager.list_managed)
         except PodmanUnavailableError as e:
-            log.warning("reconciler.listing_failed", error=str(e)[:200])
+            self._listing_failures += 1
+            failures = self._listing_failures
+            if failures & (failures - 1) == 0:
+                log.warning("reconciler.listing_failed", error=str(e)[:200], failures=failures)
             raise CycleAbortedError from None
+        if self._listing_failures:
+            log.info("reconciler.listing_recovered", failures=self._listing_failures)
+            self._listing_failures = 0
 
         # Step 3.5: Health Evaluation (Issue 006)
         # Verify heartbeat freshness via Redis. A Recorder whose heartbeat has
