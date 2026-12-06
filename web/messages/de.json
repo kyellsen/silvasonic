@@ -372,6 +372,8 @@
   "settings_field_sync_window": "Upload-Fenster (UTC)",
   "settings_invalid_text": "Sein Dienst nutzt den Bereich nicht so, wie er gespeichert ist. Die Station nennt die abgelehnten Felder, nicht ihre Werte:",
   "settings_invalid_whole": "Der Bereich als Ganzes",
+  "settings_model_birdnet_2_4": "BirdNET 2.4",
+  "settings_model_birdnet_plus_3_0_10k_bnl": "BirdNET+ 3.0 Global 10K BNL",
   "settings_order_newest_first": "Neueste zuerst",
   "settings_order_oldest_first": "Älteste zuerst",
   "settings_per_second": "{amount}/s",

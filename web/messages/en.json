@@ -372,6 +372,8 @@
   "settings_field_sync_window": "Upload window (UTC)",
   "settings_invalid_text": "Its service does not use the section as stored. The station names the rejected fields, not their values:",
   "settings_invalid_whole": "The section as a whole",
+  "settings_model_birdnet_2_4": "BirdNET 2.4",
+  "settings_model_birdnet_plus_3_0_10k_bnl": "BirdNET+ 3.0 Global 10K BNL",
   "settings_order_newest_first": "Newest first",
   "settings_order_oldest_first": "Oldest first",
   "settings_per_second": "{amount}/s",
