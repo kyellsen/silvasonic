@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { modeOf } from "./mode.svelte.ts";
+import { modeOf, modeOfRoute } from "./mode.svelte.ts";
 
 function info(capabilities: string[]): Schemas["Info"] {
   return {
@@ -22,5 +22,14 @@ describe("modeOf", () => {
     expect(modeOf(info(["birdnet", "cloud_sync"]))).toBe("station");
     expect(modeOf(info([]))).toBe("station");
     expect(modeOf(null)).toBe("station");
+  });
+});
+
+describe("modeOfRoute", () => {
+  it("gives the Console's group to the fleet and every other route to the station", () => {
+    expect(modeOfRoute("/(fleet)/stations")).toBe("fleet");
+    expect(modeOfRoute("/(station)")).toBe("station");
+    expect(modeOfRoute("/(station)/station/storage")).toBe("station");
+    expect(modeOfRoute(null)).toBe("station");
   });
 });

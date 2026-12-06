@@ -26,6 +26,17 @@ export const SLOW_START_MS = 300;
 
 export type Mode = "station" | "fleet";
 
+/** Where each app starts, and where an address of the other app leads. */
+export const HOME: Record<Mode, string> = { station: "/", fleet: "/stations" };
+
+/**
+ * The app a route belongs to: the Console's pages are in the layout group
+ * `(fleet)`, every other page is the Station app's, its error page included.
+ */
+export function modeOfRoute(id: string | null): Mode {
+  return id?.startsWith("/(fleet)") ? "fleet" : "station";
+}
+
 /** The mode an answer of `GET /info` stands for; no answer is a station. */
 export function modeOf(info: Schemas["Info"] | null): Mode {
   return info?.capabilities.includes(FLEET_CAPABILITY) ? "fleet" : "station";
