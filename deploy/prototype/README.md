@@ -42,6 +42,8 @@ To measure another ref, run the playbook again with that ref. Recordings in `~/s
 
 A ref from before ADR-0039 has no migration step; the playbook skips step 2 for it.
 
+There is no downgrade. To go back to a ref from before a migration, such as one from before `0002`, stop the stack and put the step's backup `silvasonic.db.pre-migration` in place of the database, delete its `-wal` and `-shm` files, then run the playbook with that ref ([`services/database/README.md`](../../services/database/README.md)).
+
 If the play fails after it has stopped the old stack, the station records nothing until the play has run again: fix the cause and run the same command. What can fail without the stack is checked before the stop (images present, database migrated, commit fetched); `just setup` of the new ref, which needs the network and free space, is not.
 
 ### Start With an Empty Database
