@@ -232,6 +232,7 @@ const ALERT: Words = {
   "analysis.failing": () => m.alert_analysis_failing(),
   "analysis.stalled": () => m.alert_analysis_stalled(),
   "analysis.lagging": () => m.alert_analysis_lagging(),
+  "sync.budget_ahead": () => m.alert_sync_budget_ahead(),
   "sync.budget_exhausted": () => m.alert_sync_budget_exhausted(),
 };
 
@@ -246,6 +247,36 @@ export function alertTitle(code: string): string {
 /** Whether the app has its own words for an alert code. */
 export function isKnownAlert(code: string): boolean {
   return code in ALERT;
+}
+
+const SYNC_REASON: Words = {
+  connection_error: () => m.sync_reason_connection_error(),
+  target_full: () => m.sync_reason_target_full(),
+  target_failing: () => m.sync_reason_target_failing(),
+  upload_failed: () => m.sync_reason_upload_failed(),
+  config_invalid: () => m.sync_reason_config_invalid(),
+  worker_failed: () => m.sync_reason_worker_failed(),
+};
+
+/**
+ * Why the upload fails (`sync.failing`'s `params.reason`, an open enum). A
+ * reason the app does not know yet reads as another cause, not as the code.
+ */
+export function syncReasonLabel(reason: string): string {
+  return SYNC_REASON[reason]?.() ?? m.sync_reason_other();
+}
+
+const BUDGET_PHASE: Words = {
+  not_started: () => m.sync_budget_phase_not_started(),
+  running: () => m.sync_budget_phase_running(),
+  ahead_of_pace: () => m.sync_budget_phase_ahead_of_pace(),
+  exhausted: () => m.sync_budget_phase_exhausted(),
+  ended: () => m.sync_budget_phase_ended(),
+};
+
+/** Where the archive's budget stands (`SyncArchive.phase`, an open enum). */
+export function budgetPhaseLabel(phase: string): string {
+  return word(BUDGET_PHASE, phase);
 }
 
 /** The analyzers under the names their makers give them; they are not translated. */

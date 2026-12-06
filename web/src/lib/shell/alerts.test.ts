@@ -66,6 +66,71 @@ describe("alertDetail", () => {
     );
   });
 
+  it("says why the upload fails, and a reason it does not know as another cause", () => {
+    const full = alert({
+      code: "sync.failing",
+      params: { pending_count: 12, reason: "target_full" },
+    });
+    expect(alertDetail(full, names, "en")).toBe("Target is full · 12 recordings waiting");
+    const invalid = alert({ code: "sync.failing", params: { reason: "config_invalid" } });
+    expect(alertDetail(invalid, names, "en")).toBe(
+      "The upload settings are invalid; nothing is uploaded until they are corrected",
+    );
+    const upload = alert({ code: "sync.failing", params: { reason: "upload_failed" } });
+    expect(alertDetail(upload, names, "en")).toBe("An upload failed");
+    const later = alert({
+      code: "sync.failing",
+      params: { pending_count: 3, reason: "quota_revoked" },
+    });
+    expect(alertDetail(later, names, "en")).toBe("Another cause · 3 recordings waiting");
+  });
+
+  it("says how far the budget is ahead of its pace and when it runs out", () => {
+    const ahead = alert({
+      code: "sync.budget_ahead",
+      params: {
+        used_bytes: 1_200_000_000_000,
+        allowance_bytes: 800_000_000_000,
+        exhausted_on: "2027-01-20",
+      },
+    });
+    expect(alertDetail(ahead, names, "en")).toBe(
+      "1.2\u00a0TB uploaded, 800\u00a0GB allowed by now · runs out on Jan 20, 2027",
+    );
+    const noDay = alert({
+      code: "sync.budget_ahead",
+      params: {
+        used_bytes: 1_200_000_000_000,
+        allowance_bytes: 800_000_000_000,
+        exhausted_on: null,
+      },
+    });
+    expect(alertDetail(noDay, names, "en")).toBe(
+      "1.2\u00a0TB uploaded, 800\u00a0GB allowed by now",
+    );
+  });
+
+  it("tells a budget used up from a budget period that has ended", () => {
+    const used = alert({
+      code: "sync.budget_exhausted",
+      params: {
+        used_bytes: 2_500_000_000_000,
+        budget_bytes: 2_500_000_000_000,
+        phase: "exhausted",
+      },
+    });
+    expect(alertDetail(used, names, "en")).toBe("2.5\u00a0TB of 2.5\u00a0TB uploaded");
+    const ended = alert({
+      code: "sync.budget_exhausted",
+      params: { used_bytes: 1_900_000_000_000, budget_bytes: 2_500_000_000_000, phase: "ended" },
+    });
+    expect(alertDetail(ended, names, "en")).toBe(
+      "The budget period has ended; 1.9\u00a0TB uploaded",
+    );
+    expect(alertRemedy("sync.budget_ahead")).toContain("only warns");
+    expect(alertRemedy("sync.budget_exhausted")).toBe(alertRemedy("sync.budget_ahead"));
+  });
+
   it("tells a stalled analyzer's remedy from a lagging one's", () => {
     expect(alertRemedy("analysis.stalled")).not.toBe(alertRemedy("analysis.lagging"));
     expect(alertRemedy("analysis.lagging")).toContain("resources");
@@ -99,6 +164,7 @@ describe("alertPath", () => {
     expect(alertPath("analysis.stalled")).toBe("/station/modules");
     expect(alertPath("analysis.lagging")).toBe("/station/modules");
     expect(alertPath("sync.budget_exhausted")).toBe("/station/storage");
+    expect(alertPath("sync.budget_ahead")).toBe("/station/storage");
   });
 
   it("leads nowhere for a cause no page shows yet", () => {
