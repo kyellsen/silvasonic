@@ -125,7 +125,7 @@ paths:
         last report.
 
         - A report whose `id` was already accepted is answered `204` again
-          and changes nothing.
+          and changes nothing, once the ten seconds below have passed.
         - A token bound to another station, and an unbound token naming a
           station the server knows, are refused with `409` and code
           `station_mismatch`.
@@ -137,15 +137,20 @@ paths:
         - A number that is not finite (`NaN`, `Infinity`, a decimal beyond
           the range of a double) or an integer beyond 64 bits, anywhere in
           the body, is refused with `422` (`validation_failed`); so is a time
-          outside 1970 to 2200 and a body nested deeper than 64 levels.
+          outside 1970 to 2200 and a body nested deeper than 64 levels. Of a
+          list with invalid items, `errors` names those of the first.
         - Of `microphones`, the server judges the first 32 that are enrolled
           and enabled; a report with more is taken.
         - Of `detection_timeline`, the server keeps the days that start at
           midnight in its zone, from nine days before the server's clock to
           one day after, at most ten. Other items are left out; the report
           is taken.
-        - More than one report in ten seconds from one token is refused with
-          `429`.
+        - A report within ten seconds of the token's last one, taken or
+          refused, and a report while that one is still being read, are
+          refused with `429` and `Retry-After`, before the body is read.
+        - Request line and headers above 16 KB are refused with `400` as
+          plain text, and the connection is closed.
+        - Every refusal carries `Connection: close`.
         - While the public listener holds 64 connections, a further one gets
           `503` as plain text, without `Retry-After`.
 
