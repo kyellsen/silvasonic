@@ -165,6 +165,13 @@ The Controller starts a Recorder for a Microphone **only** when all of the follo
 
 If any condition is not met, the Controller will not start (or will stop) the Recorder for that Microphone.
 
+Two further rules keep a Recorder out of another microphone's container and workspace directory. A microphone held by either rule gets no Recorder, and a Recorder already running for it is left as it is, never stopped:
+
+*   **The workspace name is claimed.** A Recorder starts only under the name the hardware scan stored in `workspace_name`, numbered when another microphone holds the derived name (K-02). A profile assigned or changed through the Station API waits for the next scan, about a second (`reconciler.workspace_name_unclaimed`).
+*   **One microphone per name.** Two specs of one container name are never merged into one. With the rule above and the UNIQUE column this cannot happen; if it does, both microphones are held (`reconciler.workspace_name_claimed_twice`).
+
+The scan matches a profile only onto a microphone still `pending`. An `ignored` set through the Station API stays ignored when a new profile would match.
+
 ### Enrollment State Machine
 
 | Transition           | Payload Effect                                       | Controller Action                                            |
