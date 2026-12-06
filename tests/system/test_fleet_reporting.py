@@ -65,6 +65,8 @@ def _admin(container: str, path: str, body: dict[str, Any] | None = None) -> Any
     """Ask the fleet server's administration listener, from inside its container."""
     command = ["curl", "-sf", f"http://127.0.0.1:8001/api/v1{path}"]
     if body is not None:
+        # The Console's CSRF header: a request that changes something needs it there.
+        command += ["-H", "X-Silvasonic-Csrf: 1"]
         command += ["-H", "content-type: application/json", "-d", json.dumps(body)]
     return json.loads(_exec(container, *command))
 

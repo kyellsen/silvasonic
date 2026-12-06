@@ -5,7 +5,8 @@
 > 📋 **User Stories:** n/a
 
 **AS-IS:** Accepts the status reports of stations, keeps what each last said, serves it under `/api/v1`, and sends a message when a station falls silent or a microphone stops recording, and again when it is back ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), *proposed*). It runs as a container from [`deploy/fleet/`](../../deploy/fleet/compose.yml) on a VM or on a home machine such as `brain`, and the [Fleet-Agent](../fleet-agent/README.md) reports to it.
-**Target:** The Console's static build in the image. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+**AS-IS, the Console:** the image carries the static build of `web/` and the listener for reading and administration serves it (§8). The app reads `GET /info` at its start, knows the fleet server by the capability `fleet` and opens with the list of stations, the one most in need first; a station's own view and the station tokens are not built yet.
+**Target:** The rest of the Console's views in that fleet mode. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 > [!WARNING]
 > **AS-IS (by decision of ADR-0047 §2.3): no authentication of people.** The server checks station tokens on `POST /api/v1/reports` and nothing else. That route, `GET /api/v1/info` and `GET /api/v1/health` are all the public listener serves. Reading the fleet, deleting a station and the station tokens are on a second listener that answers whoever reaches its port; it binds to loopback unless `SILVASONIC_FLEET_SERVER_ADMIN_HOST` says otherwise. A login at the proxy in front of it, or a private network, keeps people out; what it must do is in [Fleet Server Deployment](../../docs/deployment/fleet_server.md). This holds until [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) is implemented.
@@ -29,7 +30,7 @@
 ### Inputs
 
 *   `POST /api/v1/reports` from stations, each with its station token, on the public listener.
-*   Requests of people, scripts and (later) the Console under `/api/v1`, on the listener for reading and administration.
+*   Requests of people, scripts and (later) the Console under `/api/v1`, on the listener for reading and administration. That listener answers only the host names in `SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES` (`400`, `invalid_host`), so a page that reaches it under a foreign name by DNS rebinding gets nothing. A request there that changes something carries `X-Silvasonic-Csrf: 1`, as the Console sends it, and comes from the same origin by `Sec-Fetch-Site` or, without it, `Origin`; otherwise it is refused with `403` (`csrf_rejected`): a browser sends the proxy's login with a foreign page's request too ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)). `POST /api/v1/reports` carries a station token and is exempt from both.
 *   Its own database file.
 
 ### Processing
@@ -69,8 +70,10 @@ Each period, the history, the channels and the language are questions ADR-0047 l
 | `SILVASONIC_FLEET_SERVER_PORT`            | Port of the public listener                                                 | `8000`                      |
 | `SILVASONIC_FLEET_SERVER_ADMIN_HOST`      | Address of the listener for reading and administration. Loopback unless set; a private address such as the tailnet's at most, never a public one | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_ADMIN_PORT`      | Port of the listener for reading and administration                         | `8001`                      |
+| `SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES` | Host names that listener answers to, comma-separated; any other `Host` is refused. Add the proxy's name or the tailnet name people use; a list replaces the default. Checked at start: an empty entry, `*`, a URL, a port or a path stops the server; IPv6 with or without brackets | `localhost,127.0.0.1,[::1]` |
 | `SILVASONIC_FLEET_SERVER_FORWARDED_ALLOW_IPS` | The proxy whose `X-Forwarded-For` names the client in the access log; anyone else's is ignored | `127.0.0.1` |
 | `SILVASONIC_FLEET_SERVER_DB_PATH`         | The database file; its directory must exist                                 | `/data/fleet/fleet.db`      |
+| `SILVASONIC_FLEET_SERVER_CONSOLE_DIR`     | The Console's static build, which the image carries. Without an `index.html` in it at start, the admin listener serves the API alone | `/srv/console` |
 | `SILVASONIC_FLEET_SERVER_SILENT_AFTER_S`  | Seconds without a report until a station is silent                          | `900`                       |
 | `SILVASONIC_FLEET_SERVER_STALLED_AFTER_S` | Seconds without a segment, by the station's clock, until a microphone is stalled | `900`                  |
 | `SILVASONIC_FLEET_SERVER_HISTORY_DAYS`    | Days the row of numbers of a report is kept                                 | `90`                        |
@@ -106,6 +109,7 @@ None. The server has no settings table; everything is in the variables above.
 ## 8. Implementation Details (Domain Specific)
 
 *   **Running it.** `python -m silvasonic.fleet` serves the API on both listeners, two Uvicorn servers in one event loop over one database and one watch; when one ends, so does the other. `create_app()` is the whole API as one application, for tests and for trying the server on a workstation. `python -m silvasonic.fleet token create --name <station>` prints a station token once; `token list` and `token revoke <id>` manage them. The token commands open the database file directly, so they work beside a running server and before its first start.
+*   **The Console is served after every route.** It is the router's default on the admin listener, not a mount at `/`, which would take a path before a route's `405`. A page address gets `index.html`; a path whose first segment is `api` or `healthy` never does, decided on the normalised path in any case (`//api/…`, `/API/…`, `/a/../api/…`), so an unknown API path stays a problem document. Every file carries `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`. Files under `/_app/immutable/` carry a content hash and are kept a year; `index.html` and the rest are asked for again (`no-cache`), as the Gateway does for the Station app. The public listener serves none of it. The build comes from a Node stage in the Containerfile, the Gateway's, which `tests/unit/test_base_images.py` keeps at the same Node and pnpm.
 *   **Which operations exist** is pinned by `tests/unit/test_contract_coverage.py`, as in the `api` service.
 *   **Two connections to one file.** Reports are written through a writer that takes the write lock at `BEGIN`; everything else reads through a `query_only` reader. A report never waits for a reader.
 *   **The last report is served as it arrived.** Fields a newer station sends and this server does not know pass through to the reader unchanged.
@@ -122,6 +126,10 @@ None. The server has no settings table; everything is in the variables above.
 ### Measured at rest
 
 On 2026-12-05, the image from `deploy/fleet/` on the x86-64 workstation, two stations (the Fleet-Agent in front of a stand-in Station API) reporting every 60 seconds, no channel, ten minutes after the first reports: **81 MB** of memory, steady; **1.3 s of CPU in 581 s**, 0.23 % of one core, read from the container's own cgroup. The peak, 154 MB, came from two `token create` commands run inside the container. All 22 reports were taken. The arm64 image was built from the same Containerfile under emulation; a Raspberry Pi 5 core is slower than the workstation's, and even several times the share leaves `0.5` CPU and `256m` far from reached. Measure again on `brain` before relying on the numbers there.
+
+### Building the image
+
+On 2026-12-06, on the x86-64 workstation (16 threads), in a Podman store of its own: **38.7 s** cold (`--no-cache`, the Python and Node bases present; pulling `node:26-alpine` took another 2.6 s), **4.8 s** warm with nothing changed. The Console adds 3.6 MB to the image (479 MB). A change to `web/` rebuilds only the Node stage and the layers after the Console's `COPY`; a change to the Python packages leaves the Node stage cached.
 
 ### Moving to another machine
 
