@@ -1177,7 +1177,7 @@ WAV_BYTES = 96_044
 
 
 class TestNoDeletableRowsFallback:
-    """Panic past a healthy database that ran out of deletable rows (gap 3c).
+    """Panic past a healthy database that ran out of deletable rows: files the Indexer never booked.
 
     Each test has a database of its own: the shared ``station_db`` keeps rows
     of other tests, which would be deletable here.
@@ -1251,7 +1251,7 @@ class TestNoDeletableRowsFallback:
         assert disk.percent() < 90.0
 
     async def test_one_microphone_indexed_one_not(self, own_db: Path, tmp_path: Path) -> None:
-        """The healthy microphone's fresh row does not hold off the fallback (review §1)."""
+        """The healthy microphone's fresh row does not hold off the fallback."""
         from silvasonic.processor.janitor import run_cleanup_safe
 
         recordings_dir = tmp_path / "recorder"
@@ -1354,7 +1354,7 @@ class TestNoDeletableRowsFallback:
         assert result.filesystem_fallback == "no_deletable_rows"
         assert not backlog[0].exists()
         # The fallback books the row of every file it deleted, at once, and
-        # removes its clips as any deletion of the retention does (r3 §1)
+        # removes its clips as any deletion of the retention does
         assert await _deletion(factory, booked[0]) == "retention"
         assert await _clip_paths(factory, booked[0]) == [None]
         assert not clip.exists()
@@ -1383,7 +1383,7 @@ class TestNoDeletableRowsFallback:
         return rec_id, raw, processed, clip
 
     async def test_booking_removes_clips_across_chunks(self, own_db: Path, tmp_path: Path) -> None:
-        """Booked rows lose their clips; a row counts by its processed path alone too (r3 §1)."""
+        """Booked rows lose their clips; a row counts by its processed path alone too."""
         import silvasonic.processor.janitor as janitor
 
         recordings_dir = tmp_path / "recorder"
@@ -1408,7 +1408,7 @@ class TestNoDeletableRowsFallback:
         await engine.dispose()
 
     async def test_partial_unlink_is_not_booked(self, own_db: Path, tmp_path: Path) -> None:
-        """A row whose processed file resisted the unlink stays live with its clip (r3 §2)."""
+        """A row whose processed file resisted the unlink stays live with its clip."""
         from silvasonic.processor.janitor import book_fallback_deletions
 
         recordings_dir = tmp_path / "recorder"
@@ -1429,7 +1429,7 @@ class TestNoDeletableRowsFallback:
     async def test_switch_to_defensive_then_empty_query_no_fallback(
         self, own_db: Path, tmp_path: Path
     ) -> None:
-        """Panic falls into Defensive's rules, which find no settled row: no fallback (r2 §1).
+        """Panic falls into Defensive's rules, which find no settled row: no fallback.
 
         The pass deletes the oldest recording under Panic's rules; its estimate
         falls below 90 %, so it goes on under Defensive's, which with an
@@ -1463,7 +1463,7 @@ class TestNoDeletableRowsFallback:
 
         # Each row counts 576 000 bytes: on 10 MB the estimate falls 5.76 points.
         # The fallback measures the fake disk: 91 % with one pair left, so a
-        # fallback that ran here would delete that pair (r3 §3)
+        # fallback that ran here would delete that pair and fail this test
         disk = _FakeDisk(recordings_dir, 10_000_000, 9_100_000 - 2 * WAV_BYTES)
         with (
             patch("shutil.disk_usage", disk),
