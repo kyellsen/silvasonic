@@ -44,14 +44,18 @@
 | **database**   | Central state management (SQLite file, no server process — ADR-0037)                                  | Critical        | ✅ AS-IS   |
 | **redis**     | Status bus (Pub/Sub heartbeats, Key-Value status cache) and Reconcile-Nudge for immediate Controller wake-up (ADR-0017, ADR-0019)             | Life Support      | ✅ AS-IS   |
 | **controller**  | Hardware/Container manager. Detects USB microphones, manages service lifecycles via State Reconciliation (DB + Redis nudge). No HTTP API beyond `/healthy` | Critical        | ✅ AS-IS   |
+| **api** | Station API `/api/v1` ([ADR-0032](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0032-api-first-station-contract.md)): the only way any client — Web-Interface, fleet-agent, script — reads or changes the station. Partly built; the served operations are counted in ROADMAP ([README](https://github.com/kyellsen/silvasonic/blob/main/services/api/README.md), [ROADMAP](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)) | Life Support | 🔨 In Progress |
 | **web-interface** | Local management console. In production: full management console. Dev predecessor: `web-mock` (v0.2.0)                          | Life Support / Optional | ✅ AS-IS ¹  |
 | **db-viewer**     | Developer UI. Database inspector, custom SQL execution, and data export (CSV/JSON/Parquet). Requires `COMPOSE_PROFILES=db-viewer`. | Optional                | ✅ AS-IS    |
 | **gateway**    | Caddy Reverse Proxy handling HTTPS and authentication                                                   | Critical        | ✅ AS-IS   |
 | **processor**   | Data Ingestion, Indexing, Janitor, and Cloud-Sync-Worker . Immutable — config at startup, restart to reconfigure. Clean-up logic is critical for survival | Critical        | ✅ AS-IS   |
+| **fleet-agent** | Reports the station's status to a fleet server once a minute, read through the Station API ([ADR-0047](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md)). Runs only on a station that has a fleet server (compose profile `fleet`); no database access, no recordings | Optional | ✅ AS-IS |
 | **icecast**    | Streaming server. Receives live Opus audio from Recorder instances and serves it via HTTP to Web-Interface and clients                   | Life Support / Optional | ⏳ Planned |
 | **tailscale**   | Provides secure, zero-config remote access and VPN mesh networking                                             | Life Support / Optional | ⏳ Planned |
 
 > ¹ Currently implemented as `web-mock` — a lightweight dev UI shell with mock data. Will be replaced by the full `web-interface` in a future release.
+
+> **Beside the stations:** the **fleet server** (`services/fleet`) is a service of this repository but not of a station. It runs on a machine of the operator's and receives the stations' reports; see Deployment & Fleet Management below.
 
 ### Tier 2: Application (Managed by Controller)
 
@@ -80,7 +84,9 @@
 
 ## Deployment & Fleet Management
 
-**TO-BE:** Silvasonic supports two deployment models:
+**AS-IS (Fleet Stage 1, [ADR-0047](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md)):** A station can report to one **fleet server**. Its `fleet-agent` reads the station through the Station API and pushes a status report once a minute; nothing flows from the server to a station, and a station without a fleet server runs nothing extra. The fleet server keeps the last report, a thin history and the daily detection counts, raises an alarm when a station falls silent or a microphone stops recording, and shows the fleet in the **Console**, the Station app facing a fleet server. It is built as an image from this repository, with a deployment template ([Fleet Server](https://github.com/kyellsen/silvasonic/blob/main/docs/deployment/fleet_server.md)) and runs on a machine of the operator's, a home machine as a Podman Quadlet or a rented VM. Its Console is read from the operator's tailnet only. The state of the work is in the [milestone](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md).
+
+**TO-BE:** A second stage collects results centrally; audio goes from a station straight to its storage target, and the fleet server carries metadata only ([ADR-0038](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0038-connection-classes-and-upload-path.md)). Silvasonic supports two deployment models:
 
 1. **Single Node:** Manual provisioning via local installer scripts.
 2. **Fleet Mode:** "Zero-Touch" provisioning using a bootstrap image. The device connects to a VPN management network upon boot and pulls its configuration via **Ansible**.
