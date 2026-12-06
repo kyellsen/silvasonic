@@ -6,9 +6,7 @@
 
 **AS-IS (2026-12-06).** A station reaches its network over Ethernet only. Raspberry Pi OS Lite, the station's operating system, manages networks with NetworkManager. On a Raspberry Pi 5 it keeps Wi-Fi switched off until a Wi-Fi country is set. The prototype playbook (`deploy/prototype/`) is gaining a bridge: a variable switches the radio on or off and sets the country, and the operator enters the network with an `nmcli` command at the device. Silvasonic itself knows nothing about Wi-Fi. The only plan is an old sketch of a Wi-Fi hotspot tab in the web interface ([frontend features](../arch/frontend_features.md#tab-network), [web interface §4.7](../services/web_interface.md#47-settings-tabs)).
 
-Kyell set the goal on 2026-12-06: »aber so, dass es reproduzierbar und fester teil von silvasonic wird! nur das genaue wlan soll noch angegeben werden müssen, aber betrieb per wlan soll standard sein bzw. gezielt aktiviert/deaktivert werden können und in der gui wlan netzwerk name und passwort hinterlegt werden können!«
-
-The quote is kept in German, as Kyell wrote it. It says: reproducible and a fixed part of Silvasonic; only the exact Wi-Fi network still has to be given; Wi-Fi operation is the default and can be switched on or off on purpose; network name and password can be entered in the web interface.
+Kyell set the goal on 2026-12-06: Wi-Fi is reproducible and a fixed part of Silvasonic; only the exact Wi-Fi network still has to be given; Wi-Fi operation is the default and can be switched on or off on purpose; network name and password can be entered in the web interface.
 
 Five things bound the design:
 
