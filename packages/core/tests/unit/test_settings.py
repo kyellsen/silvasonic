@@ -1,5 +1,6 @@
 """Unit tests for silvasonic.core.settings and the settings-section schemas."""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,7 @@ import yaml
 from pydantic import ValidationError
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.schemas.settings import (
+    SETTINGS_SECTIONS,
     BirdnetSettings,
     RejectedField,
     StorageSettings,
@@ -74,6 +76,73 @@ class TestShippedDefaults:
         StorageSettings()
         SyncSettings()
         BirdnetSettings()
+
+    def test_comment_ranges_are_the_models_bounds(self) -> None:
+        """A range a comment names (``(1-4)``, ``Range: 10-600``) is the model's.
+
+        No range may hold only in a comment: the seeder, the services and
+        the API know only the model.
+        """
+        ranges = _comment_ranges(DEFAULTS_YML.read_text())
+        assert ranges, "the parser found no ranges at all"
+        mismatches = []
+        for path, (low, high) in ranges.items():
+            section, *fields = path.split(".")
+            bounds = _schema_bounds(SETTINGS_SECTIONS[section], fields)
+            if bounds != (low, high):
+                mismatches.append(f"{path}: comment {low}-{high}, model {bounds}")
+        assert not mismatches, mismatches
+
+
+#: A numeric range in a comment, after a space or an opening parenthesis:
+#: ``(0.01-0.99)``, ``Hz, 9000-100000``; not ``ADR-0040`` or ``3.0-10k``.
+_RANGE = re.compile(r"(?:(?<=\()|(?<=\s))(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)(?=[)\s.,]|$)")
+_KEY = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*):")
+
+
+def _comment_ranges(text: str) -> dict[str, tuple[float, float]]:
+    """Map the dotted path of each key to the range its comment block names."""
+    found: dict[str, tuple[float, float]] = {}
+    stack: list[tuple[int, str]] = []
+    comments: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            comments.append(stripped)
+            continue
+        match = _KEY.match(line)
+        if match is None:
+            comments = []
+            continue
+        indent = len(match.group(1))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stack.append((indent, match.group(2)))
+        hits = [hit for comment in comments for hit in _RANGE.findall(comment)]
+        assert len(hits) <= 1, f"{line.strip()}: more than one range in its comment"
+        if hits:
+            found[".".join(key for _, key in stack)] = (float(hits[0][0]), float(hits[0][1]))
+        comments = []
+    return found
+
+
+def _schema_bounds(model: type[Any], fields: list[str]) -> tuple[float, float] | None:
+    """The inclusive (minimum, maximum) of a field in the model's JSON schema."""
+    schema = model.model_json_schema()
+    defs = schema.get("$defs", {})
+    node: dict[str, Any] = schema
+    for field in fields:
+        prop = node["properties"][field]
+        ref = prop.get("$ref") or next(
+            (alt["$ref"] for alt in prop.get("anyOf", []) if "$ref" in alt), None
+        )
+        node = defs[ref.split("/")[-1]] if ref else prop
+    options = [node, *node.get("anyOf", [])]
+    low = next((o["minimum"] for o in options if "minimum" in o), None)
+    high = next((o["maximum"] for o in options if "maximum" in o), None)
+    if low is None or high is None:
+        return None
+    return float(low), float(high)
 
 
 @pytest.mark.unit
