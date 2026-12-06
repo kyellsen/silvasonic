@@ -3,12 +3,11 @@
 The reconciler starts every desired container that is not running, once a
 second (``RECONCILE_INTERVAL_S``).  A worker the kernel kills while it loads
 its model (out of memory) would come back every second without end, each
-time reading its model files from the disk the Recorder writes to.  Podman's
-own ``on-failure`` policy restarts an ended container at once, up to 5 times,
-before the reconciler finds it gone; the reconciler's replacement starts
-Podman's count again.  So a hold follows a series of up to six runs, and a
-series of ``SHORT_RUN_S`` or longer counts as a long run (measured
-2026-12-06; see the Controller README).
+time reading its model files from the disk the Recorder writes to.  A worker
+has no Podman restart policy (``WORKER_RESTART_POLICY``), so the reconciler
+is the only one that starts it again; with ``on-failure`` Podman's immediate
+restarts would turn every short run into a series that counts as long
+(measured 2026-12-06; see the Controller README).
 
 :class:`StartBackoff` remembers, per container name, when the reconciler last
 started it.  A container that is gone again within ``SHORT_RUN_S`` had a

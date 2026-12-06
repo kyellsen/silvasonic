@@ -1,10 +1,13 @@
 """Integration test: the reconciler holds back a worker that ends at once, against real Podman.
 
 A throwaway container exits with 137 right after each start, as a worker the
-OOM killer stops while it loads its model.  The reconciler runs its real
-cycle with real Podman listings, and ``StartBackoff`` has shortened steps
-(1 s, 2 s) so the test waits about four seconds, not 30.  It checks the
-growing gaps between the starts, and that the exit code reaches the log.
+OOM killer stops while it loads its model.  It has the workers' production
+restart policy (``WORKER_RESTART_POLICY``, ``no``).  The reconciler runs its
+real cycle with real Podman listings, and ``StartBackoff`` has shortened
+steps (1 s, 2 s) so the test waits about four seconds, not 30.  It checks
+the growing gaps between the starts, that Podman never restarts the
+container itself (``RestartCount`` stays 0), and that the exit code reaches
+the log.
 
 Skipped when no Podman socket is reachable or no small image with ``sh`` is
 already in the local store.  Nothing is pulled or built, and no
@@ -16,6 +19,7 @@ removed in ``finally``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import secrets
 import time
@@ -26,7 +30,7 @@ from unittest.mock import patch
 
 import pytest
 from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import RestartPolicy, Tier2ServiceSpec
+from silvasonic.controller.container_spec import WORKER_RESTART_POLICY, Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
 from silvasonic.controller.start_backoff import StartBackoff
@@ -98,8 +102,8 @@ async def test_a_worker_that_exits_at_once_starts_further_and_further_apart(
         name=name,
         network="podman",
         labels={"io.silvasonic.service": "bats"},
-        # Podman's own restarts stay out of the way: only the reconciler starts it
-        restart_policy=RestartPolicy(name="no", max_retry_count=0),
+        # The workers' policy in production: only the reconciler restarts it
+        restart_policy=WORKER_RESTART_POLICY,
         memory_limit="64m",
         cpu_limit=0.5,
         oom_score_adj=500,
@@ -113,6 +117,7 @@ async def test_a_worker_that_exits_at_once_starts_further_and_further_apart(
         start_backoff=StartBackoff(short_run_s=30.0, first_delay_s=1.0, max_delay_s=4.0),
     )
     starts: list[float] = []
+    restart_counts: list[int] = []
     build = mgr._build_run_kwargs
 
     def exits_at_once(s: Tier2ServiceSpec) -> dict[str, object]:
@@ -129,6 +134,8 @@ async def test_a_worker_that_exits_at_once_starts_further_and_further_apart(
             while time.monotonic() < deadline and len(starts) < 3:
                 await loop._reconcile_once()
                 await asyncio.sleep(0.1)
+                with contextlib.suppress(Exception):  # gone between two cycles
+                    restart_counts.append(int(podman.containers.get(name).attrs["RestartCount"]))
     finally:
         mgr.stop_and_remove(name, timeout=1)
 
@@ -138,6 +145,8 @@ async def test_a_worker_that_exits_at_once_starts_further_and_further_apart(
     assert first_gap >= 1.0
     assert second_gap >= 2.0
     assert second_gap > first_gap
+    assert restart_counts, "the container was inspected"
+    assert set(restart_counts) == {0}, "Podman restarted the worker itself"
     held = [e for e in logs if e["event"] == "reconciler.start_held"]
     assert [e["retry_in_s"] for e in held] == [1.0, 2.0]
     replaced = [e for e in logs if e["event"] == "container_manager.start.replacing_exited"]

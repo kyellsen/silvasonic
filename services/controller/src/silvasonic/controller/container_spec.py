@@ -42,6 +42,15 @@ class RestartPolicy(BaseModel):
     max_retry_count: int = Field(default=5, description="Maximum restart attempts")
 
 
+#: Workers are restarted by the reconciler only, which holds back one that
+#: keeps ending soon after its start (``start_backoff.py``).  Podman's
+#: ``on-failure`` would restart it at once, up to five times, before the
+#: reconciler sees it gone, and a series of runs that long counts as a long
+#: run, so the hold would never apply.  The price: while the Controller is
+#: down, an ended worker stays down.  A Recorder keeps ``on-failure``.
+WORKER_RESTART_POLICY = RestartPolicy(name="no", max_retry_count=0)
+
+
 # ---------------------------------------------------------------------------
 # Tier2ServiceSpec
 # ---------------------------------------------------------------------------
@@ -341,8 +350,6 @@ class WorkerEnvConfig(BaseSettings):
     WORKER_WORKSPACE_LOCAL: str | None = None
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    WORKER_RESTART_MAX_RETRIES: int = 5
-
 
 def build_worker_spec(
     worker: BackgroundWorker,
@@ -423,7 +430,7 @@ def build_worker_spec(
             "io.silvasonic.device_id": worker.name,  # Unique singleton identifier
         },
         mounts=mounts,
-        restart_policy=RestartPolicy(max_retry_count=env.WORKER_RESTART_MAX_RETRIES),
+        restart_policy=WORKER_RESTART_POLICY,
         memory_limit=worker.memory_limit,
         cpu_limit=worker.cpu_limit,
         oom_score_adj=worker.oom_score_adj,
