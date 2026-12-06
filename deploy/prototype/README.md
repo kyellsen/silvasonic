@@ -34,7 +34,7 @@ The play ends with one line per Recorder stream, read from the segments written 
 Stream ultramic-384-evo-034f/raw: 0.00 s of audio lost in 0 short and 0 missing segments · 0.0 s without audio across 0 restarts · 37 segments
 ```
 
-Audio lost in short and missing segments is what the rollout cost while the Recorders ran, exact to the sample. The stop the rollout had to make is not in that line yet: a segment shows once its successor exists, about twenty seconds after a Recorder started. The play prints the command that shows it a minute later, `measure_station.py --audio-loss-since <Unix time>`, which works for any moment.
+Audio lost in short and missing segments is what the rollout cost while the Recorders ran: the time each run took minus the audio its files hold, exact to the sample while segments follow each other on the ten-second grid. Two more clauses appear when they apply. Files without samples, such as the empty ones a power loss leaves for the last half minute before it, are named `unreadable` and count as empty. Segments a clock step split off, such as the tiny ones the Recorder writes when the time server corrects the clock after a boot, are named `fragments`: their audio adds up to the time they took, so they lose nothing, and the clause gives the difference. The stop the rollout had to make is not in that line yet: a segment shows once its successor exists, about twenty seconds after a Recorder started. The play prints the command that shows it a minute later, `measure_station.py --audio-loss-since <Unix time>`, which works for any moment.
 
 To measure another ref, run the playbook again with that ref. Recordings in `~/silvasonic-data` stay. The stack of the earlier ref keeps recording until the new one is ready to take over:
 
