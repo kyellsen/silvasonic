@@ -2139,7 +2139,7 @@ export interface components {
         DetectionConfidence: {
             /** @description The ten bands, lowest first; a band without detections counts 0 */
             items: {
-                /** @description Lower edge */
+                /** @description Lower edge, inclusive */
                 confidence_from: number;
                 /** @description Upper edge, exclusive; the last band holds a confidence of 1.0 as well */
                 confidence_to: number;
