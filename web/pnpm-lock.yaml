@@ -184,6 +184,9 @@ importers:
       clsx:
         specifier: 2.1.1
         version: 2.1.1
+      countries-and-timezones:
+        specifier: 3.11.0
+        version: 3.11.0
       echarts:
         specifier: 6.1.0
         version: 6.1.0
@@ -997,6 +1000,10 @@ packages:
   cookie@2.0.2:
     resolution: {integrity: sha512-SL0cVuEdETEp7pN0FuZb01toc3vnODEfVUCooxG1SJN0yIirh7JMb9X9bvfCFf0vzzbT68RdbKDHYTiWy7a7iw==}
     engines: {node: '>=22'}
+
+  countries-and-timezones@3.11.0:
+    resolution: {integrity: sha512-amqnHZJyuaFol6Z9gmyDb/D5cS6OSZUMfT6Ovj2HMmEBykHfwfA6dih59rulQ2kWynW7XeCAOzJr60hWL64Anw==}
+    engines: {node: '>=8.x', npm: '>=5.x'}
 
   debug@4.4.3:
     resolution: {integrity: sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==}
@@ -2125,6 +2132,8 @@ snapshots:
   consola@3.4.0: {}
 
   cookie@2.0.2: {}
+
+  countries-and-timezones@3.11.0: {}
 
   debug@4.4.3(supports-color@10.2.2):
     dependencies:

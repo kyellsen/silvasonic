@@ -4,7 +4,8 @@
 // only offers shortcuts to them, and the phone shell has them here alone.
 // The station's own settings follow, read-only, section by section as
 // GET /settings sends them (lib/settings/fields.ts); changing them joins
-// once the API takes writes to them.
+// once the API takes writes to them. The network has a page of its own
+// (/settings/network): NetworkManager keeps it, not GET /settings (ADR-0048).
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
@@ -13,8 +14,10 @@ import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
+import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
 import { problemRows, settingsSections } from "#lib/settings/fields.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
@@ -86,6 +89,17 @@ onMount(() => {
         <p class="mt-1.5 text-sm text-muted-foreground">{m.settings_theme_note()}</p>
       </fieldset>
     </div>
+  </Panel>
+
+  <Panel title={m.network_title()}>
+    <p class="text-sm text-muted-foreground">{m.settings_network_text()}</p>
+    <a
+      href={range.href("/settings/network")}
+      class="{buttonVariants({ variant: 'outline' })} mt-3"
+      data-testid="settings-network"
+    >
+      {m.settings_network_link()}
+    </a>
   </Panel>
 
   <Panel title={m.settings_station()}>
