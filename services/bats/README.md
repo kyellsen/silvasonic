@@ -93,7 +93,7 @@
 | `clip_padding_s`   | `0.25`         | Audio kept before and after the pass's strongest window in its clip  |
 | `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
-| `trigger_threshold_db` | `16.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
+| `trigger_threshold_db` | `23.0`     | Level in dB above the noise floor from which a window is active (3 to 60). Lower sends more windows to the model |
 | `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
 
 ---
@@ -174,9 +174,15 @@ A recording whose audio the Janitor has deleted is never claimed, so a deletion 
 
 The trigger works on the mel power the model's spectrogram is built from, in three steps:
 
-1. **Noise floor.** For each mel bin, the lower quartile of its power over the recording. A steady tone is its own floor; a bat that calls more than half of the time is not.
-2. **Frame level.** The excess over the noise floor, in decibels, that at least two cells of the frame reach. One loud cell does not count.
+1. **Noise floor.** Each mel bin has two floors. The plain floor is the lower quartile of the bin's power over the recording. The averaged floor is the lower quartile after the power is averaged over 40 ms. A cell's excess is its power over the averaged floor. Where the cell stays above the plain floor for 16 ms, its excess over the plain floor counts, if that is larger.
+2. **Frame level.** The excess over the noise floor, in decibels, that at least two cells of the frame reach. One loud cell does not count. The mel filters overlap, so a pure tone lights two bins.
 3. **Window level.** The level that at least two frames of the window reach.
+
+What the floors take as background:
+
+- **A steady tone** is its own floor in both.
+- **Electronics.** Switching power supplies, LED drivers and displays emit pulses of 2 to 6 ms, 60 to 240 times a second, 100 times from the mains. A train like that leaves the plain floor in its gaps, but averaged over 40 ms it is as steady as a tone. In a quiet room beside the first station, such a train at 37 kHz made every window active under the plain floor alone. The model named it *Pipistrellus kuhlii* (2026-12-05).
+- **Bats.** A bat calling up to about 15 times a second leaves more than a quarter of the 40 ms blocks without a call, so its calls stay above the averaged floor. A horseshoe bat's constant-frequency call lasts 20 to 60 ms and fills half of the time. Averaged, it would be its own floor; it counts against the plain floor because it lasts longer than 16 ms. No electronic pulse seen does.
 
 A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
 
@@ -212,10 +218,14 @@ WHERE json_extract(analysis_state, '$.bats.state') = 'done'
 GROUP BY night;
 ```
 
-`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it.
+`activity_db` answers for the threshold only. A recording analysed with another `trigger_min_frequency_hz` has a level for that band, so the entry names its band edge: compare levels only between recordings with the same edge, and group by it once the setting has been changed. The threshold in force is not stored, because the level does not depend on it. Levels written before the averaged floor (2026-12-06, plain floor alone) are on another scale and compare with none written since.
 
 > [!NOTE]
-> Both defaults are measured on 13 reference recordings, not yet on a station's own ([model check](../../docs/development/research/bsg_bat_check_2026_12.md)). Every recording of a bat triggered, apart from one that most likely holds no bat; 16 dB dropped one window of a horseshoe bat whose recording was kept anyway, 12 dB would have dropped none. 9 kHz is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold. Whatever else sounds above 9 kHz gets through: a grasshopper triggered every window and the model named nothing in it, and bush-crickets sing between 10 and 40 kHz from July to October. 16 dB is close to what stationary noise reaches by chance: synthetic noise has a median level of 14.7 dB, 5 of 2000 recordings reached 16 dB and none 17 dB, which at 16 dB is about 22 recordings a day and microphone kept for nothing.
+> The defaults are measured on 13 reference recordings and on 40 recordings of a quiet room at the first station ([model check](../../docs/development/research/bsg_bat_check_2026_12.md#revision-quiet-room-2026-12-06)).
+>
+> - **23 dB.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. White noise reaches 11 dB. Against the plain floor at 16 dB, a sparse pass of a few short calls needs about 10 dB more to trigger; the weakest window of a real pass lost 0 to 4 dB.
+> - **9 kHz.** It is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold.
+> - **What gets through.** The trigger is no classifier: clicks, steps and typing in the room trigger, as do a grasshopper and, from July to October, bush-crickets between 10 and 40 kHz. The model is left to reject them.
 
 ### Detections & Provenance
 

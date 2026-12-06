@@ -165,13 +165,20 @@ def original_window_starts(n_frames: int) -> list[int]:
 
 #: Defaults of the worker's settings ``trigger_threshold_db`` and
 #: ``trigger_min_frequency_hz`` (``silvasonic.core.schemas.bats.BatsSettings``).
-TRIGGER_THRESHOLD_DB = 16.0
+TRIGGER_THRESHOLD_DB = 23.0
 TRIGGER_MIN_FREQUENCY_HZ = F_MIN
 #: The noise floor of a mel bin is this quantile of its power over the
 #: recording: calls are short, so a low quantile is the background, a steady
 #: tone included, and a bat calling more than half of the time (horseshoe
 #: bats) does not become its own floor.
 TRIGGER_FLOOR_QUANTILE = 0.25
+#: Frames the power is averaged over before the quantile is taken (40 ms): a
+#: train of electronic pulses becomes its own floor, as a carrier does.
+TRIGGER_FLOOR_BLOCK_FRAMES = 20
+#: Frames (16 ms) a cell must stay above the plain floor for that excess to
+#: count: a horseshoe bat's constant-frequency call is not swallowed by the
+#: averaged floor it raises itself.
+TRIGGER_SUSTAINED_FRAMES = 8
 #: A frame's level is the excess over the noise floor that at least this many
 #: of its cells reach.
 TRIGGER_MIN_BINS = 2
@@ -189,10 +196,41 @@ def band_start(min_frequency_hz: float, min_bins: int = TRIGGER_MIN_BINS) -> int
 
 
 def noise_floor(mel: np.ndarray, quantile: float = TRIGGER_FLOOR_QUANTILE) -> np.ndarray:
-    """Each mel bin's noise floor: a low quantile of its power over time."""
+    """Each mel bin's plain noise floor: a low quantile of its power over time."""
     by_bin = np.ascontiguousarray(mel.T)
     k = int(quantile * (by_bin.shape[1] - 1))
     return np.partition(by_bin, k, axis=1)[:, k]
+
+
+def averaged_floor(
+    mel: np.ndarray,
+    quantile: float = TRIGGER_FLOOR_QUANTILE,
+    block: int = TRIGGER_FLOOR_BLOCK_FRAMES,
+) -> np.ndarray:
+    """Each mel bin's floor: the low quantile of its power averaged over ``block`` frames."""
+    block = min(block, len(mel))
+    floor = np.empty(mel.shape[1], dtype=np.float32)
+    for b in range(mel.shape[1]):
+        sums = np.cumsum(mel[:, b], dtype=np.float64)
+        sums[block:] = sums[block:] - sums[:-block]
+        runs = sums[block - 1 :]
+        k = int(quantile * (len(runs) - 1))
+        floor[b] = np.partition(runs, k)[k] / block
+    return floor
+
+
+def sustained(ratio: np.ndarray, frames: int = TRIGGER_SUSTAINED_FRAMES) -> np.ndarray:
+    """Per bin, the excess each cell keeps for ``frames`` frames in a row (an opening)."""
+    if len(ratio) < frames:
+        return np.zeros_like(ratio)
+    runs = len(ratio) - frames + 1
+    minima = ratio[:runs].copy()
+    for shift in range(1, frames):
+        np.minimum(minima, ratio[shift : shift + runs], out=minima)
+    kept = np.zeros_like(ratio)
+    for shift in range(frames):
+        np.maximum(kept[shift : shift + runs], minima, out=kept[shift : shift + runs])
+    return kept
 
 
 def frame_levels(
@@ -201,14 +239,22 @@ def frame_levels(
     min_bins: int = TRIGGER_MIN_BINS,
     quantile: float = TRIGGER_FLOOR_QUANTILE,
 ) -> np.ndarray:
-    """Per frame, the excess over the noise floor in dB that ``min_bins`` cells reach."""
+    """Per frame, the excess over the noise floor in dB that ``min_bins`` cells reach.
+
+    A cell's excess is its power over the averaged floor, or over the plain
+    floor where it stays above that for ``TRIGGER_SUSTAINED_FRAMES``,
+    whichever is larger.
+    """
     band = mel[:, band_start(min_frequency_hz, min_bins) :]
     if len(band) == 0:
         return np.empty(0, dtype=np.float32)
-    ratio = band / np.maximum(noise_floor(band, quantile), LOG_FLOOR)
+    lasting = sustained(band / np.maximum(noise_floor(band, quantile), LOG_FLOOR))
+    ratio = np.maximum(band / np.maximum(averaged_floor(band, quantile), LOG_FLOOR), lasting)
     k = ratio.shape[1] - min_bins
     reached = np.partition(ratio, k, axis=1)[:, k]
-    levels = 10.0 * np.log10(np.maximum(reached, 10.0 ** (TRIGGER_LEVEL_FLOOR_DB / 10.0)))
+    level_floor = np.float32(10.0 ** (TRIGGER_LEVEL_FLOOR_DB / 10.0))
+    levels = 10.0 * np.log10(np.maximum(reached, level_floor))
+    levels[reached <= level_floor] = TRIGGER_LEVEL_FLOOR_DB
     return levels.astype(np.float32, copy=False)
 
 

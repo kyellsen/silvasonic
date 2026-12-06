@@ -62,7 +62,7 @@ class TestBatsSettings:
         assert settings.clip_padding_s == 0.25
         assert settings.thread_count == 1
         assert settings.processing_order == "oldest_first"
-        assert settings.trigger_threshold_db == 16.0
+        assert settings.trigger_threshold_db == 23.0
         assert settings.trigger_min_frequency_hz == 9000.0
 
     def test_empty_section_is_the_defaults(self) -> None:
