@@ -112,7 +112,7 @@ class _Station:
         self.workspace = tmp_path / "workspace"
         self.out = tmp_path / "written"
         self.paused = threading.Event()
-        self.closing = threading.Event()
+        self.late_max_s = 0.0  # the producer's lateness: a starved test, not a stalled card
         self.readers: list[tuple[Path, threading.Thread]] = []
         self.sent = hashlib.sha256()
         self.config = FFmpegConfig(sample_rate_hz=rate, segment_duration_s=SEGMENT_S)
@@ -132,26 +132,31 @@ class _Station:
                 self.readers.append((fifo, reader))
 
     def _copy(self, fifo: Path, target: Path) -> None:
+        """Copy what FFmpeg writes; a FIFO it never wrote ends at once and leaves no file."""
         with fifo.open("rb") as src:
-            if self.closing.is_set():
-                return  # FFmpeg never wrote this segment: no file
-            with target.open("wb") as dst:
+            dst = None
+            try:
                 while True:
                     while self.paused.is_set():
                         time.sleep(0.01)
                     chunk = src.read(65536)
                     if not chunk:
                         return
+                    if dst is None:
+                        dst = target.open("wb")
                     dst.write(chunk)
+            finally:
+                if dst is not None:
+                    dst.close()
 
     def _release_readers(self) -> None:
         """End the readers of the FIFOs FFmpeg never opened.
 
         Such a reader blocks in ``open()`` until a writer comes.  A writer that
-        opens and closes at once lets it return; left blocked, it outlives the
-        test in the xdist worker.
+        opens and closes at once lets it read EOF and return; left blocked, it
+        outlives the test in the xdist worker.  A reader of a FIFO FFmpeg did
+        write copies all of it, however late it runs.
         """
-        self.closing.set()
         for fifo, reader in self.readers:
             deadline = time.monotonic() + 5
             while reader.is_alive() and time.monotonic() < deadline:
@@ -194,6 +199,17 @@ class _Station:
         ]
         proc = subprocess.Popen(cmd, stdin=read_fd, stderr=subprocess.PIPE)
         os.close(read_fd)
+        try:
+            return self._produce(proc, write_fd)
+        finally:
+            # On an error path FFmpeg may still run; with its readers released
+            # its next open() would block for good.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def _produce(self, proc: subprocess.Popen[bytes], write_fd: int) -> tuple[int, int]:
+        """Write ``RUN_S`` of PCM in real time, stall the card once, wait for FFmpeg."""
         produced = dropped = 0
         ticks = 0
         start = time.monotonic()
@@ -203,6 +219,7 @@ class _Station:
         resume.start()
         try:
             while (now := time.monotonic() - start) < RUN_S:
+                self.late_max_s = max(self.late_max_s, now - ticks / 100)
                 while ticks <= int(now * 100):  # 10 ms of audio per tick
                     data = (ticks % 30000).to_bytes(2, "little") * (self.rate // 100)
                     ticks += 1
@@ -285,7 +302,10 @@ class TestWriteStall:
         produced, dropped = station.record(args, "1a2b3c4d", period_frames)
 
         assert not [r.name for _, r in station.readers if r.is_alive()]  # review L7
-        assert dropped == 0, f"{dropped / rate:.3f} s dropped during a {STALL_S} s stall"
+        assert dropped == 0, (
+            f"{dropped / rate:.3f} s dropped during a {STALL_S} s stall; "
+            f"the producer was at most {station.late_max_s:.3f} s late"
+        )
         assert station.frames("raw") == produced
         assert station.raw_digest() == station.sent.hexdigest()  # bit-perfect (ADR-0011)
         # The processed stream is resampled to 48 kHz: compare in seconds.
@@ -302,6 +322,7 @@ class TestWriteStall:
 
         _produced, dropped = station.record(args, "1a2b3c4d", period_frames)
 
+        assert not [r.name for _, r in station.readers if r.is_alive()]
         assert dropped / RATE > 0.5, "the stall did not reach the capture: test not sensitive"
 
 
