@@ -4,6 +4,7 @@
 // A segment is heard in the standard format (48 kHz) where the station keeps
 // one; the spectrogram is of the raw stream, with the ultrasound, while that
 // file is there.
+import AudioLines from "@lucide/svelte/icons/audio-lines";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import type { Schemas } from "#lib/api/client.ts";
@@ -19,6 +20,7 @@ import { analysisStateLabel, analyzerLabel, deletionLabel } from "#lib/labels.ts
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { recordingCaption } from "#lib/shell/held.ts";
+import { recordingPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
@@ -69,11 +71,16 @@ let analysis = $derived(
     {#if microphone}<p class="text-muted-foreground">{microphone}</p>{/if}
   </div>
 
-  {#if audio}
-    <Button class="w-full" onclick={play}>
-      <Play aria-hidden="true" />{m.recording_play()}
+  <div class="grid gap-2 sm:grid-cols-2">
+    {#if audio}
+      <Button onclick={play}>
+        <Play aria-hidden="true" />{m.recording_play()}
+      </Button>
+    {/if}
+    <Button variant="outline" href={recordingPath(recording.id)} class={audio ? "" : "sm:col-span-2"}>
+      <AudioLines aria-hidden="true" />{m.recording_open()}
     </Button>
-  {/if}
+  </div>
 
   {#if audio}
     {#key recording.id}<Spectrogram {recording} />{/key}
