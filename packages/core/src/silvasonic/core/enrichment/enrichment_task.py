@@ -1,15 +1,16 @@
-"""BirdNET — species enrichment as a background task.
+"""Species enrichment as a background task.
 
-The analysis loop hands over the labels it detected and moves on; this task
-looks them up on Wikipedia (:mod:`silvasonic.birdnet.wiki_enricher`), one at
-a time.  The two share nothing but an in-memory queue, so a station without
-internet analyses at full speed: only this task waits.
+An analyzer's loop hands over the labels it detected and moves on; this task
+looks them up on Wikipedia (:mod:`silvasonic.core.enrichment.wiki_enricher`),
+one at a time.  The two share nothing but an in-memory queue, so a station
+without internet analyses at full speed: only this task waits.  Each analyzer
+runs a task of its own, for its own species and into its own workspace.
 
 *   **Queue.**  Labels whose species still lacks a description or a picture.
-    It is filled once at start from the ``species`` table, so what an earlier
-    run could not look up is tried again, and afterwards by the analysis loop
-    with the labels of each analysed recording.  Handing over is a set
-    insert: no I/O, nothing to await.
+    It is filled once at start from the analyzer's rows in the ``species``
+    table, so what an earlier run could not look up is tried again, and
+    afterwards by the analysis loop with the labels of each analysed
+    recording.  Handing over is a set insert: no I/O, nothing to await.
 *   **No needless reads.**  A species that is complete is never queued again,
     and one whose lookup stayed incomplete (no article, no usable picture)
     not before the enricher's retry interval has passed.  So a label detected
@@ -23,7 +24,8 @@ internet analyses at full speed: only this task waits.
     its place in the queue; the next detection of the species or the next
     start queues it again.  Nothing raised here reaches the analysis loop.
 *   **Shutdown.**  The task ends with the task that started it; ``stop()``
-    cancels it and waits until it is gone.
+    cancels it and waits until it is gone.  An HTTP request in flight is
+    cancelled with it; a picture half written is removed.
 """
 
 from __future__ import annotations
@@ -34,8 +36,9 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import structlog
-from silvasonic.birdnet.wiki_enricher import (
+from silvasonic.core.enrichment.wiki_enricher import (
     RETRY_INTERVAL_S,
+    SpeciesIdOf,
     WikiUnreachableError,
     enrich_if_needed,
     labels_to_enrich,
@@ -67,11 +70,19 @@ def _log_unexpected_end(task: asyncio.Task[None]) -> None:
 
 
 class EnrichmentTask:
-    """Looks up queued species on Wikipedia, apart from the analysis loop."""
+    """Looks up queued species on Wikipedia, apart from the analysis loop.
 
-    def __init__(self, workspace_dir: Path) -> None:
+    Args:
+        workspace_dir: The analyzer's workspace; pictures go to its ``wiki/img/``.
+        analyzer: Whose species rows are looked up (``species.analyzer``).
+        species_id_of: The analyzer's mapping of a label to its ``species.id``.
+    """
+
+    def __init__(self, workspace_dir: Path, analyzer: str, species_id_of: SpeciesIdOf) -> None:
         """Create the queue; nothing runs before :meth:`start`."""
         self._workspace_dir = workspace_dir
+        self._analyzer = analyzer
+        self._species_id_of = species_id_of
         # Insertion-ordered set of labels waiting for a lookup
         self._pending: dict[str, None] = {}
         # Labels with nothing left to look up, for this process
@@ -114,7 +125,7 @@ class EnrichmentTask:
         """
         if self.running:
             return
-        task = asyncio.create_task(self._run(), name="birdnet-species-enrichment")
+        task = asyncio.create_task(self._run(), name=f"{self._analyzer}-species-enrichment")
         task.add_done_callback(_log_unexpected_end)
         self._task = task
         owner = asyncio.current_task()
@@ -132,7 +143,7 @@ class EnrichmentTask:
     async def _seed(self) -> None:
         """Queue what the ``species`` table shows as not yet described."""
         try:
-            self.enqueue(await labels_to_enrich())
+            self.enqueue(await labels_to_enrich(self._analyzer))
         except Exception:
             # Without the seed the queue still fills from new detections
             log.warning("wiki_enrichment_seed_failed", exc_info=True)
@@ -148,7 +159,12 @@ class EnrichmentTask:
             label = next(iter(self._pending))
             try:
                 async with asyncio.timeout(LOOKUP_TIMEOUT_S):
-                    result = await enrich_if_needed(label, self._workspace_dir)
+                    result = await enrich_if_needed(
+                        label,
+                        self._workspace_dir,
+                        analyzer=self._analyzer,
+                        species_id_of=self._species_id_of,
+                    )
             except (WikiUnreachableError, TimeoutError) as exc:
                 # Not now: keep the label, at the end of the queue, and try again later
                 self._pending.pop(label, None)
