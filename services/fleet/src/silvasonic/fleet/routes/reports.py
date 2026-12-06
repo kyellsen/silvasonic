@@ -10,10 +10,15 @@ import structlog
 from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
 from silvasonic.api.problems import ApiError, field_errors
-from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.fleet import (
+    MAX_REPORT_BYTES,
+    MAX_REPORT_DEPTH,
+    REPORT_YEARS,
+    StationReport,
+)
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Now, Session, Settings, WriteSession
-from silvasonic.fleet.reports import MAX_REPORT_BYTES, accept_report
+from silvasonic.fleet.reports import accept_report
 from silvasonic.fleet.tokens import find_token
 
 logger = structlog.get_logger()
@@ -25,13 +30,8 @@ _BEARER = "bearer "
 #: The integers SQLite stores: a larger one fails when it is bound to a column.
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
 
-#: The times a report may hold.  Near year 1 or 9999 a time leaves the calendar
-#: when it is moved to UTC or to a station's zone (review P2); a station
-#: whose clock was never set reports 1970.
-EARLIEST, LATEST = datetime(1970, 1, 1, tzinfo=UTC), datetime(2200, 1, 1, tzinfo=UTC)
-
-#: Microphones a report may hold; a station has a handful (review P4).
-MAX_MICROPHONES = 32
+#: The times a report may hold (review P2): ``REPORT_YEARS`` as times.
+EARLIEST, LATEST = (datetime(year, 1, 1, tzinfo=UTC) for year in REPORT_YEARS)
 
 #: Seconds a client has to send the body of a report once its token is known.
 READ_TIMEOUT_S = 15.0
@@ -69,16 +69,20 @@ def unstorable(value: Any) -> str | None:
 
     Validation turns a JSON string such as ``"99999999999999999999"`` into an
     integer for a field that holds one, which must fit the column as well,
-    and it accepts any time with an offset.  The walk keeps its own stack:
-    a document nested deeply enough would end a recursive one.
+    and it accepts any time with an offset.  SQLite refuses a document
+    nested deeper than 1000 levels, and parser and validation take one far
+    deeper, so the depth is bounded here.  The walk keeps its own stack: a
+    document nested deeply enough would end a recursive one.
     """
-    stack = [value]
+    stack: list[tuple[Any, int]] = [(value, 1)]
     while stack:
-        item = stack.pop()
+        item, depth = stack.pop()
+        if isinstance(item, dict | list | tuple) and depth > MAX_REPORT_DEPTH:
+            return f"A report may be nested {MAX_REPORT_DEPTH} levels deep at most."
         if isinstance(item, dict):
-            stack.extend(item.values())
+            stack.extend((child, depth + 1) for child in item.values())
         elif isinstance(item, list | tuple):
-            stack.extend(item)
+            stack.extend((child, depth + 1) for child in item)
         elif isinstance(item, bool):
             continue
         elif isinstance(item, int) and not INT64_MIN <= item <= INT64_MAX:
@@ -191,10 +195,6 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
         raise ApiError(
             422, "validation_failed", "The report is invalid.", errors=field_errors(errors)
         ) from exc
-    if report.microphones is not None and len(report.microphones) > MAX_MICROPHONES:
-        raise ApiError(
-            422, "validation_failed", f"A report may hold {MAX_MICROPHONES} microphones at most."
-        )
     if (reason := unstorable(report.model_dump())) is not None:
         raise ApiError(422, "validation_failed", reason)
     return report, document

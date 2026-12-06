@@ -19,9 +19,6 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: Largest body of a report the server reads.
-MAX_REPORT_BYTES = 256 * 1024
-
 #: Shortest time between two reports of one token.
 MIN_REPORT_INTERVAL = timedelta(seconds=10)
 

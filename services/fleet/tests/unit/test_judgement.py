@@ -1,13 +1,16 @@
 """The state rule of ``FleetStationState``, one test per cause (ADR-0047 §2.6)."""
 
+import copy
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, StationReport
 from silvasonic.fleet.judgement import (
     CLOCK_OFFSET_LIMIT_S,
     SilenceRule,
+    judged_microphones,
     report_state,
     stalled_microphones,
 )
@@ -130,6 +133,27 @@ class TestStalledMicrophones:
     def test_nothing_is_judged_without_the_microphones(self, example: dict[str, Any]) -> None:
         example["microphones"] = None
         assert stalled_microphones(StationReport.model_validate(example), STALLED_AFTER) == []
+
+    def test_only_the_first_microphones_that_should_record_are_judged(
+        self, example: dict[str, Any]
+    ) -> None:
+        """A station lists every microphone it has seen; more are taken, not judged (S2)."""
+        first = example["microphones"][0]
+        ignored = copy.deepcopy(first) | {"id": str(uuid.uuid4()), "enabled": False}
+        microphones = [ignored]
+        for _ in range(JUDGED_MICROPHONES + 8):
+            microphone = copy.deepcopy(first) | {"id": str(uuid.uuid4())}
+            _stall(microphone, example["sent_at"], minutes=20)
+            microphones.append(microphone)
+        example["microphones"] = microphones
+        report = StationReport.model_validate(example)
+
+        judged = judged_microphones(report)
+        stalled = stalled_microphones(report, STALLED_AFTER)
+
+        expected = [microphone["id"] for microphone in microphones[1 : JUDGED_MICROPHONES + 1]]
+        assert [str(microphone.id) for microphone in judged] == expected
+        assert [str(microphone.id) for microphone in stalled] == expected
 
     def test_the_stations_clock_decides_not_the_servers(self, example: dict[str, Any]) -> None:
         """A station whose clock is a day off has not stalled for it."""

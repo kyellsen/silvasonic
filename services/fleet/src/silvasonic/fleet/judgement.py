@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, StationReport
 
 SILENT = "silent"
 ERROR = "error"
@@ -90,6 +90,18 @@ def expected_to_record(microphone: v1.Microphone) -> bool:
     return microphone.enabled and microphone.enrollment_state == "enrolled"
 
 
+def judged_microphones(report: StationReport) -> list[v1.Microphone]:
+    """The microphones the server judges: the first :data:`JUDGED_MICROPHONES` that should record.
+
+    A station lists every microphone it has seen, so an honest report may
+    hold more than the server judges; it is taken, and the rest are not
+    judged (review of 2026-12-06, S2).
+    """
+    return [
+        microphone for microphone in report.microphones or [] if expected_to_record(microphone)
+    ][:JUDGED_MICROPHONES]
+
+
 def stalled_microphones(report: StationReport, stalled_after: timedelta) -> list[v1.Microphone]:
     """The microphones that should record and have had no segment for ``stalled_after``.
 
@@ -100,9 +112,8 @@ def stalled_microphones(report: StationReport, stalled_after: timedelta) -> list
     """
     return [
         microphone
-        for microphone in report.microphones or []
-        if expected_to_record(microphone)
-        and microphone.recording.last_segment_at is not None
+        for microphone in judged_microphones(report)
+        if microphone.recording.last_segment_at is not None
         and report.sent_at - microphone.recording.last_segment_at >= stalled_after
     ]
 
@@ -122,8 +133,7 @@ def report_state(report: StationReport, *, clock_offset_s: float, stalled_after:
     status = report.status
     own_state = status.state if status is not None else None
     not_recording = any(
-        expected_to_record(microphone) and microphone.recording.state in _NOT_RECORDING
-        for microphone in report.microphones or []
+        microphone.recording.state in _NOT_RECORDING for microphone in judged_microphones(report)
     )
     if own_state == ERROR or not_recording or stalled_microphones(report, stalled_after):
         return ERROR
