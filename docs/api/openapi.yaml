@@ -2587,12 +2587,35 @@ components:
         max_microphones: {type: integer, minimum: 1, default: 5}
     StorageSettings:
       type: object
-      description: The three thresholds must rise
+      description: >-
+        The `storage` section. Mirrors `StorageSettings` in `silvasonic.core.schemas.settings`
+        field for field; that model is the source, and a change there changes this schema.
+        The three thresholds must rise strictly: warning, then critical, then emergency.
+        A `readOnly` field is operational tuning of the Processor that no operator sets.
       properties:
-        warning_percent: {type: number, minimum: 1, maximum: 99, default: 70}
-        critical_percent: {type: number, minimum: 1, maximum: 99, default: 80}
-        emergency_percent: {type: number, minimum: 1, maximum: 99, default: 90}
-        max_age_days: {type: [integer, 'null'], minimum: 1, default: null, description: Delete recordings older than this regardless of free space; `null` keeps them until space runs out}
+        warning_percent: {type: number, minimum: 1, maximum: 100, default: 70, description: Disk usage at which the Janitor starts housekeeping}
+        critical_percent: {type: number, minimum: 1, maximum: 100, default: 80, description: Disk usage at which the Janitor deletes defensively}
+        emergency_percent: {type: number, minimum: 1, maximum: 100, default: 90, description: Disk usage at which the Janitor deletes in panic}
+        detection_max_age_days:
+          type: [integer, 'null']
+          minimum: 0
+          default: null
+          description: >-
+            Detections older than this many days are deleted in batches, the rollups stay
+            (ADR-0037). 0 means never delete: every detection is kept, as with `null`. A
+            negative number of days is refused.
+        cleanup_interval_s: {type: integer, minimum: 1, default: 60, readOnly: true, description: Seconds between the starts of two Janitor cycles}
+        cleanup_batch_files: {type: integer, minimum: 1, default: 50, readOnly: true, description: Recordings per deletion batch; one short transaction}
+        index_interval_s: {type: number, exclusiveMinimum: 0, default: 2.0, readOnly: true, description: Seconds the Indexer waits between two scans for new recordings}
+        detection_cleanup_batch_rows: {type: integer, minimum: 1, maximum: 1000, default: 500, readOnly: true, description: 'Detections deleted per transaction of that retention, 1 to 1000.'}
+        wal_checkpoint_interval_s:
+          type: integer
+          minimum: 0
+          default: 300
+          readOnly: true
+          description: >-
+            Seconds between two WAL checkpoints of the Janitor (ADR-0037). 0 means never: the
+            Janitor does not checkpoint. A negative interval is refused.
     SyncSettings:
       type: object
       properties:
@@ -2637,7 +2660,7 @@ components:
         field; that model is the source, and a change there changes this schema.
       properties:
         min_confidence: {type: number, minimum: 0.01, maximum: 0.99, default: 0.5, description: Probability a species must reach in an analysis window to be reported}
-        clip_padding_s: {type: number, minimum: 0, maximum: 5, default: 0.25, description: Audio kept before and after a detection in its clip}
+        clip_padding_s: {type: number, minimum: 0, maximum: 5, default: 0.25, description: "Audio kept before and after a detection's strongest window in its clip"}
         thread_count: {type: integer, minimum: 1, maximum: 4, default: 1, description: Inference threads of the model; read when the worker starts}
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
         trigger_threshold_db: {type: number, minimum: 3, maximum: 60, default: 16, description: "Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model"}
