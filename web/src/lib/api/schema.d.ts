@@ -293,7 +293,9 @@ export interface paths {
         head?: never;
         /**
          * Rename the station or change its location, time zone or language
-         * @description The location feeds the seasonal species filter of the analyzers.
+         * @description The location feeds the seasonal species filter of the analyzers. An analyzer reads the
+         *     change before it takes its next recording; nothing restarts. `location: null` removes
+         *     the location, and the filter with it. Send the `ETag` of `GET /station` in `If-Match`.
          */
         patch: operations["updateStation"];
         trace?: never;
@@ -1861,10 +1863,22 @@ export interface components {
             /** @description When the station was set up */
             created_at: components["schemas"]["Timestamp"];
         };
+        /** @description Where the station stands, as a client sets it. Numbers must be finite JSON numbers; a string or a boolean is `invalid_type`. The elevation is not writable yet, so `elevation_m` is an unknown key here; `Location.elevation_m` stays `null`. */
+        LocationUpdate: {
+            latitude: number;
+            longitude: number;
+        };
         StationUpdate: {
+            /** @description White space at either end is removed before the length is checked; control and invisible characters (Unicode categories Cc and Cf) are `invalid_format` */
             name?: string;
-            location?: components["schemas"]["Location"] | null;
-            timezone?: string;
+            /** @description `null` removes the location. An object replaces latitude and longitude (merge patch) */
+            location?: components["schemas"]["LocationUpdate"] | null;
+            /**
+             * @description IANA time zone name the station's time zone database knows (`unknown_timezone` otherwise). `null` removes it: local views then use UTC
+             * @example Europe/Berlin
+             */
+            timezone?: string | null;
+            /** @description Only the station's current language (`en`) until the station keeps a language of its own; another is `not_allowed` */
             language?: components["schemas"]["LanguageTag"];
         };
         StorageUsage: {
@@ -3127,9 +3141,10 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The resource changed since it was read (`precondition_failed`); read it again */
+        /** @description The resource changed since it was read (`precondition_failed`); read it again. `ETag` names the current version */
         PreconditionFailed: {
             headers: {
+                ETag: components["headers"]["ETag"];
                 [name: string]: unknown;
             };
             content: {
@@ -3764,9 +3779,20 @@ export interface operations {
                     "application/json": components["schemas"]["Station"];
                 };
             };
+            403: components["responses"]["WritesDisabled"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
             428: components["responses"]["PreconditionRequired"];
+            /** @description The station has no identity yet (`station_not_initialized`), or its database stayed locked (`database_busy`); retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
