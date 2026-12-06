@@ -2,6 +2,7 @@
 // `FleetStation`): the order of the list, the tone of a station's state, the
 // zone its times are told in, and the names of microphones for alerts.
 import type { FleetSchemas } from "#lib/api/fleet.ts";
+import { knownZone } from "#lib/format/time.ts";
 import type { Tone } from "#lib/labels.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
@@ -32,10 +33,14 @@ export function stateTone(state: string): Tone | "unknown" {
 
 /**
  * The zone a station's times are told in, in the server's order: the zone of
- * its detection timeline, then the station's own, else UTC.
+ * its detection timeline, then the station's own, each only if the browser
+ * knows it. Null when neither is known: the card then tells UTC and says so.
  */
-export function zoneOf(station: FleetStation): string {
-  return station.report.detection_timeline?.timezone ?? station.report.station.timezone ?? "UTC";
+export function zoneOf(station: FleetStation): string | null {
+  return (
+    knownZone(station.report.detection_timeline?.timezone) ??
+    knownZone(station.report.station.timezone)
+  );
 }
 
 /** A microphone's name as the last report of any station names it, or null. */

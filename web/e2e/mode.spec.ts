@@ -49,7 +49,7 @@ test("a slow /info gets a quiet loading state until it answers", async ({ page }
     await route.fulfill({ json: fleet["/info"] });
   });
   await page.goto("/");
-  await expect(page.getByTestId("start-loading")).toContainText("Loading");
+  await expect(page.getByTestId("start-loading").getByRole("status")).toHaveText("Loading");
   await expect(page.getByTestId("fleet-stations")).toBeVisible();
   await expect(page.getByTestId("start-loading")).toHaveCount(0);
 });

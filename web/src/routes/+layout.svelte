@@ -41,11 +41,10 @@ $effect(() => {
   {#key i18n.locale}
     <main
       class="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-muted-foreground"
-      aria-busy="true"
       data-testid="start-loading"
     >
       <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-      <p>{m.state_loading()}</p>
+      <p role="status">{m.state_loading()}</p>
     </main>
   {/key}
 {/if}
