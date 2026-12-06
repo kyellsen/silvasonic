@@ -5,3 +5,7 @@ all:
     station:
       ansible_host: silvasonic-pi4.local
       ansible_user: silvasonic
+      # Wi-Fi is on by default and needs the country the station runs in
+      # (ISO 3166-1 alpha-2); false turns the radio off instead.
+      silvasonic_wifi: true
+      silvasonic_wifi_country: DE
