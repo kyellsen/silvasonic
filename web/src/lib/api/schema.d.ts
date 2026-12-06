@@ -2474,6 +2474,11 @@ export interface components {
         };
         SyncSettings: {
             /**
+             * @description Seconds between upload batch checks; 0 or less would spin the worker
+             * @default 30
+             */
+            readonly poll_interval_s: number;
+            /**
              * @description `null` is unlimited
              * @default 1048576
              */
