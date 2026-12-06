@@ -11,6 +11,10 @@ read-only one.  A write is one short transaction, ``BEGIN IMMEDIATE`` with
 SQLite's busy timeout (5 s): a database still locked after it answers
 ``503 database_busy``.  Every change logs one ``api.write`` line with the
 resource, the field, the old and the new value and the time.
+
+A write to a resource with an ``ETag`` is conditional (``If-Match``): without
+the header it answers ``428 precondition_required``, with another version's
+tag ``412 precondition_failed`` (:func:`require_match`).
 """
 
 from collections.abc import AsyncGenerator
@@ -66,6 +70,27 @@ async def write(writers: async_sessionmaker[AsyncSession]) -> AsyncGenerator[Asy
             "The station database stayed locked; try again.",
             headers={"Retry-After": str(RETRY_AFTER_S)},
         ) from error
+
+
+def precondition_required() -> ApiError:
+    """The write names no version to change (428, ``precondition_required``)."""
+    return ApiError(
+        428,
+        "precondition_required",
+        "Send the ETag of the version this change is based on in If-Match.",
+    )
+
+
+def require_match(if_match: str, etag: str) -> None:
+    """Refuse the write unless ``If-Match`` names ``etag`` or ``*`` (412)."""
+    tags = {tag.strip() for tag in if_match.split(",")}
+    if "*" not in tags and etag not in tags:
+        raise ApiError(
+            412,
+            "precondition_failed",
+            "The resource changed since it was read; read it again and repeat the change.",
+            headers={"ETag": etag},
+        )
 
 
 def audit(resource: str, identifier: str, field: str, old: Any, new: Any, at: datetime) -> None:

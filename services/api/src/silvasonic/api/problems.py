@@ -58,6 +58,7 @@ _FIELD_ERROR_CODES: Mapping[str, str] = {
     "string_pattern_mismatch": "invalid_format",
     "string_too_long": "too_long",
     "string_too_short": "too_short",
+    "unknown_timezone": "unknown_timezone",
 }
 
 # HTTP status -> problem code for errors Starlette raises itself.

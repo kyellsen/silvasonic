@@ -47,8 +47,8 @@ class TestInfoAndHealth:
         assert response.headers["content-type"] == PROBLEM
 
     async def test_write_method_is_not_allowed(self, client: httpx.AsyncClient) -> None:
-        """This step serves no writes; PATCH on a read route is 405."""
-        response = await client.patch("/api/v1/station", json={"name": "x"})
+        """A method the contract has no operation for on a known path is 405."""
+        response = await client.put("/api/v1/station", json={"name": "x"})
         assert response.status_code == 405
         assert response.json()["code"] == "method_not_allowed"
 
