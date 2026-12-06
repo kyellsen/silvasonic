@@ -295,8 +295,13 @@ class RecorderEnvConfig(BaseSettings):
 
     NETWORK: str = "silvasonic-net"
     WORKSPACE_PATH: str = "/mnt/data/workspace"
-    # At most 63 MiB private on the Pi 5 (2026-12-05); the rest of the limit is
-    # its page cache, reclaimed inside it. Fits the 4 GB budget (ADR-0020 §2.1).
+    # Derived, not yet proven on a station (ADR-0020 §2.1): anon 67 MiB at
+    # rest, 81 at a 19 s write stall (Pi 5, 2026-12-06); at the queue's 20 s
+    # ceiling about 84, plus at most about 34 MiB dirty pages at this limit;
+    # the rest is page cache, reclaimed inside it.  Gate run 42 measured a
+    # peak of 64 MiB across 15 Recorder containers at this limit.  A station
+    # goes back to 512m with one line in its .env:
+    # SILVASONIC_RECORDER_MEMORY_LIMIT=512m.
     RECORDER_MEMORY_LIMIT: str = "256m"
     RECORDER_CPU_LIMIT: float = 1.0
     RECORDER_WORKSPACE_LOCAL: str | None = None

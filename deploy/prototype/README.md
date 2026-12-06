@@ -26,6 +26,8 @@ The transfer is built around the Recorders, which keep writing while it runs. On
 
 Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything.
 
+A station keeps settings of its own in `~/silvasonic/.env`: the play creates that file only once and sets only its own keys, so a line added there stays across runs. The Recorder's memory limit goes back from 256 MiB to 512 MiB with `SILVASONIC_RECORDER_MEMORY_LIMIT=512m` there ([ADR-0020 §2.1](../../docs/adr/0020-resource-limits-qos.md)); the Controller reads it when its container is created, so it takes effect with the next `just stop` and `just start`, which also start each Recorder anew.
+
 `just setup` prints the Gateway password once. The station keeps it in `~/silvasonic-setup.log`, readable by the station user only.
 
 The play ends with one line per Recorder stream, read from the segments written since it began:
