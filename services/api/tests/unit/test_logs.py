@@ -258,7 +258,7 @@ class TestLogLine:
 
     def test_c1_controls_and_bidirectional_overrides_are_removed(self) -> None:
         """An 8-bit CSI, zero-width characters and bidi overrides do not reach a client."""
-        line = line_of(payload("\x9b31mred ‮evil‬ ⁦iso⁩ zero​width﻿"))
+        line = line_of(payload("\x9b31mred \u202eevil\u202c \u2066iso\u2069 zero\u200bwidth\ufeff"))
         assert line.message == "31mred evil iso zerowidth"
 
     def test_markup_stays_text(self) -> None:
@@ -784,7 +784,9 @@ class TestLogRoutes:
             response = await client.get("/api/v1/logs/stream", params=params)
             assert response.status_code == 422, params
         twenty = ",".join(f"recorder:{i}" for i in range(20))
-        assert (await client.get("/api/v1/logs", params={"component_id": twenty})).status_code == 200
+        assert (
+            await client.get("/api/v1/logs", params={"component_id": twenty})
+        ).status_code == 200
 
     async def test_unavailable_is_503_with_retry_after(
         self, api: tuple[httpx.AsyncClient, LogHub, FakePubSub]

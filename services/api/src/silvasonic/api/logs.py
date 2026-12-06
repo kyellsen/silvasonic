@@ -131,7 +131,7 @@ REJECT_LOG_INTERVAL_S = 60.0
 # which can make a line read in another order than it was written.
 _CONTROL = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]"
-    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏ -‮⁠-⁩﻿]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
 )
 
 # What looks like a secret, masked on a best-effort basis: a log line should
@@ -139,7 +139,10 @@ _CONTROL = re.compile(
 # so the cost is linear in the length of the (already cut) text.
 _SECRETS: tuple[tuple[re.Pattern[str], str], ...] = (
     # The user information of a URL, password or token alike: ``scheme://…@``.
-    (re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#]{1,256}@"), r"\g<scheme>***@"),
+    (
+        re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#]{1,256}@"),
+        r"\g<scheme>***@",
+    ),
     # ``password=…``, ``token: …``, ``Authorization: Bearer …``.
     (
         re.compile(
@@ -198,7 +201,7 @@ def _time_of(value: object, received: datetime) -> datetime:
             parsed = parsed.replace(tzinfo=UTC)
         # An offset that moves the time past year 1 or 9999 overflows.
         return parsed.astimezone(UTC)
-    except (ValueError, OverflowError):
+    except ValueError, OverflowError:
         return received
 
 
