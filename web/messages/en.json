@@ -819,6 +819,8 @@
   "waveform_hint": "A click plays from there; a marked stretch opens its detection.",
   "waveform_label": "Waveform: time across, loudness up and down, detections as marked stretches",
   "waveform_no_length": "This recording has no length, so there is no waveform to draw.",
+  "waveform_retry": "Try again",
+  "waveform_stalled": "Nothing more of the file arrived for {seconds} seconds.",
   "waveform_too_large": "No waveform: the file is larger than {size}, more than this page reads to draw one. The spectrogram shows the recording.",
   "waveform_ultrasound": "Ultrasound does not show in the waveform; the spectrogram shows it."
 }

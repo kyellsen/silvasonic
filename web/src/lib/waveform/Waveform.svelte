@@ -7,16 +7,20 @@
 // plays, and the cursor follows the player. A click on a stretch picks its
 // detection; a stretch is at least a fingertip wide. Whether the file is
 // read at all, and at which rate it is decoded, is lib/waveform/plan.ts's.
-// A file that does not arrive in time, or no longer exists (`410`), ends the
-// waveform with a sentence that says so.
+// The page reads the file itself (read.ts) and hands it to Wavesurfer: a file
+// of which nothing more arrives for a while, one that is gone (`410`), and
+// one that cannot be drawn each end with their own sentence, and the first
+// and the last can be read again.
 
 import themes from "arbo-design/echarts.json";
 import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
+import { Button } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { player } from "#lib/shell/player.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
-import { WAVEFORM_TIMEOUT_MS } from "./plan.ts";
+import { WAVEFORM_STALL_MS } from "./plan.ts";
+import { ReadError, readFile } from "./read.ts";
 import { type Stretch, widened, withAlpha } from "./regions.ts";
 
 let {
@@ -43,7 +47,7 @@ let {
   onpick: (detection: Schemas["Detection"]) => void;
 } = $props();
 
-type Phase = "loading" | "ok" | "gone" | "failed";
+type Phase = "loading" | "ok" | "gone" | "stalled" | "failed";
 
 /** The narrowest stretch drawn, in CSS pixels: a point detection is still tapped. */
 const MIN_STRETCH_PX = 8;
@@ -57,6 +61,8 @@ let surfer = $state.raw<WaveSurfer | null>(null);
 let regions = $state.raw<Regions | null>(null);
 /** The drawn width in CSS pixels, for the narrowest stretch. */
 let width = $state(0);
+/** Counts the reads asked for again: each one reads the file anew. */
+let attempt = $state(0);
 
 let playing = $derived(player.track?.src === src);
 let colours = $derived.by(() => {
@@ -69,68 +75,69 @@ let colours = $derived.by(() => {
   };
 });
 
-// Made once per file: Wavesurfer reads it and draws it.
+// Made once per file, and again when asked: the page reads it, Wavesurfer draws it.
 $effect(() => {
   const element = host;
   const file = src;
   const duration = recording.duration_s;
   const rate = sampleRate;
+  void attempt;
   // Read once: a new colour scheme recolours the waveform, it does not read the file again.
   const start = untrack(() => ({ ...colours, height }));
   if (!element) return;
   let made: WaveSurfer | null = null;
   let cancelled = false;
-  // Wavesurfer reads the file with this signal: a time limit, and the end of the page.
+  // Ends the read when the page or the file changes.
   const reading = new AbortController();
-  const limit = setTimeout(() => reading.abort(), WAVEFORM_TIMEOUT_MS);
   phase = "loading";
   void Promise.all([
     import("wavesurfer.js"),
     import("wavesurfer.js/dist/plugins/regions.esm.js"),
-  ]).then(([{ default: Surfer }, { default: RegionsPlugin }]) => {
-    if (cancelled) return;
-    const plugin = RegionsPlugin.create();
-    // A silent element of its own that never fetches: the app's player plays.
-    const media = document.createElement("audio");
-    media.preload = "none";
-    made = Surfer.create({
-      container: element,
-      url: file,
-      duration,
-      media,
-      height: start.height,
-      sampleRate: rate,
-      normalize: true,
-      interact: true,
-      dragToSeek: false,
-      cursorWidth: 1,
-      waveColor: start.wave,
-      progressColor: start.progress,
-      cursorColor: start.cursor,
-      plugins: [plugin],
-      fetchParams: { signal: reading.signal },
+    readFile(file, reading.signal),
+  ])
+    .then(([{ default: Surfer }, { default: RegionsPlugin }, blob]) => {
+      if (cancelled) return;
+      const plugin = RegionsPlugin.create();
+      // A silent element of its own that never fetches: the app's player plays.
+      const media = document.createElement("audio");
+      media.preload = "none";
+      made = Surfer.create({
+        container: element,
+        media,
+        height: start.height,
+        sampleRate: rate,
+        normalize: true,
+        interact: true,
+        dragToSeek: false,
+        cursorWidth: 1,
+        waveColor: start.wave,
+        progressColor: start.progress,
+        cursorColor: start.cursor,
+        plugins: [plugin],
+      });
+      made.on("ready", () => {
+        if (!cancelled) phase = "ok";
+      });
+      // A file read whole that does not decode.
+      made.on("error", () => {
+        if (!cancelled) phase = "failed";
+      });
+      made.on("interaction", (seconds) => onplay(seconds));
+      plugin.on("region-clicked", (region, event) => {
+        event.stopPropagation();
+        const stretch = stretches.find((item) => item.id === region.id);
+        if (stretch) onpick(stretch.detection);
+      });
+      surfer = made;
+      regions = plugin;
+      // Its failure arrives as the `error` event above.
+      made.loadBlob(blob, undefined, duration).catch(() => {});
+    })
+    .catch((error: unknown) => {
+      if (!cancelled) phase = error instanceof ReadError ? error.kind : "failed";
     });
-    made.on("ready", () => {
-      clearTimeout(limit);
-      if (!cancelled) phase = "ok";
-    });
-    made.on("error", (error) => {
-      clearTimeout(limit);
-      // Wavesurfer names the answer's status in its message: "Failed to fetch …: 410 (Gone)".
-      if (!cancelled) phase = /:\s*410\b/.test(String(error?.message ?? error)) ? "gone" : "failed";
-    });
-    made.on("interaction", (seconds) => onplay(seconds));
-    plugin.on("region-clicked", (region, event) => {
-      event.stopPropagation();
-      const stretch = stretches.find((item) => item.id === region.id);
-      if (stretch) onpick(stretch.detection);
-    });
-    surfer = made;
-    regions = plugin;
-  });
   return () => {
     cancelled = true;
-    clearTimeout(limit);
     reading.abort();
     made?.destroy();
     surfer = null;
@@ -166,6 +173,13 @@ $effect(() => {
   }
 });
 
+const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
+  loading: () => m.state_loading(),
+  gone: () => m.spectrogram_gone(),
+  stalled: () => m.waveform_stalled({ seconds: WAVEFORM_STALL_MS / 1000 }),
+  failed: () => m.waveform_failed(),
+};
+
 // The cursor follows the player while it plays this file, and rests at the start otherwise.
 $effect(() => {
   const at = playing ? player.progress * recording.duration_s : 0;
@@ -185,14 +199,13 @@ $effect(() => {
     ></div>
     {#if phase !== "ok"}
       <p
-        class="absolute inset-0 flex items-center justify-center px-3 text-center text-sm text-muted-foreground"
+        class="absolute inset-0 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-3 text-center text-sm text-muted-foreground"
         aria-busy={phase === "loading"}
       >
-        {phase === "loading"
-          ? m.state_loading()
-          : phase === "gone"
-            ? m.spectrogram_gone()
-            : m.waveform_failed()}
+        <span>{PHASE_TEXT[phase]()}</span>
+        {#if phase === "stalled" || phase === "failed"}
+          <Button variant="outline" size="sm" onclick={() => attempt++}>{m.waveform_retry()}</Button>
+        {/if}
       </p>
     {/if}
   </div>
