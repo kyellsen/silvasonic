@@ -40,7 +40,7 @@ NIGHT = datetime(2026, 11, 5, 22, 3, 5, tzinfo=UTC)
 #: The bat worker's verdict on a silent file.
 SILENT = {"state": "done", "ultrasonic_activity": False, "detection_count": 0}
 #: The station's archive folder, built as the Upload Worker builds it.
-HAUS_NORD = station_folder("Haus Nord", uuid.UUID("01938a6e-7b2c-7d4e-8f00-0123456789ab"))
+HAUS_NORD = station_folder(uuid.UUID("01938a6e-7b2c-7d4e-8f00-0123456789ab"))
 
 
 def _wav(path: Path, rate: int, channels: int = 1) -> None:
@@ -224,7 +224,7 @@ class TestWhatGoesUp:
         assert _streams(await station.uploads(ultra)) == ["processed", "raw"]
         [(stream, path, ok)] = await station.uploads(rode)
         assert (stream, ok) == ("raw", 1)
-        assert path.startswith("silvasonic/haus-nord-0123456789ab/unprofiled-rode/raw/2026-11-05/")
+        assert path.startswith("silvasonic/0123456789ab/unprofiled-rode/raw/2026-11-05/")
         assert await station.settled(ultra) and await station.settled(rode)
 
     async def test_no_wait_without_the_opt_in(self, station: Station, remote: Any) -> None:

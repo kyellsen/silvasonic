@@ -149,7 +149,7 @@ class TestUploadWorkerIntegration:
         worker = UploadWorker(factory, health, tmp_path)
 
         result = await worker._process_batch(
-            station="silvasonic-0123456789ab",
+            station="0123456789ab",
             settings=SyncSettings(remote_type="rclone", remote_name="remote"),
             encryption_key=TEST_KEY,
         )
@@ -210,7 +210,7 @@ class TestUploadWorkerIntegration:
         worker = UploadWorker(factory, HealthMonitor(), tmp_path)
         station, settings, module_enabled = await worker._fetch_config()
 
-        assert station == "waldstation-0123456789ab"
+        assert station == "0123456789ab"
         assert settings is not None
         assert settings.remote_type == "rclone"
         assert module_enabled is enabled
