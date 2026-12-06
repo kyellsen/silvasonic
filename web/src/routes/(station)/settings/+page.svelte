@@ -1,8 +1,10 @@
 <script lang="ts">
-// Settings. Every setting has one home here (web_interface_shell.md §6):
-// language and appearance are the first two; the header of the wide shell
-// only offers shortcuts to them, and the phone shell has them here alone.
-// The station's own settings follow, read-only, section by section as
+// Settings. Every setting has one home here (web_interface_shell.md §6).
+// This station comes first: its name, location and time zone, the one part
+// the app changes so far (lib/settings/StationPanel.svelte, PATCH /station).
+// Language and appearance follow; the header of the wide shell only offers
+// shortcuts to them, and the phone shell has them here alone. The station's
+// own settings follow, read-only, section by section as
 // GET /settings sends them (lib/settings/fields.ts); changing them joins
 // once the API takes writes to them. The network has a page of its own
 // (/settings/network): NetworkManager keeps it, not GET /settings (ADR-0048).
@@ -19,6 +21,7 @@ import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { problemRows, settingsSections } from "#lib/settings/fields.ts";
+import StationPanel from "#lib/settings/StationPanel.svelte";
 import { station } from "#lib/shell/station.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import type { ThemeChoice } from "#lib/theme/theme.ts";
@@ -49,6 +52,8 @@ onMount(() => {
 <PageHead title={m.nav_settings()} />
 
 <div class="grid max-w-3xl gap-3.5">
+  <StationPanel />
+
   <Panel title={m.settings_appearance()}>
     <div class="space-y-4">
       <fieldset>
