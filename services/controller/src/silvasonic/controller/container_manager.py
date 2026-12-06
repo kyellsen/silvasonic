@@ -34,6 +34,7 @@ from podman.errors import NotFound as _NotFound
 from silvasonic.controller.container_spec import (
     KEEP_HOST_GROUPS,
     Tier2ServiceSpec,
+    runtime_labels,
     without_optional_mounts,
 )
 from silvasonic.controller.podman_client import (
@@ -310,7 +311,8 @@ class ContainerManager:
             "network_mode": "bridge",
             "networks": {spec.network: {}},
             "environment": spec.environment,
-            "labels": spec.labels,
+            # The runtime directory's host path is not hashed; the label keeps it.
+            "labels": {**spec.labels, **runtime_labels(spec)},
             "volumes": volumes,
             "privileged": spec.privileged,
             "restart_policy": {

@@ -156,8 +156,24 @@ KEEP_HOST_GROUPS = "keep-groups"
 #: may judge it by one.  A label, so not part of ``config_hash``.
 RUNTIME_MOUNT_LABEL = "io.silvasonic.runtime_mount"
 
+#: The runtime directory on the host that a container's runtime mount comes
+#: from, as ``SILVASONIC_RUNTIME_HOST_PATH`` named it at the container's
+#: create.  ``config_hash`` leaves the mount's host path out (a fallback
+#: directory must not recreate a running Recorder), so this label is what
+#: says whether a container writes into the directory the Controller reads
+#: now.  A label, so not hashed.
+RUNTIME_SOURCE_LABEL = "io.silvasonic.runtime_source"
+
 #: The variable that tells a container where its runtime directory is.
 RUNTIME_PATH_VARIABLE = "SILVASONIC_RUNTIME_PATH"
+
+
+def runtime_labels(spec: Tier2ServiceSpec) -> dict[str, str]:
+    """The label naming ``spec``'s runtime directory on the host, if it has the mount."""
+    for mount in spec.mounts:
+        if mount.optional and Path(mount.target).parent == CONTAINER_RUNTIME_PATH:
+            return {RUNTIME_SOURCE_LABEL: str(Path(mount.source).parent)}
+    return {}
 
 
 def without_optional_mounts(spec: Tier2ServiceSpec) -> Tier2ServiceSpec:
