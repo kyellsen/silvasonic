@@ -592,7 +592,7 @@ export interface paths {
         };
         /**
          * The audio of a recording
-         * @description Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted.
+         * @description Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted, and for a stream whose file is gone or empty (never an empty WAV).
          */
         get: operations["getRecordingAudio"];
         put?: never;
@@ -1636,7 +1636,7 @@ export interface components {
          * @description Open enum. `human` and `environment` are sound classes an analyzer reports that are not species, such as speech or engines.
          * @enum {string}
          */
-        SpeciesCategory: "bird" | "bat" | "mammal" | "amphibian" | "insect" | "human" | "environment" | "other";
+        SpeciesCategory: "bird" | "bat" | "mammal" | "amphibian" | "reptile" | "fish" | "insect" | "arachnid" | "human" | "environment" | "other";
         Problem: {
             /**
              * Format: uri-reference
@@ -1948,7 +1948,11 @@ export interface components {
                 pending_count: number;
             };
             sync?: {
-                state?: string;
+                /**
+                 * @description As in `SyncStatus.state`
+                 * @enum {string}
+                 */
+                state?: "disabled" | "unconfigured" | "idle" | "uploading" | "waiting_for_window" | "failing";
                 /** @description As in `SyncStatus`; `null` unless an archive target is set */
                 pending_count?: number | null;
             };
@@ -2207,7 +2211,7 @@ export interface components {
             next_cursor: components["schemas"]["Cursor"];
         };
         RecordingFile: {
-            /** @description `false` once the local file is deleted */
+            /** @description This stream on its own: `false` once the recording is deleted, or when this stream's file is not booked or empty; the other stream may still be available */
             available: boolean;
             /** Format: int64 */
             size_bytes: number;
@@ -2256,10 +2260,10 @@ export interface components {
             /** @description When the local audio was deleted */
             deleted_at?: components["schemas"]["NullableTimestamp"];
             /**
-             * @description Open enum
+             * @description Open enum. `missing`: the Processor found the audio gone or empty on disk, as after a power cut
              * @enum {string|null}
              */
-            deletion_reason?: "retention" | "manual" | null;
+            deletion_reason?: "retention" | "manual" | "missing" | null;
         };
         RecordingPage: {
             items: components["schemas"]["Recording"][];
@@ -2426,9 +2430,15 @@ export interface components {
                 recordings_raw_bytes?: number;
                 /** Format: int64 */
                 recordings_processed_bytes?: number;
-                /** Format: int64 */
+                /**
+                 * Format: int64
+                 * @description The analyzers' clips on the same filesystem, summed at most every five minutes; absent where the station cannot see them
+                 */
                 clips_bytes?: number;
-                /** Format: int64 */
+                /**
+                 * Format: int64
+                 * @description Everything else on the filesystem: `used_bytes` minus recordings and clips, never below 0; absent with `clips_bytes`
+                 */
                 other_bytes?: number;
             };
             /** @description Bytes a day at the rate the microphones recorded at in the last 24 hours; pauses and a young station's first hours do not lower it */
@@ -2444,10 +2454,10 @@ export interface components {
         };
         SyncTarget: {
             /**
-             * @description Open enum
+             * @description Open enum: the rclone backend; another one the station is configured with is reported as it is
              * @enum {string}
              */
-            type: "webdav" | "s3" | "sftp";
+            type: "webdav" | "s3" | "sftp" | "drive";
             /** @description Server address without credentials */
             url?: string | null;
             /** @description Folder or bucket prefix */

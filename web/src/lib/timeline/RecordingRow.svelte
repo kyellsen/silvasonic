@@ -12,6 +12,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { audioGone } from "#lib/timeline/audio.ts";
 
 let {
   recording,
@@ -79,8 +80,10 @@ let selected = $derived(selection.key === `recording:${recording.id}`);
       {#if recording.deletion_reason}
         <span class="block text-muted-foreground">{deletionLabel(recording.deletion_reason)}</span>
       {/if}
-    {:else if !recording.raw.available && !recording.processed?.available}
-      <span class="block text-muted-foreground">{m.recording_deleted()}</span>
+    {:else if audioGone(recording)}
+      <span class="block text-muted-foreground">
+        {audioGone(recording) === "missing" ? m.recording_missing() : m.recording_deleted()}
+      </span>
     {/if}
     {#if !recording.clock_synced}
       <span class="block text-warning-text">{m.recording_unsynced()}</span>

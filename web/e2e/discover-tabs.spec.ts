@@ -5,7 +5,8 @@ import { expect, test } from "@playwright/test";
 import { asked, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
 const number = new Intl.NumberFormat("en");
-const ANIMALS = ["bird", "bat", "mammal", "amphibian", "insect"];
+// The animal species of `SpeciesCategory`, as lib/labels.ts asks for them.
+const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 const animals = recorded.species.season.items.filter((item) => ANIMALS.includes(item.category));
 const sound = recorded.species.season.items.find((item) => !ANIMALS.includes(item.category));
 

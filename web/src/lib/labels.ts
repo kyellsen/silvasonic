@@ -171,6 +171,7 @@ export function stationStateLabel(state: string): string {
 const DELETION: Words = {
   retention: () => m.deletion_retention(),
   manual: () => m.deletion_manual(),
+  missing: () => m.deletion_missing(),
 } satisfies WordsFor<NonNullable<Schemas["Recording"]["deletion_reason"]>>;
 
 /** What deleted the audio of a recording. */
@@ -178,11 +179,12 @@ export function deletionLabel(reason: string): string {
   return word(DELETION, reason);
 }
 
-/** The kinds of upload target under the names of their protocols; they are not translated. */
+/** The kinds of upload target under the names of their protocols or services; they are not translated. */
 const SYNC_TARGETS: Record<string, string> = {
   webdav: "WebDAV",
   s3: "S3",
   sftp: "SFTP",
+  drive: "Google Drive",
 } satisfies Record<Schemas["SyncTarget"]["type"], string>;
 
 export function syncTargetLabel(type: string): string {
@@ -194,7 +196,10 @@ const SPECIES_CATEGORY: Words = {
   bat: () => m.species_category_bat(),
   mammal: () => m.species_category_mammal(),
   amphibian: () => m.species_category_amphibian(),
+  reptile: () => m.species_category_reptile(),
+  fish: () => m.species_category_fish(),
   insect: () => m.species_category_insect(),
+  arachnid: () => m.species_category_arachnid(),
   human: () => m.species_category_human(),
   environment: () => m.species_category_environment(),
   other: () => m.species_category_other(),
@@ -210,7 +215,16 @@ export function speciesCategoryLabel(category: string): string {
  * classes (`human`, `environment`, and what it files as `other`, such as an
  * engine); a count or a list of species leaves those out.
  */
-export const ANIMAL_CATEGORIES = ["bird", "bat", "mammal", "amphibian", "insect"] as const;
+export const ANIMAL_CATEGORIES = [
+  "bird",
+  "bat",
+  "mammal",
+  "amphibian",
+  "reptile",
+  "fish",
+  "insect",
+  "arachnid",
+] as const satisfies readonly Schemas["SpeciesCategory"][];
 
 const COVERAGE: Words = {
   complete: () => m.coverage_state_complete(),
