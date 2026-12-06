@@ -54,7 +54,7 @@
 ### Acceptance Criteria
 
 - [x] The regular reconciliation cycle detects missing or crashed services and restarts them.
-- [x] Container restart policy (`on-failure`, max 5) as the first fast fallback.
+- [x] Container restart policy (`on-failure`, max 5) as the first fast fallback for the Recorders (AS-IS since 2026-12-06: analysis workers have none; the reconciler restarts them, holding back one that keeps crashing).
 - [x] On Controller restart, existing recording instances are adopted (not restarted).
 - [x] On Controller crash, recording instances continue running undisturbed.
 - [x] **Priority: Data capture > clean shutdown.**

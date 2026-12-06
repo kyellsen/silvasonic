@@ -1,11 +1,11 @@
 """What the Station API never passes on: values encrypted at rest, and keys that name a secret.
 
 One rule for every route that shows stored configuration (``GET /sync``,
-``GET /settings``).  It is a net behind the real guarantee, not the guarantee:
-a settings field that holds a credential is marked ``STATION_ONLY`` on its
-model and never dumped at all.  The net works by key name and by the ``enc:``
-prefix, so it is best effort: a secret under a harmless name, unencrypted,
-passes it.
+``GET /settings``) and for the keys a service logged (``logs.py``).  It is a
+net behind the real guarantee, not the guarantee: a settings field that holds
+a credential is marked ``STATION_ONLY`` on its model and never dumped at all.
+The net works by key name and by the ``enc:`` prefix, so it is best effort: a
+secret under a harmless name, unencrypted, passes it.
 """
 
 import re
@@ -43,6 +43,9 @@ _SECRET_WORDS = frozenset(
         "key",
         "pem",
         "sas",
+        "pwd",
+        "authorization",
+        "cookie",
     }
 )
 
