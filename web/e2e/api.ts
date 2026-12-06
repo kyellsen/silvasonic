@@ -38,6 +38,7 @@ export const recorded = {
   station: read<Schemas["Station"]>("recorded/station"),
   microphones: read<Schemas["MicrophonePage"]>("recorded/microphones"),
   storage: read<Schemas["Storage"]>("recorded/storage"),
+  settings: read<Schemas["Settings"]>("recorded/settings"),
   summary: ranged<Schemas["StatsSummary"]>("summary"),
   detections: ranged<Schemas["DetectionPage"]>("detections"),
   species: ranged<Schemas["SpeciesPage"]>("species"),
@@ -57,6 +58,7 @@ const FIXED: Record<string, unknown> = {
   "/station": recorded.station,
   "/microphones": recorded.microphones,
   "/storage": recorded.storage,
+  "/settings": recorded.settings,
   [`/species/${recorded.portrait.id}`]: recorded.portrait,
 };
 

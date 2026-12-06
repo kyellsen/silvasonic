@@ -34,6 +34,7 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PATCH", "/modules/{module_id}"),
         ("GET", "/microphones"),
         ("GET", "/microphones/{microphone_id}"),
+        ("GET", "/microphone-profiles"),
         ("GET", "/recordings"),
         ("GET", "/recordings/{recording_id}"),
         ("GET", "/recordings/{recording_id}/audio"),
@@ -55,6 +56,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/alerts"),
         ("GET", "/logs"),
         ("GET", "/logs/stream"),
+        ("GET", "/settings"),
+        ("GET", "/settings/{section}"),
     }
 )
 
@@ -81,7 +84,6 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/events/stream"),
         ("GET", "/audit-log"),
         ("PATCH", "/microphones/{microphone_id}"),
-        ("GET", "/microphone-profiles"),
         ("POST", "/microphone-profiles"),
         ("GET", "/microphone-profiles/{profile_slug}"),
         ("PUT", "/microphone-profiles/{profile_slug}"),
@@ -93,8 +95,6 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("PUT", "/sync/target"),
         ("DELETE", "/sync/target"),
         ("POST", "/sync/target/test"),
-        ("GET", "/settings"),
-        ("GET", "/settings/{section}"),
         ("PATCH", "/settings/{section}"),
     }
 )
