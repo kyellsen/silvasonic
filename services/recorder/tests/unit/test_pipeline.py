@@ -765,6 +765,171 @@ class TestSegmentPromoter:
         assert call_args[0][2] > 0  # file_size_bytes > 0
 
 
+@pytest.mark.unit
+class TestOnePromoterPerBuffer:
+    """Never the segment FFmpeg still writes, never two promoters on one buffer (review H1)."""
+
+    def _dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        data_dir = tmp_path / "data" / "raw"
+        buffer_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        return buffer_dir, data_dir
+
+    def test_the_active_file_is_the_newest_of_the_running_run(self, tmp_path: Path) -> None:
+        """An earlier run's file that sorts last by name is complete, not active."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        left_over = buffer_dir / "ffffffff_00000007.wav"  # earlier run, sorts last
+        closed = buffer_dir / "1a2b3c4d_00000000.wav"
+        writing = buffer_dir / "1a2b3c4d_00000001.wav"
+        for path in (left_over, closed, writing):
+            path.write_text("audio")
+
+        promoter = SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d")
+
+        assert promoter.complete_segments() == [left_over, closed]
+        promoter._poll_and_promote()
+        assert writing.exists()
+        assert not left_over.exists() and not closed.exists()
+
+    def test_the_final_pass_takes_only_its_own_run(self, tmp_path: Path) -> None:
+        """A promoter stopping late never takes the file of the FFmpeg after it."""
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        own = buffer_dir / "1a2b3c4d_00000003.wav"
+        successor = buffer_dir / "0000beef_00000000.wav"
+        own.write_text("audio")
+        successor.write_text("being written")
+
+        SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d")._promote_all()
+
+        assert not own.exists()
+        assert successor.exists()
+
+    def test_a_successor_waits_for_the_buffer_lock(self, tmp_path: Path) -> None:
+        """A promoter started while another holds its buffer touches nothing until it ends."""
+        import threading
+        import time
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        earlier = buffer_dir / "ffffffff_00000009.wav"
+        earlier.write_text("audio")
+        (buffer_dir / "1a2b3c4d_00000000.wav").write_text("audio")
+        (buffer_dir / "1a2b3c4d_00000001.wav").write_text("being written")
+        lock = threading.Lock()
+        lock.acquire()  # the predecessor's run()
+
+        successor = SegmentPromoter(
+            buffer_dir, data_dir, run_id="1a2b3c4d", poll_interval=0.05, buffer_lock=lock
+        )
+        successor.start()
+        try:
+            time.sleep(0.3)
+            assert earlier.exists(), "promoted while the predecessor still ran"
+            lock.release()
+            deadline = time.monotonic() + 5
+            while earlier.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not earlier.exists()
+        finally:
+            successor.stop()
+            successor.join(timeout=5)
+        assert not lock.locked(), "the successor kept the buffer after its run"
+
+    def test_two_promoters_of_one_buffer_never_run_together(self, tmp_path: Path) -> None:
+        """However many outlive their join, one promoter at a time holds a buffer (N-M3)."""
+        import threading
+        import time
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        lock = threading.Lock()
+        holders: list[tuple[SegmentPromoter, int]] = []
+        inside = 0
+        guard = threading.Lock()
+
+        class Counting(SegmentPromoter):
+            def _enter(self) -> None:
+                nonlocal inside
+                with guard:
+                    inside += 1
+                    holders.append((self, inside))
+                time.sleep(0.03)
+                with guard:
+                    inside -= 1
+
+            def _poll_and_promote(self) -> None:
+                self._enter()
+
+            def _promote_all(self) -> None:
+                self._enter()
+
+        promoters = [
+            Counting(buffer_dir, data_dir, run_id=f"{i:08x}", poll_interval=0.02, buffer_lock=lock)
+            for i in range(3)
+        ]
+        for promoter in promoters:
+            promoter.start()
+        time.sleep(0.2)
+        first = holders[0][0]
+        first.stop()  # its successors take the buffer one at a time
+        first.join(timeout=5)
+        time.sleep(0.2)
+        for promoter in promoters:
+            promoter.stop()
+            promoter.join(timeout=5)
+
+        assert max(count for _, count in holders) == 1, "two promoters ran together"
+        assert len({promoter for promoter, _ in holders}) >= 2, "no successor took the buffer"
+        assert not lock.locked()
+
+    def test_a_waiter_stopped_before_its_turn_promotes_nothing(self, tmp_path: Path) -> None:
+        """A promoter that never got the buffer leaves its files to the next one."""
+        import threading
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        closed = buffer_dir / "1a2b3c4d_00000000.wav"
+        closed.write_text("audio")
+        lock = threading.Lock()
+        lock.acquire()
+
+        waiter = SegmentPromoter(
+            buffer_dir, data_dir, run_id="1a2b3c4d", poll_interval=0.05, buffer_lock=lock
+        )
+        waiter.start()
+        waiter.stop()
+        waiter.join(timeout=5)
+
+        assert not waiter.is_alive()
+        assert closed.exists()
+        lock.release()
+
+    def test_a_pass_waits_once_for_all_its_files(self, tmp_path: Path) -> None:
+        """Three closed files on a slow disk: the pass waits one timeout, not three."""
+        import time
+
+        from silvasonic.recorder.durable import DurableMover
+
+        buffer_dir, data_dir = self._dirs(tmp_path)
+        for seq in range(4):
+            (buffer_dir / f"1a2b3c4d_{seq:08d}.wav").write_text("audio")
+        synced: list[Path] = []
+
+        def slow(path: Path, *, directory: bool) -> None:
+            time.sleep(0.18)  # each sync below the timeout
+            synced.append(path)
+
+        mover = DurableMover("raw", timeout_s=0.2, fsync=slow)
+        promoter = SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d", mover=mover)
+
+        started = time.monotonic()
+        promoter._poll_and_promote()
+        took = time.monotonic() - started
+
+        assert took < 0.2 + 0.15  # six syncs would take 1.1 s
+        assert promoter.segments_promoted == 3
+        assert mover.wait_idle(5)
+        assert len([p for p in synced if p.suffix == ".wav"]) == 3
+
+
 # ===================================================================
 # FFmpegPipeline
 # ===================================================================
@@ -892,6 +1057,39 @@ class TestFFmpegPipeline:
         assert len(errors) == 2
         assert any("xrun" in e for e in errors)
         assert any("warning" in e for e in errors)
+
+        mock_proc.poll.return_value = 0
+        pipeline.stop()
+
+    def test_overruns_are_counted_at_the_default_level(self, tmp_path: Path) -> None:
+        """Each overrun or xrun line counts in the summary, without debug logs."""
+        from silvasonic.recorder.recording_stats import RecordingStats
+
+        ws = self._make_workspace(tmp_path)
+        config = FFmpegConfig(raw_enabled=False, processed_enabled=False)
+        mock_proc = MagicMock()
+        mock_proc.pid = 42
+        mock_proc.poll.return_value = None
+        mock_proc.stderr = iter(
+            [
+                b"[alsa @ 0x1] ALSA buffer xrun.\n",
+                b"[alsa @ 0x1] Overrun detected\n",
+                b"[warning] something else\n",
+            ]
+        )
+        mock_proc.returncode = 0
+        stats = RecordingStats(startup_duration_s=0.0, summary_interval_s=9999.0)
+
+        with patch("silvasonic.recorder.ffmpeg_pipeline.subprocess.Popen", return_value=mock_proc):
+            pipeline = FFmpegPipeline(config, ws, mock_source=True, stats=stats)
+            pipeline.start()
+        if pipeline._stderr_thread is not None:
+            pipeline._stderr_thread.join(timeout=2)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.emit_final_summary()
+        (final,) = [c for c in mock_log.info.call_args_list if "total_overruns" in c.kwargs]
+        assert final.kwargs["total_overruns"] == 2
 
         mock_proc.poll.return_value = 0
         pipeline.stop()

@@ -139,6 +139,22 @@ class TestRecordingStatsSteadyState:
             # only the promotions since the previous summary
             assert second.kwargs["interval_promoted"] >= 1
 
+    def test_summary_carries_overruns(self) -> None:
+        """The summary counts FFmpeg's overruns per interval and in total."""
+        stats = self._make_steady_state_stats(summary_interval_s=0.0)
+        stats.record_overrun()
+        stats.record_overrun()
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "seg1.wav", 960_000)
+            stats.record_overrun()
+            stats.record_promotion("raw", "seg2.wav", 960_000)
+
+        summaries = [c for c in mock_log.info.call_args_list if c[0][0] == "recording.summary"]
+        assert [(c.kwargs["interval_overruns"], c.kwargs["total_overruns"]) for c in summaries][
+            :2
+        ] == [(2, 2), (1, 3)]
+
     def test_summary_includes_stream_breakdown(self) -> None:
         """Summary logs include per-stream promotion counts."""
         stats = self._make_steady_state_stats(summary_interval_s=0.0)
@@ -270,3 +286,38 @@ class TestRecordingStatsThreadSafety:
         # Both threads promoted 100 each
         with patch("silvasonic.recorder.recording_stats.log"):
             stats.emit_final_summary()
+
+
+@pytest.mark.unit
+class TestRecordingStatsDurability:
+    """The summaries carry what the syncs cost and how many promotions were not durable."""
+
+    def test_summary_carries_sync_max_and_not_durable_counts(self) -> None:
+        stats = RecordingStats(startup_duration_s=0.0, summary_interval_s=0.0)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, sync_s=0.25, durable=True)
+            stats.record_promotion("raw", "b.wav", 1000, sync_s=0.0, durable=False)
+
+        summaries = [c for c in mock_log.info.call_args_list if c[0][0] == "recording.summary"]
+        assert sum(c.kwargs["interval_not_durable"] for c in summaries) == 1
+        assert summaries[-1].kwargs["total_not_durable"] == 1
+        assert max(c.kwargs["sync_max_s"] for c in summaries) == 0.25
+
+    def test_startup_line_carries_sync_and_durability(self) -> None:
+        stats = RecordingStats(startup_duration_s=300.0)
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, sync_s=0.1234, durable=False)
+
+        call = mock_log.info.call_args
+        assert call.args[0] == "segment.promoted"
+        assert (call.kwargs["sync_s"], call.kwargs["durable"]) == (0.123, False)
+
+    def test_final_summary_carries_not_durable_total(self) -> None:
+        stats = RecordingStats(startup_duration_s=300.0)
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "a.wav", 1000, durable=False)
+            stats.emit_final_summary()
+
+        assert mock_log.info.call_args.kwargs["total_not_durable"] == 1
