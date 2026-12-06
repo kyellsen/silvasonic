@@ -306,4 +306,17 @@ describe("a read of a live view", () => {
     expect(patient.state).toEqual({ kind: "ok", data: 5 });
     patient.abort();
   });
+
+  it("takes a limit given as a function when each request starts", async () => {
+    let limit = 30_000;
+    const query = new Query<number>({ within: () => limit });
+    await query.load(async () => ok(5));
+    limit = 3_000;
+    const again = query.refresh(hanging);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await again;
+    expect(query.pending).toBe(false);
+    expect(query.data).toBe(5);
+    expect(query.stale?.reason).toEqual({ kind: "unreachable" });
+  });
 });
