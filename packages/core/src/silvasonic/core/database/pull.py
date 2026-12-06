@@ -16,7 +16,7 @@ from typing import Any
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.rollups import store_detections
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.schemas.analysis import (
     CLAIM_LEASE,
     REASON_ATTEMPTS_EXHAUSTED,
@@ -172,7 +172,8 @@ async def release(analyzer: str, recording_id: uuid.UUID) -> None:
         await session.commit()
 
 
-#: Recordings one step of :func:`release_exhausted` walks, in one transaction.
+#: Recordings one step of :func:`release_exhausted` walks.  At most this many
+#: ids are bound in one statement, below SQLite's limit of 32,766 variables.
 RELEASE_CHUNK_ROWS = 5000
 
 
@@ -195,14 +196,18 @@ async def release_exhausted(
     No other analyzer's entry and no other reason is touched.
 
     The recordings on disk are walked in ``started_at`` order through the
-    index ``ix_recordings_analysis_pending``, ``chunk_rows`` per step, each
-    step one short transaction: a large table is never updated in one.
+    index ``ix_recordings_analysis_pending``, ``chunk_rows`` per step.  Each
+    step reads the ids to release in a snapshot, without the write lock;
+    only a step that found some writes, in a short transaction of its own
+    and by those ids, under the same condition, so that an entry changed
+    since the read stays.  A start without a change of model, the usual
+    case, does not write at all.
 
     Args:
         analyzer: Key of the analyzer in ``analysis_state``.
         model: The model the analyzer runs now.
         legacy_model: The model an entry without ``model`` was given up by.
-        chunk_rows: Recordings walked per transaction.
+        chunk_rows: Recordings walked per step.
         each_chunk: Called after each step, to touch a watchdog for example.
 
     Returns:
@@ -219,7 +224,7 @@ async def release_exhausted(
         on_disk: list[Condition] = [Recording.deleted_at.is_(None)]
         if after is not None:
             on_disk.append(Recording.started_at > after)
-        async with get_session() as session:
+        async with get_read_session() as session:
             # The last started_at of this step, read from the index alone
             boundary = (
                 await session.execute(
@@ -231,15 +236,25 @@ async def release_exhausted(
                 )
             ).scalar_one_or_none()
             step = on_disk if boundary is None else [*on_disk, Recording.started_at <= boundary]
-            result = await session.execute(
-                update(Recording)
-                .where(*step, given_up_by_another)
-                .values(analysis_state=func.json_remove(Recording.analysis_state, f"$.{analyzer}"))
-                .returning(Recording.id)
-                .execution_options(synchronize_session=False)
+            ids = list(
+                (await session.execute(select(Recording.id).where(*step, given_up_by_another)))
+                .scalars()
+                .all()
             )
-            released += len(result.all())
             await session.commit()
+        if ids:
+            async with get_session() as session:
+                result = await session.execute(
+                    update(Recording)
+                    .where(Recording.id.in_(ids), given_up_by_another)
+                    .values(
+                        analysis_state=func.json_remove(Recording.analysis_state, f"$.{analyzer}")
+                    )
+                    .returning(Recording.id)
+                    .execution_options(synchronize_session=False)
+                )
+                released += len(result.all())
+                await session.commit()
         if each_chunk is not None:
             each_chunk()
         if boundary is None:
