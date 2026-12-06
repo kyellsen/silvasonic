@@ -25,14 +25,14 @@ The file is written by hand only while the `api` service implements a part of it
 
 ## Fleet API
 
-> **Status:** partial — a proposal that stands and falls with [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md) (*proposed*). **AS-IS:** the fleet server implements its `core` operations, raises and resolves the alerts and sends their messages; which operations, is pinned in `services/fleet/tests/unit/test_contract_coverage.py`. The Fleet-Agent delivers to it in tests; no station reports yet.
+> **Status:** partial — the contract of [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md) (*accepted* on 2026-12-06). **AS-IS:** the fleet server implements its `core` operations, raises and resolves the alerts and sends their messages; which operations, is pinned in `services/fleet/tests/unit/test_contract_coverage.py`. The Fleet-Agent delivers to it in tests; no station reports yet.
 
 The Fleet API is the contract of the fleet server: stations deliver their status reports to it, and the Console reads them from it.
 
 *   **The contract:** [`fleet-openapi.yaml`](fleet-openapi.yaml) (OpenAPI 3.1). A report carries documents of the Station API; the file refers to their schemas in `openapi.yaml` and defines none of them again.
 *   **Why it exists and what follows from it:** [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md).
-*   **The services it describes:** [Fleet server](../services/fleet.md), built without its image and Console, and [Fleet-Agent](../services/fleet_agent.md), built and not yet run in the stack.
-*   **The proposed shapes:** `silvasonic.core.schemas.fleet`. `packages/core/tests/unit/test_fleet_schemas.py` fails when the shapes and the contract name different fields, or when the contract's example is not a valid report. The fleet server's integration tests validate every answer against the file.
+*   **The services it describes:** [Fleet server](../services/fleet.md), built, its image serving the Console's build, and [Fleet-Agent](../services/fleet_agent.md), built; the fleet agent runs in the system tests.
+*   **The shapes:** `silvasonic.core.schemas.fleet`. `packages/core/tests/unit/test_fleet_schemas.py` fails when the shapes and the contract name different fields, or when the contract's example is not a valid report. The fleet server's integration tests validate every answer against the file.
 
 Its operations carry the two markers above. `x-required-role` has one more value, `station`: the role of a station token, which may deliver reports and nothing else.
 
