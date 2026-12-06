@@ -150,7 +150,8 @@ def is_checkpoint_due(interval_s: float, last_checkpoint_at: float | None, now: 
 
     Args:
         interval_s: ``storage.wal_checkpoint_interval_s``; ``0`` switches
-            the Janitor's checkpoint off (the model refuses a negative one).
+            the Janitor's checkpoint off.  A negative interval, which the
+            model refuses, is off as well rather than due on every cycle.
         last_checkpoint_at: Monotonic time of the last attempt, ``None``
             before the first one.
         now: Monotonic time now.
@@ -159,7 +160,7 @@ def is_checkpoint_due(interval_s: float, last_checkpoint_at: float | None, now: 
         ``True`` on the first cycle after start, which also checkpoints a WAL
         left behind by a crash, and whenever the interval has passed.
     """
-    if interval_s == 0:
+    if interval_s <= 0:
         return False
     if last_checkpoint_at is None:
         return True

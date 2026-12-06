@@ -344,7 +344,7 @@ class TestDeleteClips:
 class TestIsCheckpointDue:
     """Tests for is_checkpoint_due()."""
 
-    @pytest.mark.parametrize("interval_s", [0, 0.0])
+    @pytest.mark.parametrize("interval_s", [0, 0.0, -1])
     def test_never_due_when_switched_off(self, interval_s: float) -> None:
         """An interval of 0 or less switches the Janitor's checkpoint off."""
         assert is_checkpoint_due(interval_s, None, 1000.0) is False

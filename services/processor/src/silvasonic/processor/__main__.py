@@ -93,13 +93,14 @@ class ProcessorService(SilvaService):
         refuses costs only its own field, which keeps its value in use, the
         default at the first load (core's ``valid_section``); the Processor
         logs ``processor.settings_invalid`` with the field names and the
-        model's messages.
+        model's messages.  A row that is no mapping is refused as a whole
+        the same way and keeps the section in use.
         """
         from silvasonic.core.database.models.system import SettingsSection
 
         async with get_session() as session:
             row = await session.get(SettingsSection, "storage")
-            if row is not None and isinstance(row.value, dict):
+            if row is not None:
                 settings, rejected = valid_section(StorageSettings, row.value, self._settings)
                 if rejected:
                     log.error(
