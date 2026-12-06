@@ -804,7 +804,28 @@ paths:
       tags: [Detections]
       operationId: exportDetections
       summary: Download detections as a file
-      description: Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+      description: |
+        Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+        The filters are those of `GET /detections`, so a file holds what that list shows; the order is
+        always `started_at`, oldest first.
+
+        **Limit.** A station exports at most 1 000 000 detections in one file unless it is configured
+        otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
+        narrow the time range or the filters. Without filters the limit applies to the whole history.
+
+        **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it.
+
+        **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
+        and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
+        `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the requested
+        language), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+        `review_state`, `corrected_species_id`, `review_note`. Timestamps are RFC 3339 in UTC; an absent
+        value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
+        `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
+        a formula.
+
+        The file is read in chunks, not as one snapshot: a detection written or deleted while it streams
+        may or may not be in it.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -815,6 +836,7 @@ paths:
         - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
+        - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ReviewStateFilter'}
         - {$ref: '#/components/parameters/AcceptLanguage'}
@@ -825,6 +847,9 @@ paths:
           content:
             text/csv: {schema: {type: string}}
             application/x-ndjson: {schema: {type: string}}
+        '422':
+          description: A parameter is invalid (`validation_failed`), or more detections match than the station exports in one file (`export_too_large`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
   /detections/{detection_id}:
     parameters: [{$ref: '#/components/parameters/DetectionId'}]
@@ -1544,7 +1569,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, export_too_large, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
