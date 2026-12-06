@@ -80,8 +80,9 @@ class RecordingSettings(BaseModel):
     """
 
     auto_enrollment: bool = True
-    #: At least 1, as in the Station API contract (``RecordingSettings``).
-    max_microphones: int = Field(default=5, ge=1)
+    #: 1 to 32, as in the Station API contract (``RecordingSettings``); the
+    #: bound keeps a client from storing a number no station could reach.
+    max_microphones: int = Field(default=5, ge=1, le=32)
 
 
 class AuthDefaults(BaseModel):
@@ -89,6 +90,24 @@ class AuthDefaults(BaseModel):
 
     default_username: str = "admin"
     default_password: str = "1234"
+
+
+#: Bounds of a storage threshold an operator sets through the Station API
+#: (``PATCH /settings/storage``), in percent of the writable space.  The
+#: stored model keeps its own wider bounds (1 to 100): tests and
+#: ``config/defaults.override.yml`` may set any rising thresholds.  Below
+#: the floor, retention would delete recordings an operator meant to keep;
+#: above the cap, Panic would start only when the Recorder can no longer
+#: write (``used / (used + free)``, root's reserve left out).
+API_STORAGE_THRESHOLD_BOUNDS: dict[str, tuple[float, float]] = {
+    "warning_percent": (50.0, 93.0),
+    "critical_percent": (60.0, 94.0),
+    "emergency_percent": (70.0, 95.0),
+}
+
+#: The shortest detection horizon, in days, an operator sets through the
+#: Station API; ``0`` and ``None`` (keep every detection) stay allowed.
+API_DETECTION_MIN_AGE_DAYS = 30
 
 
 class StorageSettings(BaseModel):
@@ -163,7 +182,9 @@ class ArchiveSettings(BaseModel):
     analysis_wait_h: float = Field(24.0, ge=0.0, le=24.0 * 14)
     #: Bytes the station expects to write to the target from ``budget_start``
     #: to ``budget_end``; ``None`` is no budget and no warning.
-    budget_bytes: int | None = Field(None, ge=1)
+    #: At most 1 PB: a larger number is a typing error, and Python would
+    #: carry it into arithmetic no budget needs.
+    budget_bytes: int | None = Field(None, ge=1, le=10**15)
     #: First day of the budget period (UTC).
     budget_start: date | None = None
     #: Last day of the budget period (UTC), inclusive.
@@ -209,8 +230,9 @@ class SyncSettings(BaseModel):
     #: Upload bandwidth limit in bytes per second, at least 1024 (1 KiB/s,
     #: the smallest limit rclone's ``--bwlimit`` is given); ``None`` is
     #: unlimited.  0 is no "unlimited": it is refused like any value below
-    #: 1024, which would otherwise crawl at 1 KiB/s unnoticed.
-    bandwidth_limit_bytes_per_s: int | None = Field(1_048_576, ge=1024)
+    #: 1024, which would otherwise crawl at 1 KiB/s unnoticed.  At most
+    #: 10 GiB/s: a larger number gives rclone a limit it cannot parse.
+    bandwidth_limit_bytes_per_s: int | None = Field(1_048_576, ge=1024, le=10 * 1024**3)
     #: Upload only within this daily window, ``HH:MM`` on the wall clock of
     #: ``station.timezone`` (UTC while none is set); ``None`` is always.
     window: TimeWindow | None = None

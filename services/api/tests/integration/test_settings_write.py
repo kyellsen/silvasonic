@@ -7,15 +7,17 @@ tests check that a change raises it, that a patch that changes nothing
 leaves it, and that no other section's row moves.
 """
 
+import shutil
 import sqlite3
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 import pytest
 import structlog
 import yaml
+from silvasonic.api.deps import get_session
 from silvasonic.core.database import session as database_session
 from silvasonic.core.database.models import SettingsSection
 from sqlalchemy import select
@@ -109,6 +111,37 @@ def _url(section: str) -> str:
     return f"/api/v1/settings/{section}"
 
 
+class Usage(NamedTuple):
+    """What ``shutil.disk_usage`` returns, in bytes."""
+
+    total: int
+    used: int
+    free: int
+
+
+class Disk:
+    """The recordings' filesystem as ``shutil.disk_usage`` reports it; the test sets its use."""
+
+    def __init__(self) -> None:
+        """At 50 % of 1000 bytes, root's reserve left out."""
+        self.used_percent: float | None = 50.0
+
+    def __call__(self, path: object) -> Usage:
+        """Answer as ``shutil.disk_usage``, or fail as a missing mount does."""
+        if self.used_percent is None:
+            raise FileNotFoundError(path)
+        used = int(self.used_percent * 10)
+        return Usage(1050, used, 1000 - used)
+
+
+@pytest.fixture
+def disk(monkeypatch: pytest.MonkeyPatch) -> Disk:
+    """The disk the deletion check measures."""
+    measured = Disk()
+    monkeypatch.setattr(shutil, "disk_usage", measured)
+    return measured
+
+
 async def _rows(station: Station) -> dict[str, tuple[Any, int]]:
     """Every stored section: its value and revision."""
     async with station.engine.connect() as connection:
@@ -119,14 +152,20 @@ async def _rows(station: Station) -> dict[str, tuple[Any, int]]:
 
 
 async def _patch(
-    http: httpx.AsyncClient, section: str, body: Any, etag: str | None = None
+    http: httpx.AsyncClient,
+    section: str,
+    body: Any,
+    etag: str | None = None,
+    *,
+    confirm: bool = False,
 ) -> httpx.Response:
     headers = dict(MERGE_PATCH)
     if etag is None:
         etag = (await http.get(_url(section))).headers["etag"]
     if etag:
         headers["If-Match"] = etag
-    return await http.patch(_url(section), json=body, headers=headers)
+    params = {"confirm": "true"} if confirm else None
+    return await http.patch(_url(section), json=body, headers=headers, params=params)
 
 
 def _writes(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, Any, Any]]:
@@ -175,16 +214,77 @@ class TestUpdateSection:
             k: v for k, v in before.items() if k != "bats"
         }
 
-    async def test_storage_thresholds_together(
-        self, writable: httpx.AsyncClient, seeded: Station
+    async def test_storage_thresholds_raised(
+        self, writable: httpx.AsyncClient, seeded: Station, disk: Disk
     ) -> None:
-        """Thresholds that only rise together pass in one patch."""
+        """Thresholds that only rise delete nothing new: no confirmation asked."""
+        disk.used_percent = 72.0
         body = {"warning_percent": 85, "critical_percent": 90, "emergency_percent": 95}
         response = await _patch(writable, "storage", body)
         assert response.status_code == 200, response.text
         stored = (await _rows(seeded))["storage"][0]
-        assert {key: stored[key] for key in body} == body
-        assert stored["cleanup_interval_s"] == 60
+        assert stored == {**SEEDED["storage"], **body}
+
+    async def test_lowered_threshold_the_disk_does_not_reach(
+        self, writable: httpx.AsyncClient, seeded: Station, disk: Disk
+    ) -> None:
+        """Lowered, but still above the disk's use: taken without confirmation."""
+        disk.used_percent = 55.0
+        response = await _patch(writable, "storage", {"warning_percent": 60})
+        assert response.status_code == 200, response.text
+
+    async def test_lowered_threshold_the_disk_reaches(
+        self,
+        writable: httpx.AsyncClient,
+        seeded: Station,
+        disk: Disk,
+        contract: dict[str, Any],
+    ) -> None:
+        """409 ``would_delete_recordings`` with the disk's use; ``confirm`` goes ahead."""
+        disk.used_percent = 65.0
+        before = await _rows(seeded)
+        body = {"warning_percent": 60, "critical_percent": 64}
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, "storage", body)
+        _assert_problem(response, 409, "would_delete_recordings")
+        assert_conforms(contract, response)
+        assert "65.0 %" in response.json()["detail"]
+        assert [(e["pointer"], e["code"]) for e in response.json()["errors"]] == [
+            ("/warning_percent", "would_delete_recordings"),
+            ("/critical_percent", "would_delete_recordings"),
+        ]
+        assert _writes(logs) == []
+        assert await _rows(seeded) == before
+
+        response = await _patch(writable, "storage", body, confirm=True)
+        assert response.status_code == 200, response.text
+        assert (await _rows(seeded))["storage"][0] == {**SEEDED["storage"], **body}
+
+    async def test_disk_that_cannot_be_measured(
+        self, writable: httpx.AsyncClient, seeded: Station, disk: Disk
+    ) -> None:
+        """503 ``storage_unavailable``: a lowering is never let through unjudged."""
+        disk.used_percent = None
+        before = await _rows(seeded)
+        response = await _patch(writable, "storage", {"warning_percent": 60})
+        _assert_problem(response, 503, "storage_unavailable")
+        assert await _rows(seeded) == before
+
+    async def test_detection_horizon(
+        self, writable: httpx.AsyncClient, seeded: Station, contract: dict[str, Any]
+    ) -> None:
+        """A shorter horizon is 409 ``would_delete_detections`` until confirmed; off is not."""
+        before = await _rows(seeded)
+        response = await _patch(writable, "storage", {"detection_max_age_days": 365})
+        _assert_problem(response, 409, "would_delete_detections")
+        assert_conforms(contract, response)
+        assert await _rows(seeded) == before
+        response = await _patch(writable, "storage", {"detection_max_age_days": 365}, confirm=True)
+        assert response.status_code == 200, response.text
+        response = await _patch(writable, "storage", {"detection_max_age_days": 0})
+        assert response.status_code == 200, response.text
+        stored = (await _rows(seeded))["storage"][0]
+        assert stored == {**SEEDED["storage"], "detection_max_age_days": 0}
 
     async def test_sync_window_and_archive(
         self, writable: httpx.AsyncClient, seeded: Station, contract: dict[str, Any]
@@ -234,24 +334,71 @@ class TestUpdateSection:
         assert response.status_code == 200, response.text
         value, revision = (await _rows(station))["recording"]
         assert (value, revision) == ({"auto_enrollment": True, "max_microphones": 2}, 1)
+        assert response.headers["etag"] == (await writable.get(_url("recording"))).headers["etag"]
+
+    async def test_answer_needs_no_read_after_the_commit(
+        self, seeded: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+    ) -> None:
+        """A failing read session cannot turn a stored change into an error."""
+        app, engines = _app(status, workspace, tmp_path)
+
+        async def broken() -> AsyncIterator[Any]:
+            raise RuntimeError("read engine down")
+            yield  # pragma: no cover - makes this a generator dependency
+
+        app.dependency_overrides[get_session] = broken
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+            response = await _patch(http, "bats", {"trigger_threshold_db": 23}, "*")
+        for engine in engines:
+            await engine.dispose()
+        assert response.status_code == 200, response.text
+        assert response.json()["trigger_threshold_db"] == 23
+        revision = (await _rows(seeded))["bats"][1]
+        assert response.headers["etag"].startswith(f'"{revision}-')
 
     async def test_an_invalid_section_is_repaired(
         self, writable: httpx.AsyncClient, station: Station
     ) -> None:
         """The tag of the invalid version lets a patch store a section that validates."""
-        broken = {**SEEDED["storage"], "warning_percent": 0.7}
-        await station.add(SettingsSection(section="storage", value=broken))
-        reading = await writable.get(_url("storage"))
+        broken = {**SEEDED["bats"], "trigger_threshold_db": 2}
+        await station.add(SettingsSection(section="bats", value=broken))
+        reading = await writable.get(_url("bats"))
         assert reading.status_code == 409
         etag = reading.headers["etag"]
 
-        response = await _patch(writable, "storage", {"critical_percent": 85}, etag)
+        response = await _patch(writable, "bats", {"min_confidence": 0.6}, etag)
         _assert_problem(response, 422, "validation_failed")
-        assert _first_error(response) == ("/warning_percent", "out_of_range")
+        assert _first_error(response) == ("/trigger_threshold_db", "out_of_range")
 
-        response = await _patch(writable, "storage", {"warning_percent": 70}, etag)
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, "bats", {"trigger_threshold_db": 23}, etag)
         assert response.status_code == 200, response.text
-        assert (await _rows(station))["storage"][0]["warning_percent"] == 70
+        assert (await _rows(station))["bats"][0]["trigger_threshold_db"] == 23
+        assert _writes(logs) == [("", "invalid", "repaired"), ("trigger_threshold_db", 2, 23)]
+
+    async def test_a_repair_without_a_changed_value_is_logged(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A stored list replaced by the defaults leaves an audit line, though no value moved."""
+        await station.add(SettingsSection(section="recording", value=[1, 2]))
+        etag = (await writable.get(_url("recording"))).headers["etag"]
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(writable, "recording", {"max_microphones": 5}, etag)
+        assert response.status_code == 200, response.text
+        assert _writes(logs) == [("", "discarded", "repaired")]
+
+    async def test_an_old_row_gains_every_field(
+        self, writable: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A row that lacks fields is stored whole once a patch changes it (ADR-0039 §2)."""
+        await station.add(SettingsSection(section="sync", value={"poll_interval_s": 30}))
+        response = await _patch(writable, "sync", {"bandwidth_limit_bytes_per_s": 2048})
+        assert response.status_code == 200, response.text
+        stored = (await _rows(station))["sync"][0]
+        assert set(stored) == set(SEEDED["sync"])
+        assert stored["archive"]["analysis_wait_h"] == 24.0
+        assert stored["bandwidth_limit_bytes_per_s"] == 2048
 
     async def test_a_section_that_is_no_object_is_replaced(
         self, writable: httpx.AsyncClient, station: Station
@@ -334,7 +481,7 @@ class TestRefused:
         ("section", "body", "pointer", "code"),
         [
             ("bats", {}, "", "required"),
-            ("bats", [1], "", "invalid"),
+            ("bats", [1], "", "invalid_type"),
             ("bats", {"trigger_threshold_db": "23"}, "/trigger_threshold_db", "invalid_type"),
             ("bats", {"trigger_threshold_db": True}, "/trigger_threshold_db", "invalid_type"),
             ("bats", {"trigger_threshold_db": 2}, "/trigger_threshold_db", "out_of_range"),
@@ -343,7 +490,12 @@ class TestRefused:
             ("recording", {"auto_enrollment": "yes"}, "/auto_enrollment", "invalid_type"),
             ("birdnet", {"model": "birdnet-9"}, "/model", "not_allowed"),
             ("storage", {"index_interval_s": 1}, "/index_interval_s", "not_allowed"),
-            ("storage", {"warning_percent": 85}, "", "invalid"),
+            ("storage", {"warning_percent": 49}, "/warning_percent", "out_of_range"),
+            ("storage", {"emergency_percent": 96}, "/emergency_percent", "out_of_range"),
+            ("storage", {"detection_max_age_days": 7}, "/detection_max_age_days", "out_of_range"),
+            ("sync", {"archive": {"release_silent": []}}, "/archive/release_silent", "not_allowed"),
+            ("sync", {"window": {"start": "22:00", "end": "22:00"}}, "/window", "invalid"),
+            ("recording", {"max_microphones": 33}, "/max_microphones", "out_of_range"),
             ("sync", {"poll_interval_s": 5}, "/poll_interval_s", "not_allowed"),
             ("sync", {"remote_config": {"url": "x"}}, "/remote_config", "not_allowed"),
             ("sync", {"window": {"start": "22:00"}}, "/window/end", "required"),
@@ -367,7 +519,12 @@ class TestRefused:
             "string-boolean",
             "unknown-model",
             "read-only",
-            "thresholds-out-of-order",
+            "below-operator-floor",
+            "above-operator-cap",
+            "short-horizon",
+            "held-release-silent",
+            "empty-window",
+            "too-many-microphones",
             "read-only-sync",
             "station-only",
             "window-without-end",

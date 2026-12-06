@@ -3,22 +3,30 @@
 ``PATCH /settings/{section}`` (``routes/settings.py``) takes a JSON object
 and changes only the fields it names.  The model the services read the
 section with (``SETTINGS_SECTIONS``) is the only schema: nothing here lists
-a field, except :data:`READ_ONLY`, which the contract marks ``readOnly``.
+a field, except :data:`READ_ONLY`, which the contract marks ``readOnly``, and
+:data:`HELD`, which the contract leaves out of the patch for now.
 
 Judging runs in two steps, so the answer names the field at fault:
 
-1.  **The patch alone** (:func:`patch_errors`).  Every key must be a field
-    of the model at its level, neither read-only nor station-only (the
-    upload target is ``/sync/target``).  Every value is validated strictly,
-    as JSON, against its field: no string or boolean read as a number, no
-    number as a boolean, no ``null`` where the field is not nullable.  An
-    object for a field whose type is a model is judged field by field.
-2.  **The merged section** (:func:`merge`, then the model, by the caller).
-    The patch is merged into the stored section, objects key by key; a
-    ``null`` stores ``null``, it removes nothing, since every row holds
-    every field of its model (ADR-0039 §2).  Then the whole section must
-    validate: a rule across fields, such as the storage thresholds rising
-    strictly, or a window without its end, is refused here.
+1.  **The patch alone** (:func:`patch_errors`, :func:`operator_errors`).
+    Every key must be a field of the model at its level, neither read-only,
+    held nor station-only (the upload target is ``/sync/target``).  Every
+    value is validated strictly, as JSON, against its field: no string or
+    boolean read as a number, no number as a boolean, no ``null`` where the
+    field is not nullable.  An object for a field whose type is a model is
+    judged field by field.  A value an operator sets keeps the API's own
+    bounds where the stored model is wider (the storage thresholds and the
+    detection horizon, from core).
+2.  **The merged section** (:func:`merge`, then the model and
+    :func:`merged_errors`, by the caller).  The patch is merged into the
+    stored section, objects key by key; a ``null`` stores ``null``, it
+    removes nothing, since every row holds every field of its model
+    (ADR-0039 §2).  Then the whole section must validate: a rule across
+    fields, such as a window without its end, is refused here.
+
+What a valid change would delete at once is the caller's last check
+(:func:`lowered_thresholds`, :func:`horizon_lowered`): it asks for
+``confirm``.
 """
 
 import json
@@ -30,7 +38,11 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 from silvasonic.api.problems import field_error_code
 from silvasonic.core.schemas.api import ProblemFieldError
-from silvasonic.core.schemas.settings import station_only_fields
+from silvasonic.core.schemas.settings import (
+    API_DETECTION_MIN_AGE_DAYS,
+    API_STORAGE_THRESHOLD_BOUNDS,
+    station_only_fields,
+)
 
 #: Fields the contract marks ``readOnly``: operational tuning no operator sets.
 READ_ONLY: Mapping[str, frozenset[str]] = {
@@ -45,6 +57,18 @@ READ_ONLY: Mapping[str, frozenset[str]] = {
     ),
     "sync": frozenset({"poll_interval_s"}),
 }
+
+#: Operator fields no patch sets yet, by their path in the section.
+#: ``sync.archive.release_silent`` keeps raw ultrasonic files the bat worker
+#: judged silent out of the archive; until its activity trigger has a guard
+#: against dense calling, a listed microphone could lose files that held
+#: calls (``services/processor/README.md``, hold (f)).
+HELD: Mapping[str, frozenset[tuple[str, ...]]] = {
+    "sync": frozenset({("archive", "release_silent")}),
+}
+
+#: The storage thresholds, in the order of the Janitor's modes.
+THRESHOLDS = ("warning_percent", "critical_percent", "emergency_percent")
 
 #: Error types whose message a validator writes itself and may quote a
 #: stored value in; such an entry gets this detail instead.
@@ -104,7 +128,8 @@ def patch_errors(
     patch: Mapping[str, Any],
     *,
     read_only: frozenset[str] = frozenset(),
-    path: tuple[str | int, ...] = (),
+    held: frozenset[tuple[str, ...]] = frozenset(),
+    path: tuple[str, ...] = (),
 ) -> list[ProblemFieldError]:
     """What is wrong with ``patch`` on its own, at every level of ``model``."""
     errors: list[ProblemFieldError] = []
@@ -117,6 +142,14 @@ def patch_errors(
             errors.append(
                 ProblemFieldError(pointer=pointer(where), code="invalid", detail="Unknown field.")
             )
+        elif where in held:
+            errors.append(
+                ProblemFieldError(
+                    pointer=pointer(where),
+                    code="not_allowed",
+                    detail="This field is not writable yet; see the contract.",
+                )
+            )
         elif key in refused:
             errors.append(
                 ProblemFieldError(
@@ -126,10 +159,73 @@ def patch_errors(
                 )
             )
         elif isinstance(value, Mapping) and (nested := _model_of(field)) is not None:
-            errors.extend(patch_errors(nested, value, path=where))
+            errors.extend(patch_errors(nested, value, held=held, path=where))
         else:
             errors.extend(_strict_errors(field, value, where))
     return errors
+
+
+def _out_of_range(field: str, detail: str) -> ProblemFieldError:
+    return ProblemFieldError(pointer=pointer((field,)), code="out_of_range", detail=detail)
+
+
+def operator_errors(section: str, patch: Mapping[str, Any]) -> list[ProblemFieldError]:
+    """The API's own bounds on values an operator sets, where the model is wider.
+
+    Run on a patch :func:`patch_errors` passed, so every value has its type.
+    """
+    if section != "storage":
+        return []
+    errors: list[ProblemFieldError] = []
+    for field in THRESHOLDS:
+        if field in patch:
+            low, high = API_STORAGE_THRESHOLD_BOUNDS[field]
+            if not low <= patch[field] <= high:
+                errors.append(_out_of_range(field, f"Set through the API: {low:g} to {high:g}."))
+    days = patch.get("detection_max_age_days")
+    if days is not None and 0 < days < API_DETECTION_MIN_AGE_DAYS:
+        errors.append(
+            _out_of_range(
+                "detection_max_age_days",
+                f"Set through the API: 0 or null (keep every detection), "
+                f"or at least {API_DETECTION_MIN_AGE_DAYS} days.",
+            )
+        )
+    return errors
+
+
+def merged_errors(
+    section: str, patch: Mapping[str, Any], merged: Mapping[str, Any]
+) -> list[ProblemFieldError]:
+    """Rules the API keeps on what a patch sets in the merged section, beyond the model's."""
+    window = merged.get("window") if section == "sync" and "window" in patch else None
+    if isinstance(window, Mapping) and window.get("start") == window.get("end"):
+        return [
+            ProblemFieldError(
+                pointer="/window",
+                code="invalid",
+                detail="A window whose start is its end is empty: nothing would be uploaded.",
+            )
+        ]
+    return []
+
+
+def lowered_thresholds(
+    before: Mapping[str, Any], after: Mapping[str, Any], used_percent: float
+) -> list[str]:
+    """The thresholds the disk now reaches that it stayed below before the change."""
+    return [field for field in THRESHOLDS if after[field] <= used_percent < before[field]]
+
+
+def _horizon(days: int | None) -> float:
+    """Days a detection is kept; ``0`` and ``None`` keep it for ever."""
+    return float("inf") if not days else float(days)
+
+
+def horizon_lowered(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    """Whether detections are now kept for a shorter time than before."""
+    old = _horizon(before.get("detection_max_age_days"))
+    return _horizon(after.get("detection_max_age_days")) < old
 
 
 def merge(stored: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:

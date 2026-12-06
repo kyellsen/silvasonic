@@ -84,7 +84,7 @@ class TestCreatingAToken:
             ({}, "/name", "required"),
             ({"name": ""}, "/name", "too_short"),
             ({"name": "n" * 101}, "/name", "too_long"),
-            ({"name": 7}, "/name", "invalid"),
+            ({"name": 7}, "/name", "invalid_type"),
         ],
     )
     async def test_a_token_needs_a_name(

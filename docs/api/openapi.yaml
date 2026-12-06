@@ -616,10 +616,7 @@ paths:
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
-        '503':
-          description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
-          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
-          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '503': {$ref: '#/components/responses/DatabaseBusy'}
         default: {$ref: '#/components/responses/Problem'}
     delete:
       tags: [Microphones]
@@ -1357,19 +1354,29 @@ paths:
       operationId: updateSettingsSection
       summary: Change fields of one section
       description: |-
-        Takes effect without interrupting recording: no section here reaches a Recorder. A
-        merge patch of the section named by `section`, with the fields of its schema
-        (`SettingsPatch`), at every level; a `readOnly` field and one the schema does not
-        list are `422`. The patch is checked strictly: no string or boolean is read as a
-        number. An object is merged key by key into the stored one; `null` sets a nullable
-        field to `null` and removes nothing. Then the whole section is validated, and an
-        invalid combination, such as thresholds that do not rise or a window without its
-        end, changes nothing. Send the `ETag` of `GET /settings/{section}` in `If-Match`;
-        the tag of a stored section that does not validate lets a patch repair it, if the
+        No section here reaches a running Recorder; `storage` can delete stored data (see
+        `StorageSettings`), and `recording.auto_enrollment` decides for microphones
+        plugged in later. A merge patch of the section named by `section`, with the
+        fields of its patch schema (`SettingsPatch`), at every level; a `readOnly` field,
+        one not writable yet and one the schema does not list are `422`. The patch is
+        checked strictly: no string or boolean is read as a number. Some fields keep
+        tighter bounds here than the section's own schema, which also covers values set
+        on the station (the storage thresholds, `detection_max_age_days`; an empty
+        `window`). An object is merged key by key into the stored one; `null` sets a
+        nullable field to `null` and removes nothing. Then the whole section is
+        validated, and an invalid combination, such as a window without its end, changes
+        nothing. A valid change that would delete stored data at once is `409` unless
+        `confirm=true`: a lowered storage threshold the disk already reaches
+        (`would_delete_recordings`, each such threshold named with the disk's use) or a
+        shorter detection horizon (`would_delete_detections`); a disk that cannot be
+        measured for that check is `503` (`storage_unavailable`). The response is the
+        section as stored, every field present, read in the same transaction. Send the
+        `ETag` of `GET /settings/{section}` in `If-Match`, or `*` for any version; the
+        tag of a stored section that does not validate lets a patch repair it, if the
         patched section validates. A patch that changes nothing keeps the tag.
       x-maturity: core
       x-required-role: admin
-      parameters: [{$ref: '#/components/parameters/IfMatch'}]
+      parameters: [{$ref: '#/components/parameters/IfMatch'}, {$ref: '#/components/parameters/ConfirmDeletion'}]
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/SettingsPatch'}}}}
       responses:
         '200':
@@ -1378,13 +1385,13 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/SettingsSectionValue'}}}
         '403': {$ref: '#/components/responses/WritesDisabled'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The change would delete stored data at once (`would_delete_recordings`, `would_delete_detections`); send `confirm=true` to go ahead
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         '412': {$ref: '#/components/responses/PreconditionFailed'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '428': {$ref: '#/components/responses/PreconditionRequired'}
-        '503':
-          description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
-          headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
-          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '503': {$ref: '#/components/responses/DatabaseBusy'}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Logs ───────────────────────────────
@@ -1771,6 +1778,7 @@ components:
   parameters:
     WifiNetworkId: {name: network_id, in: path, required: true, description: Opaque id of a known Wi-Fi network, schema: {type: string, examples: ['5b1e0c55-6a1d-4f0e-9d0a-3c2b1a0f9e8d']}}
     Confirm: {name: confirm, in: query, description: '`true` to go ahead with a change that cuts the station''s only uplink', schema: {type: boolean, default: false}}
+    ConfirmDeletion: {name: confirm, in: query, description: '`true` to go ahead with a change that deletes stored data at once', schema: {type: boolean, default: false}}
     Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
     Cursor: {name: cursor, in: query, description: The `next_cursor` of the previous page, schema: {type: string}}
     From: {name: from, in: query, description: 'Start of the time range, inclusive', schema: {type: string, format: date-time}}
@@ -1817,6 +1825,7 @@ components:
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     DatabaseBusy:
       description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+      headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     NetworkUnavailable:
       description: The station's network helper does not answer (`network_unavailable`), as on a development machine or before the station's installation
@@ -2839,27 +2848,38 @@ components:
     RecordingSettings:
       type: object
       properties:
-        auto_enrollment: {type: boolean, default: true, description: Start recording from a newly plugged-in microphone whose type is known for certain}
-        max_microphones: {type: integer, minimum: 1, default: 5}
+        auto_enrollment: {type: boolean, default: true, description: 'Start recording from a newly plugged-in microphone whose type is known for certain. `false` touches no running Recorder, but a microphone plugged in or replaced later stays `pending` and records nothing until it is enrolled'}
+        max_microphones: {type: integer, minimum: 1, maximum: 32, default: 5}
     StorageSettings:
       type: object
       description: >-
         The `storage` section. Mirrors `StorageSettings` in `silvasonic.core.schemas.settings`
         field for field; that model is the source, and a change there changes this schema.
         The three thresholds must rise strictly: warning, then critical, then emergency.
-        A `readOnly` field is operational tuning of the Processor that no operator sets.
+        Retention (the Processor's Janitor) measures the disk as a share of the space the
+        services can write (`GET /storage`, `used_percent`) and acts in three modes, each
+        within a minute of the disk reaching its threshold: from `warning_percent`
+        Housekeeping deletes recordings that are analysed and uploaded, or owed to no
+        archive; from `critical_percent` Defensive deletes uploaded recordings, analysed or
+        not, and while no archive target is set any recording by age; from
+        `emergency_percent` Panic deletes the oldest recordings whatever their upload or
+        analysis state. A threshold lowered below the disk's use therefore deletes at once;
+        `PATCH /settings/storage` asks for `confirm` then. The bounds here are those of
+        the stored section; through `PATCH` an operator sets tighter ones
+        (`StorageSettingsPatch`). A `readOnly` field is operational tuning of the Processor
+        that no operator sets.
       properties:
-        warning_percent: {type: number, minimum: 1, maximum: 100, default: 70, description: Disk usage at which the Janitor starts housekeeping}
-        critical_percent: {type: number, minimum: 1, maximum: 100, default: 80, description: Disk usage at which the Janitor deletes defensively}
-        emergency_percent: {type: number, minimum: 1, maximum: 100, default: 90, description: Disk usage at which the Janitor deletes in panic}
+        warning_percent: {type: number, minimum: 1, maximum: 100, default: 70, description: Disk use at which Housekeeping starts}
+        critical_percent: {type: number, minimum: 1, maximum: 100, default: 80, description: Disk use at which Defensive starts}
+        emergency_percent: {type: number, minimum: 1, maximum: 100, default: 90, description: Disk use at which Panic starts}
         detection_max_age_days:
           type: [integer, 'null']
           minimum: 0
           default: null
           description: >-
-            Detections older than this many days are deleted in batches, the rollups stay
-            (ADR-0037). 0 means never delete: every detection is kept, as with `null`. A
-            negative number of days is refused.
+            Detections older than this many days are deleted in batches, with their clips;
+            the hourly rollups stay (ADR-0037). 0 means never delete: every detection is
+            kept, as with `null`. A negative number of days is refused.
         cleanup_interval_s: {type: integer, minimum: 1, default: 60, readOnly: true, description: Seconds between the starts of two Janitor cycles}
         cleanup_batch_files: {type: integer, minimum: 1, default: 50, readOnly: true, description: Recordings per deletion batch; one short transaction}
         index_interval_s: {type: number, exclusiveMinimum: 0, default: 2.0, readOnly: true, description: Seconds the Indexer waits between two scans for new recordings}
@@ -2876,7 +2896,7 @@ components:
       type: object
       properties:
         poll_interval_s: {type: integer, minimum: 1, default: 30, readOnly: true, description: Seconds between upload batch checks; 0 or less would spin the worker}
-        bandwidth_limit_bytes_per_s: {type: [integer, 'null'], minimum: 1024, default: 1048576, description: '`null` is unlimited'}
+        bandwidth_limit_bytes_per_s: {type: [integer, 'null'], minimum: 1024, maximum: 10737418240, default: 1048576, description: '`null` is unlimited; at most 10 GiB/s'}
         window: {anyOf: [{$ref: '#/components/schemas/TimeWindow'}, {type: 'null'}], default: null, description: Upload only within this window; `null` is always}
         archive: {$ref: '#/components/schemas/ArchiveSettings'}
     ArchiveSettings:
@@ -2885,6 +2905,8 @@ components:
         What the station archives, and its budget (ADR-0040). Every stream of every microphone
         goes up. Mirrors `ArchiveSettings` in `silvasonic.core.schemas.settings`; that model is
         the source. A budget needs `budget_start` and `budget_end`, the end not before the start.
+        While the Controller is given `SILVASONIC_ARCHIVE_BUDGET_BYTES`, `_START` and `_END`,
+        it writes the budget at every start, replacing one set through the API.
       properties:
         release_silent:
           type: array
@@ -2892,9 +2914,12 @@ components:
           default: []
           description: >-
             Hardware IDs of microphones whose raw ultrasonic files the bat analysis judged silent
-            (no trigger, no detection) stay out of the archive. Needs the `bats` module.
+            (no trigger, no detection) stay out of the archive. Needs the `bats` module. Not
+            writable through `PATCH /settings/sync` until the bat worker's activity trigger has
+            a guard against dense calling: until then a listed microphone could keep files
+            with calls out of the archive.
         analysis_wait_h: {type: number, minimum: 0, maximum: 336, default: 24, description: Hours such a file waits for the bat analysis; without a result by then it goes up}
-        budget_bytes: {type: [integer, 'null'], minimum: 1, default: null, description: Bytes the station expects to upload in the period; `null` is no budget and no warning}
+        budget_bytes: {type: [integer, 'null'], minimum: 1, maximum: 1000000000000000, default: null, description: Bytes the station expects to upload in the period; `null` is no budget and no warning}
         budget_start: {type: [string, 'null'], format: date, default: null, description: First day of the period (UTC)}
         budget_end: {type: [string, 'null'], format: date, default: null, description: 'Last day of the period (UTC), inclusive'}
     BirdnetSettings:
@@ -2964,7 +2989,7 @@ components:
     SettingsPatch:
       description: >-
         A merge patch of the section named by the `section` path parameter: at least one field,
-        only those its schema lists and does not mark `readOnly`, at every level
+        only those its patch schema lists, at every level
       minProperties: 1
       anyOf:
         - {$ref: '#/components/schemas/RecordingSettingsPatch'}
@@ -2972,15 +2997,30 @@ components:
         - {$ref: '#/components/schemas/SyncSettingsPatch'}
         - {$ref: '#/components/schemas/BirdnetSettingsPatch'}
         - {$ref: '#/components/schemas/BatsSettingsPatch'}
-    RecordingSettingsPatch: {allOf: [{$ref: '#/components/schemas/RecordingSettings'}], unevaluatedProperties: false}
+    RecordingSettingsPatch:
+      type: object
+      description: The `recording` fields an operator sets
+      properties:
+        auto_enrollment: {$ref: '#/components/schemas/RecordingSettings/properties/auto_enrollment'}
+        max_microphones: {$ref: '#/components/schemas/RecordingSettings/properties/max_microphones'}
+      additionalProperties: false
     StorageSettingsPatch:
       type: object
-      description: The `storage` fields an operator sets
+      description: >-
+        The `storage` fields an operator sets, with tighter bounds than the stored section's:
+        a floor below which retention would delete recordings meant to be kept, and a cap
+        above which Panic would start only once the Recorder can no longer write. The
+        thresholds as patched must still rise strictly.
       properties:
-        warning_percent: {$ref: '#/components/schemas/StorageSettings/properties/warning_percent'}
-        critical_percent: {$ref: '#/components/schemas/StorageSettings/properties/critical_percent'}
-        emergency_percent: {$ref: '#/components/schemas/StorageSettings/properties/emergency_percent'}
-        detection_max_age_days: {$ref: '#/components/schemas/StorageSettings/properties/detection_max_age_days'}
+        warning_percent: {type: number, minimum: 50, maximum: 93, description: Disk use at which Housekeeping starts}
+        critical_percent: {type: number, minimum: 60, maximum: 94, description: Disk use at which Defensive starts}
+        emergency_percent: {type: number, minimum: 70, maximum: 95, description: Disk use at which Panic starts}
+        detection_max_age_days:
+          description: '`0` or `null` keeps every detection; otherwise at least 30 days'
+          anyOf:
+            - {type: 'null'}
+            - {type: integer, const: 0}
+            - {type: integer, minimum: 30}
       additionalProperties: false
     SyncSettingsPatch:
       type: object
@@ -2988,7 +3028,9 @@ components:
       properties:
         bandwidth_limit_bytes_per_s: {$ref: '#/components/schemas/SyncSettings/properties/bandwidth_limit_bytes_per_s'}
         window:
-          description: Merged into the stored window; the window as patched needs both ends
+          description: >-
+            Merged into the stored window; the window as patched needs both ends, and they
+            differ: a window whose start is its end is empty and uploads nothing
           anyOf:
             - type: object
               properties:
@@ -2996,10 +3038,39 @@ components:
                 end: {$ref: '#/components/schemas/LocalTime'}
               additionalProperties: false
             - {type: 'null'}
-        archive: {allOf: [{$ref: '#/components/schemas/ArchiveSettings'}], unevaluatedProperties: false}
+        archive:
+          type: object
+          description: Merged into the stored archive settings; `release_silent` is not writable yet (see `ArchiveSettings`)
+          properties:
+            analysis_wait_h: {$ref: '#/components/schemas/ArchiveSettings/properties/analysis_wait_h'}
+            budget_bytes: {$ref: '#/components/schemas/ArchiveSettings/properties/budget_bytes'}
+            budget_start: {$ref: '#/components/schemas/ArchiveSettings/properties/budget_start'}
+            budget_end: {$ref: '#/components/schemas/ArchiveSettings/properties/budget_end'}
+          additionalProperties: false
       additionalProperties: false
-    BirdnetSettingsPatch: {allOf: [{$ref: '#/components/schemas/BirdnetSettings'}], unevaluatedProperties: false}
-    BatsSettingsPatch: {allOf: [{$ref: '#/components/schemas/BatsSettings'}], unevaluatedProperties: false}
+    BirdnetSettingsPatch:
+      type: object
+      description: The `birdnet` fields an operator sets
+      properties:
+        min_confidence: {$ref: '#/components/schemas/BirdnetSettings/properties/min_confidence'}
+        sensitivity: {$ref: '#/components/schemas/BirdnetSettings/properties/sensitivity'}
+        overlap_s: {$ref: '#/components/schemas/BirdnetSettings/properties/overlap_s'}
+        clip_padding_s: {$ref: '#/components/schemas/BirdnetSettings/properties/clip_padding_s'}
+        model: {$ref: '#/components/schemas/BirdnetSettings/properties/model'}
+        thread_count: {$ref: '#/components/schemas/BirdnetSettings/properties/thread_count'}
+        processing_order: {$ref: '#/components/schemas/BirdnetSettings/properties/processing_order'}
+      additionalProperties: false
+    BatsSettingsPatch:
+      type: object
+      description: The `bats` fields an operator sets
+      properties:
+        min_confidence: {$ref: '#/components/schemas/BatsSettings/properties/min_confidence'}
+        clip_padding_s: {$ref: '#/components/schemas/BatsSettings/properties/clip_padding_s'}
+        thread_count: {$ref: '#/components/schemas/BatsSettings/properties/thread_count'}
+        processing_order: {$ref: '#/components/schemas/BatsSettings/properties/processing_order'}
+        trigger_threshold_db: {$ref: '#/components/schemas/BatsSettings/properties/trigger_threshold_db'}
+        trigger_min_frequency_hz: {$ref: '#/components/schemas/BatsSettings/properties/trigger_min_frequency_hz'}
+      additionalProperties: false
     SettingsSectionValue:
       description: The schema named by the `section` path parameter
       anyOf:
