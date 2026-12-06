@@ -372,11 +372,15 @@ class TestStorage:
         assert await storage_route.thresholds_of(session) == StorageSettings()
 
     def test_growth_per_day(self) -> None:
-        """Bytes per day over the observed span, at least one day."""
-        now = datetime(2026, 11, 10, tzinfo=UTC)
-        assert storage_route.growth_per_day(0, None, now) is None
-        assert storage_route.growth_per_day(700, now - timedelta(days=7), now) == 100
-        assert storage_route.growth_per_day(100, now - timedelta(hours=1), now) == 100
+        """Each microphone's rate while recording, summed, over a whole day."""
+        day = 24 * 3600
+        assert storage_route.growth_per_day([]) is None
+        assert storage_route.growth_per_day([(0, 0.0)]) is None
+        # 10 bytes a second while recording, however long it recorded
+        assert storage_route.growth_per_day([(36_000, 3600.0)]) == 10 * day
+        assert storage_route.growth_per_day([(6000, 600.0)]) == 10 * day
+        # two microphones fill the disk together
+        assert storage_route.growth_per_day([(36_000, 3600.0), (3600, 3600.0)]) == 11 * day
 
     def test_usage_is_a_share_of_the_writable_space(self) -> None:
         """Root's reserve left out: 88 % of the total is the Janitor's 92.6 %, Panic."""
