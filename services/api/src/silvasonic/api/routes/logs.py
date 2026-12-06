@@ -12,8 +12,8 @@ from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from silvasonic.api.deps import LogLines
 from silvasonic.api.logs import LogEntry, LogFilter, LogsUnavailableError, TooManyStreamsError
-from silvasonic.api.pagination import SortOrder, page_of_sorted
-from silvasonic.api.params import (
+from silvasonic.apikit.pagination import SortOrder, page_of_sorted
+from silvasonic.apikit.params import (
     DEFAULT_LIMIT,
     Cursor,
     From,
@@ -24,7 +24,7 @@ from silvasonic.api.params import (
     parse_choices,
     split_list,
 )
-from silvasonic.api.problems import ApiError, invalid_parameter
+from silvasonic.apikit.problems import ApiError, invalid_parameter
 from silvasonic.core.schemas import api as v1
 from starlette.background import BackgroundTask
 

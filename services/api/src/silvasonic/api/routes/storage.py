@@ -28,8 +28,8 @@ import structlog
 from fastapi import APIRouter
 from silvasonic.api.clips import CLIP_SIZES
 from silvasonic.api.deps import Session, Settings
-from silvasonic.api.problems import ApiError
 from silvasonic.api.routes.sync import target_state
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models import Microphone, Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.disk import DiskUsage, used_percent, writable_bytes

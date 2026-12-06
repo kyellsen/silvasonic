@@ -38,7 +38,7 @@ import anyio
 import numpy as np
 from anyio import to_thread
 from numpy.typing import NDArray
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 
 #: Changes whenever the rendering changes, so cached images are replaced.
 RENDER_VERSION = "1"

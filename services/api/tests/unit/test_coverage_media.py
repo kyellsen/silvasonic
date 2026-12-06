@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from silvasonic.api.coverage import Island, bucket_starts, expected_since, gaps_of, spread
 from silvasonic.api.media import OpenFile, analyzer_workspace, requested_range, resolve
-from silvasonic.api.problems import ApiError
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models import Microphone
 from starlette.requests import Request
 

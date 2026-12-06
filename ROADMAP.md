@@ -73,7 +73,7 @@ A review of the whole system on 2026-12-06 named where interfaces and data struc
 | Change | What it removes | State on 2026-12-06 |
 | --- | --- | --- |
 | The contract is written by hand and bound to the models by a test (ADR-0032) | Nine differences between `docs/api/openapi.yaml` and `core/schemas/api.py` | **AS-IS:** the test is in the gate, six differences are settled, three are listed by name |
-| One package for the HTTP pieces two services share, `silvasonic.apikit` | The fleet server imported the Station API | **AS-IS:** the fleet server uses it. **TO-BE:** the Station API's own modules import it directly |
+| One package for the HTTP pieces two services share, `silvasonic.apikit` | The fleet server imported the Station API | **AS-IS:** the fleet server and the Station API import it; the Station API keeps no copy of its own |
 | Gate rules as tests: which package may import which, which module may write which table, the ORM models against the schema the migrations build | Coupling that nobody decided | **AS-IS:** all three are in the gate, each exception with its reason and the condition under which it falls |
 | The resource limits of the Tier 2 services in one place, sized for a station with 4 GB RAM | Eleven differences between the Controller and `compose.yml`; four services without a memory limit (ADR-0020) | **TO-BE,** next |
 | The rules of a recording's state in one module of core, and a reconciliation at start that makes a booked but empty file honest | A recording listed as complete whose file is empty after a power cut | **TO-BE,** with the Recorder's durable segments |

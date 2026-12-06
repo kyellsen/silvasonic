@@ -9,9 +9,9 @@ import pytest
 from silvasonic.api import alerts
 from silvasonic.api.alerts import Condition, FirstSeen, StationFacts, alerts_of, conditions
 from silvasonic.api.heartbeats import Heartbeats
-from silvasonic.api.pagination import page_of_sorted
-from silvasonic.api.problems import ApiError
 from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.apikit.pagination import page_of_sorted
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import AlertCode, alert_id
