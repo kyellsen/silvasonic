@@ -115,7 +115,7 @@ birdnet:
   # Lower = more detections (but more false positives).
   # Higher = fewer detections (but higher accuracy).
   min_confidence: 0.65
-  # Padding (seconds) around the detection window for clip extraction
+  # Padding (seconds) around the detection window for clip extraction (0-10)
   clip_padding_s: 3.0
   # Overlap between analysis windows (0.0-3.0 seconds)
   overlap_s: 0.0
