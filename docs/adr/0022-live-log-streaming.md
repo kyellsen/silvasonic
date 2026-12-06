@@ -16,6 +16,9 @@ Adding a log stream introduces a **third** Redis channel, expanding the system's
 
 **We chose:** Stream container logs from Podman via Redis Pub/Sub to the Web-Interface using Server-Sent Events (SSE).
 
+> [!NOTE]
+> **Amended 2026-12-06:** the subscriber is the Station API (one `LogHub` per process, `GET /logs` and `GET /logs/stream`, [API README](../../services/api/README.md) §8), which serves the Station app, not the HTMX Web-Interface below; and the Tier 2 services log with structlog's console renderer, not JSON, so the forwarder publishes their lines as `raw`.
+
 **Architecture:**
 
 ```

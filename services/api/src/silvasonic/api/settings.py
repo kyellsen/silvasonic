@@ -21,7 +21,7 @@ class ApiSettings(BaseSettings):
     #: Listen port inside the container; compose pins it (port_allocation.md).
     API_PORT: int = 8000
 
-    #: Redis for the heartbeat (ADR-0019).
+    #: Redis for the heartbeat (ADR-0019) and the live log lines (ADR-0022).
     REDIS_URL: str = "redis://redis:6379/0"
 
     #: Seconds between heartbeats.
@@ -67,3 +67,14 @@ class ApiSettings(BaseSettings):
     #: The Station API contract: its ``planned`` operations answer
     #: ``module_unavailable``.
     API_CONTRACT_PATH: Path = _REPOSITORY_CONTRACT
+
+    #: Live log lines kept in memory for ``GET /logs`` (the newest; ADR-0022).
+    #: A line can hold several KB, so at most 2000 in the API's 256 MB.
+    API_LOG_BUFFER_LINES: int = Field(default=1000, ge=1, le=2_000)
+
+    #: Live log streams (``GET /logs/stream``) open at once; one more is ``429``.
+    API_LOG_STREAMS_MAX: int = Field(default=4, ge=1, le=32)
+
+    #: Seconds between the comment lines that keep an idle log stream open
+    #: through proxies.
+    API_LOG_HEARTBEAT_S: float = Field(default=15.0, gt=0, le=60)
