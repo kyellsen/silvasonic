@@ -11,7 +11,14 @@ from unittest.mock import patch
 
 import pytest
 from silvasonic.core.database.schema import SCHEMA_VERSION, SchemaVersionError, ensure_schema
-from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.session import (
+    create_station_engine,
+    get_read_session,
+    get_session,
+    override_engine,
+    reset_engine,
+)
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -175,6 +182,38 @@ class TestReadOnlyEngine:
 
         assert during == before
         assert after == before + 1
+
+
+@pytest.mark.integration
+class TestReadSession:
+    """``get_read_session`` reads a snapshot on a writing engine, without the lock."""
+
+    async def test_open_read_does_not_block_a_writer(self, tmp_path: Path) -> None:
+        """A writer commits while the read session is open; the next session locks again."""
+        path = tmp_path / "shared.db"
+        engine = create_station_engine(path)
+        override_engine(engine)
+        try:
+            async with get_read_session() as session:
+                await session.execute(text("SELECT count(*) FROM modules"))
+                # Would wait out busy_timeout if the read held the write lock
+                other = sqlite3.connect(path, isolation_level=None, timeout=0)
+                try:
+                    other.execute("INSERT INTO modules (id, updated_at) VALUES ('probe', 0)")
+                finally:
+                    other.close()
+            # The option does not stay on the pooled connection: this one locks
+            async with get_session() as session:
+                await session.execute(text("SELECT count(*) FROM modules"))
+                other = sqlite3.connect(path, isolation_level=None, timeout=0)
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        other.execute("BEGIN IMMEDIATE")
+                finally:
+                    other.close()
+        finally:
+            reset_engine()
+            await engine.dispose()
 
 
 @pytest.mark.integration

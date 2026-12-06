@@ -18,6 +18,11 @@ transaction runs at a time: keep them short, and never hold one open
 across inference, file I/O or a network call.  A transaction that holds
 the lock longer than ``SLOW_TRANSACTION_S`` is logged.
 
+A writing service reads without the lock in :func:`get_read_session`: its
+transaction starts with a plain ``BEGIN`` too, a snapshot that waits for
+no writer and holds none up.  It must not write; a write in it fails, or
+races the snapshot.
+
 A service that only reads (the API) opens its engine with
 ``read_only=True`` instead: its transactions start with a plain ``BEGIN``,
 which in WAL mode reads a snapshot without taking any lock, and
@@ -82,6 +87,10 @@ logger = structlog.get_logger()
 BUSY_TIMEOUT_MS = 5_000
 SLOW_TRANSACTION_S = 1.0
 _BEGIN_KEY = "silvasonic_transaction_started"
+
+#: Execution option of a connection whose transaction only reads: it starts
+#: with a plain ``BEGIN``, not ``BEGIN IMMEDIATE`` (:func:`get_read_session`).
+READ_SNAPSHOT = "silvasonic_read_snapshot"
 
 #: The health component a refused schema version is reported as.
 SCHEMA_HEALTH_COMPONENT = "database_schema"
@@ -174,7 +183,14 @@ def _refuse_other_version(connection: Connection) -> None:
 
 
 def _begin(connection: Connection) -> None:
-    """Start every transaction with the write lock and check the version under it."""
+    """Start every transaction with the write lock and check the version under it.
+
+    A connection with the execution option ``READ_SNAPSHOT`` starts a read
+    transaction instead (:func:`_begin_read`).
+    """
+    if connection.get_execution_options().get(READ_SNAPSHOT):
+        _begin_read(connection)
+        return
     connection.exec_driver_sql("BEGIN IMMEDIATE")
     _refuse_other_version(connection)
     connection.info[_BEGIN_KEY] = time.monotonic()
@@ -330,3 +346,17 @@ async def get_session() -> AsyncGenerator[AsyncSession]:
             raise
         finally:
             await session.close()
+
+
+@asynccontextmanager
+async def get_read_session() -> AsyncGenerator[AsyncSession]:
+    """A session that reads a snapshot without taking the write lock.
+
+    For a writing service that has to read much before it knows whether
+    there is anything to write: the read waits for no writer and holds
+    none up.  Write in a :func:`get_session` afterwards, under a condition
+    that still holds there, since the snapshot may be out of date by then.
+    """
+    async with get_session() as session:
+        await session.connection(execution_options={READ_SNAPSHOT: True})
+        yield session

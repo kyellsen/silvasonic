@@ -6,6 +6,9 @@ BirdNET worker that runs it at the start and after a change of model.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,8 +21,9 @@ from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.pull import release_exhausted
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_session, get_session_factory
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED, AnalysisState
+from sqlalchemy import Engine, event
 
 V24 = BIRDNET_V2_4.key
 BNL = BIRDNET_PLUS_V3_0_10K_BNL.key
@@ -65,6 +69,11 @@ async def _states(ids: list[uuid.UUID]) -> list[dict[str, Any]]:
 
 def _given_up(model: str | None) -> dict[str, Any]:
     return AnalysisState.failed(REASON_ATTEMPTS_EXHAUSTED, model=model).to_json()
+
+
+def _engine() -> Engine:
+    """The engine the test's sessions run on."""
+    return get_session_factory().kw["bind"].sync_engine
 
 
 @pytest.mark.integration
@@ -124,6 +133,75 @@ class TestReleaseExhausted:
         released = await release_exhausted("birdnet", BNL, legacy_model=V24, chunk_rows=3)
 
         assert released == 4
+
+    async def test_nothing_to_release_takes_no_write_lock(self, station_db: Path) -> None:
+        """The usual start: no step writes, so a writer elsewhere waits for nothing.
+
+        Another connection holds the write lock the whole time; a step that
+        took it would wait for the busy timeout (5 s) and fail.
+        """
+        await _recordings(
+            [
+                {"birdnet": _given_up(BNL)},
+                {"birdnet": AnalysisState.done(1).to_json()},
+                {"birdnet": AnalysisState.failed().to_json()},
+                {},
+            ]
+        )
+        statements: list[str] = []
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            statements.append(statement.lstrip().upper())
+
+        event.listen(_engine(), "before_cursor_execute", record)
+        writer = sqlite3.connect(station_db, isolation_level=None, timeout=0)
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            released = await asyncio.wait_for(
+                release_exhausted("birdnet", BNL, legacy_model=V24, chunk_rows=2), timeout=3
+            )
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+            event.remove(_engine(), "before_cursor_execute", record)
+
+        assert released == 0
+        assert any(statement.startswith("SELECT") for statement in statements)
+        assert not [
+            statement
+            for statement in statements
+            if statement.startswith(("UPDATE", "BEGIN IMMEDIATE", "INSERT", "DELETE"))
+        ]
+
+    async def test_an_entry_changed_since_the_read_stays(self, station_db: Path) -> None:
+        """A worker claims a recording between the read and the write: the claim stays."""
+        claimed, given_up = await _recordings([{"birdnet": _given_up(V24)} for _ in range(2)])
+        claim = {"birdnet": {"state": "running", "claimed_at": START.isoformat(), "attempt": 1}}
+        done: list[None] = []
+
+        def claim_after_the_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            # Right after the ids were read, from a connection of its own
+            if done or not statement.lstrip().startswith("SELECT recordings.id"):
+                return
+            done.append(None)
+            other = sqlite3.connect(station_db, isolation_level=None)
+            try:
+                other.execute(
+                    "UPDATE recordings SET analysis_state = ? WHERE id = ?",
+                    (json.dumps(claim), claimed.hex),
+                )
+            finally:
+                other.close()
+
+        event.listen(_engine(), "after_cursor_execute", claim_after_the_read)
+        try:
+            released = await release_exhausted("birdnet", BNL, legacy_model=V24)
+        finally:
+            event.remove(_engine(), "after_cursor_execute", claim_after_the_read)
+
+        assert done, "the claim was written between read and write"
+        assert released == 1
+        assert await _states([claimed, given_up]) == [claim, {}]
 
 
 @pytest.mark.integration

@@ -16,7 +16,7 @@ def _session(boundary: Any) -> Any:
     """A session whose every step ends at ``boundary`` and releases nothing."""
     result = MagicMock()
     result.scalar_one_or_none.return_value = boundary
-    result.all.return_value = []
+    result.scalars.return_value.all.return_value = []
     session = MagicMock()
     session.execute = AsyncMock(return_value=result)
     session.commit = AsyncMock()
@@ -35,7 +35,7 @@ class TestProgress:
         """A boundary that stays put would loop for ever: it raises instead."""
         stuck = datetime(2026, 6, 1, tzinfo=UTC)
         with (
-            patch("silvasonic.core.database.pull.get_session", new=_session(stuck)),
+            patch("silvasonic.core.database.pull.get_read_session", new=_session(stuck)),
             pytest.raises(RuntimeError, match="no progress"),
         ):
             await release_exhausted("birdnet", "b", legacy_model="a")
@@ -43,7 +43,7 @@ class TestProgress:
     async def test_a_boundary_that_is_no_time_raises(self) -> None:
         """A faked session's MagicMock is no step's end either."""
         with (
-            patch("silvasonic.core.database.pull.get_session", new=_session(MagicMock())),
+            patch("silvasonic.core.database.pull.get_read_session", new=_session(MagicMock())),
             pytest.raises(RuntimeError, match="no progress"),
         ):
             await release_exhausted("birdnet", "b", legacy_model="a")
