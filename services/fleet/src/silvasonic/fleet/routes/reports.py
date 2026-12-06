@@ -1,7 +1,9 @@
 """Reports: ``POST /reports``, the one operation a station calls."""
 
+import asyncio
 import json
 import math
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -22,6 +24,17 @@ _BEARER = "bearer "
 
 #: The integers SQLite stores: a larger one fails when it is bound to a column.
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+
+#: The times a report may hold.  Near year 1 or 9999 a time leaves the calendar
+#: when it is moved to UTC or to a station's zone (review P2); a station
+#: whose clock was never set reports 1970.
+EARLIEST, LATEST = datetime(1970, 1, 1, tzinfo=UTC), datetime(2200, 1, 1, tzinfo=UTC)
+
+#: Microphones a report may hold; a station has a handful (review P4).
+MAX_MICROPHONES = 32
+
+#: Seconds a client has to send the body of a report once its token is known.
+READ_TIMEOUT_S = 15.0
 
 
 class NumberError(ValueError):
@@ -51,17 +64,28 @@ def _int64(text: str) -> int:
     return value
 
 
-def _outside_int64(value: Any) -> bool:
-    """Whether ``value`` holds an integer beyond 64 bits, at any depth."""
-    if isinstance(value, dict):
-        return any(_outside_int64(item) for item in value.values())
-    if isinstance(value, list | tuple):
-        return any(_outside_int64(item) for item in value)
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and not INT64_MIN <= value <= INT64_MAX
-    )
+def unstorable(value: Any) -> str | None:
+    """Why the server cannot store ``value``, a validated report; ``None`` if it can.
+
+    Validation turns a JSON string such as ``"99999999999999999999"`` into an
+    integer for a field that holds one, which must fit the column as well,
+    and it accepts any time with an offset.  The walk keeps its own stack:
+    a document nested deeply enough would end a recursive one.
+    """
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list | tuple):
+            stack.extend(item)
+        elif isinstance(item, bool):
+            continue
+        elif isinstance(item, int) and not INT64_MIN <= item <= INT64_MAX:
+            return "Integers must fit 64 bits."
+        elif isinstance(item, datetime) and not EARLIEST <= item < LATEST:
+            return "Times must lie between 1970 and 2200."
+    return None
 
 
 def load_json(body: bytes) -> Any:
@@ -104,12 +128,28 @@ def bearer_secret(request: Request) -> str:
     return header[len(_BEARER) :].strip()
 
 
-async def read_capped(request: Request, limit: int) -> bytes:
+async def read_capped(request: Request, limit: int, *, timeout_s: float | None = None) -> bytes:
     """Read the request body, giving up as soon as it exceeds ``limit`` bytes.
 
+    A client that sends slowly holds a connection and the body read so far;
+    it gets ``timeout_s`` seconds for the whole body, :data:`READ_TIMEOUT_S`
+    unless given (review P1).
+
     Raises:
-        ApiError: 413 ``payload_too_large``.
+        ApiError: 413 ``payload_too_large``; 408 ``request_timeout``.
     """
+    if timeout_s is None:
+        timeout_s = READ_TIMEOUT_S
+    try:
+        async with asyncio.timeout(timeout_s):
+            return await _read_capped(request, limit)
+    except TimeoutError as exc:
+        raise ApiError(
+            408, "request_timeout", f"A report must arrive within {timeout_s:g} seconds."
+        ) from exc
+
+
+async def _read_capped(request: Request, limit: int) -> bytes:
     too_large = ApiError(413, "payload_too_large", f"A report may be {limit // 1024} KB at most.")
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > limit:
@@ -130,6 +170,8 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
     """
     try:
         document = load_json(body)
+    except RecursionError as exc:
+        raise ApiError(422, "validation_failed", "The body is nested too deeply.") from exc
     except NumberError as exc:
         raise ApiError(
             422,
@@ -142,15 +184,19 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
         raise ApiError(422, "validation_failed", "The body is not a JSON object.")
     try:
         report = StationReport.model_validate(document)
+    except RecursionError as exc:
+        raise ApiError(422, "validation_failed", "The body is nested too deeply.") from exc
     except ValidationError as exc:
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise ApiError(
             422, "validation_failed", "The report is invalid.", errors=field_errors(errors)
         ) from exc
-    # Validation turns a decimal such as 1e30 into an integer for a field that
-    # holds one; that integer must fit the column as well.
-    if _outside_int64(report.model_dump()):
-        raise ApiError(422, "validation_failed", "Integers must fit 64 bits.")
+    if report.microphones is not None and len(report.microphones) > MAX_MICROPHONES:
+        raise ApiError(
+            422, "validation_failed", f"A report may hold {MAX_MICROPHONES} microphones at most."
+        )
+    if (reason := unstorable(report.model_dump())) is not None:
+        raise ApiError(422, "validation_failed", reason)
     return report, document
 
 
@@ -160,19 +206,24 @@ async def submit_report(
 ) -> Response:
     """Accept one report of the station the token speaks for.
 
-    The header is checked, the body read, the token looked up through the
-    reader and the report validated before the first statement of the
+    The token is looked up through the reader before the body is read: a
+    client without a token gets its answer before the server holds any of
+    its bytes (review P1).  The reader's snapshot ends before the body is
+    read, and the report is validated before the first statement of the
     write session: the write lock is taken for a known token's valid report
     only, never while the server waits for a client or for a stranger.
     """
     secret = bearer_secret(request)
-    body = await read_capped(request, MAX_REPORT_BYTES)
     found = await find_token(reader, secret)
-    if found is None:
+    # Read the id before the rollback, which expires the row.
+    token_id = found.id if found is not None else None
+    await reader.rollback()
+    if token_id is None:
         raise unauthenticated()
+    body = await read_capped(request, MAX_REPORT_BYTES)
     report, document = parse_report(body)
     # The same token under the lock: it may have been revoked in between.
-    token = await session.get(models.Token, found.id)
+    token = await session.get(models.Token, token_id)
     if token is None:
         raise unauthenticated()
     accepted = await accept_report(

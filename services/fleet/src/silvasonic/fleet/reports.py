@@ -6,11 +6,13 @@ of numbers to the history and brings the daily counts up to date.
 """
 
 import math
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from silvasonic.api.problems import ApiError
-from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.api import TimelineBucket
+from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
 from sqlalchemy import select
@@ -22,6 +24,10 @@ MAX_REPORT_BYTES = 256 * 1024
 
 #: Shortest time between two reports of one token.
 MIN_REPORT_INTERVAL = timedelta(seconds=10)
+
+#: How far a day of the timeline may lie from the server's clock, before and after.
+TIMELINE_BEFORE = timedelta(days=TIMELINE_DAYS + 1)
+TIMELINE_AFTER = timedelta(days=1)
 
 
 def timezone_of(document: dict[str, Any]) -> str:
@@ -58,10 +64,46 @@ def sample_of(
     )
 
 
-async def _store_daily_counts(session: AsyncSession, report: StationReport) -> None:
-    """Write the days of the report's timeline; a day reported again is corrected."""
+def days_to_store(report: StationReport, *, now: datetime) -> list[TimelineBucket]:
+    """The days of the report's timeline the server keeps (review P3).
+
+    A day is kept when it starts at midnight in the timeline's zone and
+    lies near the server's clock: from :data:`TIMELINE_BEFORE` before it to
+    :data:`TIMELINE_AFTER` after, which holds the eight days a station
+    sends with room for its clock.  At most that many days are kept, the
+    newest.  Without the limits one token could add a row for every
+    instant it names, and daily counts are kept without end.  A station
+    whose clock is days off loses its days, not its report.
+    """
     timeline = report.detection_timeline
-    if timeline is None or timeline.bucket != "day" or not timeline.items:
+    if timeline is None or timeline.bucket != "day":
+        return []
+    try:
+        zone: tzinfo = ZoneInfo(timeline.timezone)
+    except ZoneInfoNotFoundError, ValueError, OSError:
+        # Midnight in the offset of each start would let every day have many.
+        zone = UTC
+    # One row per start: a day named twice would make the upsert touch a row twice.
+    by_start = {
+        item.start: item
+        for item in timeline.items
+        if now - TIMELINE_BEFORE <= item.start <= now + TIMELINE_AFTER
+        and _midnight(item.start, zone)
+    }
+    days = sorted(by_start.values(), key=lambda item: item.start)
+    return days[-(TIMELINE_BEFORE + TIMELINE_AFTER).days :]
+
+
+def _midnight(start: datetime, zone: tzinfo) -> bool:
+    return start.astimezone(zone).time() == time(0)
+
+
+async def _store_daily_counts(
+    session: AsyncSession, report: StationReport, *, now: datetime
+) -> None:
+    """Write the kept days of the report's timeline; a day reported again is corrected."""
+    days = days_to_store(report, now=now)
+    if not days:
         return
     statement = insert(models.DailyCount).values(
         [
@@ -71,7 +113,7 @@ async def _store_daily_counts(session: AsyncSession, report: StationReport) -> N
                 "detection_count": item.detection_count,
                 "species_count": item.species_count,
             }
-            for item in timeline.items
+            for item in days
         ]
     )
     await session.execute(
@@ -169,5 +211,5 @@ async def accept_report(
     token.station_id = station_id
     token.last_used_at = now
     session.add(sample_of(report, received_at=now, state=state, clock_offset_s=clock_offset_s))
-    await _store_daily_counts(session, report)
+    await _store_daily_counts(session, report, now=now)
     return True
