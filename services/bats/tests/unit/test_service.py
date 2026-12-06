@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import os
 import time
@@ -341,14 +342,23 @@ class TestModelStart:
         if cause == "model row":
             pull.model.side_effect = AnalysisModelConflictError("recorded with a different license")
         service = _service(tmp_path)
-        # Plain functions, not mocks: a mock would keep the model in its call list
-        with (
-            patch.object(service_module, "BsgBatModel", new=open_model),
-            patch.object(service_module, "self_test", new=check),
-            patch.object(service, "hold_unhealthy", new=hold),
-            patch.object(service, "_wait_or_stop", new=wait),
-        ):
-            await service.run()
+        # The collector is off throughout: a model kept only by a reference
+        # cycle would go in a collection the polling sets off, while a
+        # waiting worker would keep it until the next one
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            # Plain functions, not mocks: a mock would keep the model in its call list
+            with (
+                patch.object(service_module, "BsgBatModel", new=open_model),
+                patch.object(service_module, "self_test", new=check),
+                patch.object(service, "hold_unhealthy", new=hold),
+                patch.object(service, "_wait_or_stop", new=wait),
+            ):
+                await service.run()
+        finally:
+            if collecting:
+                gc.enable()
         assert len(refs) == 1
         assert alive == {waits_in: False}
         pull.claim.assert_not_called()
