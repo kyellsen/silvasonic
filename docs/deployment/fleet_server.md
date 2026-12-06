@@ -6,7 +6,7 @@ The [fleet server](../services/fleet.md) runs on a machine of its own, not on a 
 
 ## 1. What this repository delivers
 
-*   **The image** `localhost/silvasonic_fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`).
+*   **The image** `localhost/silvasonic_fleet`, built from `services/fleet/Containerfile` for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (`podman build --platform linux/arm64`). **TO-BE:** the draft workflow `.github/workflows/fleet-image.yml`, started by hand with a release's version, builds the image of that tag on an x86-64 and an arm64 runner, checks that it answers health, and publishes it as `ghcr.io/<owner>/silvasonic-fleet:<version>` for both; a machine then pulls it by that tag. It has never run: whether the image is public is Kyell's decision (ADR-0047 §4).
 *   **The template** [`deploy/fleet/`](https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet): `compose.yml` with the server and, under the profile `proxy`, a stock Caddy; the `Caddyfile`; `.env.example`; and `silvasonic-fleet.container`, the same server as a reference Quadlet unit for a machine that runs its containers that way. Every container uses the host's network, so the listener for reading and administration stays on the machine's loopback.
 *   **A command to create station tokens** inside the container: `podman exec silvasonic-fleet python -m silvasonic.fleet token create --name <station>`.
 

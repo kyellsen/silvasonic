@@ -1,0 +1,105 @@
+name: Fleet server image
+
+# DRAFT, run by hand only: publishes the fleet server's image of one release
+# to the GitHub Container Registry, for x86-64 and arm64, under the release's
+# version (ghcr.io/<owner>/silvasonic-fleet:<version>). A machine that runs
+# the server pulls it by that tag (docs/deployment/fleet_server.md §1).
+#
+# It has no trigger but a person's: whether the image is public, and when
+# the first one is pushed, is Kyell's decision (ADR-0047 §4). Pushing to a
+# tag or a branch starts nothing; tests/unit/test_fleet_image_workflow.py
+# keeps it that way.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the v, e.g. 0.9.0; its tag v<version> must exist"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # Lower-cased in every step that uses it: ghcr refuses capitals in a name.
+  IMAGE: ghcr.io/${{ github.repository_owner }}/silvasonic-fleet
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          # Each architecture on its own runner: no emulation for uv and apt.
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Refuse a version that is no release tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+            || { echo "not a version: $VERSION"; exit 1; }
+
+      - name: Check out the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          podman build --platform "linux/${{ matrix.arch }}" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            -t "$IMAGE:$VERSION-${{ matrix.arch }}" \
+            -f services/fleet/Containerfile .
+
+      - name: Check that the image starts and answers health
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          podman run -d --name fleet --network host --tmpfs /data/fleet \
+            -e SILVASONIC_FLEET_SERVER_HOST=127.0.0.1 "$IMAGE:$VERSION-${{ matrix.arch }}"
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/api/v1/health && exit 0
+            sleep 1
+          done
+          podman logs fleet
+          exit 1
+
+      - name: Push
+        env:
+          VERSION: ${{ inputs.version }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          echo "$TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman push "$IMAGE:$VERSION-${{ matrix.arch }}"
+
+  manifest:
+    name: One tag for both architectures
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Push the manifest list
+        env:
+          VERSION: ${{ inputs.version }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          echo "$TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman manifest create "$IMAGE:$VERSION" \
+            "docker://$IMAGE:$VERSION-amd64" "docker://$IMAGE:$VERSION-arm64"
+          podman manifest push --all "$IMAGE:$VERSION" "docker://$IMAGE:$VERSION"
