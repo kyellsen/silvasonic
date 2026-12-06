@@ -354,7 +354,7 @@ See [Microphone Profiles](../../docs/arch/microphone_profiles.md) for the full p
 
 | Scenario                      | Behavior                                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------ |
-| **Deliberate stop** (SIGTERM) | Controller stops all owned Tier 2 containers, waits for graceful shutdown, then exits.     |
+| **Deliberate stop** (SIGTERM) | The Controller exits and leaves its Tier 2 containers running (ADR-0013 §2.4); `just stop` (`scripts/stop.py`) stops and removes them before `compose down`. |
 | **Controller crash**          | Tier 2 containers **keep running**. A Recorder that ends is restarted by Podman (`on-failure`, at most 5 times); a worker that ends stays down until the Controller is back. |
 | **Controller restart**        | Reconciles via label query, adopts existing containers without restarting them.            |
 
