@@ -17,6 +17,7 @@ from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
 from silvasonic.core.schemas.settings import BirdnetSettings
 from silvasonic.test_utils.loops import budgeted
+from sqlalchemy.exc import OperationalError
 
 
 @pytest.mark.unit
@@ -529,3 +530,108 @@ class TestLostClaim:
         assert "birdnet.db_cycle_failed" not in warnings
         polling = service.env_settings.POLLING_INTERVAL_S
         assert [call.args[0] for call in sleep.await_args_list] == [polling]
+
+
+def _locked() -> OperationalError:
+    """What a write against a locked SQLite file raises."""
+    return OperationalError("UPDATE recordings", {}, Exception("database is locked"))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestDatabaseErrorsDuringAnAnalysis:
+    """A database error after the claim is no analysis error: a soft fail, never ``failed``."""
+
+    @pytest.fixture
+    def service(self, tmp_path: Path) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {"SILVASONIC_INSTANCE_ID": "test-bnet", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def _run(
+        self,
+        service: BirdNETService,
+        loop_sleep: Callable[..., AsyncMock],
+        *,
+        process: AsyncMock,
+        finish: AsyncMock,
+        register: AsyncMock | None = None,
+    ) -> AsyncMock:
+        """Claim one recording, then find the queue empty; return the sleep mock."""
+        with (
+            patch.object(
+                service,
+                "_claim_next_recording",
+                new=AsyncMock(side_effect=budgeted([_claimed(1), None])),
+            ),
+            patch.object(service, "_process_recording", new=process),
+            patch.object(service, "_finish_recording", new=finish),
+            patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
+            patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
+            patch.object(service, "_enrich_species", new=AsyncMock()),
+            patch("silvasonic.birdnet.service.register_species", new=register or AsyncMock()),
+            patch("silvasonic.birdnet.service.Path.exists", return_value=True),
+        ):
+            sleep = loop_sleep(service)
+            await service.run()
+        return sleep
+
+    def _assert_soft_fail(self, service: BirdNETService, sleep: AsyncMock) -> None:
+        assert [c.args[0] for c in sleep.await_args_list] == [
+            service.env_settings.DB_RETRY_INTERVAL_S
+        ]
+        assert service.health._components["birdnet"]["healthy"] is False
+        assert service.health._components["birdnet"]["details"] == "database_unavailable"
+        assert service.stats.total_errors == 0, "not counted as an analysis error"
+
+    async def test_storing_the_result_fails(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """The result is tried once; no second write stores ``failed`` over the claim."""
+        finish = AsyncMock(side_effect=_locked())
+        sleep = await self._run(
+            service, loop_sleep, process=AsyncMock(return_value=[]), finish=finish
+        )
+
+        [call] = finish.await_args_list
+        assert call.args[1].state == "done"
+        self._assert_soft_fail(service, sleep)
+
+    async def test_registering_the_species_fails(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """Nothing is stored: the claim stays ``running`` for the next attempt."""
+        detection = MagicMock(label="Turdus merula_Eurasian Blackbird")
+        finish = AsyncMock()
+        sleep = await self._run(
+            service,
+            loop_sleep,
+            process=AsyncMock(return_value=[detection]),
+            finish=finish,
+            register=AsyncMock(side_effect=_locked()),
+        )
+
+        finish.assert_not_awaited()
+        self._assert_soft_fail(service, sleep)
+
+    async def test_an_analysis_error_is_still_stored_as_failed(
+        self, service: BirdNETService, loop_sleep: Callable[..., AsyncMock]
+    ) -> None:
+        """The contrast: an error of the analysis itself ends the recording ``failed``."""
+        finish = AsyncMock()
+        await self._run(
+            service,
+            loop_sleep,
+            process=AsyncMock(side_effect=ValueError("bad frame")),
+            finish=finish,
+        )
+
+        [call] = finish.await_args_list
+        assert call.args[1].state == "failed"
+        assert service.stats.total_errors == 1
