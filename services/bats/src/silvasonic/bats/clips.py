@@ -2,8 +2,8 @@
 
 A bat detection is checked by eye on its spectrogram, so the clip keeps the
 recording's own samples: same rate, same sample format, nothing resampled or
-rescaled. It lives as long as its recording: the Janitor removes it with the
-recording's audio, or with its detection row, whichever goes first.
+rescaled. Who deletes a clip and when is the Janitor's, by the storage rule
+(ADR-0040); the worker removes none it has finished.
 """
 
 from __future__ import annotations
@@ -49,9 +49,9 @@ def remove_partial_clips(clips_dir: Path, modified_before: float) -> int:
     be writing one now.
 
     A finished clip stays, whether a detection names it or not. Deleting
-    clips is the Janitor's, by their detection rows; a worker started beside
-    a workspace whose database was set aside would otherwise remove every
-    clip of that database.
+    clips is the Janitor's (ADR-0040); a worker started beside a workspace
+    whose database was set aside would otherwise remove every clip of that
+    database.
 
     Args:
         clips_dir: The worker's clip directory.

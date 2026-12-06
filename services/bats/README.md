@@ -252,7 +252,7 @@ A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB with the default padd
 
 A clip is written under a temporary name (`.<name>.part.wav`) and renamed when complete; a worker killed in between leaves that file. At every start, before the first claim, the worker removes these temporary files in `clips/` when they are older than the claim lease (ten minutes), since a younger one may be another worker's write in progress. A failed cleanup is logged (`bats.partial_clip_cleanup_failed`) and leaves the files to the next start.
 
-A finished clip that no detection names stays: the database refused the result and the next attempt found other passes, or the recording was given up (`attempts_exhausted`). Deleting clips is the Janitor's, by their detection rows, and the worker removes none: started beside a workspace whose database was set aside, it would otherwise remove every clip of that database. Removing such clips once they are old is with the storage work.
+A finished clip that no detection names stays: the database refused the result and the next attempt found other passes, or the recording was given up (`attempts_exhausted`). Who deletes a clip and when is the Janitor's, by the storage rule (ADR-0040), clips no detection names included. The worker removes none: started beside a workspace whose database was set aside, it would otherwise remove every clip of that database.
 
 ### Two-Phase Logging & Soft-Fail
 
