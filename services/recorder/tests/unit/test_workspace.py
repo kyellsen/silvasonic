@@ -239,3 +239,107 @@ class TestRecordedName:
         ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: False)
 
         assert [p.name for p in (tmp_path / "data" / "raw").iterdir()] == [listed]
+
+    def _orphan(self, tmp_path: Path, recorded: bytes) -> Path:
+        from silvasonic.recorder.durable import TARGET_XATTR
+
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        buffer_dir.mkdir(parents=True)
+        orphan = buffer_dir / "1a2b3c4d_00000042.wav"
+        _write_wav(orphan, 4.0)
+        try:
+            os.setxattr(orphan, TARGET_XATTR, recorded)
+        except OSError:
+            pytest.skip("filesystem without user xattrs")
+        return orphan
+
+    def test_a_name_of_another_segment_is_not_taken(self, tmp_path: Path) -> None:
+        """A recorded name for another run or sequence falls back to the mtime name."""
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        self._orphan(tmp_path, b"2026-11-25T21-00-10Z_10s_1a2b3c4d_00000041.wav")
+
+        ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: True)
+
+        (rescued,) = (tmp_path / "data" / "raw").iterdir()
+        assert rescued.name.endswith("_10s_1a2b3c4d_00000042.wav")
+        assert rescued.name != "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000041.wav"
+
+    def test_a_file_in_data_is_never_overwritten(self, tmp_path: Path) -> None:
+        """The recorded name is taken: the orphan is named from its mtime instead."""
+        from silvasonic.recorder.workspace import ensure_workspace
+
+        listed = "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000042.wav"
+        self._orphan(tmp_path, listed.encode())
+        data_dir = tmp_path / "data" / "raw"
+        data_dir.mkdir(parents=True)
+        (data_dir / listed).write_bytes(b"already there")
+
+        ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: True)
+
+        assert (data_dir / listed).read_bytes() == b"already there"
+        names = sorted(p.name for p in data_dir.iterdir())
+        assert len(names) == 2 and all(n.endswith("_1a2b3c4d_00000042.wav") for n in names)
+
+    def test_both_names_taken_keeps_the_orphan_aside(self, tmp_path: Path) -> None:
+        """Neither name is free: the orphan stays in .buffer/ under a name no promoter takes."""
+        from unittest.mock import patch
+
+        from silvasonic.recorder import workspace
+
+        listed = "2026-11-25T21-00-10Z_10s_1a2b3c4d_00000042.wav"
+        orphan = self._orphan(tmp_path, listed.encode())
+        data_dir = tmp_path / "data" / "raw"
+        data_dir.mkdir(parents=True)
+        (data_dir / listed).write_bytes(b"already there")
+
+        def same_name(*args: object, **kwargs: object) -> str:
+            return listed
+
+        with patch.object(workspace, "_rescued_name", same_name), patch.object(workspace, "log"):
+            workspace.ensure_workspace(tmp_path, segment_duration_s=10, clock_state=lambda: True)
+
+        assert (data_dir / listed).read_bytes() == b"already there"
+        assert not orphan.exists()
+        assert orphan.with_name(f"{orphan.name}.collision").exists()
+
+
+@pytest.mark.unit
+class TestRescueNeverStopsTheStart:
+    """No failure of one orphan's move stops the start of recording (N-M2)."""
+
+    def test_a_failing_move_is_logged_and_skipped(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from silvasonic.recorder import workspace
+
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        buffer_dir.mkdir(parents=True)
+        _write_wav(buffer_dir / "1a2b3c4d_00000000.wav", 0.5)
+        mover = MagicMock()
+        mover.move.side_effect = RuntimeError("helper thread refused")
+
+        with patch.object(workspace, "log") as log:
+            workspace.ensure_workspace(tmp_path, clock_state=lambda: True, mover=mover)
+
+        assert (tmp_path / "data" / "raw").is_dir()
+        assert [c.args[0] for c in log.exception.call_args_list] == ["workspace.orphan_move_failed"]
+
+    def test_no_helper_thread_still_promotes(self, tmp_path: Path) -> None:
+        import threading
+        from unittest.mock import patch
+
+        from silvasonic.recorder import durable, workspace
+
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        buffer_dir.mkdir(parents=True)
+        _write_wav(buffer_dir / "1a2b3c4d_00000000.wav", 0.5)
+
+        with (
+            patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")),
+            patch.object(durable, "log"),
+            patch.object(workspace, "log"),
+        ):
+            workspace.ensure_workspace(tmp_path, clock_state=lambda: True)
+
+        assert len(list((tmp_path / "data" / "raw").glob("*.wav"))) == 1

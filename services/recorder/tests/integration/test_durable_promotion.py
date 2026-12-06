@@ -177,7 +177,9 @@ class TestSlowDisk:
         assert all(m.wait_idle(15) for m in movers)
         # Stopping took FFmpeg's exit and the renames, never the syncs.
         assert max(stops) < 2.0, stops
-        assert not pipeline._previous, "a promoter outlived its join"
+        assert not any(lock.locked() for lock in pipeline._buffer_locks.values()), (
+            "a promoter outlived its join"
+        )
         for stream in ("raw", "processed"):
             data_dir = tmp_path / "data" / stream
             assert not list((tmp_path / ".buffer" / stream).glob("*.wav"))

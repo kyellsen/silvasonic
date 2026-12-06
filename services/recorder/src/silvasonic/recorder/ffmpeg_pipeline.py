@@ -491,8 +491,10 @@ class SegmentPromoter(threading.Thread):
     of its run (FFmpeg has exited, so every one is complete) without waiting
     for a sync: a restart must not wait for the durability of old files.
 
-    Exactly one promoter works on a ``.buffer/`` directory: one started while
-    its predecessor still runs waits for it before its first pass.
+    Exactly one promoter works on a ``.buffer/`` directory at a time: each
+    holds the stream's ``buffer_lock`` for the whole of :meth:`run`, so one
+    started while an earlier one still runs waits for it, however many
+    restarts lie between them.
 
     The Processor/Indexer (v0.5.0) polls ``data/`` for new WAVs —
     atomic promotion ensures it never sees partially-written files.
@@ -505,8 +507,9 @@ class SegmentPromoter(threading.Thread):
         mover: Durable mover of this stream, shared across restarts.
         run_id: The run whose FFmpeg writes into ``buffer_dir``; ``None``
             treats the newest file by name as the one being written.
-        predecessor: The previous promoter of this ``.buffer/``, if it may
-            still be running.
+        buffer_lock: Held for the whole of :meth:`run`; shared by every
+            promoter of this ``.buffer/`` (one per stream, owned by the
+            pipeline).  ``None`` for a promoter that works alone.
     """
 
     def __init__(
@@ -521,7 +524,7 @@ class SegmentPromoter(threading.Thread):
         clock_state: Callable[[], bool | None] | None = None,
         mover: DurableMover | None = None,
         run_id: str | None = None,
-        predecessor: threading.Thread | None = None,
+        buffer_lock: threading.Lock | None = None,
     ) -> None:
         """Initialize the promoter thread."""
         super().__init__(name=f"segment-promoter-{stream_name}", daemon=True)
@@ -536,7 +539,7 @@ class SegmentPromoter(threading.Thread):
         self._clock_state = clock_state or clock_synchronized
         self._mover = mover or DurableMover(stream_name)
         self._run_id = run_id
-        self._predecessor = predecessor
+        self._buffer_lock = buffer_lock or threading.Lock()
         self._running = False
         self._promoted_count = 0
         self._promoted_lock = threading.Lock()
@@ -552,28 +555,36 @@ class SegmentPromoter(threading.Thread):
         with self._promoted_lock:
             return self._promoted_count
 
+    def start(self) -> None:
+        """Start the thread; a ``stop()`` right after it is never lost."""
+        self._running = True
+        super().start()
+
     def stop(self) -> None:
         """Signal the promoter to stop."""
         self._running = False
 
     def run(self) -> None:
         """Poll loop: scan buffer directory, promote completed segments."""
-        self._running = True
         log.info("segment_promoter.started", stream=self._stream_name)
 
-        predecessor = self._predecessor
-        if predecessor is not None and predecessor.is_alive():
+        if not self._buffer_lock.acquire(blocking=False):
             log.warning("segment_promoter.waiting_for_predecessor", stream=self._stream_name)
-            while self._running and predecessor.is_alive():
-                predecessor.join(timeout=self._poll_interval)
-        self._predecessor = None
+            while not self._buffer_lock.acquire(timeout=self._poll_interval):
+                if not self._running:
+                    # Stopped before its turn: the files of its run stay in
+                    # .buffer/ for the next promoter or the rescue.
+                    log.warning("segment_promoter.stopped_waiting", stream=self._stream_name)
+                    return
+        try:
+            while self._running:
+                self._poll_and_promote()  # pragma: no cover — integration-tested
+                time.sleep(self._poll_interval)  # pragma: no cover — integration-tested
 
-        while self._running:
-            self._poll_and_promote()  # pragma: no cover — integration-tested
-            time.sleep(self._poll_interval)  # pragma: no cover — integration-tested
-
-        # Final promotion pass — FFmpeg has exited, ALL files are complete
-        self._promote_all()
+            # Final promotion pass — FFmpeg has exited, ALL files are complete
+            self._promote_all()
+        finally:
+            self._buffer_lock.release()
         log.info(
             "segment_promoter.stopped",
             stream=self._stream_name,
@@ -664,7 +675,7 @@ class SegmentPromoter(threading.Thread):
                     sync_s=round(moved.sync_s, 3),
                     durable=moved.durable,
                 )
-        except OSError:  # pragma: no cover — defensive
+        except Exception:  # pragma: no cover — defensive: one file never stops the promoter
             if self._stats is not None:  # pragma: no cover
                 self._stats.record_error(  # pragma: no cover
                     self._stream_name,
@@ -739,8 +750,10 @@ class FFmpegPipeline:
         # One mover per stream for the pipeline's lifetime: a sync that a
         # promoter left running before a restart makes its successor skip.
         self._movers = {stream: DurableMover(stream) for stream in ("raw", "processed")}
-        # A promoter that outlived its join at stop(): the next one waits for it.
-        self._previous: dict[str, SegmentPromoter] = {}
+        # One lock per .buffer/ for the pipeline's lifetime: a promoter holds
+        # it for its whole run, so a promoter that outlived its join at stop()
+        # is waited for by the next one, across any number of restarts.
+        self._buffer_locks = {stream: threading.Lock() for stream in ("raw", "processed")}
 
     @property
     def is_active(self) -> bool:
@@ -851,7 +864,7 @@ class FFmpegPipeline:
                     stats=self._stats,
                     mover=self._movers[stream],
                     run_id=self.run_id,
-                    predecessor=self._previous.pop(stream, None),
+                    buffer_lock=self._buffer_locks[stream],
                 )
                 p.start()
                 self._promoters.append(p)
@@ -872,8 +885,12 @@ class FFmpegPipeline:
             # Log all FFmpeg output at debug level
             log.debug("ffmpeg.stderr", line=line)
 
+            lowered = line.lower()
+            # Counted at the default log level: lost input audio (README, Power Loss)
+            if self._stats is not None and ("overrun" in lowered or "xrun" in lowered):
+                self._stats.record_overrun()
             # Capture warnings and errors for health reporting
-            if any(kw in line.lower() for kw in ("error", "overrun", "xrun", "warning")):
+            if any(kw in lowered for kw in ("error", "overrun", "xrun", "warning")):
                 with self._stderr_lock:
                     self._stderr_errors.append(line)
                     # Keep only last 100 errors to prevent memory growth
@@ -917,8 +934,8 @@ class FFmpegPipeline:
 
         # Stop promoters (each does one final pass over the files of its run).
         # The pass waits for no sync, so a slow disk does not lengthen a
-        # restart gap; a promoter still running after the join is handed to
-        # its successor, which waits for it before touching .buffer/.
+        # restart gap.  A promoter still running after the join still holds
+        # its stream's buffer lock, so the next one waits for it.
         for promoter in self._promoters:
             promoter.stop()
         deadline = time.monotonic() + 3
@@ -926,7 +943,6 @@ class FFmpegPipeline:
             promoter.join(timeout=max(0.0, deadline - time.monotonic()))
             if promoter.is_alive():
                 log.warning("pipeline.promoter_still_running", stream=promoter.stream_name)
-                self._previous[promoter.stream_name] = promoter
 
         promoted = self.segments_promoted
 

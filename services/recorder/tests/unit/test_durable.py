@@ -17,6 +17,7 @@ from silvasonic.recorder.durable import (
     SYNC_FAILED,
     SYNC_PENDING,
     SYNC_TIMEOUT,
+    SYNC_UNAVAILABLE,
     TARGET_XATTR,
     DurableMover,
     fsync_path,
@@ -492,11 +493,98 @@ class TestTargetName:
 
         assert recorded_target(dst) == dst.name
 
-    def test_an_implausible_name_is_ignored(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            b"../escape.wav",
+            b"2026-12-06T10-00-00Z_10s_a1b2c3d4_00000001.wav\x00",
+            b"sub/2026-12-06T10-00-00Z_10s_a1b2c3d4_00000001.wav",
+            b"2026-12-06T10-00-00Z_10s_a1b2c3d4_00000001.flac",
+            b"2026-12-06T10-00-00Z_10s_A1B2C3D4_00000001.wav",
+            b"\xff\xfe.wav",
+            b"",
+        ],
+    )
+    def test_an_implausible_name_is_ignored(self, tmp_path: Path, value: bytes) -> None:
         if not _xattrs_supported(tmp_path):
             pytest.skip("filesystem without user xattrs")
         path = tmp_path / "x.wav"
         path.write_bytes(b"")
-        os.setxattr(path, TARGET_XATTR, b"../escape.wav")
+        os.setxattr(path, TARGET_XATTR, value)
 
         assert recorded_target(path) is None
+
+    def test_a_refused_xattr_is_logged_once_per_kind(self, tmp_path: Path) -> None:
+        """A filesystem without user xattrs: the move goes on, one warning per errno."""
+        buffer_dir, data_dir = _dirs(tmp_path)
+        mover = DurableMover("raw", fsync=lambda p, *, directory: None)
+
+        def refuse(*args: object) -> None:
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+
+        with patch.object(durable.os, "setxattr", refuse), patch.object(durable, "log") as log:
+            for n in range(5):
+                mover.move(_segment(buffer_dir, f"a1b2c3d4_{n:08d}.wav"), data_dir / f"{n}.wav")
+
+        assert len(list(data_dir.iterdir())) == 5
+        warned = [
+            c for c in log.warning.call_args_list if c.args[0] == "segment.target_xattr_failed"
+        ]
+        assert [c.kwargs["errno"] for c in warned] == [errno.ENOTSUP]
+
+
+@pytest.mark.unit
+class TestHelperThread:
+    """No failure of the helper thread leaves move() or strands work (N-M1, N-M2)."""
+
+    def test_a_thread_that_cannot_start_costs_durability_only(self, tmp_path: Path) -> None:
+        buffer_dir, data_dir = _dirs(tmp_path)
+        synced: list[Path] = []
+        mover = DurableMover(
+            "raw", timeout_s=_TIMEOUT_S, fsync=lambda p, *, directory: synced.append(p)
+        )
+
+        with (
+            patch.object(durable.threading.Thread, "start", side_effect=RuntimeError("no thread")),
+            patch.object(durable, "log") as log,
+        ):
+            first = mover.move(_segment(buffer_dir, "a1b2c3d4_00000001.wav"), data_dir / "1.wav")
+            second = mover.move(
+                _segment(buffer_dir, "a1b2c3d4_00000002.wav"), data_dir / "2.wav", wait_s=0.0
+            )
+
+        assert (first.durable, first.reason) == (False, SYNC_UNAVAILABLE)
+        assert second.reason == SYNC_UNAVAILABLE
+        assert sorted(p.name for p in data_dir.iterdir()) == ["1.wav", "2.wav"]
+        assert [c.args[0] for c in log.error.call_args_list].count("segment.sync_thread_failed")
+
+        # Not latched: once a thread starts again, the next move is durable and
+        # the moves before it are synced as debt.
+        third = mover.move(_segment(buffer_dir, "a1b2c3d4_00000003.wav"), data_dir / "3.wav")
+        assert third.durable
+        assert mover.wait_idle(5)
+        assert {data_dir / "1.wav", data_dir / "2.wav"} <= set(synced)
+
+    def test_debt_added_as_the_worker_ends_is_never_stranded(self, tmp_path: Path) -> None:
+        """Many deferred moves racing the worker's exit: every one is synced (N-M1)."""
+        buffer_dir, data_dir = _dirs(tmp_path)
+        synced: set[Path] = set()
+        lock = threading.Lock()
+
+        def record(path: Path, *, directory: bool) -> None:
+            if not directory:
+                with lock:
+                    synced.add(path)
+
+        mover = DurableMover("raw", timeout_s=_TIMEOUT_S, fsync=record)
+        moved: list[Path] = []
+        for n in range(200):
+            dst = data_dir / f"{n}.wav"
+            mover.move(_segment(buffer_dir, f"a1b2c3d4_{n:08d}.wav"), dst, wait_s=0.0)
+            moved.append(dst)
+            if n % 7 == 0:
+                time.sleep(0.001)  # let the worker drain and try to exit
+
+        assert mover.wait_idle(10)
+        assert set(moved) <= synced
+        assert not mover.sync_pending

@@ -34,8 +34,8 @@ measured.
 
 from __future__ import annotations
 
-import contextlib
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -68,6 +68,12 @@ SYNC_PENDING = "sync_pending"
 SYNC_TIMEOUT = "sync_timeout"
 SYNC_FAILED = "sync_failed"
 SYNC_DEFERRED = "sync_deferred"
+SYNC_UNAVAILABLE = "sync_unavailable"  # the helper thread could not be started
+
+# The name the SegmentPromoter gives a segment (ADR-0011), and nothing else.
+_TARGET_NAME = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_\d+s_[0-9a-f]{8}_\d{8}(?:_unsynced)?\.wav"
+)
 
 
 def fsync_path(path: Path, *, directory: bool) -> None:
@@ -79,21 +85,30 @@ def fsync_path(path: Path, *, directory: bool) -> None:
         os.close(fd)
 
 
-def record_target(path: Path, name: str) -> None:
-    """Note on ``path`` the name it is moved to; nothing on a filesystem without xattrs."""
-    with contextlib.suppress(OSError):
+def record_target(path: Path, name: str) -> OSError | None:
+    """Note on ``path`` the name it is moved to; the error if the filesystem refuses."""
+    try:
         os.setxattr(path, TARGET_XATTR, name.encode())
+    except OSError as exc:
+        return exc
+    return None
 
 
 def recorded_target(path: Path) -> str | None:
-    """The name :func:`record_target` noted on ``path``, if any and plausible."""
+    """The segment name :func:`record_target` noted on ``path``, if it is one.
+
+    Only a name of the promoter's own form counts: ASCII, no NUL, no path,
+    ``{timestamp}_{duration}s_{run_id}_{seq:08d}[_unsynced].wav``.
+    """
     try:
-        name = os.getxattr(path, TARGET_XATTR).decode()
-    except OSError, UnicodeDecodeError:
+        raw = os.getxattr(path, TARGET_XATTR)
+    except OSError:
         return None
-    if name.endswith(".wav") and Path(name).name == name:
-        return name
-    return None
+    try:
+        name = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return name if _TARGET_NAME.fullmatch(name) else None
 
 
 @dataclass(frozen=True)
@@ -165,6 +180,8 @@ class DurableMover:
         self._failed_streak = {False: 0, True: 0}  # per kind: file, directory
         self._late_streak = 0
         self._late_files = 0
+        self._start_failures = 0
+        self._xattr_errors: set[int | None] = set()
 
     @property
     def timeout_s(self) -> float:
@@ -191,17 +208,23 @@ class DurableMover:
             wait_s: Longest wait for the syncs, capped at ``timeout_s``;
                 ``0`` moves at once and syncs in the background.
 
+        No failure of the syncs or of their helper thread leaves this method:
+        it costs durability, never the promotion.
+
         Raises:
             OSError: The move itself failed; ``src`` stays where it was.
         """
         wait = self._timeout_s if wait_s is None else min(wait_s, self._timeout_s)
-        record_target(src, dst.name)
+        self._note_target(src, dst.name)
         with self._lock:
             busy = self._worker is not None
             job = None
+            started = busy
             if not busy and wait > 0:
                 job = _Job(src, dst)
-                self._start_worker(job)
+                started = self._start_worker(job)
+                if not started:
+                    job = None
             age = time.monotonic() - self._sync_started if busy else 0.0
 
         if job is None:
@@ -209,9 +232,14 @@ class DurableMover:
             with self._lock:
                 self._add_debt(dst)
                 if self._worker is None:
-                    self._start_worker(None)
+                    started = self._start_worker(None)
             reason = SYNC_PENDING if busy else SYNC_DEFERRED
-            return self._report(dst, MoveResult(durable=False, sync_s=age, reason=reason))
+            return self._report(
+                dst,
+                MoveResult(
+                    durable=False, sync_s=age, reason=reason if started else SYNC_UNAVAILABLE
+                ),
+            )
 
         deadline = job.started + wait
         job.file_done.wait(max(0.0, deadline - time.monotonic()))
@@ -236,22 +264,58 @@ class DurableMover:
 
     # -- helper thread -------------------------------------------------------
 
-    def _start_worker(self, job: _Job | None) -> None:
-        """Start the helper thread; the caller holds the lock."""
+    def _start_worker(self, job: _Job | None) -> bool:
+        """Start the helper thread; the caller holds the lock.
+
+        Returns:
+            ``False`` if no thread could be started (``RuntimeError`` at a pids
+            limit or under memory pressure).  The mover stays idle then, and
+            its debt waits for the next move that can start one.
+        """
         self._sync_started = time.monotonic()
         worker = threading.Thread(
             target=self._work, args=(job,), name=f"fsync-{self._name}", daemon=True
         )
+        try:
+            worker.start()
+        except Exception as exc:
+            self._start_failures += 1
+            failures = self._start_failures
+            if failures & (failures - 1) == 0:
+                log.error(
+                    "segment.sync_thread_failed",
+                    stream=self._name,
+                    error=repr(exc),
+                    in_a_row=failures,
+                )
+            return False
+        # Set while the lock is held: the thread checks it only under the lock.
         self._worker = worker
-        worker.start()
+        self._start_failures = 0
+        return True
+
+    def _exit_if_idle(self) -> bool:
+        """End the helper if no debt is left; the caller holds the lock.
+
+        Deciding "nothing left" and clearing ``_worker`` in one critical
+        section means a move that adds debt either sees no worker and starts
+        one, or sees this one and is drained by it.
+        """
+        if self._debt:
+            return False
+        if self._worker is threading.current_thread():
+            self._worker = None
+            self._idle.notify_all()
+        return True
 
     def _work(self, job: _Job | None) -> None:
         """Run one move's syncs, then the debt, until nothing is left."""
         try:
-            if job is not None:
-                self._run_job(job)
+            if job is not None and self._run_job(job):
+                return
             self._drain()
         finally:
+            # Only after an unexpected error: the normal exits cleared it.
             with self._idle:
                 if self._worker is threading.current_thread():
                     self._worker = None
@@ -278,8 +342,12 @@ class DurableMover:
             self._failed_streak[directory] = 0
         return True
 
-    def _run_job(self, job: _Job) -> None:
-        """Sync the file, wait for its move, sync the new directory."""
+    def _run_job(self, job: _Job) -> bool:
+        """Sync the file, wait for its move, sync the new directory.
+
+        Returns:
+            Whether the helper ended, because no debt was left.
+        """
         try:
             file_ok = self._sync(job.src, directory=False, moved_to=job.dst)
         finally:
@@ -288,18 +356,20 @@ class DurableMover:
         # After a failed file sync the directory is not synced: the audio may
         # be lost, and a durable name for it would only hide that.
         dir_ok = file_ok and not job.rename_failed and self._sync(job.dst.parent, directory=True)
-        with self._lock:
+        with self._idle:
             job.failed = not (file_ok and dir_ok) and not job.rename_failed
             job.done.set()
             abandoned = job.abandoned
+            ended = self._exit_if_idle()
         if abandoned and not job.failed:
             self._log_late(files=1, sync_s=time.monotonic() - job.started)
+        return ended
 
     def _drain(self) -> None:
         """Sync every file moved without its syncs, then their directories."""
         while True:
-            with self._lock:
-                if not self._debt:
+            with self._idle:
+                if self._exit_if_idle():
                     return
                 paths = list(self._debt)
                 self._debt.clear()
@@ -331,6 +401,22 @@ class DurableMover:
                 )
 
     # -- reporting -----------------------------------------------------------
+
+    def _note_target(self, src: Path, name: str) -> None:
+        """Record the target name on ``src``; a refusal is logged once per errno."""
+        exc = record_target(src, name)
+        if exc is None:
+            return
+        with self._lock:
+            first = exc.errno not in self._xattr_errors
+            self._xattr_errors.add(exc.errno)
+        if first:
+            log.warning(
+                "segment.target_xattr_failed",
+                stream=self._name,
+                errno=exc.errno,
+                error=repr(exc),
+            )
 
     def _log_failure(self, path: Path, directory: bool, exc: OSError) -> None:
         """A write error the disk reported, at 1, 2, 4, 8 … in a row of its kind.

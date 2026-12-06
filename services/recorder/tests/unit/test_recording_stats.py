@@ -139,6 +139,22 @@ class TestRecordingStatsSteadyState:
             # only the promotions since the previous summary
             assert second.kwargs["interval_promoted"] >= 1
 
+    def test_summary_carries_overruns(self) -> None:
+        """The summary counts FFmpeg's overruns per interval and in total."""
+        stats = self._make_steady_state_stats(summary_interval_s=0.0)
+        stats.record_overrun()
+        stats.record_overrun()
+
+        with patch("silvasonic.recorder.recording_stats.log") as mock_log:
+            stats.record_promotion("raw", "seg1.wav", 960_000)
+            stats.record_overrun()
+            stats.record_promotion("raw", "seg2.wav", 960_000)
+
+        summaries = [c for c in mock_log.info.call_args_list if c[0][0] == "recording.summary"]
+        assert [(c.kwargs["interval_overruns"], c.kwargs["total_overruns"]) for c in summaries][
+            :2
+        ] == [(2, 2), (1, 3)]
+
     def test_summary_includes_stream_breakdown(self) -> None:
         """Summary logs include per-stream promotion counts."""
         stats = self._make_steady_state_stats(summary_interval_s=0.0)
