@@ -6,7 +6,7 @@ property.
 """
 
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from silvasonic.controller.podman_client import SilvasonicPodmanClient, container_info
@@ -53,7 +53,7 @@ class TestSilvasonicPodmanClientConnect:
         """Connects successfully on first attempt."""
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
-        mock_instance.ping.return_value = True
+        mock_instance.api.head.return_value.ok = True
         mock_podman_class.return_value = mock_instance
 
         client = SilvasonicPodmanClient(socket_path="/test.sock")
@@ -61,17 +61,18 @@ class TestSilvasonicPodmanClientConnect:
             client.connect()
 
         assert client.is_connected
-        mock_podman_class.assert_called_once_with(base_url="unix:///test.sock")
+        # One client for every request, one whose create and start may take longer
+        assert mock_podman_class.call_args_list == [call(base_url="unix:///test.sock")] * 2
 
     def test_connect_success_after_retries(self) -> None:
         """Connects after failing the first two attempts."""
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
         # Fail twice, succeed on third
-        mock_instance.ping.side_effect = [
+        mock_instance.api.head.side_effect = [
             ConnectionError,
             ConnectionError,
-            True,
+            MagicMock(ok=True),
         ]
         mock_podman_class.return_value = mock_instance
 
@@ -87,7 +88,7 @@ class TestSilvasonicPodmanClientConnect:
 
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
-        mock_instance.ping.side_effect = ConnectionError("fail")
+        mock_instance.api.head.side_effect = ConnectionError("fail")
         mock_podman_class.return_value = mock_instance
 
         client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=2, retry_delay=0.01)
@@ -105,7 +106,7 @@ class TestSilvasonicPodmanClientConnect:
 
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
-        mock_instance.ping.return_value = False
+        mock_instance.api.head.return_value.ok = False
         mock_podman_class.return_value = mock_instance
 
         client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=2, retry_delay=0.01)
@@ -121,7 +122,7 @@ class TestSilvasonicPodmanClientConnect:
 
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
-        mock_instance.ping.side_effect = TypeError("unexpected")
+        mock_instance.api.head.side_effect = TypeError("unexpected")
         mock_podman_class.return_value = mock_instance
 
         client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=2, retry_delay=0.01)
@@ -142,7 +143,7 @@ class TestSilvasonicPodmanClientConnect:
 
         mock_podman_class = MagicMock()
         mock_instance = MagicMock()
-        mock_instance.ping.return_value = False
+        mock_instance.api.head.return_value.ok = False
         mock_podman_class.return_value = mock_instance
 
         client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=3, retry_delay=0.01)
@@ -190,9 +191,9 @@ class TestSilvasonicPodmanClientPing:
 
     def test_ping_success(self) -> None:
         """Returns True when engine responds."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
-        client._client.ping.return_value = True
+        client._client.api.head.return_value.ok = True
         client._connected = True
 
         assert client.ping() is True
@@ -200,9 +201,9 @@ class TestSilvasonicPodmanClientPing:
 
     def test_ping_failure(self) -> None:
         """Returns False and sets disconnected when engine fails."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
-        client._client.ping.side_effect = ConnectionError("lost")
+        client._client.api.head.side_effect = ConnectionError("lost")
         client._connected = True
 
         assert client.ping() is False
@@ -212,7 +213,7 @@ class TestSilvasonicPodmanClientPing:
         """Returns False when client is None and the reconnect attempt fails."""
         client = SilvasonicPodmanClient(socket_path="/test.sock")
         mock_podman_class = MagicMock()
-        mock_podman_class.return_value.ping.side_effect = ConnectionError("down")
+        mock_podman_class.return_value.api.head.side_effect = ConnectionError("down")
 
         with patch("podman.PodmanClient", mock_podman_class):
             assert client.ping() is False
@@ -226,25 +227,25 @@ class TestSilvasonicPodmanClientPing:
 
         client = SilvasonicPodmanClient(socket_path="/test.sock", max_retries=2, retry_delay=0)
         down = MagicMock()
-        down.return_value.ping.side_effect = ConnectionError("down")
+        down.return_value.api.head.side_effect = ConnectionError("down")
         with patch("podman.PodmanClient", down), pytest.raises(PodmanConnectionError):
             client.connect()
         assert not client.is_connected
 
         up = MagicMock()
-        up.return_value.ping.return_value = True
+        up.return_value.api.head.return_value.ok = True
         with patch("podman.PodmanClient", up):
             assert client.ping() is True
             assert client.ping() is True
 
-        up.assert_called_once_with(base_url="unix:///test.sock")
+        assert up.call_args_list == [call(base_url="unix:///test.sock")] * 2
         assert client.is_connected
 
     def test_ping_unexpected_exception(self) -> None:
         """ping() returns False on unexpected exceptions."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
-        client._client.ping.side_effect = TypeError("unexpected")
+        client._client.api.head.side_effect = TypeError("unexpected")
         client._connected = True
 
         assert client.ping() is False
@@ -252,9 +253,9 @@ class TestSilvasonicPodmanClientPing:
 
     def test_ping_os_error(self) -> None:
         """ping() returns False on OSError (connection reset)."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
-        client._client.ping.side_effect = OSError("connection reset")
+        client._client.api.head.side_effect = OSError("connection reset")
         client._connected = True
 
         assert client.ping() is False
@@ -360,7 +361,7 @@ class TestSilvasonicPodmanClientListContainers:
         mock_container.attrs = {"State": "running"}  # sparse mode
         mock_container.labels = {"io.silvasonic.owner": "controller"}
 
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.return_value = [mock_container]
         client._connected = True
@@ -378,7 +379,7 @@ class TestSilvasonicPodmanClientListContainers:
         """
         from podman.domain.containers_manager import ContainersManager
 
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.return_value = []
         client._connected = True
@@ -392,14 +393,14 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_containers_no_client(self) -> None:
         """Returns empty list when not connected."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = None
 
         assert client.list_containers() == []
 
     def test_list_containers_error(self) -> None:
         """Returns empty list on error."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.side_effect = RuntimeError("boom")
         client._connected = True
@@ -408,7 +409,7 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_containers_connection_error(self) -> None:
         """Returns empty list on ConnectionError."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.side_effect = ConnectionError("socket gone")
         client._connected = True
@@ -417,7 +418,7 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_containers_os_error(self) -> None:
         """Returns empty list on OSError."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.side_effect = OSError("broken pipe")
         client._connected = True
@@ -426,7 +427,7 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_containers_with_filters(self) -> None:
         """list_containers passes filters to podman."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.return_value = []
         client._connected = True
@@ -436,7 +437,7 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_managed_containers(self) -> None:
         """Filters by io.silvasonic.owner=controller label (default)."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.return_value = []
         client._connected = True
@@ -448,7 +449,7 @@ class TestSilvasonicPodmanClientListContainers:
 
     def test_list_managed_containers_custom_profile(self) -> None:
         """Custom owner_profile changes the label filter."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = MagicMock()
         client._client.containers.list.return_value = []
         client._connected = True
@@ -470,7 +471,7 @@ class TestSilvasonicPodmanClientClose:
 
     def test_close_connected(self) -> None:
         """Calls client.close() and cleans up state."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         mock_inner = MagicMock()
         client._client = mock_inner
         client._connected = True
@@ -483,7 +484,7 @@ class TestSilvasonicPodmanClientClose:
 
     def test_close_already_disconnected(self) -> None:
         """No-op when already disconnected."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = None
         client._connected = False
 
@@ -491,7 +492,7 @@ class TestSilvasonicPodmanClientClose:
 
     def test_close_handles_error(self) -> None:
         """Cleans up even when close() raises."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         mock_inner = MagicMock()
         mock_inner.close.side_effect = RuntimeError("cleanup failed")
         client._client = mock_inner
@@ -514,7 +515,7 @@ class TestSilvasonicPodmanClientContainersProperty:
 
     def test_containers_when_connected(self) -> None:
         """Returns client.containers when connected."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         mock_inner = MagicMock()
         client._client = mock_inner
         client._connected = True
@@ -523,7 +524,7 @@ class TestSilvasonicPodmanClientContainersProperty:
 
     def test_containers_raises_when_not_connected(self) -> None:
         """Raises RuntimeError when client is None."""
-        client = SilvasonicPodmanClient.__new__(SilvasonicPodmanClient)
+        client = SilvasonicPodmanClient(socket_path="/test.sock")
         client._client = None
         client._connected = False
 
