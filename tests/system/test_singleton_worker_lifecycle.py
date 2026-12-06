@@ -12,7 +12,7 @@ Skip conditions:
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,6 +62,7 @@ class TestSingletonWorkerLifecycle:
         tmp_path: Path,
         system_network: str,
         session_factory: async_sessionmaker[AsyncSession],
+        module_rows: Callable[[str], Awaitable[None]],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Integration from DB to Podman for Tier 2 Background Worker."""
@@ -124,9 +125,7 @@ class TestSingletonWorkerLifecycle:
 
             # Phase 2: Start the worker via DB state
             # Insert its module row with enabled=True
-            async with session_factory() as session:
-                session.add(Module(id=isolated_worker_name, enabled=True))
-                await session.commit()
+            await module_rows(isolated_worker_name)
 
             from contextlib import asynccontextmanager
 

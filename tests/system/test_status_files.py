@@ -18,7 +18,7 @@ import dataclasses
 import json
 import shutil
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -39,7 +39,6 @@ from silvasonic.controller.reconciler import MicrophoneStateEvaluator, Reconcili
 from silvasonic.controller.seeder import ConfigSeeder
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
-from silvasonic.core.database.models.system import Module
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, STATUS_FILE
 from silvasonic.core.schemas.status import HeartbeatPayload
 from silvasonic.test_utils.built_images import require_image
@@ -299,12 +298,15 @@ class TestControllerStartsAWorkerWithItsRuntimeMount:
         tmp_path: Path,
         system_network: str,
         session_factory: async_sessionmaker[AsyncSession],
+        module_rows: Callable[[str], Awaitable[None]],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Mount present, label is the host path, the file is written, the reader reports it."""
         worker = next(w for w in SYSTEM_WORKERS if w.name == "birdnet")
         require_image(worker.image)
-        instance = f"birdnet-{TEST_RUN_ID}"
+        # Its own name: the singleton lifecycle test runs birdnet-<run id> in
+        # the same process, on the same database and the same Podman.
+        instance = f"birdnet-runtime-{TEST_RUN_ID}"
         container_name = f"silvasonic-{instance}"
         monkeypatch.setattr(
             "silvasonic.controller.worker_evaluator.SYSTEM_WORKERS",
@@ -324,8 +326,8 @@ class TestControllerStartsAWorkerWithItsRuntimeMount:
 
         async with session_factory() as session:
             await ConfigSeeder(defaults_path=seed_test_defaults(tmp_path)).seed(session)
-            session.add(Module(id=instance, enabled=True))
             await session.commit()
+        await module_rows(instance)
 
         @asynccontextmanager
         async def get_session() -> AsyncGenerator[AsyncSession]:
