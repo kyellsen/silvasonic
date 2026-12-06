@@ -58,15 +58,48 @@ def fixture_path(version: int) -> Path:
 def expected_at_head(rows: Rows, version: int) -> Rows:
     """What the rows of the fixture of ``version`` look like at the newest version.
 
-    The baseline is the newest version, so nothing changes yet.  A release
-    that adds a migration states its effect here, for every older version::
-
-        if version < 2:
-            for row in rows["modules"]:
-                row["note"] = "none"
+    A release that adds a migration states its effect here, for every older
+    version.  0002 bounds a stored ``thread_count`` of the analysis workers
+    to 4 (the fixture of 0001 holds 2, so it changes no row of it).
     """
-    _ = version
+    if version < 2:
+        for row in rows["settings"]:
+            value = json.loads(row["value"])
+            count = value.get("thread_count") if isinstance(value, dict) else None
+            number = isinstance(count, int | float) and not isinstance(count, bool)
+            if row["section"] in ("birdnet", "bats") and number and count > 4:
+                # SQLite's json_set writes the object compact, keys in place
+                row["value"] = json.dumps({**value, "thread_count": 4}, separators=(",", ":"))
+                row["revision"] += 1  # the trigger counts the update
     return rows
+
+
+def set_thread_counts(path: Path, counts: dict[str, Any]) -> Rows:
+    """Store ``thread_count`` per settings section as a station may have; return the rows."""
+    connection = connect(path)
+    try:
+        for section, count in counts.items():
+            connection.execute(
+                "UPDATE settings SET value = json_set(value, '$.thread_count', json(?)) "
+                "WHERE section = ?",
+                (json.dumps(count), section),
+            )
+        connection.commit()
+        return table_rows(connection)
+    finally:
+        connection.close()
+
+
+def thread_counts(path: Path) -> dict[str, Any]:
+    connection = connect(path)
+    try:
+        return {
+            section: json.loads(value).get("thread_count")
+            for section, value in connection.execute("SELECT section, value FROM settings")
+            if section in ("birdnet", "bats")
+        }
+    finally:
+        connection.close()
 
 
 def build(path: Path, version: int, release: tuple[Migration, ...] | None = None) -> Rows:
@@ -212,6 +245,35 @@ class TestUpgrade:
 
         assert (result.before, result.after) == (version, SCHEMA_VERSION)
         assert await problems_at_head(path, expected_at_head(before, version)) == []
+
+    async def test_a_thread_count_above_the_maximum_is_bounded_on_the_way_from_0001(
+        self, tmp_path: Path
+    ) -> None:
+        """8 and 12.0 become 4, each row's revision counts the change; the rest stays."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 1)
+        before = set_thread_counts(path, {"birdnet": 8, "bats": 12.0})
+
+        step.run(path, lock_timeout_s=5)
+
+        assert thread_counts(path) == {"birdnet": 4, "bats": 4}
+        assert await problems_at_head(path, expected_at_head(before, 1)) == []
+
+    async def test_a_thread_count_within_the_maximum_or_not_a_number_is_left_alone(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "silvasonic.db"
+        build(path, 1)
+        before = set_thread_counts(path, {"birdnet": 4, "bats": "8"})
+
+        step.run(path, lock_timeout_s=5)
+
+        assert thread_counts(path) == {"birdnet": 4, "bats": "8"}
+        connection = connect(path)
+        try:
+            assert table_rows(connection)["settings"] == before["settings"]
+        finally:
+            connection.close()
 
     async def test_a_migration_the_rest_did_not_follow_is_reported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

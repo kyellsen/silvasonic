@@ -86,7 +86,7 @@ Every connection gets the same pragmas from `silvasonic.core.database.session`: 
 
 | Rule         | Detail                                                                                                                   |
 | :----------- | :----------------------------------------------------------------------------------------------------------------------- |
-| **Add a file** | The next number, `NNNN_<what_changes>.sql`. A released file is never edited: stations have applied it, and a test pins its SHA-256. Until the v0.9.0 tag `0001_baseline.sql` still changes, and its pin with it. |
+| **Add a file** | The next number, `NNNN_<what_changes>.sql`. A released file is never edited: stations have applied it, and a test pins its SHA-256. `0001_baseline.sql` is frozen since `0002` was added. |
 | **SQL only** | Statements that define or change the schema and its rows. No `BEGIN`, `COMMIT` or `PRAGMA`: the runner owns the one transaction of a run. A change `ALTER TABLE` cannot make is a table rebuild (ADR-0039 §2). The loader refuses anything else when the package is imported. |
 | **Conventions** | Every `CHECK` is named `<table>_<column>_<rule>`, so a violation reports its name. A comment stands inside the statement it explains: only those reach the snapshot. Each statement ends on a line of its own. |
 | **Snapshot** | [`schema.sql`](../../packages/core/src/silvasonic/core/database/schema.sql) is generated, never edited and never applied: `uv run python -m silvasonic.core.database.snapshot --write`. It is where the schema is read, and where a rebuild that forgot an index or a trigger shows up in review. |
