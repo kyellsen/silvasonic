@@ -199,6 +199,8 @@ class DurableMover:
         """Wait until every sync and the debt are done; ``False`` on timeout.
 
         A debt whose helper thread could not be started is not done either.
+        For tests: the service's stop moves its last files without waiting
+        and never waits for the debt.
         """
         with self._idle:
             return self._idle.wait_for(lambda: self._worker is None and not self._debt, timeout)
@@ -455,7 +457,10 @@ class DurableMover:
 
         ``cause`` tells a slow disk from the normal catch-up of a stop or a
         rescue: ``deferred`` when every file's move was told not to wait,
-        ``slow`` when at least one outlasted its wait.
+        ``slow`` when at least one outlasted its wait.  It says why the files
+        were synced late, not how long it took: a stop on a slow disk reports
+        ``deferred`` for its files, and ``sync_s`` shows the slowness.  A move
+        in flight at the stop that outlasts its wait still reports ``slow``.
         """
         with self._lock:
             self._late_streak += 1
