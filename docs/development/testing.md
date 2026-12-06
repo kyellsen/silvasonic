@@ -45,6 +45,12 @@ Only cross-cutting tests (multi-service, stack-level) belong in root `tests/`.
 > **Exception:** `tests/system/` contains `.system`, `.system_hw_auto` and `.system_hw_manual`
 > because they share Podman socket, DB, and hardware-config fixtures via a common `conftest.py`.
 
+The gate enforces this table: its stage **Test Tiers** (`check_test_tiers` in
+`scripts/check.py`, part of `just check` and `just ci`) fails unless every test carries
+exactly one tier marker and sits in a directory that holds that tier. pytest runs with
+`strict_markers`, so a misspelt marker fails collection instead of selecting nothing, and
+a test stage that collects no test fails instead of passing empty.
+
 ---
 
 ## 3. Running Tests
@@ -247,6 +253,7 @@ The `just ci` command runs these stages in order:
 | Containerfile Lint | No       | Hadolint, ansible-lint, `podman-compose config`  |
 | Ruff Lint          | Yes      | Linting + formatting                              |
 | Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
+| Test Tiers         | Yes      | One tier marker per test, in its directory (§2)   |
 | ty                 | Yes      | Static type checking (`[tool.ty]`)                |
 | Web Gate           | Yes      | `pnpm run gate` in `web/` (Station app)           |
 | Unit Tests         | Yes      | `@pytest.mark.unit` (parallel, coverage)          |

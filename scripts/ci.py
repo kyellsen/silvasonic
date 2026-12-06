@@ -1,6 +1,6 @@
 """Full CI pipeline.
 
-Lock → Audit → Containerfile → Lint → Type → Web → Unit → Int → Clear → Build → System
+Lock → Audit → Containerfile → Lint → Tiers → Type → Web → Unit → Int → Clear → Build → System
 → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
@@ -8,14 +8,14 @@ Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 14 stages in order and prints a unified final summary
+Orchestrates 15 stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
 may fail without aborting the pipeline; their results are still
 reported in the summary and affect the exit code.
 
-Ruff Lint, Type-ignore Syntax and ty always all run so the developer
+Ruff Lint, Type-ignore Syntax, Test Tiers and ty always all run so the developer
 gets full lint+type feedback in a single pass.  If any fails the
 pipeline aborts before moving on to the test stages.
 
@@ -37,7 +37,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from check import check_type_ignores
+from check import check_test_tiers, check_type_ignores, exit_on_pytest_failure
 from common import Colors, ensure_initialized
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
@@ -53,7 +53,7 @@ NON_CRITICAL_STAGES: set[str] = {"Lock-File Check", "Dep Audit", "Containerfile 
 # Stages that always run even if a sibling fails.
 # After all ALWAYS_RUN stages have executed, the pipeline aborts if
 # any of them failed.
-ALWAYS_RUN_STAGES: set[str] = {"Ruff Lint", "Type-ignore Syntax", "ty"}
+ALWAYS_RUN_STAGES: set[str] = {"Ruff Lint", "Type-ignore Syntax", "Test Tiers", "ty"}
 
 # Stages that are skipped by default (dev convenience).
 # Remove a stage name from this set to re-enable it.
@@ -74,9 +74,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
 
     cmd = [*cmd_func(), f"--junitxml={xml_path}"]
     result = run_capped(cmd, stage=label, cwd=PROJECT_ROOT)
-
-    if result.returncode not in (0, 5):
-        sys.exit(result.returncode)
+    exit_on_pytest_failure(result.returncode, label)
 
     skipped = 0
     if xml_path.exists():
@@ -318,22 +316,10 @@ def _stage_smoke_tests() -> int:
     return _run_pytest_stage(cmd_smoke, "Smoke Tests")
 
 
-# Pytest exit code 5 means "no tests collected" — not a failure.
-_PYTEST_NO_TESTS_COLLECTED = 5
-
-
 def _stage_e2e_tests() -> None:
-    """Stage 12: End-to-end browser tests via Playwright.
-
-    Gracefully handles the case where no E2E tests exist yet
-    (pytest exit code 5 = no tests collected).
-    """
+    """Stage 13: End-to-end browser tests: the Station app on the stack (tests/e2e/)."""
     result = run_capped(cmd_e2e(), stage="E2E Tests", cwd=PROJECT_ROOT)
-    if result.returncode == _PYTEST_NO_TESTS_COLLECTED:
-        print("  ⚠️  No E2E tests collected — skipping (expected until v0.9.0).")
-        return
-    if result.returncode != 0:
-        sys.exit(result.returncode)
+    exit_on_pytest_failure(result.returncode, "E2E Tests")
 
 
 # ── Main Pipeline ─────────────────────────────────────────────────────────────
@@ -349,6 +335,7 @@ def main() -> None:
         ("Containerfile Lint", _stage_containerfile_lint),
         ("Ruff Lint", _stage_ruff),
         ("Type-ignore Syntax", check_type_ignores),
+        ("Test Tiers", check_test_tiers),
         ("ty", _stage_ty),
         ("Web Gate", _stage_web_gate),
         ("Unit Tests", _stage_unit_tests),
