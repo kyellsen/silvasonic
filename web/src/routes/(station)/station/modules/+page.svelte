@@ -33,7 +33,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 
-const modules = new Query<Schemas["ModulePage"]>();
+const modules = new Query<Schemas["ModulePage"]>({ within: REFRESH_MS });
 
 /** Whether the station takes changes; until `GET /info` says so, it does not. */
 let writable = $derived(station.info.data?.writes_enabled === true);

@@ -1,8 +1,9 @@
 // What every page needs of the station: its identity, its microphones, what
 // it offers, and its live status. The header's status dot and station menu
 // read them, and so do the pages. Live status is asked for again every half
-// minute while the page is visible; an operation the station does not offer
-// yet is asked for once and then left alone.
+// minute while the page is visible, and a read without an answer by the next
+// one counts as no answer; an operation the station does not offer yet is
+// asked for once and then left alone.
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import { type Dot, dotOf } from "./dot.ts";
@@ -13,9 +14,9 @@ export const REFRESH_MS = 30_000;
 class StationState {
   readonly info = new Query<Schemas["Info"]>();
   readonly identity = new Query<Schemas["Station"]>();
-  readonly microphones = new Query<Schemas["MicrophonePage"]>();
-  readonly status = new Query<Schemas["StationStatus"]>();
-  readonly sync = new Query<Schemas["SyncStatus"]>();
+  readonly microphones = new Query<Schemas["MicrophonePage"]>({ within: REFRESH_MS });
+  readonly status = new Query<Schemas["StationStatus"]>({ within: REFRESH_MS });
+  readonly sync = new Query<Schemas["SyncStatus"]>({ within: REFRESH_MS });
   #timer: ReturnType<typeof setInterval> | null = null;
 
   /** Hollow while the live status could not be read again: an old green is never shown. */

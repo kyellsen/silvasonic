@@ -526,6 +526,7 @@
   "spectrogram_unavailable": "Die Station zeichnet noch keine Spektrogramme.",
   "state_busy": "Die Station ist gerade kurz ausgelastet. Die Seite fragt von selbst erneut.",
   "state_loading": "Lädt",
+  "state_not_listed": "Nicht mehr in der Liste",
   "state_reported": "Zuletzt gemeldet: {state}",
   "state_stale_as_of": "Stand {time}",
   "state_unavailable_text": "Die Station bietet das noch nicht über ihre API an.",

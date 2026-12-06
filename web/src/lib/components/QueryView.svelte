@@ -9,7 +9,6 @@
 // as long as the data is old. The snippet gets the mark too, so that the
 // content can show what is no longer current as last reported.
 
-import Clock from "@lucide/svelte/icons/clock";
 import CloudOff from "@lucide/svelte/icons/cloud-off";
 import Hourglass from "@lucide/svelte/icons/hourglass";
 import Info from "@lucide/svelte/icons/info";
@@ -18,11 +17,10 @@ import type { Snippet } from "svelte";
 import { isCalm, isTransient } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import type { QueryState, Stale } from "#lib/api/query.svelte.ts";
-import { formatDateTime, formatTime, sameDay } from "#lib/format/time.ts";
-import { i18n, problemText as stationProblemText } from "#lib/i18n/locale.svelte.ts";
+import { problemText as stationProblemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import EmptyState from "./EmptyState.svelte";
-import { pageZone } from "./zone.ts";
+import StaleLine from "./StaleLine.svelte";
 
 let {
   state: query,
@@ -46,32 +44,11 @@ let {
   /** The height of the placeholder while loading, in lines. */
   lines?: number;
 } = $props();
-
-const zone = pageZone();
-
-/** The quiet line over data that is no longer current. */
-function staleText(stale: Stale): string {
-  const now = new Date();
-  const time = sameDay(stale.asOf, now, zone())
-    ? formatTime(stale.asOf, i18n.locale, zone())
-    : formatDateTime(stale.asOf, i18n.locale, zone());
-  const { reason } = stale;
-  const why =
-    reason.kind === "unreachable"
-      ? unreachable
-      : isTransient(reason.problem)
-        ? busy
-        : problemText(reason.problem);
-  return `${m.state_stale_as_of({ time })} · ${why}`;
-}
 </script>
 
 {#if query.kind === "ok"}
   {#if query.stale}
-    <p class="mb-2 flex items-start gap-2 text-xs text-muted-foreground" role="status" data-testid="query-stale">
-      <Clock class="mt-0.5 size-3.5 shrink-0 text-warning-text" aria-hidden="true" />
-      <span>{staleText(query.stale)}</span>
-    </p>
+    <StaleLine stale={query.stale} {unreachable} {busy} {problemText} />
   {/if}
   {@render children(query.data, query.stale ?? null)}
 {:else if query.kind === "loading"}

@@ -27,8 +27,8 @@ const STATION_LIMIT = 100;
 /** Enough for every active alert of a stage-1 fleet on one page. */
 const ALERT_LIMIT = 100;
 
-const stations = new Query<FleetSchemas["FleetStationPage"]>();
-const alerts = new Query<FleetSchemas["FleetAlertPage"]>();
+const stations = new Query<FleetSchemas["FleetStationPage"]>({ within: REFRESH_MS });
+const alerts = new Query<FleetSchemas["FleetAlertPage"]>({ within: REFRESH_MS });
 let now = $state(new Date());
 
 function load(): void {

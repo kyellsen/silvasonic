@@ -3,9 +3,11 @@
 // profile, restarts, and what the station read from the device. Its settings
 // join once the API takes writes (`PATCH /microphones/{id}`). It shows the
 // microphone as the newest list has it, and its state as last reported while
-// the list could not be read again: an old green is never shown.
+// the list could not be read again (under the list's quiet line), or while
+// the list has it no longer (with a note): an old green is never shown.
 import type { Schemas } from "#lib/api/client.ts";
 import Facts from "#lib/components/Facts.svelte";
+import StaleLine from "#lib/components/StaleLine.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatNumber } from "#lib/format/number.ts";
@@ -24,11 +26,20 @@ import { station } from "#lib/shell/station.svelte.ts";
 
 let { microphone: selected }: { microphone: Schemas["Microphone"] } = $props();
 
-/** The microphone as the newest list has it; the selected one where it no longer does. */
-let microphone = $derived(
-  station.microphones.data?.items.find((item) => item.id === selected.id) ?? selected,
+/** The microphone in the newest list, or null where the list has it no longer. */
+let listed = $derived(
+  station.microphones.data?.items.find((item) => item.id === selected.id) ?? null,
 );
-let past = $derived(station.microphones.stale !== null);
+/** The last version of the selected microphone seen in a list. */
+let seen: Schemas["Microphone"] | null = null;
+/** As the newest list has it; as last seen where it no longer does. */
+let microphone = $derived.by(() => {
+  if (seen === null || seen.id !== selected.id) seen = selected;
+  if (listed) seen = listed;
+  return seen;
+});
+let stale = $derived(station.microphones.stale);
+let past = $derived(stale !== null || listed === null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
 
@@ -38,6 +49,16 @@ function time(value: string | null | undefined): string | null {
 </script>
 
 <div class="space-y-4" data-testid="microphone-details">
+  {#if stale || listed === null}
+    <div>
+      {#if stale}<StaleLine {stale} />{/if}
+      {#if listed === null}
+        <p class="text-xs text-muted-foreground" role="status" data-testid="not-listed">
+          {m.state_not_listed()}
+        </p>
+      {/if}
+    </div>
+  {/if}
   <div>
     <h3 class="text-xl font-semibold">{microphone.name}</h3>
     <p class="text-muted-foreground">{microphone.model}</p>

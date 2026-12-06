@@ -189,6 +189,35 @@ test("a station that stops answering is nowhere shown recording in green", async
   await expect(page.locator('[data-tone="success"]')).toHaveCount(0);
 });
 
+test("a status read that hangs is given up by the next tick, and the status shown as old", async ({
+  page,
+}) => {
+  let hang = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route(
+    (url) => url.pathname === "/api/v1/station/status",
+    async (route) => {
+      // An answer that never comes, as from a station gone behind a half-open connection.
+      if (hang) return;
+      await route.fallback();
+    },
+  );
+  await page.goto("/");
+  const tile = page.getByTestId("tile-recording");
+  await expect(tile).toContainText("1 of 2");
+  hang = true;
+  await page.clock.runFor(30_000);
+  // The read under way: nothing is old yet.
+  await expect(tile.getByTestId("query-stale")).toHaveCount(0);
+  await page.clock.runFor(30_000);
+  await expect(tile.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\./,
+  );
+  await expect(page.getByTestId("tile-recording-label")).toHaveText(
+    "Last reported: Microphones recording",
+  );
+});
+
 test("a detection opens in the details and closes again", async ({ page }, testInfo) => {
   const phone = onPhone(testInfo.project.name);
   await playBack(page);
