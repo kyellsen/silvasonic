@@ -140,9 +140,12 @@ def render(path: Path, width: int, height: int, min_hz: float, max_hz: float | N
     """The greyscale image (``height`` by ``width``, top row = ``max_hz``) of a WAV file.
 
     Raises:
-        FileNotFoundError: The file is gone.
+        FileNotFoundError: The file is gone or empty: an empty file, as a
+            power cut leaves one, is no audio, as for ``GET .../audio``.
         wave.Error: It is no PCM WAV file.
     """
+    if path.stat().st_size == 0:
+        raise FileNotFoundError(f"empty audio file: {path}")
     with wave.open(str(path), "rb") as audio:
         rate, total = audio.getframerate(), audio.getnframes()
         nyquist = rate / 2
@@ -240,7 +243,7 @@ class SpectrogramRenderer:
 
         Raises:
             ApiError: 503 if the renderer stays busy.
-            FileNotFoundError: The file is gone.
+            FileNotFoundError: The file is gone or empty.
             wave.Error: It is no PCM WAV file.
         """
         try:

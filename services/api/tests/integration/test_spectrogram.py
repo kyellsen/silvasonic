@@ -84,7 +84,7 @@ class TestSpectrogram:
     async def test_missing_audio(
         self, client: httpx.AsyncClient, station: Station, workspace: Path
     ) -> None:
-        """Deleted or vanished audio is 410; no such recording or stream 404."""
+        """Deleted, vanished or empty audio is 410; no such recording or stream 404."""
         deleted = await stored(station, workspace, deleted_at=T0)
         response = await client.get(f"/api/v1/recordings/{deleted.id}/spectrogram")
         assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
@@ -93,6 +93,16 @@ class TestSpectrogram:
         (workspace / "recorder" / vanished.raw_path).unlink()
         response = await client.get(f"/api/v1/recordings/{vanished.id}/spectrogram")
         assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
+
+        for stream in ("raw", "processed"):
+            empty = await stored(station, workspace)
+            path = empty.raw_path if stream == "raw" else empty.processed_path
+            assert path is not None
+            (workspace / "recorder" / path).write_bytes(b"")
+            response = await client.get(
+                f"/api/v1/recordings/{empty.id}/spectrogram", params={"stream": stream}
+            )
+            assert (response.status_code, response.json()["code"]) == (410, "media_unavailable")
 
         raw_only = await stored(station, workspace, processed_path=None)
         response = await client.get(
