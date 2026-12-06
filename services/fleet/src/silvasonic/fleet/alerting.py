@@ -18,6 +18,13 @@ condition that returns gets a new row.  The id therefore names one
 occurrence, unlike a station's own alerts, which are derived anew on every
 request and named by their condition
 (:func:`silvasonic.core.schemas.alerts.alert_id`).
+
+A station is judged on its own: what one station's stored state makes
+fail is logged, its alerts stay as they are, and the others are judged
+(review P2).  A station raises at most :data:`MAX_STALLS_PER_HOUR` stalls
+an hour; a report that makes its microphones stall and recover by turns
+would otherwise send a message for every turn (review P4).  Silence is
+never held back.
 """
 
 import uuid
@@ -32,7 +39,7 @@ from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import SilenceRule, dig, expected_to_record, stalled_microphones
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
@@ -42,6 +49,9 @@ JUDGED = frozenset({AlertCode.STATION_SILENT.value, AlertCode.RECORDING_STALLED.
 
 #: ``subject.type`` of a ``recording.stalled`` alert.
 MICROPHONE = "microphone"
+
+#: Stalls one station may raise within an hour; more wait for the next hour.
+MAX_STALLS_PER_HOUR = 12
 
 #: ``params.resolution``: why an alert ended.
 REPORTED = "reported"
@@ -210,23 +220,37 @@ async def judge(
         if alert.code in JUDGED:
             current[alert.station_id][(alert.code, alert.subject_id or "")] = alert
 
+    since = now - timedelta(hours=1)
+    recent = await session.execute(
+        select(models.Alert.station_id, func.count())
+        .where(
+            models.Alert.code == AlertCode.RECORDING_STALLED.value,
+            models.Alert.raised_at >= since,
+        )
+        .group_by(models.Alert.station_id)
+    )
+    stalls: dict[uuid.UUID, int] = {station_id: count for station_id, count in recent}
+
     raised = resolved = 0
     for station in stations:
-        report = read_report(station)
-        verdict = verdict_of(station, report, rule=rule, stalled_after=stalled_after)
-        wanted = {condition.key: condition for condition in verdict.conditions}
         raised_before = current.get(station.id, {})
-
-        for key, alert in raised_before.items():
-            if key in wanted or alert.code in verdict.unknown:
-                continue
+        try:
+            ending, starting = _changes_of(
+                station,
+                raised_before,
+                rule=rule,
+                stalled_after=stalled_after,
+                stall_budget=MAX_STALLS_PER_HOUR - stalls.get(station.id, 0),
+            )
+        except Exception:
+            # One station's stored state must not stop the judging of the others.
+            logger.exception("fleet.station_unjudged", station_id=str(station.id))
+            continue
+        for alert, params in ending:
             alert.resolved_at = now
-            alert.params = {**alert.params, **resolution_of(alert, station, report)}
+            alert.params = {**alert.params, **params}
             resolved += 1
-
-        for key, condition in wanted.items():
-            if key in raised_before:
-                continue
+        for condition in starting:
             session.add(
                 models.Alert(
                     station_id=station.id,
@@ -241,3 +265,40 @@ async def judge(
             raised += 1
 
     return Changes(raised, resolved)
+
+
+def _changes_of(
+    station: models.Station,
+    raised_before: dict[tuple[str, str], models.Alert],
+    *,
+    rule: SilenceRule,
+    stalled_after: timedelta,
+    stall_budget: int,
+) -> tuple[list[tuple[models.Alert, dict[str, Any]]], list[Condition]]:
+    """The alerts of one station that end, with their resolution, and the conditions to raise.
+
+    Nothing is changed here, so a station whose state cannot be judged
+    leaves its alerts as they were.
+    """
+    report = read_report(station)
+    verdict = verdict_of(station, report, rule=rule, stalled_after=stalled_after)
+    wanted = {condition.key: condition for condition in verdict.conditions}
+    ending = [
+        (alert, resolution_of(alert, station, report))
+        for key, alert in raised_before.items()
+        if key not in wanted and alert.code not in verdict.unknown
+    ]
+    starting: list[Condition] = []
+    held = 0
+    for key, condition in sorted(wanted.items()):
+        if key in raised_before:
+            continue
+        if condition.code == AlertCode.RECORDING_STALLED:
+            if stall_budget <= 0:
+                held += 1
+                continue
+            stall_budget -= 1
+        starting.append(condition)
+    if held:
+        logger.warning("fleet.stalls_held", station_id=str(station.id), held=held)
+    return ending, starting

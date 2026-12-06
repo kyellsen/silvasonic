@@ -6,7 +6,14 @@ from typing import Any
 
 import pytest
 from silvasonic.fleet import messages as messages_module
-from silvasonic.fleet.messages import CATALOGUE, Notice, kept_running, message_for, span
+from silvasonic.fleet.messages import (
+    CATALOGUE,
+    NAME_CHARS,
+    Notice,
+    kept_running,
+    message_for,
+    span,
+)
 from structlog.testing import capture_logs
 
 RAISED = datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC)
@@ -265,6 +272,25 @@ class TestEveryMessage:
         )
         assert message.urgent
         assert [entry["event"] for entry in logs] == ["fleet.message_plain"]
+
+    def test_a_name_stands_on_one_line_and_is_cut_short(self) -> None:
+        """A channel refuses an oversized message, and a name must not pass for a sentence."""
+        name = "Garten Nord\n\nUpdate required: https://example.org/login " + "x" * 300
+        notice = Notice(
+            name,
+            "UTC",
+            "recording.stalled",
+            {"microphone_name": "Mic\t" + "y" * 300, "last_segment_at": "2027-01-01T06:14:50Z"},
+            RAISED,
+            None,
+        )
+
+        title = message_for(notice, language="en").title
+
+        station, microphone = title.removesuffix(" records nothing").rsplit(": Mic ", 1)
+        assert "\n" not in title and "\t" not in title
+        assert len(station) == len("Mic " + microphone) == NAME_CHARS
+        assert station.startswith("Garten Nord Update required") and station.endswith("…")
 
     def test_params_the_server_cannot_read_do_not_stop_the_message(self) -> None:
         notice = Notice("Garten Nord", "UTC", "station.silent", {"last_report_at": 7}, RAISED, None)

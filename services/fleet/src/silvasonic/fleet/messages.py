@@ -15,10 +15,15 @@ is UTC, and a time that lies outside the calendar in that zone is an
 unknown time.  Should building a message fail all the same, the alert
 leaves with the plain sentence every code has, its times in UTC: an alarm
 with fewer words is better than one that never leaves.
+
+The names of a station and a microphone are the station's own words.  In
+a message they stand on one line and at most :data:`NAME_CHARS`
+characters: a channel refuses a message that is too long, and a name
+must not pass for a sentence of the server's (review P4).
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -30,6 +35,9 @@ from silvasonic.fleet.alerting import NOT_EXPECTED, RECORDING
 logger = structlog.get_logger()
 
 type Language = Literal["en", "de"]
+
+#: Characters of a station's or a microphone's name a message carries.
+NAME_CHARS = 80
 
 _SILENT = AlertCode.STATION_SILENT.value
 _STALLED = AlertCode.RECORDING_STALLED.value
@@ -118,6 +126,12 @@ class Notice:
     params: Mapping[str, Any]
     raised_at: datetime
     resolved_at: datetime | None
+
+
+def short_name(name: str) -> str:
+    """A name on one line, cut to :data:`NAME_CHARS` characters."""
+    flat = " ".join(name.split())
+    return flat if len(flat) <= NAME_CHARS else flat[: NAME_CHARS - 1] + "…"
 
 
 def span(seconds: float) -> str:
@@ -248,6 +262,10 @@ def message_for(notice: Notice, *, language: Language, public_url: str | None = 
         language: The catalogue to take the sentences from.
         public_url: The address of the Console; it closes the message when given.
     """
+    params = dict(notice.params)
+    if isinstance(params.get("microphone_name"), str):
+        params["microphone_name"] = short_name(params["microphone_name"])
+    notice = replace(notice, station_name=short_name(notice.station_name), params=params)
     build = {_SILENT: _silent, _STALLED: _stalled}.get(notice.code, _other)
     try:
         title, body = build(notice, _Words(language, notice.timezone))
