@@ -69,7 +69,7 @@ The package is self-contained: `pnpm` in this directory, Node as `package.json` 
 
 ## 3. Design tokens
 
-Colours, type and chart colours come only from the token package `arbo-design` (`tokens.css`, `shadcn.css`, `echarts.json`); no file of the app holds a colour of its own. The package's repository is private, so the image build on a station could not fetch it: the tagged release is copied into `vendor/arbo-design` by `scripts/sync-design.mjs`, which records the tag, the commit and a checksum per file in `RELEASE.json`. A new release is taken by changing the tag in that script and running `pnpm run design:sync`.
+Colours, type and chart colours come only from the token package `arbo-design` (`tokens.css`, `shadcn.css`, `echarts.json`); no file of the app holds a colour of its own. The package's repository is private, so the image build on a station could not fetch it: the tagged release is copied into `vendor/arbo-design` by `scripts/sync-design.mjs`, which records the tag, the commit and a checksum per file in `RELEASE.json`. A new release is taken by changing the tag in that script and running `pnpm run design:sync`. What the copy is, how it is renewed and its licence: [vendor/arbo-design/README.md](vendor/arbo-design/README.md).
 
 ## 4. Tests
 
