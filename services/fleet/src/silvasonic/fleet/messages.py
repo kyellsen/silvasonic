@@ -16,10 +16,9 @@ unknown time.  Should building a message fail all the same, the alert
 leaves with the plain sentence every code has, its times in UTC: an alarm
 with fewer words is better than one that never leaves.
 
-The names of a station and a microphone are the station's own words.  In
-a message they stand on one line and at most :data:`NAME_CHARS`
-characters: a channel refuses a message that is too long, and a name
-must not pass for a sentence of the server's (review P4).
+The names of a station and a microphone are the station's own words; a
+message shows them as :func:`~silvasonic.fleet.names.short_name` makes
+them.
 """
 
 from collections.abc import Mapping
@@ -31,13 +30,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet.alerting import NOT_EXPECTED, RECORDING
+from silvasonic.fleet.names import short_name
 
 logger = structlog.get_logger()
 
 type Language = Literal["en", "de"]
-
-#: Characters of a station's or a microphone's name a message carries.
-NAME_CHARS = 80
 
 _SILENT = AlertCode.STATION_SILENT.value
 _STALLED = AlertCode.RECORDING_STALLED.value
@@ -126,12 +123,6 @@ class Notice:
     params: Mapping[str, Any]
     raised_at: datetime
     resolved_at: datetime | None
-
-
-def short_name(name: str) -> str:
-    """A name on one line, cut to :data:`NAME_CHARS` characters."""
-    flat = " ".join(name.split())
-    return flat if len(flat) <= NAME_CHARS else flat[: NAME_CHARS - 1] + "…"
 
 
 def span(seconds: float) -> str:

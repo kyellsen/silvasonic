@@ -8,12 +8,12 @@ import pytest
 from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet.messages import (
     CATALOGUE,
-    NAME_CHARS,
     Notice,
     kept_running,
     message_for,
     span,
 )
+from silvasonic.fleet.names import NAME_CHARS
 from structlog.testing import capture_logs
 
 RAISED = datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC)
@@ -291,6 +291,16 @@ class TestEveryMessage:
         assert "\n" not in title and "\t" not in title
         assert len(station) == len("Mic " + microphone) == NAME_CHARS
         assert station.startswith("Garten Nord Update required") and station.endswith("…")
+
+    def test_a_name_loses_control_and_format_characters(self) -> None:
+        """Escape, zero-width and bidi characters would make a title read other than it is."""
+        name = "Garten\x1b[31m Nord\u200b\u202egnp.exe"
+        notice = Notice(name, "UTC", "station.silent", {"last_report_at": None}, RAISED, None)
+
+        title = message_for(notice, language="en").title
+
+        assert title.startswith("Garten[31m Nordgnp.exe")
+        assert not any(char in title for char in "\x1b\u200b\u202e")
 
     def test_params_the_server_cannot_read_do_not_stop_the_message(self) -> None:
         notice = Notice("Garten Nord", "UTC", "station.silent", {"last_report_at": 7}, RAISED, None)
