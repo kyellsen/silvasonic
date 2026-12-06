@@ -12,7 +12,7 @@
 #
 # Before the first start:
 #   mkdir -p data caddy && cp .env.example .env    # then edit .env
-#   podman build -t localhost/silvasonic-fleet:latest \
+#   podman build -t localhost/silvasonic_fleet:latest \
 #       -f services/fleet/Containerfile <checkout>
 #
 # Host network: the server binds its two listeners on the machine itself,
@@ -27,7 +27,7 @@ name: silvasonic-fleet
 services:
   fleet:
     container_name: silvasonic-fleet
-    image: localhost/silvasonic-fleet:latest
+    image: localhost/silvasonic_fleet:latest
     restart: unless-stopped
     network_mode: host
     env_file: .env
