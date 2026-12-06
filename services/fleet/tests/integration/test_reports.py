@@ -828,7 +828,6 @@ class TestClientsThatHoldTheServer:
         assert str(response.status_code) == status
         assert response.headers["connection"] == "close"
 
-
     async def test_a_database_that_cannot_be_used_closes_the_connection_too(
         self,
         client: httpx.AsyncClient,
