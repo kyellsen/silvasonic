@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from redis import Redis
-from silvasonic.test_utils.built_images import require_image
+from silvasonic.test_utils.built_images import image_of, require_image
 
 from ._system_helpers import (
     DB_PATH_IN_CONTAINER,
@@ -33,9 +33,10 @@ from ._system_helpers import (
 )
 from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE, require_recorder_image
 
-API_IMAGE = "localhost/silvasonic_api:latest"
-AGENT_IMAGE = "localhost/silvasonic_fleet-agent:latest"
-FLEET_IMAGE = "localhost/silvasonic-fleet:latest"
+API_IMAGE = image_of("api")
+AGENT_IMAGE = image_of("fleet-agent")
+#: Not a station service: ``just ci`` builds it under this name (scripts/build.py).
+FLEET_IMAGE = image_of("fleet")
 
 pytestmark = [
     pytest.mark.system,
