@@ -98,7 +98,7 @@
 
 ## 8. Out of Scope
 
-*   **Does NOT** record or store audio (Recorder writes to NVMe).
+*   **Does NOT** record or store audio (the Recorder writes to the local disk).
 *   **Does NOT** transcode audio (Recorder encodes Opus before sending).
 *   **Does NOT** perform analysis (the job of BirdNET and Bats).
 

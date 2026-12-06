@@ -11,8 +11,8 @@
 
 ## 1. The Problem / The Gap
 
-*   **Metadata Gap:** The Recorder writes WAV files to NVMe but has no database access (ADR-0013). Something must scan those files, extract metadata, and register them in the database so analysis workers can find them.
-*   **Storage Exhaustion:** A continuously recording device will eventually fill its NVMe. Without proactive cleanup, the Recorder halts — violating Data Capture Integrity.
+*   **Metadata Gap:** The Recorder writes WAV files to the local disk but has no database access (ADR-0013). Something must scan those files, extract metadata, and register them in the database so analysis workers can find them.
+*   **Storage Exhaustion:** A continuously recording device will eventually fill its disk. Without proactive cleanup, the Recorder halts — violating Data Capture Integrity.
 *   **Centralized Authority:** File deletion must be the exclusive responsibility of a single, auditable service to prevent race conditions and accidental data loss.
 
 ## 2. User Benefit
@@ -38,7 +38,7 @@
     *   **Settled:** once every wanted file is uploaded, the recording gets `recordings.uploaded_at`, unless the Indexer added a file to the row while the batch ran; a file added later clears `uploaded_at` again, so a late processed file still goes up; a recording whose only file was released silent has no successful row in `uploads`. Each attempt records its `stream` (`raw`, `processed`); a retry sends only the files not yet uploaded.
     *   **Paths:** `silvasonic/{station}/{profile}-{hardware_id}/{stream}/{YYYY-MM-DD}/{segment}.flac`; a microphone without a profile is filed as `unprofiled-{hardware_id}`. `{station}` is the last 12 hex digits of `station.id` (`0123456789ab`) and nothing else: the name is not in the path, so two stations of the same name never share a folder and a rename does not move the uploads. Without `station.id` (the Controller's seeder writes it once) nothing goes up, and the worker reports `error: no_station_id`. The FLAC file waits for its upload in `{SILVASONIC_PROCESSOR_DIR}/upload`, never in the Recorder's workspace.
     *   **Targets:** any rclone remote; the house NAS is reached over SFTP, which the Controller's seeder configures from `SILVASONIC_CLOUD_REMOTE_*` (`TYPE=sftp`, `URL=sftp://host[:port]`) with `shell_type = none`. Every attempt is written to `uploads`. One that never reached the remote (timeout, DNS, connection refused) is marked `"kind": "connection"`, one the target refused for lack of space (quota, full disk, HTTP 507) `"kind": "target_full"`; both end the batch and neither counts against the recording. Five recordings refused in a row end the batch too, and their refusals are re-marked `"kind": "target_failing"` so that none of them counts: OpenSSH's SFTP server reports a full disk only as "Failure". A recording that failed three times for itself is held back for 6 h after its last failure, then tried again.
-*   **Janitor:** Enforces retention thresholds by safely deleting files based on NVMe capacity and synchronization state. It also keeps the database file in bounds: it deletes detections older than a configurable horizon in batches and checkpoints the WAL regularly (ADR-0037).
+*   **Janitor:** Enforces retention thresholds by safely deleting files based on disk capacity and synchronization state. It also keeps the database file in bounds: it deletes detections older than a configurable horizon in batches and checkpoints the WAL regularly (ADR-0037).
 
 ### Outputs
 *   **Database Rows:** Inserts metadata into recordings and uploads ledgers. Deletes detections past the retention horizon; rollups are never touched.
@@ -58,7 +58,7 @@
 | **QoS Priority** | `oom_score_adj=300` — Tier 1, above the Recorder (ADR-0020 §2.3) |
 
 > [!IMPORTANT]
-> The Processor is **Tier 1 (Infrastructure)** because the Janitor is critical for system survival — without it, the NVMe fills up and the Recorder halts. Despite being Tier 1, it follows the **Immutable Container** pattern like Tier 2 services (ADR-0019).
+> The Processor is **Tier 1 (Infrastructure)** because the Janitor is critical for system survival — without it, the disk fills up and the Recorder halts. Despite being Tier 1, it follows the **Immutable Container** pattern like Tier 2 services (ADR-0019).
 
 > [!WARNING]
 > The Processor is the **only** service that mounts the Recorder workspace as `:rw` (for Janitor file deletion). All other consumers mount it `:ro,z` per the Consumer Principle (ADR-0009).
@@ -96,7 +96,7 @@
 ## 8. Implementation Details (Domain Specific)
 
 ### Janitor Retention Enforcement
-The Janitor operates in three escalating modes based on the device's overall NVMe utilization limits (ADR-0011):
+The Janitor operates in three escalating modes based on the disk utilization of the workspace's file system, SD card or SSD alike (ADR-0011, ADR-0049):
 
 **Disk use** is a share of the space the services can write, `used / (used + free)` (`silvasonic.core.disk.used_percent`), the measure `df` shows as `Use%` and `GET /storage` reports as `used_percent`. ext4's root reserve (5 % by default) is space no rootless service can write, so it does not count. Until 2026-12-06 the Janitor divided by the total size, reserve included; since then each mode engages earlier, by about the reserve's share of the threshold: on a 5 % reserve Housekeeping starts at 66.5 % of the total size instead of 70 % (3.5 points), Defensive at 76 % instead of 80 %, Panic at 85.5 % instead of 90 %. The thresholds themselves are unchanged. The estimate after a batch and the filesystem fallback's stopping point use the same base.
 

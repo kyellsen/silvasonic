@@ -1,6 +1,6 @@
 # ADR-0040: Storage — What a Station Keeps, Archives and Runs On
 
-> **Status:** Accepted (amended 2026-12-06) • **Date:** 2026-12-05 • **Amends:** [ADR-0011](0011-audio-recording-strategy.md) §6, [ADR-0038](0038-connection-classes-and-upload-path.md) (collection policy) • **Will supersede:** [ADR-0015](0015-nvme-only-storage.md), once §2.6 is decided
+> **Status:** Accepted (amended 2026-12-06) • **Date:** 2026-12-05 • **Amends:** [ADR-0011](0011-audio-recording-strategy.md) §6, [ADR-0038](0038-connection-classes-and-upload-path.md) (collection policy) • §2.6 answered by [ADR-0049](0049-reference-hardware-media-and-platforms.md), which supersedes [ADR-0015](0015-nvme-only-storage.md)
 
 ## 1. Context & Problem
 
@@ -118,13 +118,15 @@ Station 1 as in §1. Station 2's microphone is assumed at **48 kHz, mono, 16 bit
 
 ### 2.6 Hardware floor (as far as measured)
 
+*Answered 2026-12-06 by [ADR-0049](0049-reference-hardware-media-and-platforms.md):* the reference station is a Raspberry Pi 5 with 4 GB and a 256 GB endurance SD card; a Raspberry Pi 5 with 8 GB and an NVMe is the larger configuration. The open questions below are decided there; the figures stay as measured.
+
 *   **NVMe, measured.** The measurement device writes about 120 GB a day, 88 GB of it audio. Its rated endurance against that volume is open.
 *   **RAM, measured once.** Limited to 2 GB, the stack ran five minutes with a stand-in for the bat model, without a kill or a lost segment. A run of hours and the real models are open, so the smallest RAM is not decided.
 *   **SD card for a 48 kHz station: open.** Station 2 may be one. The storage rule needs nothing new for it: the thresholds are shares of the file system, the ring buffer and settling work as on an NVMe, and the Janitor ran on an SD card in Housekeeping and Panic (§2.1). What changes, and what is not measured:
     *   **Days in the ring buffer.** One 48 kHz mono microphone writes 8.3 GB of PCM a day. A 128 GB card holds about 11 days at 70 % and 14 at 90 %, less what the system, its images and the database take, which costs recordings one for one (§2.1). From the 70 % a working archive keeps it at to Panic are about three days, so a target that is down or full costs data after three days; on a 64 GB card after one and a half.
     *   **Endurance.** 8.3 GB of audio a day plus the database's commits and WAL checkpoints on the same card. Whether a card lasts a year of that is not measured; a high-endurance card is the least to start with.
     *   **No ultrasonic microphone on a card.** 66.4 GB of PCM a day fill a 128 GB card to 90 % in under two days.
-    *   Until it is measured, [ADR-0015](0015-nvme-only-storage.md) stands: NVMe only. A station on a card is a deviation from it that Kyell decides.
+    *   ~~Until it is measured, ADR-0015 stands: NVMe only. A station on a card is a deviation from it that Kyell decides.~~ Decided by [ADR-0049](0049-reference-hardware-media-and-platforms.md): a card is the reference station's medium.
 
 ### 2.7 The target: the NAS over SFTP
 
