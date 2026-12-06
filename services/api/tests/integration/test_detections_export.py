@@ -253,6 +253,25 @@ class TestDetectionsExport:
         robin = next(r for r in english if r["species_id"] == "erithacus-rubecula")
         assert robin["common_name"] == "'=HYPERLINK(1)"
 
+    async def test_lang_wins_over_the_header(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``lang`` names the language for a plain link; it wins over ``Accept-Language``."""
+        await _rows(station)
+
+        async def names(params: dict[str, str], language: str) -> set[str]:
+            response = await client.get(
+                EXPORT, params={"format": "csv", **params}, headers={"Accept-Language": language}
+            )
+            assert response.status_code == 200, response.text
+            return {r["common_name"] for r in _csv(response) if r["species_id"] == "turdus-merula"}
+
+        assert await names({"lang": "de"}, "en") == {'Amsel, "schwarz"'}
+        assert await names({"lang": "de-AT"}, "en") == {'Amsel, "schwarz"'}
+        assert await names({"lang": "en"}, "de") == {"Common Blackbird"}
+        assert await names({"lang": "fr"}, "de") == {"Common Blackbird"}  # then English
+        assert await names({}, "de") == {'Amsel, "schwarz"'}
+
     async def test_ndjson_rows_are_the_listed_detections(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
@@ -470,6 +489,8 @@ class TestDetectionsExport:
             ({"format": "csv", "review_state": "maybe"}, "review_state"),
             ({"format": "csv", "from": "2026-11-10T00:00:00Z", "to": "2026-11-09T00:00:00Z"}, "to"),
             ({"format": "csv", "min_confidence": 2}, "min_confidence"),
+            ({"format": "csv", "lang": "de_DE"}, "lang"),
+            ({"format": "csv", "lang": "de, en;q=0.5"}, "lang"),
         ],
     )
     async def test_invalid_parameters(

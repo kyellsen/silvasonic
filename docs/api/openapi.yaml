@@ -817,8 +817,8 @@ paths:
 
         **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
         and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
-        `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the requested
-        language), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+        `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
+        `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
         `review_state`, `corrected_species_id`, `review_note`. Timestamps are RFC 3339 in UTC; an absent
         value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
         `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
@@ -848,6 +848,10 @@ paths:
         - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ReviewStateFilter'}
+        - name: lang
+          in: query
+          description: 'One language tag for `common_name`, as `Accept-Language` names it; wins over that header. A plain link cannot set the header, so a client passes the language of its own interface here. Then English, then the scientific name (see Localisation)'
+          schema: {type: string, pattern: '^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$', examples: [de]}
         - {$ref: '#/components/parameters/AcceptLanguage'}
       responses:
         '200':

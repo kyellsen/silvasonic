@@ -13,15 +13,21 @@ export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 /** The query of `GET /detections/export`, as the contract types it. */
 export type ExportQuery = paths["/detections/export"]["get"]["parameters"]["query"];
 
-/** The export's query for the list of `window` narrowed by `filters`. */
+/**
+ * The export's query for the list of `window` narrowed by `filters`, with
+ * names in `lang`, the app's language: a link cannot set the
+ * `Accept-Language` the client sends, and the browser's may differ.
+ */
 export function exportQuery(
   format: ExportFormat,
   filters: Filters,
   window: TimeWindow,
+  lang: string,
 ): ExportQuery {
   const category = categoryOf(filters.group);
   return {
     format,
+    lang,
     from: window.from.toISOString(),
     to: window.to.toISOString(),
     category: category ? [category] : undefined,

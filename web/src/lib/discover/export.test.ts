@@ -16,8 +16,9 @@ function paramsOf(href: string): URLSearchParams {
 
 describe("exportQuery", () => {
   it("asks for the range alone without a filter", () => {
-    expect(exportQuery("csv", NO_FILTERS, WINDOW)).toEqual({
+    expect(exportQuery("csv", NO_FILTERS, WINDOW, "en")).toEqual({
       format: "csv",
+      lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
       category: undefined,
@@ -35,8 +36,9 @@ describe("exportQuery", () => {
       confidence: 0.7,
       sort: "confidence",
     };
-    expect(exportQuery("ndjson", filters, WINDOW)).toEqual({
+    expect(exportQuery("ndjson", filters, WINDOW, "en")).toEqual({
       format: "ndjson",
+      lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
       category: ["bat"],
@@ -46,17 +48,24 @@ describe("exportQuery", () => {
     });
   });
 
+  it("names the app's language, which a link cannot send as a header", () => {
+    expect(exportQuery("csv", NO_FILTERS, WINDOW, "de").lang).toBe("de");
+    const params = paramsOf(exportHref(exportQuery("csv", NO_FILTERS, WINDOW, "de")));
+    expect(params.get("lang")).toBe("de");
+  });
+
   it("does not depend on the order of the list", () => {
-    const newest = exportQuery("csv", NO_FILTERS, WINDOW);
-    expect(exportQuery("csv", { ...NO_FILTERS, sort: "oldest" }, WINDOW)).toEqual(newest);
+    const newest = exportQuery("csv", NO_FILTERS, WINDOW, "en");
+    expect(exportQuery("csv", { ...NO_FILTERS, sort: "oldest" }, WINDOW, "en")).toEqual(newest);
   });
 });
 
 describe("exportHref", () => {
   it("is an address of the export on the page's own origin", () => {
-    const params = paramsOf(exportHref(exportQuery("csv", NO_FILTERS, WINDOW)));
+    const params = paramsOf(exportHref(exportQuery("csv", NO_FILTERS, WINDOW, "en")));
     expect(Object.fromEntries(params)).toEqual({
       format: "csv",
+      lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
     });
@@ -76,7 +85,7 @@ describe("exportHref", () => {
   });
 
   it("encodes the time range for the address", () => {
-    const href = exportHref(exportQuery("csv", NO_FILTERS, WINDOW));
+    const href = exportHref(exportQuery("csv", NO_FILTERS, WINDOW, "en"));
     expect(href).toContain("from=2026-12-01T00%3A00%3A00.000Z");
   });
 });
