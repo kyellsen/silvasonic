@@ -84,8 +84,8 @@ async def admin(server: FleetServer) -> AsyncIterator[httpx.AsyncClient]:
 
 @pytest.fixture
 async def public(server: FleetServer) -> AsyncIterator[httpx.AsyncClient]:
-    """The public listener over the same server and build."""
-    async with _client(public_app(server)) as http:
+    """The public listener over the same server and build, its server running."""
+    async with server.running(), _client(public_app(server)) as http:
         yield http
 
 

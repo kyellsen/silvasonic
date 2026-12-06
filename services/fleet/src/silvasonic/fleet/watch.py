@@ -22,6 +22,12 @@ channel is down, waits and does not stop the watch.  Once one has waited
 
 The database is written in short transactions and never while a message
 travels: a slow channel must not make a station's report wait.
+
+When the server stops, the pass under way and the database work of the
+round end first; only the wait for a channel is cancelled.  A task cancelled
+while the database driver opens a connection leaves that connection open:
+the driver's thread goes on alone and later posts its result to an event
+loop that may be closed by then.
 """
 
 import asyncio
@@ -146,6 +152,9 @@ class Watch:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._sending: asyncio.Task[None] | None = None
+        #: The message the round hands a channel now; the one thing :meth:`stop` cancels.
+        self._notifying: asyncio.Task[None] | None = None
+        self._stopping = False
         #: Whether a pass ended while a round ran: then the round goes once more.
         self._send_again = False
         self._last_pass = time.monotonic()
@@ -194,8 +203,11 @@ class Watch:
         waiting = 0
         error = ""
         for position, item in enumerate(due):
+            if self._stopping:
+                return
             try:
-                await self._notifier.send(item.message)
+                if not await self._notify(item.message):
+                    return
             except ChannelsRestingError as exc:
                 # No channel is asked now; the rest wait for a later round.
                 waiting, error = waiting + len(due) - position, str(exc)
@@ -218,9 +230,27 @@ class Watch:
             logger.info("fleet.messages_delivered_again", sent=len(due), waited_s=waited_s)
             self._undelivered_since = None
 
+    async def _notify(self, message: Message) -> bool:
+        """Hand ``message`` to the notifier; ``False`` when :meth:`stop` cut the wait short.
+
+        The notifier's errors pass through.
+        """
+        self._notifying = notifying = asyncio.create_task(self._notifier.send(message))
+        try:
+            await asyncio.wait({notifying})
+        except asyncio.CancelledError:
+            notifying.cancel()
+            raise
+        finally:
+            self._notifying = None
+        if notifying.cancelled():
+            return False
+        notifying.result()
+        return True
+
     async def run(self) -> None:
-        """Pass after pass until cancelled; a pass that fails does not end the watch."""
-        while True:
+        """Pass after pass until :meth:`stop`; a pass that fails does not end the watch."""
+        while not self._stopping:
             try:
                 await self.judge_once()
             except Exception:
@@ -229,6 +259,8 @@ class Watch:
                 logger.exception("fleet.watch_pass_failed")
             else:
                 self._last_pass = time.monotonic()
+            if self._stopping:
+                return
             # Messages already due leave even after a pass that failed.
             self._start_sending()
             with contextlib.suppress(TimeoutError):
@@ -256,21 +288,28 @@ class Watch:
                 if self._undelivered_since is None:
                     self._undelivered_since = self._clock()
                 return
-            if not self._send_again:
+            if not self._send_again or self._stopping:
                 return
 
     def start(self) -> None:
         """Begin the passes as a task of the running event loop."""
         self._last_pass = time.monotonic()
+        self._stopping = False
         self._task = asyncio.create_task(self.run(), name="fleet-watch")
 
     async def stop(self) -> None:
-        """End the passes and the round of sending that runs."""
-        for task in (self._task, self._sending):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        """End the passes and the round of sending once their database work is done.
+
+        A pass and the database work of a round are short (the busy timeout
+        bounds them); a channel may hang, so its wait alone is cancelled, and
+        the message stays due.  Cancelled itself, it cancels both tasks.
+        """
+        self._stopping = True
+        self._wake.set()
+        if self._notifying is not None:
+            self._notifying.cancel()
+        tasks = [task for task in (self._task, self._sending) if task is not None]
+        await asyncio.gather(*tasks)
         self._task = self._sending = None
 
     def wake(self) -> None:
