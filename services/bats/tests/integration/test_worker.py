@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 import soundfile as sf
@@ -517,10 +517,13 @@ class TestModelRow:
             rows = list((await session.execute(select(AnalysisModel))).scalars())
         assert [row.id for row in rows] == ["fake-bat-0-0-abababab"]
 
-    async def test_a_conflicting_row_stops_the_worker_before_it_claims(
+    async def test_a_conflicting_row_holds_the_worker_before_it_claims(
         self, tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
     ) -> None:
-        """A row that says another licence: no recording is claimed, no result stored."""
+        """A row that says another licence: no recording is claimed, no result stored.
+
+        The worker holds unhealthy until it is stopped; the stop is requested first.
+        """
         model = fake_classifier({PIPISTRELLE: 0.9})
         async with get_session() as session:
             session.add(AnalysisModel(**{**model_row(model.provenance), "license": "Apache-2.0"}))
@@ -532,8 +535,8 @@ class TestModelRow:
         )
 
         service = _service(tmp_path, model)
-        with patch("asyncio.sleep", new=AsyncMock()):
-            await service.run()
+        service._shutdown_event.set()
+        await service.run()
 
         assert "bats" not in await station.state(calls)
         assert await _detections() == []
