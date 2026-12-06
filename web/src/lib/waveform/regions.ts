@@ -39,3 +39,15 @@ export function withAlpha(hex: string, alpha: number): string {
   const byte = Math.round(Math.min(1, Math.max(0, alpha)) * 255);
   return `${hex.slice(0, 7)}${byte.toString(16).padStart(2, "0")}`;
 }
+
+/**
+ * A stretch at least `shortest` seconds wide, so that a finger finds it:
+ * widened around its middle and kept inside the recording.
+ */
+export function widened(stretch: Stretch, shortest: number, duration: number): Stretch {
+  const width = Math.min(shortest, duration);
+  if (stretch.end - stretch.start >= width) return stretch;
+  const middle = (stretch.start + stretch.end) / 2;
+  const start = Math.min(Math.max(0, middle - width / 2), duration - width);
+  return { ...stretch, start, end: start + width };
+}

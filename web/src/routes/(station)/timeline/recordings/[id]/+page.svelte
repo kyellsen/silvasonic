@@ -20,6 +20,7 @@ import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -31,6 +32,7 @@ import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
 import { audioGone, audioOf } from "#lib/timeline/audio.ts";
+import { WAVEFORM_MAX_BYTES, waveformPlan } from "#lib/waveform/plan.ts";
 import { stretchesOf } from "#lib/waveform/regions.ts";
 import Waveform from "#lib/waveform/Waveform.svelte";
 import { page } from "$app/state";
@@ -71,17 +73,15 @@ let picked = $derived(
   selection.current?.kind === "detection" ? selection.current.detection.id : null,
 );
 
-/** The rate of the file a recording is heard in: the standard format's, else the raw one's. */
-function rateOf(data: Schemas["Recording"], src: string): number {
-  return data.processed?.audio_url === src
-    ? data.processed.sample_rate_hz
-    : data.raw.sample_rate_hz;
-}
-
+/**
+ * Plays the recording from a place, in seconds. While its file is the one
+ * the player has, the playback moves there, even before the file is read,
+ * and starts again if it was paused.
+ */
 function listen(data: Schemas["Recording"], src: string, from: number): void {
   if (player.track?.src === src && !player.failed) {
-    player.seek(from / data.duration_s);
-    if (!player.playing) player.toggle();
+    player.seekTo(from);
+    if (player.paused) player.toggle();
     return;
   }
   player.play({ ...recordingCaption(data), src, detection: null, recording: data }, from);
@@ -116,21 +116,35 @@ function pick(detection: Schemas["Detection"]): void {
     <div class="grid gap-3.5" data-testid="recording-page">
       <Panel title={m.recording_sound()}>
         {#if src}
+          {@const plan = waveformPlan(data, src)}
           <div class="space-y-4">
             <Button onclick={() => listen(data, src, 0)}>
               <Play aria-hidden="true" />{m.recording_play()}
             </Button>
             <!-- Indented by the spectrogram's frequency axis, so both share one time axis. -->
             <div class="ml-[2.375rem]">
-              <Waveform
-                recording={data}
-              {src}
-              sampleRate={rateOf(data, src)}
-              stretches={stretchesOf(detections, data)}
-              selected={picked}
-              onplay={(from) => listen(data, src, from)}
-                onpick={pick}
-              />
+              {#if plan.kind === "draw"}
+                <Waveform
+                  recording={data}
+                  {src}
+                  sampleRate={plan.rate}
+                  stretches={stretchesOf(detections, data)}
+                  selected={picked}
+                  onplay={(from) => listen(data, src, from)}
+                  onpick={pick}
+                />
+                {#if plan.ultrasound}
+                  <p class="mt-1 text-xs text-muted-foreground" data-testid="waveform-ultrasound">
+                    {m.waveform_ultrasound()}
+                  </p>
+                {/if}
+              {:else}
+                <p class="text-sm text-muted-foreground" data-testid="waveform-skipped">
+                  {plan.reason === "too_large"
+                    ? m.waveform_too_large({ size: formatBytes(WAVEFORM_MAX_BYTES, i18n.locale) })
+                    : m.waveform_no_length()}
+                </p>
+              {/if}
             </div>
             {#key data.id}<Spectrogram recording={data} height={240} />{/key}
           </div>

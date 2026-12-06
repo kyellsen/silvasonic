@@ -5,8 +5,10 @@
 // is the app's one player (lib/shell/player.svelte.ts): a click on the
 // waveform plays the recording from there, or moves the playback while it
 // plays, and the cursor follows the player. A click on a stretch picks its
-// detection. The file is decoded at its own sample rate up to 96 kHz, the
-// most both browsers take, so the 48 kHz format is drawn as it is.
+// detection; a stretch is at least a fingertip wide. Whether the file is
+// read at all, and at which rate it is decoded, is lib/waveform/plan.ts's.
+// A file that does not arrive in time, or no longer exists (`410`), ends the
+// waveform with a sentence that says so.
 
 import themes from "arbo-design/echarts.json";
 import { untrack } from "svelte";
@@ -14,7 +16,8 @@ import type { Schemas } from "#lib/api/client.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { player } from "#lib/shell/player.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
-import { type Stretch, withAlpha } from "./regions.ts";
+import { WAVEFORM_TIMEOUT_MS } from "./plan.ts";
+import { type Stretch, widened, withAlpha } from "./regions.ts";
 
 let {
   recording,
@@ -29,7 +32,7 @@ let {
   recording: Schemas["Recording"];
   /** The file drawn and played: the one the player is given. */
   src: string;
-  /** The sample rate of that file, in Hz. */
+  /** The rate the file is decoded at, in Hz (plan.ts). */
   sampleRate: number;
   stretches: readonly Stretch[];
   /** The detection picked, drawn stronger. */
@@ -40,7 +43,10 @@ let {
   onpick: (detection: Schemas["Detection"]) => void;
 } = $props();
 
-type Phase = "loading" | "ok" | "failed";
+type Phase = "loading" | "ok" | "gone" | "failed";
+
+/** The narrowest stretch drawn, in CSS pixels: a point detection is still tapped. */
+const MIN_STRETCH_PX = 8;
 
 type WaveSurfer = import("wavesurfer.js").default;
 type Regions = import("wavesurfer.js/dist/plugins/regions.esm.js").default;
@@ -49,9 +55,8 @@ let host = $state<HTMLDivElement | null>(null);
 let phase = $state<Phase>("loading");
 let surfer = $state.raw<WaveSurfer | null>(null);
 let regions = $state.raw<Regions | null>(null);
-
-/** The highest decoding rate both browsers take for an AudioContext. */
-const MAX_DECODE_RATE = 96_000;
+/** The drawn width in CSS pixels, for the narrowest stretch. */
+let width = $state(0);
 
 let playing = $derived(player.track?.src === src);
 let colours = $derived.by(() => {
@@ -69,12 +74,15 @@ $effect(() => {
   const element = host;
   const file = src;
   const duration = recording.duration_s;
-  const rate = Math.min(MAX_DECODE_RATE, sampleRate);
+  const rate = sampleRate;
   // Read once: a new colour scheme recolours the waveform, it does not read the file again.
   const start = untrack(() => ({ ...colours, height }));
   if (!element) return;
   let made: WaveSurfer | null = null;
   let cancelled = false;
+  // Wavesurfer reads the file with this signal: a time limit, and the end of the page.
+  const reading = new AbortController();
+  const limit = setTimeout(() => reading.abort(), WAVEFORM_TIMEOUT_MS);
   phase = "loading";
   void Promise.all([
     import("wavesurfer.js"),
@@ -100,12 +108,16 @@ $effect(() => {
       progressColor: start.progress,
       cursorColor: start.cursor,
       plugins: [plugin],
+      fetchParams: { signal: reading.signal },
     });
     made.on("ready", () => {
+      clearTimeout(limit);
       if (!cancelled) phase = "ok";
     });
-    made.on("error", () => {
-      if (!cancelled) phase = "failed";
+    made.on("error", (error) => {
+      clearTimeout(limit);
+      // Wavesurfer names the answer's status in its message: "Failed to fetch …: 410 (Gone)".
+      if (!cancelled) phase = /:\s*410\b/.test(String(error?.message ?? error)) ? "gone" : "failed";
     });
     made.on("interaction", (seconds) => onplay(seconds));
     plugin.on("region-clicked", (region, event) => {
@@ -118,6 +130,8 @@ $effect(() => {
   });
   return () => {
     cancelled = true;
+    clearTimeout(limit);
+    reading.abort();
     made?.destroy();
     surfer = null;
     regions = null;
@@ -137,8 +151,10 @@ $effect(() => {
 $effect(() => {
   const plugin = regions;
   if (!plugin || phase !== "ok") return;
+  const duration = recording.duration_s;
+  const shortest = width > 0 ? (MIN_STRETCH_PX / width) * duration : 0;
   plugin.clearRegions();
-  for (const stretch of stretches) {
+  for (const stretch of stretches.map((item) => widened(item, shortest, duration))) {
     plugin.addRegion({
       id: stretch.id,
       start: stretch.start,
@@ -161,6 +177,7 @@ $effect(() => {
   <div class="relative overflow-hidden rounded-md border bg-card" style:min-height="{height + 2}px">
     <div
       bind:this={host}
+      bind:clientWidth={width}
       class:invisible={phase !== "ok"}
       class:cursor-pointer={phase === "ok"}
       role="img"
@@ -171,7 +188,11 @@ $effect(() => {
         class="absolute inset-0 flex items-center justify-center px-3 text-center text-sm text-muted-foreground"
         aria-busy={phase === "loading"}
       >
-        {phase === "loading" ? m.state_loading() : m.waveform_failed()}
+        {phase === "loading"
+          ? m.state_loading()
+          : phase === "gone"
+            ? m.spectrogram_gone()
+            : m.waveform_failed()}
       </p>
     {/if}
   </div>
