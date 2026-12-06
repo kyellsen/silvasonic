@@ -5,6 +5,7 @@ requires-python = "==3.14.*"
 [manifest]
 members = [
     "silvasonic",
+    "silvasonic-analysis",
     "silvasonic-api",
     "silvasonic-apikit",
     "silvasonic-bats",
@@ -2045,6 +2046,7 @@ name = "silvasonic"
 version = "0.9.2"
 source = { virtual = "." }
 dependencies = [
+    { name = "silvasonic-analysis" },
     { name = "silvasonic-api" },
     { name = "silvasonic-apikit" },
     { name = "silvasonic-bats" },
@@ -2098,6 +2100,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "silvasonic-analysis", editable = "packages/analysis" },
     { name = "silvasonic-api", editable = "services/api" },
     { name = "silvasonic-apikit", editable = "packages/apikit" },
     { name = "silvasonic-bats", editable = "services/bats" },
@@ -2148,6 +2151,16 @@ dev = [
     { name = "yamlfix", specifier = ">=1.19.1" },
     { name = "zizmor", specifier = ">=1.32,<1.33" },
 ]
+
+[[package]]
+name = "silvasonic-analysis"
+source = { editable = "packages/analysis" }
+dependencies = [
+    { name = "silvasonic-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
 
 [[package]]
 name = "silvasonic-api"
