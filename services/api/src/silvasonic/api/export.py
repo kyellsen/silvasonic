@@ -26,22 +26,36 @@ request arrived and was not deleted since.
 the limit (:class:`~silvasonic.api.pagination.TooManyRowsError`), raises out of
 the stream: the server drops the connection without the terminating chunk,
 and the client reports a failed download instead of keeping a short file.
+
+**One at a time.**  The station streams one export at a time
+(:class:`ExportSlot`): a second request is answered ``429`` while the first
+streams.  Two would compete for the CPU and the database with the
+analyzers and the dashboard, and each holds a connection while a chunk is
+read.  The slot is free again when the transfer ends, also when the client
+goes away in the middle (:class:`SlotResponse`).
 """
 
 import csv
 import io
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import anyio
 import structlog
+from fastapi.responses import StreamingResponse
 from silvasonic.api.pagination import TooManyRowsError
+from silvasonic.api.problems import ApiError
 from silvasonic.core.schemas import api as v1
+from starlette.types import Receive, Scope, Send
 
 logger = structlog.get_logger()
 
 #: Detections read per chunk, in one short read transaction.
 CHUNK_ROWS = 1000
+
+#: ``Retry-After`` of the ``429`` while another export streams, in seconds.
+RETRY_AFTER_S = 10
 
 #: From this many matches on, the chunks walk the time index (``in_time_order``).
 #: Below it a filter's own index is as fast or faster: a chunk re-reads and
@@ -127,6 +141,61 @@ FORMATS: dict[str, FileFormat] = {
     "csv": FileFormat("text/csv; charset=utf-8; header=present", "csv", encode_csv),
     "ndjson": FileFormat("application/x-ndjson", "ndjson", encode_ndjson),
 }
+
+
+class ExportSlot:
+    """The one export the station streams at a time."""
+
+    def __init__(self) -> None:
+        """A free slot."""
+        self._slot = anyio.Semaphore(1)
+
+    def take(self) -> Callable[[], None]:
+        """Take the slot, or refuse; returns its release, safe to call more than once.
+
+        Raises:
+            ApiError: 429 ``rate_limited`` while another export holds it.
+        """
+        try:
+            self._slot.acquire_nowait()
+        except anyio.WouldBlock:
+            raise ApiError(
+                429,
+                "rate_limited",
+                "The station is streaming another export; try again when it has finished.",
+                headers={"Retry-After": str(RETRY_AFTER_S)},
+            ) from None
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._slot.release()
+
+        return release
+
+
+class SlotResponse(StreamingResponse):
+    """A streamed export that releases its slot when the transfer ends, however it ends.
+
+    Starlette cancels the stream when the client disconnects, also in the
+    middle of a chunk's query; the ``finally`` runs then too.
+    """
+
+    def __init__(
+        self, content: AsyncIterable[bytes], *, release: Callable[[], None], **kwargs: Any
+    ) -> None:
+        """Stream ``content``; call ``release`` once the response is done."""
+        super().__init__(content, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Send the response, then release the slot."""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
 
 
 async def encode_chunks(

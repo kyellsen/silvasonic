@@ -3,24 +3,29 @@
 import csv
 import io
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
+from fastapi import FastAPI
 from silvasonic.api.app import create_app
-from silvasonic.api.export import CSV_COLUMNS
+from silvasonic.api.export import CSV_COLUMNS, RETRY_AFTER_S
 from silvasonic.api.pagination import TooManyRowsError
 from silvasonic.api.routes import detections as detections_route
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import Detection, Microphone, Recording
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.test_utils.analysis_models import TEST_MODEL
-from sqlalchemy import update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.pool import QueuePool
+from starlette.types import Message, Scope
 
 from ._factories import T0, StaticStatus, Station, detection, microphone, recording, species
 
@@ -96,6 +101,86 @@ def _between_chunks(monkeypatch: pytest.MonkeyPatch, write: Callable[[], Awaitab
         return chunks()
 
     monkeypatch.setattr(detections_route, "fetch_chunks", wrapped)
+
+
+class Gate:
+    """``app.state.sessions`` that holds its ``hold``-th session in a query until ``go``.
+
+    The route's own session (the count) is the first; the first chunk's is
+    the second.
+    """
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], *, hold: int) -> None:
+        """Open sessions from ``sessions``; hold the ``hold``-th."""
+        self._sessions = sessions
+        self._hold = hold
+        self._opened = 0
+        self.holding = anyio.Event()
+        self.go = anyio.Event()
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncGenerator[AsyncSession]:
+        self._opened += 1
+        number = self._opened
+        async with self._sessions() as session:
+            if number == self._hold:
+                await session.execute(text("SELECT 1"))  # a pooled connection is held
+                self.holding.set()
+                await self.go.wait()
+            yield session
+
+
+@dataclass
+class Api:
+    """The app, a client of it and its read pool."""
+
+    app: FastAPI
+    client: httpx.AsyncClient
+    pool: QueuePool
+
+    def gate(self, *, hold: int = 2) -> Gate:
+        """Put a :class:`Gate` in front of the app's sessions."""
+        gate = Gate(self.app.state.sessions, hold=hold)
+        self.app.state.sessions = gate
+        return gate
+
+
+@pytest.fixture
+async def api(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> AsyncIterator[Api]:
+    """The API on the test's database, with the app and its pool at hand."""
+    reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+    )
+    app = create_app(settings, engine=reader, status_source=status)
+    pool = reader.sync_engine.pool
+    assert isinstance(pool, QueuePool)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        yield Api(app, http, pool)
+    await reader.dispose()
+
+
+def _export_scope(query: bytes) -> Scope:
+    """A raw ASGI request for the export, as a server hands it over."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": EXPORT,
+        "raw_path": EXPORT.encode(),
+        "query_string": query,
+        "headers": [(b"host", b"station")],
+        "client": ("127.0.0.1", 1),
+        "server": ("station", 80),
+        "root_path": "",
+    }
 
 
 @pytest.fixture
@@ -306,6 +391,60 @@ class TestDetectionsExport:
         params = {"format": "csv", "category": "bird", "review_state": "unreviewed"}
         with pytest.raises(TooManyRowsError):
             await limited.get(EXPORT, params=params)
+
+    async def test_one_export_at_a_time(self, api: Api, station: Station) -> None:
+        """While one export streams another is refused with 429; after it, the next one runs."""
+        await _rows(station)
+        gate = api.gate()
+        first: list[httpx.Response] = []
+        busy: list[httpx.Response] = []
+
+        async def export() -> None:
+            first.append(await api.client.get(EXPORT, params={"format": "csv"}))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(export)
+            with anyio.fail_after(5):
+                await gate.holding.wait()
+            busy.append(await api.client.get(EXPORT, params={"format": "ndjson"}))
+            gate.go.set()
+        [refused] = busy
+        assert refused.status_code == 429
+        assert refused.headers["content-type"] == "application/problem+json"
+        assert refused.headers["Retry-After"] == str(RETRY_AFTER_S)
+        assert refused.json()["code"] == "rate_limited"
+        assert first[0].status_code == 200
+        assert len(_csv(first[0])) == 5
+        again = await api.client.get(EXPORT, params={"format": "csv"})
+        assert again.status_code == 200
+        assert api.pool.checkedout() == 0
+
+    async def test_a_client_that_goes_away_frees_the_slot(self, api: Api, station: Station) -> None:
+        """The client disconnects while a chunk is read: slot and connection are free again."""
+        await _rows(station)
+        gate = api.gate()
+        requested = False
+        sent: list[str] = []
+
+        async def receive() -> Message:
+            nonlocal requested
+            if not requested:
+                requested = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await gate.holding.wait()  # the first chunk's query is running
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            sent.append(message["type"])
+
+        with anyio.fail_after(5):
+            await api.app(_export_scope(b"format=csv"), receive, send)
+        assert sent == ["http.response.start"]
+        assert api.pool.checkedout() == 0
+        gate.go.set()
+        again = await api.client.get(EXPORT, params={"format": "csv"})
+        assert again.status_code == 200
+        assert len(_csv(again)) == 5
 
     async def test_limit(self, limited: httpx.AsyncClient, station: Station) -> None:
         """More matches than the limit: 422 before any byte; at the limit the file is whole."""
