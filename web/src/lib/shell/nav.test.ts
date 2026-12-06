@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { entryOf, MORE_ENTRIES, NAV_GROUPS, TABS, visible } from "./nav.ts";
+import {
+  DISCOVER_TABS,
+  entryOf,
+  MORE_ENTRIES,
+  NAV_GROUPS,
+  selectables,
+  speciesPath,
+  TABS,
+  visible,
+} from "./nav.ts";
 
 describe("navigation (web_interface_shell.md §8)", () => {
   it("finds the entry of a path, and of a sub-page", () => {
@@ -26,6 +35,22 @@ describe("navigation (web_interface_shell.md §8)", () => {
   it("has the five tabs of the phone shell, the overview as Today", () => {
     expect(TABS.map((entry) => entry.id)).toEqual(["today", "discover", "live", "station", "more"]);
     expect(TABS[0]?.path).toBe("/");
+  });
+
+  it("has the tabs of Discover inside Discover, the species index above the species pages", () => {
+    expect(DISCOVER_TABS.map((tab) => tab.path)).toEqual([
+      "/discover",
+      "/discover/species",
+      "/discover/statistics",
+    ]);
+    for (const tab of DISCOVER_TABS) expect(entryOf(tab.path)?.id).toBe("discover");
+    expect(speciesPath("turdus-merula").startsWith(`${DISCOVER_TABS[1].path}/`)).toBe(true);
+  });
+
+  it("names what a tab of Discover lets the user select", () => {
+    expect(selectables("/discover")).toHaveLength(1);
+    expect(selectables("/discover/statistics")).toHaveLength(2);
+    expect(selectables("/discover/species")).toEqual([]);
   });
 
   it("lists under More every menu entry that is no tab", () => {
