@@ -19,6 +19,7 @@ from silvasonic.fleet.routes import reports as reports_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._support import PREFIX, Contract, FakeClock, bearer, build_report, iso, new_station_id
@@ -823,6 +824,32 @@ class TestClientsThatHoldTheServer:
 
         assert str(response.status_code) == status
         assert response.headers["connection"] == "close"
+
+
+    async def test_a_database_that_cannot_be_used_closes_the_connection_too(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The token's lookup comes before the body, so its 503 is a refusal like the others."""
+
+        async def locked(*_: Any) -> None:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+        monkeypatch.setattr(reports_route, "find_token", locked)
+
+        response = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+
+        assert response.status_code == 503
+        assert response.json()["code"] == "database_unavailable"
+        assert response.headers["connection"] == "close"
+        contract.assert_conforms(response)
 
 
 def _post_raw(client: httpx.AsyncClient, secret: str, body: str | bytes) -> Any:
