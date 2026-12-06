@@ -2,13 +2,14 @@
 
 ``just ci`` runs the Station app's gate (``pnpm run gate`` in web/) as a stage
 of its own. Without pnpm or node it fails; skipping it takes SILVASONIC_WEB_GATE=skip,
-which the summary names. A stage whose tool may be missing (hadolint for the
-Containerfile Lint) says so as WARN instead of passing without having checked
-anything.
+which the summary names. A stage whose tool may be missing (hadolint and
+ansible-lint for the Containerfile Lint) says so as WARN instead of passing
+without having checked anything.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -26,7 +27,7 @@ def _done(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
 
 
 def _which(*missing: str):  # noqa: ANN202 - a stand-in for shutil.which
-    return lambda tool: None if tool in missing else f"/usr/bin/{tool}"
+    return lambda tool, path=None: None if tool in missing else f"/usr/bin/{tool}"
 
 
 @pytest.fixture(autouse=True)
@@ -148,6 +149,122 @@ class TestContainerfileLintWithoutHadolint:
             patch("ci.subprocess.run", return_value=_done(0)),
         ):
             assert ci._stage_containerfile_lint() is None
+
+
+def _tool(directory: Path, name: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    tool = directory / name
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    return tool
+
+
+@pytest.mark.unit
+class TestAnsibleLintInTheLintStage:
+    """Linted like the Containerfiles: red on a finding, WARN without the tool."""
+
+    def test_the_playbook_is_linted_offline_from_the_project_root(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", return_value=_done(0)) as run,
+        ):
+            assert ci._stage_containerfile_lint() is None
+        lint = [c for c in run.call_args_list if "ansible-lint" in c.args[0][0]]
+        assert [c.args[0] for c in lint] == [
+            ["/usr/bin/ansible-lint", "--offline", "deploy/prototype/station.yml"]
+        ]
+        assert lint[0].kwargs == {"cwd": ci.PROJECT_ROOT}
+
+    def test_every_linted_playbook_exists(self) -> None:
+        """A renamed playbook would otherwise only show as a red stage."""
+        assert ci.ANSIBLE_PLAYBOOKS
+        for playbook in ci.ANSIBLE_PLAYBOOKS:
+            assert (ci.PROJECT_ROOT / playbook).is_file(), playbook
+
+    def test_a_finding_fails_the_stage(self) -> None:
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+            return _done(2 if "ansible-lint" in cmd[0] else 0)
+
+        with (
+            patch("ci.shutil.which", side_effect=_which()),
+            patch("ci.subprocess.run", side_effect=run),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            ci._stage_containerfile_lint()
+        assert exit_info.value.code == 1
+
+    def test_missing_ansible_lint_is_a_named_warning(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which("ansible-lint")),
+            patch("ci.subprocess.run", return_value=_done(0)) as run,
+        ):
+            note = ci._stage_containerfile_lint()
+        assert note == StageNote("ansible-lint not found")
+        assert not [c for c in run.call_args_list if "ansible-lint" in c.args[0][0]]
+
+    def test_every_missing_tool_is_named(self) -> None:
+        with (
+            patch("ci.shutil.which", side_effect=_which("hadolint", "ansible-lint")),
+            patch("ci.subprocess.run", return_value=_done(0)),
+        ):
+            note = ci._stage_containerfile_lint()
+        assert note == StageNote("hadolint and ansible-lint not found")
+
+    def test_a_finding_wins_over_a_missing_tool(self) -> None:
+        """Red, not WARN: hadolint is missing and ansible-lint has a finding."""
+        with (
+            patch("ci.shutil.which", side_effect=_which("hadolint")),
+            patch("ci.subprocess.run", return_value=_done(2)),
+            pytest.raises(SystemExit),
+        ):
+            ci._stage_containerfile_lint()
+
+
+@pytest.mark.unit
+class TestFindTool:
+    """Homebrew's bin is not on every PATH: the tool is found there, PATH stays as it is."""
+
+    def test_path_is_searched_first(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        on_path = _tool(tmp_path / "on-path", "ansible-lint")
+        _tool(tmp_path / "brew", "ansible-lint")
+        monkeypatch.setenv("PATH", str(on_path.parent))
+        monkeypatch.setattr(ci, "EXTRA_TOOL_DIRS", (str(tmp_path / "brew"),))
+        assert ci._find_tool("ansible-lint") == str(on_path)
+
+    def test_a_tool_off_path_is_found_in_the_extra_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        in_brew = _tool(tmp_path / "brew", "ansible-lint")
+        (tmp_path / "empty").mkdir()
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr(ci, "EXTRA_TOOL_DIRS", (str(in_brew.parent),))
+        assert ci._find_tool("ansible-lint") == str(in_brew)
+        assert os.environ["PATH"] == str(tmp_path / "empty"), "PATH was changed"
+
+    def test_a_file_that_cannot_be_run_is_no_tool(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _tool(tmp_path / "brew", "ansible-lint").chmod(0o644)
+        (tmp_path / "empty").mkdir()
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr(ci, "EXTRA_TOOL_DIRS", (str(tmp_path / "brew"),))
+        assert ci._find_tool("ansible-lint") is None
+
+    def test_the_stage_runs_the_tool_by_the_path_it_was_found_at(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Off PATH the bare name would not start: the stage calls the full path."""
+        in_brew = _tool(tmp_path / "brew", "ansible-lint")
+        (tmp_path / "empty").mkdir()
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr(ci, "EXTRA_TOOL_DIRS", (str(in_brew.parent),))
+        with patch("ci.subprocess.run", return_value=_done(0)) as run:
+            note = ci._stage_containerfile_lint()
+        assert note == StageNote("hadolint and podman-compose not found")
+        assert [c.args[0] for c in run.call_args_list] == [
+            [str(in_brew), "--offline", "deploy/prototype/station.yml"]
+        ]
+        assert "env" not in run.call_args.kwargs
 
 
 @pytest.mark.unit
