@@ -15,16 +15,19 @@ import { formatDay, formatTime, formatWindow } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
-import { selection } from "#lib/shell/selection.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 import { sumCoverage, type TimelineBar, timelineBars } from "./buckets.ts";
 
 let {
   timeline,
   coverage,
+  scope,
 }: {
   timeline: QueryState<Schemas["DetectionTimeline"]>;
   /** Left out where the card shows one species: the coverage is the station's. */
   coverage?: QueryState<Schemas["RecordingCoverage"]>;
+  /** What the counts cover, for the inspector, where the page narrows them. */
+  scope?: PeriodScope;
 } = $props();
 
 let bars = $derived<TimelineBar[]>(
@@ -71,6 +74,7 @@ function select(index: number): void {
     window: bar.window,
     detectionCount: bar.detectionCount,
     speciesCount: bar.speciesCount,
+    scope,
   });
 }
 

@@ -16,6 +16,7 @@ from silvasonic.core.crypto import encrypt_value, generate_key
 from silvasonic.core.schemas.settings import SyncSettings
 from silvasonic.processor.modules.rclone_client import RcloneClient
 from testcontainers.community.minio import MinioContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 
 log = structlog.get_logger()
 
@@ -33,11 +34,38 @@ MINIO_IMAGE = (
     "@sha256:053a21cc9dcf3db9f997b5f77f5b5b2973a754631e5369d27aea6341e151d790"
 )
 
+# Seconds MinIO may take from container start until it serves buckets. Beside
+# a repo-wide integration run it took under 1 s, held to 3 % of one CPU core
+# 12.5 s (2026-12-06); the budget is five times that starved start. After it
+# the fixture fails with the endpoint and the container's log, instead of a
+# bare pytest timeout.
+MINIO_STARTUP_BUDGET_S = 60
+
+# Seconds for the test itself: the default per test in pyproject.toml.
+TEST_BODY_BUDGET_S = 30
+
+# Whichever test asks for `minio_container` first pays for its start, so every
+# test of this module gets the start budget on top of its own.
+pytestmark = pytest.mark.timeout(MINIO_STARTUP_BUDGET_S + TEST_BODY_BUDGET_S)
+
 
 @pytest.fixture(scope="session")
 def minio_container() -> Generator[MinioContainer]:
-    """Provide a real, ephemeral MinIO S3 bucket for the session."""
-    with MinioContainer(image=MINIO_IMAGE) as container:
+    """Provide a real, ephemeral MinIO S3 bucket for the session.
+
+    MinioContainer waits for ``/minio/health/live``. That endpoint and
+    ``/minio/health/ready`` answer 200 while the server still calls itself
+    offline; the S3 API then answers 503 with ``Retry-After: 60``, and the
+    MinIO client sleeps that minute before it retries. Only
+    ``/minio/health/cluster`` answers 503 until buckets are served.
+    """
+    container = MinioContainer(image=MINIO_IMAGE)
+    container.waiting_for(
+        HttpWaitStrategy(container.port, "/minio/health/cluster")
+        .with_startup_timeout(MINIO_STARTUP_BUDGET_S)
+        .with_poll_interval(0.2)
+    )
+    with container:
         container.get_client().make_bucket(BUCKET_NAME)
         yield container
 

@@ -40,12 +40,25 @@ class _Server(uvicorn.Server):
         yield
 
 
-def _server(app: FastAPI, host: str, port: int, forwarded_allow_ips: str) -> _Server:
+#: Connections the public listener serves at once; more get ``503`` (review P1).
+#: A station reports once a minute; the limit bounds what slow clients hold.
+PUBLIC_CONCURRENCY = 64
+
+
+def _server(
+    app: FastAPI,
+    host: str,
+    port: int,
+    forwarded_allow_ips: str,
+    *,
+    limit_concurrency: int | None = None,
+) -> _Server:
     return _Server(
         uvicorn.Config(
             app,
             host=host,
             port=port,
+            limit_concurrency=limit_concurrency,
             # The FleetServer's watch runs once for both, in Listeners.serve().
             lifespan="off",
             # The Fleet API has no WebSocket route.
@@ -68,7 +81,13 @@ class Listeners:
         settings = server.settings
         self._fleet = server
         trusted = settings.FORWARDED_ALLOW_IPS
-        self.public = _server(public_app(server), settings.HOST, settings.PORT, trusted)
+        self.public = _server(
+            public_app(server),
+            settings.HOST,
+            settings.PORT,
+            trusted,
+            limit_concurrency=PUBLIC_CONCURRENCY,
+        )
         self.admin = _server(admin_app(server), settings.ADMIN_HOST, settings.ADMIN_PORT, trusted)
 
     async def serve(self) -> None:

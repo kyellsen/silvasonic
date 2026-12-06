@@ -4,11 +4,23 @@
 // show the same one.
 import { oneOf, put, uuidOf } from "#lib/api/address.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
 import { type Params, rangeSearch } from "#lib/range/range.ts";
 
 /** The group switch: all detections, or those of one animal group. */
 export const GROUPS = ["all", "birds", "bats"] as const;
 export type Group = (typeof GROUPS)[number];
+
+const GROUP_LABELS: Record<Group, () => string> = {
+  all: () => m.discover_group_all(),
+  birds: () => m.discover_group_birds(),
+  bats: () => m.discover_group_bats(),
+};
+
+/** A group in the interface language. */
+export function groupLabel(group: Group): string {
+  return GROUP_LABELS[group]();
+}
 
 /** The species category of the contract (`SpeciesCategory`) a group stands for. */
 export function categoryOf(group: Group): "bird" | "bat" | null {

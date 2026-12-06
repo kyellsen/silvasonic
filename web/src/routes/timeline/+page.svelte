@@ -79,7 +79,7 @@ function loadRecordings(): void {
   const chosen = filters;
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
-  void listing.load((cursor) =>
+  void listing.load((cursor, signal) =>
     call(
       api.GET("/recordings", {
         params: {
@@ -94,6 +94,7 @@ function loadRecordings(): void {
             cursor,
           },
         },
+        signal,
       }),
     ),
   );
@@ -112,6 +113,9 @@ $effect(() => {
   void key;
   untrack(loadRecordings);
 });
+
+// Leaving the page calls off the list's request still under way.
+$effect(() => () => listing.abort());
 
 function hrefOf(change: Partial<Filters>): string {
   const search = withFilters(page.url.searchParams, { ...filters, ...change }).toString();

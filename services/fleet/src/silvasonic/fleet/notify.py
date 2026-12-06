@@ -50,6 +50,10 @@ class NotifyError(Exception):
     """No channel took the message."""
 
 
+class ChannelsRestingError(NotifyError):
+    """Every channel rests: no message can leave now, not only this one."""
+
+
 class Notifier(Protocol):
     """Something that sends a message, or raises :class:`NotifyError`."""
 
@@ -122,6 +126,8 @@ class AppriseNotifier:
             for name, channel in self._channels
             if self._resting_until.get(name, 0.0) <= now
         ]
+        if not awake:
+            raise ChannelsRestingError(f"all {len(self._channels)} channels rest")
         outcomes = await asyncio.gather(
             *(self._ask(name, channel, message, kind) for name, channel in awake)
         )

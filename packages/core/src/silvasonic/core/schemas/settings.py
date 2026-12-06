@@ -198,7 +198,8 @@ class SyncSettings(BaseModel):
     poll_interval_s: int = Field(30, ge=1)
     #: Upload bandwidth limit; ``None`` is unlimited.
     bandwidth_limit_bytes_per_s: int | None = 1_048_576
-    #: Upload only within this daily window (UTC); ``None`` is always.
+    #: Upload only within this daily window, ``HH:MM`` on the wall clock of
+    #: ``station.timezone`` (UTC while none is set); ``None`` is always.
     window: TimeWindow | None = None
     #: What goes to the target, and within which budget (ADR-0040).
     archive: ArchiveSettings = ArchiveSettings()

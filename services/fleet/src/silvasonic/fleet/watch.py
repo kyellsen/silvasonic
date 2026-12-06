@@ -39,7 +39,7 @@ from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
 from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Language, Message, Notice, message_for
-from silvasonic.fleet.notify import Notifier, NotifyError
+from silvasonic.fleet.notify import ChannelsRestingError, Notifier, NotifyError
 from silvasonic.fleet.reports import timezone_of
 from silvasonic.fleet.settings import FleetServerSettings
 from sqlalchemy import and_, delete, func, literal, or_, select, update
@@ -191,18 +191,28 @@ class Watch:
                 language=self._settings.LANGUAGE,
                 public_url=self._settings.PUBLIC_URL,
             )
-        for item in due:
+        waiting = 0
+        error = ""
+        for position, item in enumerate(due):
             try:
                 await self._notifier.send(item.message)
+            except ChannelsRestingError as exc:
+                # No channel is asked now; the rest wait for a later round.
+                waiting, error = waiting + len(due) - position, str(exc)
+                break
             except NotifyError as exc:
-                # Every channel is down; the rest would fail the same way.
-                if self._undelivered_since is None:
-                    self._undelivered_since = now
-                    logger.warning("fleet.messages_undelivered", waiting=len(due), error=str(exc))
-                return
+                # Refused by every channel, perhaps for this message alone:
+                # the messages after it are tried all the same (review P4).
+                waiting, error = waiting + 1, str(exc)
+                continue
             async with self._write_sessions() as session:
                 await mark_sent(session, item, now=now)
                 await session.commit()
+        if waiting:
+            if self._undelivered_since is None:
+                self._undelivered_since = now
+                logger.warning("fleet.messages_undelivered", waiting=waiting, error=error)
+            return
         if self._undelivered_since is not None:
             waited_s = round((now - self._undelivered_since).total_seconds())
             logger.info("fleet.messages_delivered_again", sent=len(due), waited_s=waited_s)

@@ -10,7 +10,9 @@ so reads never take the station's single write lock.  A second, writable
 engine exists only while ``SILVASONIC_API_WRITES_ENABLED`` is on, and only
 write routes use it (``silvasonic.api.writes``).  The services' live status
 comes from their heartbeats, through a
-:class:`~silvasonic.api.heartbeats.StatusSource`.
+:class:`~silvasonic.api.heartbeats.StatusSource`; the Tier 2 containers' log
+lines from one :class:`~silvasonic.api.logs.LogHub`, which the lifespan starts
+and stops.
 """
 
 from collections.abc import AsyncGenerator
@@ -21,8 +23,10 @@ from fastapi import FastAPI
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
+from silvasonic.api.export import ExportSlot
 from silvasonic.api.heartbeats import RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
+from silvasonic.api.logs import LogHub
 from silvasonic.api.problems import register_problem_handlers
 from silvasonic.api.request_id import RequestIdMiddleware
 from silvasonic.api.routes import router
@@ -51,6 +55,7 @@ def create_app(
     status_source: StatusSource | None = None,
     host: HostProbe | None = None,
     writer: AsyncEngine | None = None,
+    log_hub: LogHub | None = None,
 ) -> FastAPI:
     """Build the application.
 
@@ -63,6 +68,9 @@ def create_app(
         host: The probe of the station's computer.
         writer: The writable engine, used only while writes are enabled; a
             writable engine on ``SILVASONIC_DB_PATH`` if omitted.
+        log_hub: The subscription to the live log lines; one on
+            ``SILVASONIC_REDIS_URL`` if omitted.  The lifespan starts and
+            stops it either way.
     """
     settings = settings or ApiSettings()
     owns_engine = engine is None
@@ -72,6 +80,12 @@ def create_app(
         writer = create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH)
     status_source = status_source or RedisStatusSource(
         settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S
+    )
+    log_hub = log_hub or LogHub(
+        settings.REDIS_URL,
+        capacity=settings.API_LOG_BUFFER_LINES,
+        max_streams=settings.API_LOG_STREAMS_MAX,
+        heartbeat_s=settings.API_LOG_HEARTBEAT_S,
     )
 
     @asynccontextmanager
@@ -91,9 +105,11 @@ def create_app(
                 api_version=API_VERSION,
                 writes_enabled=settings.API_WRITES_ENABLED,
             )
+            await log_hub.start()
             try:
                 yield
             finally:
+                await log_hub.stop()
                 await status_source.close()
                 if owns_engine:
                     await engine.dispose()
@@ -112,8 +128,10 @@ def create_app(
     )
     app.state.settings = settings
     app.state.status_source = status_source
+    app.state.log_hub = log_hub
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
+    app.state.export_slot = ExportSlot()
     app.state.first_seen = FirstSeen()
     app.state.outcomes = OutcomeCache(settings.API_ANALYSIS_REFRESH_S)
     app.state.reserved = load_reserved(settings.API_CONTRACT_PATH, API_PREFIX)
