@@ -12,6 +12,15 @@ from silvasonic.api.settings import ApiSettings
 #: ``uvicorn.run`` exits.
 STARTUP_FAILURE = 3
 
+#: Seconds Uvicorn waits on SIGTERM for open responses before it cancels them.
+#: Below Podman's stop timeout of 10 s (compose sets none for ``api``), so the
+#: lifespan's shutdown still runs before SIGKILL.  A download cut at this
+#: point is asked for again with ``Range``; a write still open rolls back.
+GRACEFUL_SHUTDOWN_S = 7
+
+#: Podman's default stop timeout: SIGKILL follows SIGTERM after this.
+PODMAN_STOP_TIMEOUT_S = 10
+
 
 class StationServer(uvicorn.Server):
     """Uvicorn's server, which ends the open log streams before it drains.
@@ -19,8 +28,8 @@ class StationServer(uvicorn.Server):
     On SIGTERM Uvicorn stops accepting, then waits for every open response
     to finish, and only then runs the lifespan's shutdown.  A Server-Sent
     Events stream never finishes by itself, so the streams are ended first;
-    every other response keeps Uvicorn's own wait, without a limit of its
-    own (Podman's stop timeout bounds it).
+    every other response, such as a download or a streamed export, has
+    ``GRACEFUL_SHUTDOWN_S`` to finish before Uvicorn cancels it.
     """
 
     def __init__(self, config: uvicorn.Config, before_shutdown: Callable[[], None]) -> None:
@@ -45,6 +54,7 @@ def main() -> None:
         log_level="info",
         proxy_headers=True,
         forwarded_allow_ips="*",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
     server = StationServer(config, before_shutdown=app.state.log_hub.end_streams)
     server.run()

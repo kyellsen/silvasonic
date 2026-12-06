@@ -121,9 +121,10 @@ class TestMain:
         assert config.app is app
         assert config.port == 8124
         assert config.host == "0.0.0.0"
-        # Uvicorn's own wait for open responses: no limit that would cut a
-        # download or a write short on SIGTERM.
-        assert config.timeout_graceful_shutdown is None
+        # Bounded below Podman's stop timeout, so the lifespan's shutdown
+        # runs before SIGKILL.
+        assert config.timeout_graceful_shutdown == entry.GRACEFUL_SHUTDOWN_S
+        assert entry.GRACEFUL_SHUTDOWN_S < entry.PODMAN_STOP_TIMEOUT_S == 10
         assert server.call_args.kwargs["before_shutdown"] == app.state.log_hub.end_streams
         server.return_value.run.assert_called_once()
 
