@@ -11,6 +11,7 @@ import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import SyncSettings
+from silvasonic.processor.modules.path_builder import build_remote_path
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.modules.work_poller import PendingRecording
 from silvasonic.processor.upload_worker import UploadWorker
@@ -463,7 +464,7 @@ async def test_fetch_config_extracts_station_name(
 
     station, settings, enabled = await worker._fetch_config()
 
-    assert station == "waldstation-01-0123456789ab"
+    assert station == "0123456789ab"
     assert settings is not None
     assert settings.remote_type == "s3"
     assert enabled is True
@@ -497,8 +498,9 @@ async def test_fetch_config_returns_none_for_invalid_cloud_sync(
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ({"name": "Garten", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "garten-0123456789ab"),
-        ({"id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "silvasonic-0123456789ab"),
+        ({"name": "Garten", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
+        ({"id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
+        ({"name": "!!!", "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}, "0123456789ab"),
         ({"name": "Garten"}, None),
         ({"name": "Garten", "id": None}, None),
         ({"name": "Garten", "id": "not-a-uuid"}, None),
@@ -507,7 +509,7 @@ async def test_fetch_config_returns_none_for_invalid_cloud_sync(
 async def test_fetch_config_names_the_folder_only_with_an_id(
     worker: UploadWorker, value: object, expected: str | None
 ) -> None:
-    """The station's folder needs its ID; a name alone is no folder (ADR-0040 §2.7)."""
+    """The station's folder is its ID; a name alone is no folder (ADR-0040 §2.7)."""
     station_conf = MagicMock()
     station_conf.value = value
     session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
@@ -518,6 +520,26 @@ async def test_fetch_config_names_the_folder_only_with_an_id(
     station, _settings, _enabled = await worker._fetch_config()
 
     assert station == expected
+
+
+@pytest.mark.unit
+async def test_rename_keeps_the_archive_folder(worker: UploadWorker) -> None:
+    """Renaming the station does not move its uploads into another folder."""
+    station_conf = MagicMock()
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(
+        side_effect=lambda model, key: station_conf if key == "station" else None
+    )
+    started = datetime(2027, 1, 1, 3, 0, tzinfo=UTC)
+    paths = []
+
+    for name in ("Silvasonic MVP", "Garten Nord", "!!!"):
+        station_conf.value = {"name": name, "id": "01938a6e-7b2c-7d4e-8f00-0123456789ab"}
+        station, _settings, _enabled = await worker._fetch_config()
+        assert station is not None
+        paths.append(build_remote_path(station, "rode_nt_usb", "mic_1", started, "a.wav", "raw"))
+
+    assert paths == ["silvasonic/0123456789ab/rode-nt-usb-mic_1/raw/2027-01-01/a.flac"] * 3
 
 
 @pytest.mark.unit

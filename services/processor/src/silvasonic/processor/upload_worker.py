@@ -164,17 +164,15 @@ class UploadWorker:
     def _station_folder(value: object) -> str | None:
         """The archive folder of the ``station`` section, ``None`` without a usable ID.
 
-        Without its ID no file goes up: a folder named after the station alone
-        is the one two stations of the same name would share (ADR-0040 §2.7).
+        Without its ID no file goes up: the folder is the ID, never the name
+        (ADR-0040 §2.7).
         """
         if not isinstance(value, dict):
             return None
         try:
-            station_id = uuid.UUID(str(value["id"]))
+            return station_folder(uuid.UUID(str(value["id"])))
         except KeyError, ValueError:
             return None
-        name = value.get("name")
-        return station_folder(name if isinstance(name, str) else "silvasonic", station_id)
 
     def _report(self, healthy: bool, details: str) -> None:
         """Report the worker's state as an optional component of the Processor's health.

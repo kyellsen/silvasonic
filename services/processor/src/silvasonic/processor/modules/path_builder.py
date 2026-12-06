@@ -1,7 +1,7 @@
 """Path builder for remote cloud storage.
 
 Constructs predictable hierarchical paths (ADR-0040):
-`silvasonic/{station_slug}-{station_short_id}/{profile_slug}-{hardware_id}/{stream}/{YYYY-MM-DD}/{filename}.flac`
+`silvasonic/{station_short_id}/{profile_slug}-{hardware_id}/{stream}/{YYYY-MM-DD}/{filename}.flac`
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ def slugify(text: str) -> str:
     return text.strip("-")
 
 
-#: Hex digits of the station ID in the station's archive folder: the last
-#: group of the ID's canonical form.  In a UUIDv7 (ADR-0033) these are random
+#: Hex digits of the station ID that name the station's archive folder: the
+#: last group of the ID's canonical form.  In a UUIDv7 (ADR-0033) these are random
 #: bits; the leading digits are its creation time, and two stations set up
 #: in the same minute would share them.
 SHORT_ID_DIGITS = 12
@@ -40,17 +40,16 @@ def short_station_id(station_id: uuid.UUID) -> str:
     return station_id.hex[-SHORT_ID_DIGITS:]
 
 
-def station_folder(station_name: str, station_id: uuid.UUID) -> str:
-    """The station's folder in the archive: ``{station_slug}-{short_id}``.
+def station_folder(station_id: uuid.UUID) -> str:
+    """The station's folder in the archive: its short ID, nothing else.
 
-    The ID keeps two stations apart that carry the same name (the default
-    name, say); the name keeps the folder readable.  A name with nothing
-    left to slug gives the short ID alone.  Renaming the station starts a
-    new folder with the same ID at its end.
+    Not the name: two stations may carry the same one (the default name,
+    say), a rename would split the archive into two folders, and a name
+    with nothing left to slug would leave the path part empty.  Whoever
+    browses the archive tells the stations apart by the place each writes
+    to (one NAS user per station, ADR-0040 §2.7).
     """
-    short_id = short_station_id(station_id)
-    slug = slugify(station_name)
-    return f"{slug}-{short_id}" if slug else short_id
+    return short_station_id(station_id)
 
 
 #: Stands in for the profile of a microphone that has none
