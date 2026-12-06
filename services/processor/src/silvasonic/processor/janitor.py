@@ -9,7 +9,11 @@ Three escalating modes:
 - **Housekeeping** (>70%): Delete settled recordings that every enabled analyzer
   is finished with (``done`` or ``skipped``; ``failed`` and a missing entry wait).
 - **Defensive** (>80%): Delete uploaded recordings (analysis state ignored).
-- **Panic** (>90%): Delete oldest files regardless of any status.
+- **Panic** (>90%): Delete oldest files regardless of any status.  Should
+  the database be unusable, or hold no recording left to delete while the
+  disk stays above the emergency threshold (the Indexer is behind), the
+  oldest segment files are deleted by their mtime instead (the Panic
+  filesystem fallback).
 
 **Cloud-Sync-Fallback:** When the ``cloud_sync`` module is switched off
 (``modules`` row disabled or absent) or no target is set (``sync.remote_type``
@@ -83,6 +87,14 @@ FINAL_ANALYSIS_STATES: tuple[str, ...] = ("done", "skipped")
 #: The Analysis-Fallback state last logged, so it is logged once per change.
 _logged_fallback: dict[str, bool] = {}
 
+#: Why the Panic filesystem fallback ran: the database could not be used.
+FALLBACK_DB_UNAVAILABLE = "db_unavailable"
+#: Why the Panic filesystem fallback ran: the database is fine but holds no
+#: recording left to delete, while the disk stays above the emergency
+#: threshold.  The files that fill it are not indexed (the Indexer is behind
+#: or stopped), so only the file system can reach them.
+FALLBACK_NO_DELETABLE_ROWS = "no_deletable_rows"
+
 
 class RetentionMode(StrEnum):
     """Janitor operating mode based on disk utilization."""
@@ -110,6 +122,9 @@ class JanitorResult:
     batches: int = 0
     #: Bytes the deleted recordings took, from their rows.
     bytes_freed: int = 0
+    #: Why the Panic filesystem fallback ran in this cycle
+    #: (``FALLBACK_DB_UNAVAILABLE``, ``FALLBACK_NO_DELETABLE_ROWS``), or ``None``.
+    filesystem_fallback: str | None = None
 
 
 async def get_disk_usage(path: Path) -> float:
@@ -459,35 +474,55 @@ async def soft_delete(
 async def panic_filesystem_fallback(
     recordings_dir: Path,
     batch_size: int,
+    *,
+    reason: str = FALLBACK_DB_UNAVAILABLE,
+    time_budget_s: float = CYCLE_TIME_BUDGET_S,
 ) -> int:
-    """Blind cleanup by mtime when the database is unreachable.
+    """Blind cleanup by mtime, past the database.
 
-    Deletes the oldest WAV files across all microphone directories, sorted
-    by modification time.  This is the last-resort fallback for Panic
-    Mode when the DB is offline.
+    Deletes the oldest finished segments across all microphone workspaces,
+    sorted by modification time, raw and processed of one segment together.
+    This is the last resort of Panic mode when the database is unusable
+    (``FALLBACK_DB_UNAVAILABLE``) or holds no recording left to delete while
+    the disk stays full (``FALLBACK_NO_DELETABLE_ROWS``).
+
+    Only ``{recordings_dir}/{workspace}/data/{stream}/*.wav`` is touched: a
+    finished segment.  The segment FFmpeg is writing lies in
+    ``{workspace}/.buffer/{stream}/`` until the Recorder's promoter moves it
+    to ``data/`` complete (``silvasonic.recorder.ffmpeg_pipeline``), so it is
+    never a candidate.  A path that resolves outside ``recordings_dir`` (a
+    symlink) is skipped.  Deleting stops once ``time_budget_s`` has passed.
 
     Args:
         recordings_dir: Root of the Recorder workspace.
-        batch_size: Maximum files to delete.
+        batch_size: Maximum segments to delete.
+        reason: Why the fallback runs, logged with each deleted file.
+        time_budget_s: Longest the deleting may take.
 
     Returns:
-        Number of files deleted.
+        Number of segments deleted.
     """
 
     def _panic_sync() -> int:
         import heapq
         from collections.abc import Iterator
 
+        deadline = time.monotonic() + time_budget_s
+        root = recordings_dir.resolve()
+
         def _generate_candidates() -> Iterator[tuple[float, list[Path]]]:
             candidates: dict[str, list[Path]] = {}
             for wav_path in recordings_dir.glob("*/data/*/*.wav"):
                 try:
+                    if not wav_path.resolve().is_relative_to(root):
+                        log.warning("janitor.path_outside_workspace", path=str(wav_path))
+                        continue
                     workspace_name = wav_path.parts[-4]
                     key = f"{workspace_name}/{wav_path.stem}"
                     if key not in candidates:
                         candidates[key] = []
                     candidates[key].append(wav_path)
-                except IndexError:
+                except IndexError, OSError:
                     continue
 
             for paths in candidates.values():
@@ -501,6 +536,15 @@ async def panic_filesystem_fallback(
 
         deleted = 0
         for _, paths in oldest_candidates:
+            if time.monotonic() >= deadline:
+                log.warning(
+                    "janitor.cycle_budget_used",
+                    mode=RetentionMode.PANIC.value,
+                    recordings_deleted=deleted,
+                    time_budget_s=time_budget_s,
+                    filesystem_fallback=reason,
+                )
+                break
             candidate_deleted = False
             for wav_path in paths:
                 try:
@@ -509,7 +553,7 @@ async def panic_filesystem_fallback(
                     log.warning(
                         "janitor.panic_fallback_deleted",
                         file=str(wav_path.name),
-                        reason="panic_filesystem_fallback",
+                        reason=reason,
                     )
                 except FileNotFoundError:
                     pass
@@ -811,23 +855,60 @@ async def run_cleanup(
     return result
 
 
+def filesystem_fallback_reason(
+    result: JanitorResult, settings: StorageSettings, disk_pct_after: float
+) -> str | None:
+    """Why the Panic filesystem fallback must run after this cycle, or ``None``.
+
+    Only in Panic mode, and only when the database could not free space:
+
+    - ``FALLBACK_DB_UNAVAILABLE``: the cycle ended with a database error
+      before one recording was deleted.
+    - ``FALLBACK_NO_DELETABLE_ROWS``: the database worked but held no
+      recording left to delete (not one batch), and the disk is still at or
+      above ``emergency_percent`` (``disk_pct_after``).  What fills it is not
+      indexed, so a stopped Indexer must not leave the Recorder a full disk.
+
+    A cycle that deleted through the database, however little, needs no
+    fallback: the next cycle comes back for more.
+
+    Args:
+        result: The finished cycle.
+        settings: Storage settings with the emergency threshold.
+        disk_pct_after: Disk usage measured after the cycle.
+    """
+    if result.mode != RetentionMode.PANIC:
+        return None
+    if result.error is not None:
+        return FALLBACK_DB_UNAVAILABLE if result.recordings_deleted == 0 else None
+    if result.batches == 0 and disk_pct_after >= settings.emergency_percent:
+        return FALLBACK_NO_DELETABLE_ROWS
+    return None
+
+
 async def run_cleanup_safe(
     recordings_dir: Path,
     settings: StorageSettings,
     stats: JanitorStats | None = None,
+    *,
+    time_budget_s: float = CYCLE_TIME_BUDGET_S,
 ) -> JanitorResult:
     """Top-level entry point with DB-failure protection.
 
     Runs :func:`run_cleanup` and reports every failure: the result counts
     it in ``errors`` and names its type in ``error``, so the Janitor's
-    health turns red.  If nothing could be deleted through the database in
-    **Panic** mode, falls back to filesystem-based blind cleanup.  In
-    non-Panic modes the cycle is skipped (no data loss risk).
+    health turns red.  In **Panic** mode, if the database could not free
+    space (:func:`filesystem_fallback_reason`), falls back to
+    filesystem-based blind cleanup and names why in
+    ``JanitorResult.filesystem_fallback``.  In non-Panic modes a failed
+    cycle is skipped (no data loss risk).
 
     Args:
         recordings_dir: Root directory path
         settings: Active configuration
         stats: Two-Phase Logging stats object.
+        time_budget_s: Longest a Defensive or Panic cycle, and the
+            filesystem fallback, keep deleting.
 
     Returns:
         JanitorResult.
@@ -843,7 +924,13 @@ async def run_cleanup_safe(
     try:
         async with get_session() as session:
             result = await run_cleanup(
-                session, recordings_dir, settings, mode=mode, disk_pct=disk_pct, stats=stats
+                session,
+                recordings_dir,
+                settings,
+                mode=mode,
+                disk_pct=disk_pct,
+                stats=stats,
+                time_budget_s=time_budget_s,
             )
     except Exception as exc:
         log.error(
@@ -857,19 +944,44 @@ async def run_cleanup_safe(
             mode=mode, disk_usage_percent=disk_pct, errors=1, error=type(exc).__name__
         )
 
-    if result.error is None:
-        return result
+    disk_pct_after = disk_pct
+    if mode == RetentionMode.PANIC and result.error is None and result.batches == 0:
+        disk_pct_after = await get_disk_usage(recordings_dir)
+    reason = filesystem_fallback_reason(result, settings, disk_pct_after)
 
-    if mode == RetentionMode.PANIC and result.recordings_deleted == 0:
+    if reason == FALLBACK_DB_UNAVAILABLE:
         log.critical(
             "janitor.db_unavailable_panic_fallback",
+            reason=reason,
             disk_usage_percent=round(disk_pct, 1),
             error_type=result.error,
             detail="Database unusable during PANIC — falling back to mtime cleanup.",
         )
-        result.recordings_deleted += await panic_filesystem_fallback(
-            recordings_dir, settings.cleanup_batch_files
+    elif reason == FALLBACK_NO_DELETABLE_ROWS:
+        log.critical(
+            "janitor.no_deletable_rows_panic_fallback",
+            reason=reason,
+            disk_usage_percent=round(disk_pct_after, 1),
+            emergency_percent=settings.emergency_percent,
+            detail=(
+                "The database holds no recording left to delete while the disk stays "
+                "above the emergency threshold (unindexed files: is the Indexer behind?) "
+                "— falling back to mtime cleanup."
+            ),
         )
+    if reason is not None:
+        result.filesystem_fallback = reason
+        deleted = await panic_filesystem_fallback(
+            recordings_dir,
+            settings.cleanup_batch_files,
+            reason=reason,
+            time_budget_s=time_budget_s,
+        )
+        result.recordings_deleted += deleted
+        log.info("janitor.panic_fallback_complete", reason=reason, segments_deleted=deleted)
+        return result
+
+    if result.error is None:
         return result
 
     log.warning(
