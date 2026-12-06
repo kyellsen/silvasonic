@@ -191,6 +191,8 @@ BirdNET uses the Two-Phase Logging pattern (ADR-0030):
 
 Database outages do not crash the worker. Transient DB errors are caught, logged, and retried after a configurable interval. Health status is degraded to `database_unavailable` until reconnection.
 
+A database error in the middle of an analysis (reading the previous segment, registering the species, storing the result) is the database's, not the recording's: it goes to the same soft fail (`birdnet.db_cycle_failed`) and stores nothing, so the claim stays `running` and is taken over after the claim lease, as in the Bats worker. It is not counted as an analysis error and never stores `failed` for a recording that has nothing wrong with it. Each such takeover counts as an attempt, so a database that fails on the same recording three times in a row gives it up (`attempts_exhausted`) like any other.
+
 ---
 
 ## 9. References
