@@ -240,11 +240,16 @@ The `just ci` command runs these stages in order:
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
 
-A stage whose tool is missing on this machine shows **WARN** with the
-tool's name, counted as a non-critical warning, never PASS: hadolint or
-`podman-compose` for Containerfile Lint, `pnpm` or `node` for the Web Gate.
-A Web Gate that cannot install or fails is a failure. On GitHub the job
-`ci` sets `SILVASONIC_WEB_GATE=skip`, since the job `web` runs the same gate;
+The Containerfile Lint shows **WARN** with the tool's name when hadolint or
+`podman-compose` is missing here, counted as a non-critical warning, never
+PASS. The Web Gate fails without `pnpm` or `node`, when its install or gate
+fails, and when the install changes `web/`'s manifests (`package.json`,
+`pnpm-lock.yaml`, `pnpm-workspace.yaml`); only those are compared, since
+another session may edit the rest of a shared checkout meanwhile.
+`SILVASONIC_WEB_GATE=skip` skips it on purpose, which the summary shows as
+WARN. On GitHub the job `ci` sets it, since the job `web` runs the same gate
+from a fresh checkout and checks that no tracked file changed; the summary
+there says "runs in the web job".
 `just c` and `just v` have no Web Gate.
 
 **Build Images** labels every image it builds with a build ID of this run
