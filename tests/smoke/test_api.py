@@ -123,3 +123,36 @@ class TestApi:
         assert response.headers["content-type"] == "image/png"
         png = response.content
         assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (300, 100)
+
+    def test_log_stream_passes_the_gateway_unbuffered(
+        self,
+        api_container: DockerContainer,
+        gateway_container: DockerContainer,
+        gateway_credentials: tuple[str, str],
+    ) -> None:
+        """Through Caddy and its login, the stream's first comment arrives while it stays open.
+
+        A stream never ends by itself: a proxy that buffered it would deliver
+        nothing, and the read would time out.
+        """
+        _ = api_container
+        host = gateway_container.get_container_host_ip()
+        port = int(gateway_container.get_exposed_port(80))
+        url = f"http://{host}:{port}/api/v1/logs/stream"
+
+        assert httpx.get(url, timeout=10).status_code == 401
+
+        deadline = time.monotonic() + 45
+        first = b""
+        while time.monotonic() < deadline:
+            with httpx.stream(
+                "GET", url, auth=gateway_credentials, timeout=httpx.Timeout(10, read=5)
+            ) as response:
+                if response.status_code == 503:  # the API is still subscribing to Redis
+                    time.sleep(1)
+                    continue
+                assert response.status_code == 200, response.read()
+                assert response.headers["content-type"].startswith("text/event-stream")
+                first = next(response.iter_raw())
+            break
+        assert first.startswith(b": stream open"), first
