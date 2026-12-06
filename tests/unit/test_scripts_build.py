@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import patch
 
 import build
+import compose as compose_module
 import pytest
 import yaml
 from build import FLEET_SERVER, FLEET_SERVER_IMAGE, services_to_build
@@ -101,6 +102,55 @@ class TestCiBuildsTheFleet:
         with patch.object(build.subprocess, "run") as run, pytest.raises(SystemExit):
             run.return_value.returncode = 1
             build._build_fleet_server()
+
+
+def _compose_commands(monkeypatch: pytest.MonkeyPatch, service: str) -> list[list[str]]:
+    """The podman-compose commands that building ``service`` runs, run by nobody."""
+    monkeypatch.setattr(compose_module.shutil, "which", lambda _: "/usr/bin/podman-compose")
+    # No .env of the checkout counts: only the environment the test sets.
+    monkeypatch.setattr(compose_module, "load_env_value", lambda _: None)
+    with patch.object(compose_module, "run_command") as run:
+        run.return_value.returncode = 0
+        build.build_compose_service(service)
+    return [call.args[0] for call in run.call_args_list]
+
+
+def _profiles(command: list[str]) -> list[str]:
+    return [command[i + 1] for i, arg in enumerate(command) if arg == "--profile"]
+
+
+@pytest.mark.unit
+class TestTheFleetAgentIsBuiltWithItsProfile:
+    """podman-compose knows no service of a profile it was not given (gate run 9)."""
+
+    def test_without_a_fleet_url_the_build_names_the_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As in ``just ci`` on GitHub and in a clone, where no station reports."""
+        monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
+
+        [command] = _compose_commands(monkeypatch, "fleet-agent")
+
+        assert _profiles(command).count("fleet") == 1
+        assert command[-2:] == ["build", "fleet-agent"]
+
+    def test_with_a_fleet_url_the_profile_is_named_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+
+        [command] = _compose_commands(monkeypatch, "fleet-agent")
+
+        assert _profiles(command).count("fleet") == 1
+
+    def test_the_other_services_keep_their_profiles(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
+
+        [api] = _compose_commands(monkeypatch, "api")
+        [recorder] = _compose_commands(monkeypatch, "recorder")
+
+        assert "fleet" not in _profiles(api)
+        assert "managed" in _profiles(recorder)
 
 
 @pytest.mark.unit
