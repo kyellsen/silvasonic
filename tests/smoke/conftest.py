@@ -9,6 +9,9 @@ database (SQLite, ADR-0037) in a pytest temp dir: SQLite needs every
 client to see the same files, which a per-container tmpfs cannot give.
 """
 
+import json
+import sqlite3
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 
@@ -395,3 +398,105 @@ def api_container(
     wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(8000)))
     yield container
     container.stop()
+
+
+# ── Fleet server and Fleet-Agent (ADR-0047) ──────────────────────────────────
+
+
+@pytest.fixture()
+def fleet_server_container() -> Generator[DockerContainer]:
+    """Start the fleet server from its image, both listeners reachable from the host.
+
+    The fleet server runs on a host of its own (``deploy/fleet/``), not in the
+    station's stack, so it gets no network of the smoke tests. Its database
+    lies in a tmpfs. The listener for reading and administration binds every
+    address of the container here, so the test reaches it through its
+    published port; it still answers loopback host names only, its default.
+    """
+    _require_image("silvasonic_fleet")
+    container = (
+        _container("silvasonic_fleet")
+        .with_exposed_ports(8000, 8001)
+        .with_env("SILVASONIC_FLEET_SERVER_ADMIN_HOST", "0.0.0.0")
+        .with_tmpfs_mount("/data/fleet")
+    )
+    container.start()
+    try:
+        wait_for_http(
+            container.get_container_host_ip(),
+            int(container.get_exposed_port(8000)),
+            path="/api/v1/health",
+        )
+        yield container
+    finally:
+        container.stop()
+
+
+# A token of the right shape that no fleet server issued: the agent checks the
+# prefix only, and the server it would go to does not exist.
+_FLEET_TEST_TOKEN = "sft_smoke-test-token-issued-by-no-server"
+
+
+def _seed_station(database_dir: Path) -> None:
+    """Give the station its identity, unless it has one: the ``station`` section.
+
+    The Controller writes it from ``config/defaults.yml``, which a station
+    mounts into it (``compose.yml``) and its image does not carry; the smoke
+    Controller runs without that mount. ``tests/system/test_fleet_reporting.py``
+    writes the section the same way.
+    """
+    value = json.dumps({"id": str(uuid.uuid4()), "name": "Fleet Smoke Test"})
+    connection = sqlite3.connect(database_dir / "silvasonic.db", timeout=10)
+    try:
+        with connection:
+            connection.execute(
+                "INSERT INTO settings (section, value) VALUES ('station', ?) "
+                "ON CONFLICT (section) DO NOTHING",
+                (value,),
+            )
+    finally:
+        connection.close()
+
+
+@pytest.fixture()
+def fleet_agent_container(
+    smoke_network: Network,
+    database_dir: Path,
+    controller_container: DockerContainer,
+    redis_container_smoke: DockerContainer,
+    api_container: DockerContainer,
+) -> Generator[DockerContainer]:
+    """Start the Fleet-Agent in front of the Station API, its fleet server unreachable.
+
+    The Station API answers under the alias ``api``, as on a station; the
+    fleet server's name does not resolve (``.invalid`` is reserved for that),
+    so every delivery fails as it does on a station whose server is down.
+
+    The agent starts once the station has its identity: without one the
+    Station API answers ``503`` and the agent has nothing to report with.
+    """
+    _require_image("silvasonic_fleet-agent")
+    _ = redis_container_smoke
+    wait_for_log(controller_container, "controller.database_connected", timeout=20.0)
+    _seed_station(database_dir)
+    wait_for_http(
+        api_container.get_container_host_ip(),
+        int(api_container.get_exposed_port(8000)),
+        path="/api/v1/station",
+    )
+
+    container = (
+        _container("silvasonic_fleet-agent")
+        .with_exposed_ports(9300)
+        .with_env("SILVASONIC_FLEET_URL", "https://fleet.invalid")
+        .with_env("SILVASONIC_FLEET_TOKEN", _FLEET_TEST_TOKEN)
+        .with_env("SILVASONIC_FLEET_STATION_API_URL", "http://api:8000")
+        .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
+        .with_network(smoke_network)
+    )
+    container.start()
+    try:
+        wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(9300)))
+        yield container
+    finally:
+        container.stop()
