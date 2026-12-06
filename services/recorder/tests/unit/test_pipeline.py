@@ -645,6 +645,23 @@ class TestSegmentPromoter:
         assert (data_dir / "2026-03-30T10-30-00Z_10s_1a2b3c4d_00000000.wav").exists()
         assert (data_dir / "2026-03-30T10-30-10Z_10s_1a2b3c4d_00000001.wav").exists()
 
+    def test_only_the_final_pass_defers_its_syncs(self, tmp_path: Path) -> None:
+        """A normal pass's spent budget is no stop: only the final pass says defer (M1)."""
+        buffer_dir = tmp_path / ".buffer" / "raw"
+        data_dir = tmp_path / "data" / "raw"
+        buffer_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        for n in range(3):
+            (buffer_dir / f"1a2b3c4d_{n:08d}.wav").write_text("data")
+        promoter = SegmentPromoter(buffer_dir, data_dir, run_id="1a2b3c4d")
+
+        with patch.object(promoter._mover, "move", wraps=promoter._mover.move) as move:
+            promoter._poll_and_promote()
+            assert [c.kwargs["defer"] for c in move.call_args_list] == [False, False]
+            move.reset_mock()
+            promoter._promote_all()
+            assert [c.kwargs["defer"] for c in move.call_args_list] == [True]
+
     def test_dual_stream_pairing(self, tmp_path: Path) -> None:
         """Raw and Processed promoters generate identically stamped files for same seq."""
         raw_buffer = tmp_path / ".buffer" / "raw"
