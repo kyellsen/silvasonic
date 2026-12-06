@@ -16,6 +16,7 @@ from podman.errors import APIError, NotFound
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     RUNTIME_MOUNT_LABEL,
+    RUNTIME_SOURCE_LABEL,
     MountSpec,
     Tier2ServiceSpec,
     build_recorder_spec,
@@ -356,6 +357,34 @@ class TestRefusedStartIsRetriedWithoutTheRuntimeMount:
         assert "SILVASONIC_RUNTIME_PATH" not in second.kwargs["environment"]
         assert labels["io.silvasonic.config_hash"] == spec.labels["io.silvasonic.config_hash"]
         assert RUNTIME_MOUNT_LABEL not in spec.labels  # the desired spec is untouched
+        assert first.kwargs["labels"][RUNTIME_SOURCE_LABEL] == "/host/rt"
+        assert RUNTIME_SOURCE_LABEL not in labels
+
+    def test_a_mounted_container_names_its_runtime_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M-2: the hash no longer says where the mount points, so a label does.
+
+        The label is the runtime directory on the host, as the Controller's
+        ``SILVASONIC_RUNTIME_HOST_PATH`` names it; labels are not hashed, so
+        it costs no recreation.
+        """
+        for key, value in _BASE_ENV.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "rt"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", "/run/user/1000/silvasonic")
+        (tmp_path / "rt").mkdir()
+        mgr, client = _manager()
+        spec = build_worker_spec(_worker())
+        unlabelled_hash = spec.config_hash
+
+        assert mgr.start(spec) is not None
+
+        labels = client.create_and_start.call_args.kwargs["labels"]
+        assert labels[RUNTIME_SOURCE_LABEL] == "/run/user/1000/silvasonic"
+        assert RUNTIME_MOUNT_LABEL not in labels
+        assert spec.config_hash == unlabelled_hash
+        assert labels["io.silvasonic.config_hash"] == unlabelled_hash
 
     def test_dropped_mount_is_labelled_too(self, tmp_path: Path) -> None:
         """A mount left out before the start carries the same label."""
@@ -371,7 +400,9 @@ class TestRefusedStartIsRetriedWithoutTheRuntimeMount:
             ]
         )
         assert mgr.start(spec) is not None
-        assert client.create_and_start.call_args.kwargs["labels"][RUNTIME_MOUNT_LABEL] == "absent"
+        labels = client.create_and_start.call_args.kwargs["labels"]
+        assert labels[RUNTIME_MOUNT_LABEL] == "absent"
+        assert RUNTIME_SOURCE_LABEL not in labels
 
     def test_a_timed_out_start_is_not_repeated(self, tmp_path: Path) -> None:
         """Podman may still be starting it: no second container under the name."""
