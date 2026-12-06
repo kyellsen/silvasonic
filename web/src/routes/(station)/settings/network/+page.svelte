@@ -56,18 +56,23 @@ import NetworkForm, {
   type Target,
   type Values,
 } from "#lib/network/NetworkForm.svelte";
+import { clampPriority, prioritiesFor } from "#lib/network/priority.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 
 type Known = Schemas["KnownWifiNetwork"];
 
-const status = new Query<Schemas["NetworkStatus"]>({ within: REFRESH_MS });
-const known = new Query<Schemas["KnownWifiNetworkPage"]>({ within: REFRESH_MS });
-const scan = new Query<Schemas["VisibleWifiNetworkPage"]>();
-
 /** How often the page asks for a running trial's outcome. */
 const TRIAL_MS = 3000;
+
+// While a trial runs, a read without an answer is given up by the next tick,
+// so a browser that lost the station keeps asking every few seconds.
+const status = new Query<Schemas["NetworkStatus"]>({
+  within: (): number => (trialRunning ? TRIAL_MS : REFRESH_MS),
+});
+const known = new Query<Schemas["KnownWifiNetworkPage"]>({ within: REFRESH_MS });
+const scan = new Query<Schemas["VisibleWifiNetworkPage"]>();
 
 /** Whether the station takes changes; until `GET /info` says so, it does not. */
 let writable = $derived(station.info.data?.writes_enabled === true);
@@ -83,6 +88,8 @@ let radioNotice = $state<string | null>(null);
 let networksNotice = $state<string | null>(null);
 let question = $state<Question | null>(null);
 let form = $state<Target | null>(null);
+/** Turned when a change of the radio did not go through, so its controls show the station's state again. */
+let radioKey = $state(0);
 
 /** The station has no network helper: nothing under /network answers. */
 function missing(problem: Problem): boolean {
@@ -93,7 +100,7 @@ let absent = $derived(
   (status.state.kind === "problem" && missing(status.state.problem)) ||
     (known.state.kind === "problem" && missing(known.state.problem)),
 );
-let trialRunning = $derived(status.data?.last_trial?.outcome === "running");
+let trialRunning: boolean = $derived(status.data?.last_trial?.outcome === "running");
 let options = $derived(countries ? countryOptions(countries, i18n.locale) : []);
 let country = $derived(status.data?.wifi.country ?? null);
 let proposal = $derived(countries ? countryProposal(countries, zone, country) : null);
@@ -116,7 +123,10 @@ function readScan(): void {
 onMount(() => {
   readStatus();
   readKnown();
-  void loadCountries().then((loaded) => (countries = loaded));
+  // Without the table (offline, or a chunk gone after an update) the country shows by name only.
+  loadCountries()
+    .then((loaded) => (countries = loaded))
+    .catch(() => {});
   const timer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
     readStatus("again");
@@ -138,7 +148,9 @@ $effect(() => {
   if (wasRunning && !running) readKnown();
   wasRunning = running;
   if (!running) return;
-  const timer = setInterval(() => readStatus("again"), TRIAL_MS);
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") readStatus("again");
+  }, TRIAL_MS);
   return () => clearInterval(timer);
 });
 
@@ -194,10 +206,20 @@ async function setRadio(body: Schemas["WifiUpdate"], confirm = false): Promise<v
       action: m.network_cut_radio_action(),
       destructive: true,
       run: () => setRadio(body, true),
+      cancel: () => radioKey++,
     };
   } else {
+    // The switch and the select show the station's state again, not the refused choice.
     radioNotice = refusal(result);
+    radioKey++;
+    readStatus();
   }
+}
+
+/** Whether a known network carries the station's uplink now: the switch the contract answers with a trial. */
+function carries(network: Known): boolean {
+  const data = status.data;
+  return data?.uplink?.type === "wifi" && data.wifi.link?.network_id === network.id;
 }
 
 async function save(target: Target, values: Values): Promise<Refusal | null> {
@@ -209,7 +231,7 @@ async function save(target: Target, values: Values): Promise<Refusal | null> {
           password: values.password ?? null,
           hidden: values.hidden,
           // Added last: the new network comes after the ones the station knows.
-          priority: lowest() - 1,
+          priority: clampPriority(lowest() - 1),
         },
       }),
     );
@@ -228,13 +250,13 @@ async function save(target: Target, values: Values): Promise<Refusal | null> {
     }),
   );
   if (result.kind !== "ok") return formRefusal(result);
-  // `202`: a new password for the network the station is in, being tried.
+  // `202`: a new password for the network that carries the uplink, being tried.
   readStatus();
   readKnown();
   return null;
 }
 
-/** The lowest priority of the known networks, 0 without any. */
+/** The lowest priority of the known networks, 1 without any (a first network gets 0). */
 function lowest(): number {
   const items = known.data?.items ?? [];
   return items.length === 0 ? 1 : Math.min(...items.map((item) => item.priority));
@@ -285,7 +307,7 @@ async function remove(network: Known, confirm = false): Promise<void> {
     question = {
       title: m.network_cut_title(),
       text: [m.network_cut_remove({ ssid: network.ssid }), m.network_cut_text()],
-      action: m.network_remove_action(),
+      action: m.network_cut_remove_action(),
       destructive: true,
       run: () => remove(network, true),
     };
@@ -297,24 +319,29 @@ async function remove(network: Known, confirm = false): Promise<void> {
 }
 
 /**
- * Moves a network one place up or down by swapping its priority with its
- * neighbour's: two changes. Where the two share a priority, the moved one
- * goes one past it. Whatever the answers, the list is read again rather
+ * Moves a network one place up or down. Neighbours of different priority
+ * swap theirs: two changes. Where priorities tie, the list is counted anew
+ * (`prioritiesFor`). Whatever the answers, the list is read again rather
  * than reckoned on here.
  */
 async function move(items: Known[], index: number, by: -1 | 1): Promise<void> {
   const network = items[index];
   const neighbour = items[index + by];
-  if (!network || !neighbour || busy) return;
+  if (!network || !neighbour || busy || trialRunning) return;
   busy = true;
   networksNotice = null;
+  const order = [...items];
+  order[index] = neighbour;
+  order[index + by] = network;
   const changes: [Known, number][] =
-    network.priority === neighbour.priority
-      ? [[network, network.priority - by]]
-      : [
+    network.priority !== neighbour.priority
+      ? [
           [network, neighbour.priority],
           [neighbour, network.priority],
-        ];
+        ]
+      : prioritiesFor(order)
+          .map((priority, at): [Known, number] => [order[at] as Known, priority])
+          .filter(([item, priority]) => item.priority !== priority);
   for (const [item, priority] of changes) {
     const result = await call(
       api.PATCH("/network/wifi/networks/{network_id}", {
@@ -345,7 +372,7 @@ function trialText(trial: Schemas["WifiTrial"]): string {
     return m.network_trial_connected({ ssid: trial.ssid, time: at });
   if (trial.outcome === "rolled_back")
     return m.network_trial_rolled_back({ ssid: trial.ssid, time: at });
-  return `${trial.ssid} · ${trial.outcome} · ${at}`;
+  return m.network_trial_other({ ssid: trial.ssid, time: at });
 }
 
 const ICON_BUTTON = buttonVariants({ variant: "ghost", size: "icon" });
@@ -450,6 +477,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
             <div class="flex min-h-11 items-center justify-between gap-3">
               <span class="text-base" id="network-radio-switch">{m.network_radio_switch()}</span>
               {#if writable}
+                {#key radioKey}
                 <Switch.Root
                   bind:checked={() => data.wifi.enabled, (next) => void setRadio({ enabled: next })}
                   disabled={busy}
@@ -461,6 +489,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                     class="pointer-events-none block size-5 rounded-full bg-background shadow transition-transform data-[state=checked]:translate-x-5"
                   />
                 </Switch.Root>
+                {/key}
               {:else}
                 <span class="text-base font-medium">
                   {data.wifi.enabled ? m.network_radio_on() : m.network_radio_off_short()}
@@ -469,6 +498,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
             </div>
 
             {#if writable && options.length > 0}
+              {#key radioKey}
               <label class="block text-sm">
                 <span class="text-muted-foreground">{m.network_country()}</span>
                 <select
@@ -484,6 +514,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                   {/each}
                 </select>
               </label>
+              {/key}
             {:else}
               <Facts
                 rows={[
@@ -563,7 +594,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                       <button
                         type="button"
                         class={ICON_BUTTON}
-                        disabled={busy || index === 0}
+                        disabled={busy || trialRunning || index === 0}
                         aria-label={m.network_move_up({ ssid: network.ssid })}
                         onclick={() => void move(page.items, index, -1)}
                         data-testid="known-up"
@@ -573,7 +604,7 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                       <button
                         type="button"
                         class={ICON_BUTTON}
-                        disabled={busy || index === page.items.length - 1}
+                        disabled={busy || trialRunning || index === page.items.length - 1}
                         aria-label={m.network_move_down({ ssid: network.ssid })}
                         onclick={() => void move(page.items, index, 1)}
                         data-testid="known-down"
@@ -591,12 +622,19 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                           {m.network_connect()}
                         </button>
                       {/if}
-                      <button type="button" class={SMALL_BUTTON} onclick={() => (form = { kind: "change", network })} data-testid="known-change">
+                      <button
+                        type="button"
+                        class={SMALL_BUTTON}
+                        disabled={trialRunning}
+                        onclick={() => (form = { kind: "change", network })}
+                        data-testid="known-change"
+                      >
                         {m.network_change()}
                       </button>
                       <button
                         type="button"
                         class={buttonVariants({ variant: "destructive" })}
+                        disabled={trialRunning}
                         onclick={() => askRemove(network)}
                         data-testid="known-remove"
                       >
@@ -608,12 +646,21 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
               {/each}
             </ol>
           {/if}
+          {#if writable && trialRunning}
+            <p class="mt-2 text-sm text-muted-foreground" data-testid="network-trial-wait">{m.network_trial_wait()}</p>
+          {/if}
           {#if networksNotice}
             <p class="mt-2 text-sm text-muted-foreground" role="status" data-testid="network-notice">{networksNotice}</p>
           {/if}
           <div class="mt-4 flex flex-wrap gap-2">
             {#if writable}
-              <button type="button" class={buttonVariants({ variant: "default" })} onclick={() => (form = { kind: "add", ssid: "" })} data-testid="network-add">
+              <button
+                type="button"
+                class={buttonVariants({ variant: "default" })}
+                disabled={trialRunning}
+                onclick={() => (form = { kind: "add", ssid: "" })}
+                data-testid="network-add"
+              >
                 {m.network_add()}
               </button>
             {/if}
@@ -645,10 +692,12 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                       <span class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">{m.network_visible_known()}</span>
                     {:else if !joinable(visible.security)}
                       <span class="text-sm text-muted-foreground" data-testid="visible-unsupported">{m.network_unsupported()}</span>
-                    {:else if writable}
+                    {:else if writable && known.state.kind === "ok"}
+                      <!-- Only with the list in hand: a new network goes after the known ones. -->
                       <button
                         type="button"
                         class={SMALL_BUTTON}
+                        disabled={trialRunning}
                         onclick={() => (form = { kind: "add", ssid: visible.ssid })}
                         data-testid="visible-add"
                       >
@@ -666,5 +715,5 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
   </div>
 {/if}
 
-<NetworkForm bind:target={form} onsubmit={save} />
+<NetworkForm bind:target={form} onsubmit={save} {carries} />
 <ConfirmDialog bind:question />

@@ -4,8 +4,16 @@
 // read from the form when sent, sent as the request's body, and the field is
 // emptied once the station took it; closing the dialog drops the field. The
 // show button changes only the field's type, so a mistyped key can be seen
-// before it costs a trial. Adding stores a candidate; a new password for the
-// network the station is in switches to it, so that asks first.
+// before it costs a trial; sending hides it again first, so that no browser
+// keeps a shown key as a text field's value. The fields carry names and marks
+// that keep password managers from taking the form for a login of the
+// station. A password goes out only when it changes: a new one typed, or an
+// open network chosen for one that had a password.
+//
+// Adding stores a candidate. A new password for the network that carries the
+// station's uplink switches to it (`202`, a trial), so that is a step of its
+// own: a note, Back, and a button of other words that takes clicks only after
+// a moment (ARM_MS), so a double click or a second Enter cannot reach it.
 import Eye from "@lucide/svelte/icons/eye";
 import EyeOff from "@lucide/svelte/icons/eye-off";
 import ShieldAlert from "@lucide/svelte/icons/shield-alert";
@@ -13,6 +21,7 @@ import { Dialog } from "bits-ui";
 import type { Schemas } from "#lib/api/client.ts";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { ARM_MS } from "./guard.ts";
 import { isPlain } from "./transport.ts";
 
 /** What the form is for: a new network, perhaps one found by a scan, or a known one. */
@@ -40,10 +49,13 @@ export interface Values {
 let {
   target = $bindable(null),
   onsubmit,
+  carries,
 }: {
   target: Target | null;
   /** Sends the values; resolves to why the station did not take them, else null. */
   onsubmit: (target: Target, values: Values) => Promise<Refusal | null>;
+  /** Whether a known network carries the station's uplink now, asked when the form is sent. */
+  carries: (network: Schemas["KnownWifiNetwork"]) => boolean;
 } = $props();
 
 let open = $derived(target !== null);
@@ -54,8 +66,12 @@ let visible = $state(false);
 let openNetwork = $state(false);
 /** Whether the switch to the network has been explained and is to be confirmed. */
 let confirming = $state(false);
+/** Whether the button that confirms the switch takes clicks yet. */
+let armed = $state(false);
 let sending = $state(false);
 let error = $state<Refusal | null>(null);
+/** The note of the switch, brought into view when it appears: on a phone it may start below the fold. */
+let note = $state<HTMLElement | null>(null);
 
 $effect(() => {
   if (target === null) return;
@@ -67,31 +83,62 @@ $effect(() => {
   openNetwork = target.kind === "change" && !target.network.has_password;
 });
 
+$effect(() => {
+  if (!confirming) return;
+  armed = false;
+  const timer = setTimeout(() => (armed = true), ARM_MS);
+  return () => clearTimeout(timer);
+});
+
+$effect(() => {
+  note?.scrollIntoView({ block: "nearest" });
+});
+
+// Leaving the page hides a shown key, so that no session restore keeps it.
+$effect(() => {
+  const hide = () => (visible = false);
+  window.addEventListener("pagehide", hide);
+  return () => window.removeEventListener("pagehide", hide);
+});
+
 let plain = $derived(isPlain(location.protocol));
-let active = $derived(shown?.kind === "change" && shown.network.active);
 
 function close(): void {
   target = null;
 }
 
+/**
+ * The password to send: a key typed, null for an open network chosen where
+ * one was stored (or for a new open network), and nothing where it stays.
+ */
+function passwordOf(current: Target, typed: string): string | null | undefined {
+  if (openNetwork) return current.kind === "add" || current.network.has_password ? null : undefined;
+  return typed === "" ? undefined : typed;
+}
+
 async function submit(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const form = event.currentTarget as HTMLFormElement;
+  // Hidden before anything else: the key is never a text field's value when sent.
+  visible = false;
+  const key = form.elements.namedItem("wifi-key");
+  if (key instanceof HTMLInputElement) key.type = "password";
   const current = shown;
-  if (current === null || sending) return;
+  if (current === null || sending || (confirming && !armed)) return;
   const data = new FormData(form);
-  const typed = String(data.get("password") ?? "");
-  const password = openNetwork ? null : typed === "" ? undefined : typed;
+  const password = passwordOf(current, String(data.get("wifi-key") ?? ""));
   const values: Values = {
-    ssid: current.kind === "add" ? String(data.get("ssid") ?? "") : current.network.ssid,
+    ssid: current.kind === "add" ? String(data.get("wifi-name") ?? "") : current.network.ssid,
     hidden: data.get("hidden") === "on",
     password,
   };
-  // A new password, or none, for the network the station is in is a switch.
-  if (active && password !== undefined && !confirming) {
+  // A new password, or none, for the network that carries the uplink is a switch.
+  const switches = current.kind === "change" && password !== undefined && carries(current.network);
+  if (switches && !confirming) {
     confirming = true;
     return;
   }
+  if (!switches) confirming = false;
   sending = true;
   error = null;
   const refused = await onsubmit(current, values);
@@ -122,16 +169,32 @@ async function submit(event: SubmitEvent): Promise<void> {
         <Dialog.Description class="mt-1 text-sm text-muted-foreground">
           {shown.kind === "add" ? m.network_form_add_text() : m.network_form_change_text()}
         </Dialog.Description>
-        <form class="mt-4 space-y-4" method="post" onsubmit={submit}>
+        <!-- Not a login of the station: the marks keep 1Password, LastPass,
+             Bitwarden and Dashlane out; the field names are none a browser
+             reads as a user name or a password of the page. -->
+        <form
+          class="mt-4 space-y-4"
+          method="post"
+          autocomplete="off"
+          onsubmit={submit}
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+          data-form-type="other"
+        >
           {#if shown.kind === "add"}
             <label class="block text-sm">
               <span class="text-muted-foreground">{m.network_ssid()}</span>
               <input
-                name="ssid"
+                name="wifi-name"
                 value={shown.ssid}
                 required
                 maxlength={32}
                 autocomplete="off"
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
                 autocapitalize="off"
                 spellcheck="false"
                 class="mt-1 block h-11 w-full rounded-md border border-input bg-background px-3 text-base"
@@ -159,14 +222,18 @@ async function submit(event: SubmitEvent): Promise<void> {
             <div class="mt-1 flex gap-2">
               <input
                 id="network-password"
-                name="password"
+                name="wifi-key"
                 type={visible ? "text" : "password"}
                 autocomplete="new-password"
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
                 autocapitalize="off"
                 spellcheck="false"
                 minlength={8}
                 maxlength={64}
-                required={shown.kind === "add" && !openNetwork}
+                required={!openNetwork && !(shown.kind === "change" && shown.network.has_password)}
                 disabled={openNetwork}
                 aria-describedby="network-password-hint"
                 class="block h-11 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-base disabled:opacity-50"
@@ -206,36 +273,53 @@ async function submit(event: SubmitEvent): Promise<void> {
             {m.network_hidden_label()}
           </label>
 
-          {#if confirming}
-            <div class="rounded-lg bg-muted px-3 py-2 text-sm" role="status" data-testid="network-switch-note">
-              <p class="font-medium">{m.network_switch_title()}</p>
-              <p class="mt-1">{m.network_switch_text()}</p>
-              <p class="mt-1">{m.network_switch_outcome()}</p>
-            </div>
-          {/if}
           {#if error?.calm}
             <p class="text-sm text-muted-foreground" role="status" data-testid="network-form-notice">{error.text}</p>
           {:else if error}
             <p class="text-sm text-danger-text" role="alert" data-testid="network-form-error">{error.text}</p>
           {/if}
 
-          <div class="flex flex-wrap justify-end gap-2">
-            <button type="button" class={buttonVariants({ variant: "outline" })} onclick={close}>
-              {m.action_cancel()}
-            </button>
-            <button
-              type="submit"
-              class={buttonVariants({ variant: "default" })}
-              disabled={sending}
-              data-testid="network-form-submit"
+          {#if confirming}
+            <!-- A step of its own: other words, Back beside it, and a button
+                 that takes clicks only after a moment. -->
+            <div
+              bind:this={note}
+              class="space-y-3 rounded-lg bg-muted px-3 py-3 text-sm"
+              role="status"
+              data-testid="network-switch-note"
             >
-              {confirming
-                ? m.network_switch_action()
-                : shown.kind === "add"
-                  ? m.network_form_add_action()
-                  : m.network_form_change_action()}
-            </button>
-          </div>
+              <p class="font-medium">{m.network_switch_title()}</p>
+              <p>{m.network_switch_text()}</p>
+              <p>{m.network_switch_outcome()}</p>
+              <div class="flex flex-wrap justify-end gap-2">
+                <button type="button" class={buttonVariants({ variant: "outline" })} onclick={() => (confirming = false)} data-testid="network-switch-back">
+                  {m.action_back()}
+                </button>
+                <button
+                  type="submit"
+                  class={buttonVariants({ variant: "default" })}
+                  disabled={sending || !armed}
+                  data-testid="network-switch-confirm"
+                >
+                  {m.network_switch_action()}
+                </button>
+              </div>
+            </div>
+          {:else}
+            <div class="flex flex-wrap justify-end gap-2">
+              <button type="button" class={buttonVariants({ variant: "outline" })} onclick={close}>
+                {m.action_cancel()}
+              </button>
+              <button
+                type="submit"
+                class={buttonVariants({ variant: "default" })}
+                disabled={sending}
+                data-testid="network-form-submit"
+              >
+                {shown.kind === "add" ? m.network_form_add_action() : m.network_form_change_action()}
+              </button>
+            </div>
+          {/if}
         </form>
       {/if}
     </Dialog.Content>
