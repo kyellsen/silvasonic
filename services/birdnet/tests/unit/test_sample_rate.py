@@ -95,7 +95,8 @@ class TestUnsupportedSampleRate:
                 result.scalar_one.return_value = 1
                 return result
 
-        async def finish(recording_id: Any, state: Any, detections: Any = None) -> None:
+        async def finish(finished: Any, state: Any, detections: Any = None) -> None:
+            assert finished is recording
             # Store the entry as the database would
             recording.analysis_state = {"birdnet": state.to_json()}
 

@@ -109,7 +109,7 @@ async def test_finish_recording_counts_its_detections(
         _detection(recording.id, 3.0, GREAT_TIT),
     ]
 
-    await service._finish_recording(recording.id, AnalysisState.done(len(detections)), detections)
+    await service._finish_recording(recording, AnalysisState.done(len(detections)), detections)
 
     assert await _rollups() == [
         (ONE_PM, recording.microphone_id, "parus-major", 1),
@@ -133,7 +133,7 @@ async def test_seam_detection_counts_in_its_own_hour(
     """
     detections = [_detection(recording.id, -1.5), _detection(recording.id, 0.0)]
 
-    await service._finish_recording(recording.id, AnalysisState.done(len(detections)), detections)
+    await service._finish_recording(recording, AnalysisState.done(len(detections)), detections)
 
     assert await _rollups() == [
         (ONE_PM - timedelta(hours=1), recording.microphone_id, "turdus-merula", 1),
@@ -146,7 +146,7 @@ async def test_finish_without_detections_writes_no_rollup(
     service: BirdNETService, recording: Recording
 ) -> None:
     """A silent recording is done and leaves the statistics alone."""
-    await service._finish_recording(recording.id, AnalysisState.done(0), [])
+    await service._finish_recording(recording, AnalysisState.done(0), [])
 
     assert await _rollups() == []
 
@@ -167,9 +167,7 @@ async def test_failed_detection_insert_leaves_no_rollup(
     ]
 
     with pytest.raises(IntegrityError):
-        await service._finish_recording(
-            recording.id, AnalysisState.done(len(detections)), detections
-        )
+        await service._finish_recording(recording, AnalysisState.done(len(detections)), detections)
 
     assert await _rollups() == []
     async with get_session() as session:
@@ -181,36 +179,34 @@ async def test_failed_detection_insert_leaves_no_rollup(
 
 
 @pytest.mark.integration
-async def test_failed_state_update_leaves_no_detection_and_no_rollup(
+async def test_failed_rollup_leaves_no_detection_and_no_result(
     service: BirdNETService, recording: Recording
 ) -> None:
-    """One transaction: a refused result takes the detections and their counts with it.
+    """One transaction: a refused count takes the detections and the result with it.
 
-    A trigger refuses the ``analysis_state`` update, but only once rollup
-    rows exist: the failure comes after the detections are inserted and
-    counted, before the commit.  Were they committed on their own, they
-    would stay, and the recording, still claimed, would be analysed and
-    counted again after its lease.
+    The result is written first, under the claim, then the detections, then
+    their rollup rows.  A trigger refuses the rollup row, the last write
+    before the commit.  Were the result committed on its own, the recording
+    would be done without its detections and never analysed again.
     """
     async with get_session() as session:
         await session.execute(
             text(
-                "CREATE TRIGGER refuse_analysis_state BEFORE UPDATE OF analysis_state "
-                "ON recordings WHEN (SELECT count(*) FROM detection_rollups) > 0 "
-                "BEGIN SELECT RAISE(ABORT, 'analysis state refused'); END"
+                "CREATE TRIGGER refuse_rollup BEFORE INSERT ON detection_rollups "
+                "BEGIN SELECT RAISE(ABORT, 'rollup refused'); END"
             )
         )
         await session.commit()
     detections = [_detection(recording.id, 0.0), _detection(recording.id, 3.0)]
 
     try:
-        with pytest.raises(IntegrityError, match="analysis state refused"):
+        with pytest.raises(IntegrityError, match="rollup refused"):
             await service._finish_recording(
-                recording.id, AnalysisState.done(len(detections)), detections
+                recording, AnalysisState.done(len(detections)), detections
             )
     finally:
         async with get_session() as session:
-            await session.execute(text("DROP TRIGGER refuse_analysis_state"))
+            await session.execute(text("DROP TRIGGER refuse_rollup"))
             await session.commit()
 
     assert await _rollups() == []

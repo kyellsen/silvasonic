@@ -332,7 +332,7 @@ async def test_stale_claim_is_taken_over_fresh_one_is_not(
     assert claimed.id == stale_id
     assert await svc._claim_next_recording() is None, "the fresh claim must not be taken"
 
-    await svc._finish_recording(stale_id, AnalysisState.done(0))
+    await svc._finish_recording(claimed, AnalysisState.done(0))
     async with get_session() as session:
         stale = await session.get(Recording, stale_id)
         alive = await session.get(Recording, alive_id)
@@ -387,7 +387,7 @@ async def test_a_released_claim_is_taken_again_at_the_same_attempt(
     station_db: Path, seeded_db: None
 ) -> None:
     """An orderly stop gives the claim back: retaken at once, the attempt not counted."""
-    from silvasonic.core.database.pull import claim_attempt, release
+    from silvasonic.core.database.pull import claim_attempt, claim_stamp, release
 
     with patch.dict(
         "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
@@ -397,7 +397,7 @@ async def test_a_released_claim_is_taken_again_at_the_same_attempt(
 
     first = await svc._claim_next_recording()
     assert first is not None
-    await release("birdnet", first.id)
+    await release("birdnet", first.id, claimed_at=claim_stamp(first.analysis_state, "birdnet"))
     again = await svc._claim_next_recording()
 
     assert again is not None
@@ -409,7 +409,7 @@ async def test_a_released_claim_is_taken_again_at_the_same_attempt(
 @pytest.mark.asyncio
 async def test_only_the_first_release_is_uncounted(station_db: Path, seeded_db: None) -> None:
     """Two releases of one recording give the attempt back once."""
-    from silvasonic.core.database.pull import claim_attempt, release
+    from silvasonic.core.database.pull import claim_attempt, claim_stamp, release
 
     with patch.dict(
         "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
@@ -419,11 +419,11 @@ async def test_only_the_first_release_is_uncounted(station_db: Path, seeded_db: 
 
     first = await svc._claim_next_recording()
     assert first is not None
-    await release("birdnet", first.id)
+    await release("birdnet", first.id, claimed_at=claim_stamp(first.analysis_state, "birdnet"))
     again = await svc._claim_next_recording()
     assert again is not None and again.id == first.id
     assert again.analysis_state["birdnet"]["released"] is True, "the claim keeps the mark"
-    await release("birdnet", again.id)
+    await release("birdnet", again.id, claimed_at=claim_stamp(again.analysis_state, "birdnet"))
     third = await svc._claim_next_recording()
 
     assert third is not None and third.id == first.id, "released at once, all the same"
@@ -456,7 +456,7 @@ async def test_a_recording_that_freezes_the_worker_is_given_up(
         assert claimed is not None
         attempts.append(claim_attempt(claimed.analysis_state, "birdnet"))
         frozen = claimed.id
-        await svc._release_claim(claimed.id)
+        await svc._release_claim(claimed)
     claimed = await svc._claim_next_recording()
     assert claimed is not None and claimed.id == frozen
 
@@ -472,8 +472,11 @@ async def test_a_recording_that_freezes_the_worker_is_given_up(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_release_leaves_a_stored_result(station_db: Path, seeded_db: None) -> None:
-    """Only a claim is given back: a result stored before the release stays."""
-    from silvasonic.core.database.pull import release
+    """Only a claim is given back: a result stored before the release stays.
+
+    The release finds no claim of the caller's to give back, and says so.
+    """
+    from silvasonic.core.database.pull import ClaimLostError, claim_stamp, release
     from silvasonic.core.schemas.analysis import AnalysisState
 
     with patch.dict(
@@ -484,8 +487,11 @@ async def test_release_leaves_a_stored_result(station_db: Path, seeded_db: None)
 
     claimed = await svc._claim_next_recording()
     assert claimed is not None
-    await svc._finish_recording(claimed.id, AnalysisState.done(0))
-    await release("birdnet", claimed.id)
+    await svc._finish_recording(claimed, AnalysisState.done(0))
+    with pytest.raises(ClaimLostError):
+        await release(
+            "birdnet", claimed.id, claimed_at=claim_stamp(claimed.analysis_state, "birdnet")
+        )
 
     async with get_session() as session:
         rec = await session.get(Recording, claimed.id)
