@@ -454,23 +454,7 @@ Specific technical rules the Controller must obey:
 *   **State**: **Stateless** (Authority is DB + Podman states).
 *   **Privileges**: **High Privilege**. Requires access to Podman Socket (Group `podman`).
 
-| Parameter       | Purpose                                | Example Values                     |
-| --------------- | -------------------------------------- | ---------------------------------- |
-| `mem_limit`     | Hard memory cap (cgroups v2)           | `512m`, `1g`                       |
-| `cpu_quota`     | CPU time cap (microseconds per period) | `100000` (= 1.0 CPU)               |
-| `oom_score_adj` | OOM Killer priority (-999 to +500)     | `-999` (Recorder), `500` (BirdNET) |
-
-**OOM Priority Hierarchy:**
-
-| Priority         | `oom_score_adj` | Services                    |
-| ---------------- | --------------- | --------------------------- |
-| **Protected**    | `-999`          | Recorder                    |
-| **Default**      | `0`             | Tier 1 infrastructure       |
-| **Expendable**   | `500`           | BirdNET, Bats, Weather |
-
-The Recorder's `oom_score_adj=-999` ensures it is the **last** process the Linux OOM Killer targets. This is the final line of defense for Data Capture Integrity.
-
-Resource limit parameters are governed by central configuration rules. See [ADR-0020](../../docs/adr/0020-resource-limits-qos.md).
+Every Tier 2 spec carries `memory_limit`, `cpu_limit` and `oom_score_adj`, passed to Podman as `mem_limit`, the CPU quota and `oom_score_adj`. The values are `SYSTEM_WORKERS` (`worker_registry.py`) for the workers and `RecorderEnvConfig` (`container_spec.py`) for the Recorder; how they are chosen and the OOM order (Recorder `-999`, Tier 1 `300`, workers `500`) are [ADR-0020](../../docs/adr/0020-resource-limits-qos.md) §2.1 and §2.2. A change of a limit changes the spec's `config_hash`, so the reconciler recreates the running containers of that kind once.
 
 ---
 

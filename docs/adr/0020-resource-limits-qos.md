@@ -14,29 +14,14 @@ This is not a theoretical risk — it is the **expected failure mode** on a memo
 
 ### 2.1. Resource Budget
 
-Every `Tier2ServiceSpec` **MUST** include `memory_limit` and `cpu_limit`. The Controller enforces these limits via `podman.containers.run()` parameters (see [ADR-0013](0013-tier2-container-management.md)).
+> **Amended 2026-12-06:** the values live in one place per tier, not in this ADR. Its first version listed defaults here that had drifted from what ran (BirdNET `1g` here, `1024m` in `compose.yml`, `512m` in force), named a Weather service that does not exist, and left Controller, Processor and Gateway without any limit.
 
-**Default Resource Budget (4 GB RPi 5):**
+Every container sets `memory_limit` and `cpu_limit` (Tier 2) or `mem_limit` and `cpus` (Tier 1). The Controller passes a Tier 2 spec's limits to `podman.containers.create()` before `start()` ([ADR-0013](0013-tier2-container-management.md)).
 
-| Service       | `memory_limit` | `cpu_limit` | Rationale                                               |
-| ------------- | -------------- | ----------- | ------------------------------------------------------- |
-| **Recorder**  | `512m`         | `1.0`       | Low memory footprint (audio buffering only), 1 core max |
-| **BirdNET**   | `1g`           | `1.0`       | TFLite inference requires ~600–900 MB, 1 core max       |
-| **BatDetect** | `1g`           | `1.0`       | Similar ML inference workload                           |
-| **Weather**   | `128m`         | `0.25`      | Lightweight API polling + DB writes                     |
-
-> [!NOTE]
-> These are **default values** embedded in the `Tier2ServiceSpec` definitions. They can be overridden via environment variables for hardware variants (8 GB RPi 5).
-
-**System-Wide Budget (4 GB device):**
-
-| Category                                            | Reserved RAM |
-| --------------------------------------------------- | ------------ |
-| Tier 1 Infrastructure (DB, Redis, Controller, etc.) | ~1.5 GB      |
-| Recorder (×1–2)                                     | ~0.5–1.0 GB  |
-| Analysis Workers (BirdNET + BatDetect)              | ~2.0 GB      |
-| OS + kernel overhead                                | ~0.5 GB      |
-| **Total**                                           | **~4.0 GB**  |
+*   **Tier 2, where the values live:** the Controller's `SYSTEM_WORKERS` (`services/controller/src/silvasonic/controller/worker_registry.py`) for the analysis workers, `RecorderEnvConfig` (`container_spec.py`) for the Recorder. Only the Recorder's two values can be overridden, by `SILVASONIC_RECORDER_MEMORY_LIMIT` and `SILVASONIC_RECORDER_CPU_LIMIT`; the workers' are constants.
+*   **Tier 1, where the values live:** `compose.yml`.
+*   **The `managed` blocks** of `compose.yml` are templates. `tests/unit/test_compose_limits.py` holds them equal to the Controller's values and fails for a service without both limits.
+*   **How a value is chosen:** the largest private memory measured on the Raspberry Pi 5 with `scripts/measure_station.py`, times about 1.5, rounded up. A container's page cache counts against its limit too and is reclaimed inside it, so a limit near the private peak costs cache, not data. Where a load was not part of the measurement, the source line says so and what it adds.
 
 ### 2.2. OOM Priority Hierarchy
 
