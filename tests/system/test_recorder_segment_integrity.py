@@ -28,7 +28,13 @@ from pathlib import Path
 
 import pytest
 
-from ._system_helpers import podman_logs, podman_run, podman_stop_rm, wait_until
+from ._system_helpers import (
+    PODMAN_CLI_TIMEOUT_S,
+    podman_logs,
+    podman_run,
+    podman_stop_rm,
+    wait_until,
+)
 from .conftest import PODMAN_SOCKET, RECORDER_IMAGE, SOCKET_AVAILABLE, require_recorder_image
 
 pytestmark = [
@@ -146,7 +152,7 @@ def _exit_code(name: str) -> int:
         ["podman", "inspect", "--format", "{{.State.ExitCode}}", name],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     return int(result.stdout.strip())
 
@@ -197,7 +203,7 @@ class TestRecorderSegmentIntegrity:
                 ["podman", "stop", "--time", "20", name],
                 capture_output=True,
                 text=True,
-                timeout=40,
+                timeout=20 + PODMAN_CLI_TIMEOUT_S,
             )
             assert stop.returncode == 0, stop.stderr
             logs = podman_logs(name)

@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from ._system_helpers import (
+    PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
     count_wav_files,
     db_query,
@@ -159,7 +160,7 @@ class TestProcessorResilience:
             podman_stop_rm(processor_name)
             podman_stop_rm(recorder_name)
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(90)
     def test_redis_outage_janitor_continues(
         self,
         system_db: tuple[str, str],
@@ -539,7 +540,7 @@ class TestProcessorResilience:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=PODMAN_CLI_TIMEOUT_S,
             )
 
             assert exec_result.returncode == 0, (

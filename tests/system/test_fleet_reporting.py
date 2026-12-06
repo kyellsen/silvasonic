@@ -22,6 +22,7 @@ from silvasonic.test_utils.built_images import image_of, require_image
 
 from ._system_helpers import (
     DB_PATH_IN_CONTAINER,
+    PODMAN_CLI_TIMEOUT_S,
     count_wav_files,
     db_query,
     make_recorder_env,
@@ -51,7 +52,10 @@ def _require_images() -> None:
 
 def _exec(container: str, *command: str) -> str:
     result = subprocess.run(
-        ["podman", "exec", container, *command], capture_output=True, text=True, timeout=15
+        ["podman", "exec", container, *command],
+        capture_output=True,
+        text=True,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     assert result.returncode == 0, f"{command} in {container}: {result.stderr}"
     return result.stdout
@@ -69,7 +73,7 @@ def _healthy(container: str, port: int, path: str) -> bool:
     result = subprocess.run(
         ["podman", "exec", container, "curl", "-sf", f"http://127.0.0.1:{port}{path}"],
         capture_output=True,
-        timeout=10,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     return result.returncode == 0
 
@@ -150,7 +154,7 @@ def _written_files(container: str) -> list[str]:
         ["podman", "diff", "--format", "json", container],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     assert result.returncode == 0, result.stderr
     changes = json.loads(result.stdout or "{}")

@@ -52,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._hw_helpers import has_usb_audio_device
 from ._system_helpers import (
+    PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
     active_database,
     create_test_database,
@@ -126,7 +127,7 @@ def _dump_container_logs(container_name: str) -> None:
             ["podman", "logs", container_name],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=PODMAN_CLI_TIMEOUT_S,
         )
         log.warning(
             "test.container_logs",
@@ -743,7 +744,7 @@ class TestFullPipelineE2E:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=PODMAN_CLI_TIMEOUT_S,
             )
             assert health_result.returncode == 0, f"Health endpoint failed: {health_result.stderr}"
             log.info("test.health_endpoint_ok", status=200)

@@ -51,6 +51,7 @@ class MockMicrophoneStateEvaluator(MicrophoneStateEvaluator):
     not SOCKET_AVAILABLE,
     reason=f"Podman socket not found at {PODMAN_SOCKET}",
 )
+@pytest.mark.timeout(60)
 class TestSingletonWorkerLifecycle:
     """Verify Controller can start/stop background worker containers via DB state."""
 
