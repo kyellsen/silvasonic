@@ -195,6 +195,18 @@ class TestSustained:
         _, active = _windows(_horseshoe())
         assert not any(active)
 
+    def test_a_call_filling_two_thirds_of_the_time_triggers(self) -> None:
+        _, active = _windows(_horseshoe(call_s=0.0325, period_s=0.05, seconds=4.0))
+        assert all(active)
+
+    def test_a_call_filling_four_fifths_of_the_time_is_its_own_floor(self) -> None:
+        """The trigger's stated limit (module docstring): beyond about 70 % the call is the floor.
+
+        Its windows stay near 12 dB, far below the threshold rather than just under it.
+        """
+        _, levels = _levels(_horseshoe(call_s=0.04, period_s=0.05, seconds=4.0))
+        assert max(levels) < THRESHOLD_DB - 6.0
+
 
 @pytest.mark.unit
 class TestFrameLevels:
