@@ -317,7 +317,7 @@ These features are essential but are **intentionally not** exposed in the fronte
 | **OOM Score Adj** (`-999` for Recorder) | US-C04, US-R02 | Controller | OS-level cgroups configuration — user needs no interaction here |
 | **CPU/Memory Limits** per Container | US-C04 | Controller | Set automatically on container creation — no tuning necessary |
 | **Zero-Trust Bind Mounts** (RO/RW) | US-C04, US-R02 | Controller | Security measure that works transparently |
-| **Restart Policy** (`on-failure`, max 5) | US-C02 | Controller/Podman | Container runtime feature — user only sees the result |
+| **Restart Policy** (Recorder `on-failure`, max 5; workers `no`, restarted by the reconciler — AS-IS) | US-C02 | Controller/Podman | Container runtime feature — user only sees the result |
 | **Reconciliation Loop** (1s Polling) | US-C01, US-C03 | Controller | Internal mechanism — user only sees the result in the UI |
 | **Redis Nudge Subscriber** | US-C03, US-C07 | Controller | Internal messaging — UI writes to DB, Controller reacts |
 | **Profile Seeding** (YAML → DB) | US-C06, US-C08 | Controller | Bootstrapping on start — result visible in profile list |

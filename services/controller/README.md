@@ -306,6 +306,18 @@ io.silvasonic.profile: <profile_slug>
 
 On startup, the Controller queries all containers with `io.silvasonic.owner=controller` and adopts them without restarting — ensuring Data Capture Integrity across Controller restarts.
 
+#### Who restarts a container that ends
+
+*   **A worker is restarted by the reconciler only.** Its restart policy is `no` (`WORKER_RESTART_POLICY`). The reconciler lists running containers only, so a container that has ended is missing from the list; at the next cycle (`RECONCILE_INTERVAL_S`, 1 s) it removes the exited container and creates it again, unless the start backoff holds it (below). The log line `container_manager.start.replacing_exited` names its `exit_code` and `oom_killed` where Podman reports them. While the Controller is down, an ended worker stays down; the Controller's next start brings it back.
+*   **A Recorder is restarted twice over:** by the reconciler as above, and by Podman's `on-failure` policy (at most `RECORDER_RESTART_MAX_RETRIES`, 5), which keeps it going while the Controller is down. Podman acts first: it restarts an ended container at once, with no pause, up to 5 times, before the reconciler finds it gone, and the reconciler's replacement starts Podman's count from zero.
+*   **Why a worker has no `on-failure` (measured 2026-12-06):** with it, Podman's five immediate restarts ran before the reconciler saw the worker gone, so a hold followed a series of six runs, and a series of 120 s or longer counted as a long run. A worker whose every run lasted about 20 s or more (BirdNET killed for memory 25 s into its model load) was never held.
+*   **Rolling out the change:** `restart_policy` is part of the `config_hash`, so after an update the reconciler recreates each running worker once (`container_manager.restarting_config_drift`); no step is needed. The Recorders' specs do not change.
+*   **A worker that keeps ending soon after its start waits** (`start_backoff.py`). One that is gone again within 120 s of its start (killed for memory while it loads its model, or removed for a lapsed watchdog) had a short run; its next start waits 10 s, twice as long after each further short run, at most 600 s. The wait is logged once per step (`reconciler.start_held`) and shows in the optional health component `start_backoff`. A container that runs is never stopped for it; one that someone else starts while it is held (an operator) ends its hold, and its run counts from then.
+*   **What starts the count again:** a run of 120 s or longer; **switching the module off and on again**, the way to retry at once after fixing the cause (the worker must be off for one reconcile cycle, about a second, so that the Controller sees it); a restart of the Controller; a new `config_hash`. A worker's `config_hash` changes only with its limits, mounts or environment, which come from the code and the worker registry: the model and the worker's settings are in the database, and the image is the `:latest` tag, so switching the model or rebuilding the image does **not** clear a hold.
+*   **Only a worker is ever held; a Recorder never is.** Its start is cheap, and any delay costs recording. Only a spec whose `io.silvasonic.service` label names a registry worker (`HELD_SERVICES`) can be held; a missing or unknown label never is, so a new kind of Recorder cannot be held by mistake. A Recorder's short runs are only counted: logged as `reconciler.short_run` at 1, 2, 4, 8 … short runs, and shown in `start_backoff`.
+*   **A fault in the backoff starts everything.** Should the step raise, the cycle goes on with every desired container, as without the backoff: logged as `reconciler.start_backoff_failed` (at 1, 2, 4 … faults in a row), shown in `start_backoff`, and not counted as a failed cycle.
+*   The counts live in the Controller's memory only.
+
 > See [Milestone v0.3.0](../../docs/development/milestone_0_3_0.md) for implementation details.
 
 ---
@@ -334,7 +346,7 @@ See [Microphone Profiles](../../docs/arch/microphone_profiles.md) for the full p
 | Scenario                      | Behavior                                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------ |
 | **Deliberate stop** (SIGTERM) | Controller stops all owned Tier 2 containers, waits for graceful shutdown, then exits.     |
-| **Controller crash**          | Tier 2 containers **keep running** — Podman restart policy keeps them alive independently. |
+| **Controller crash**          | Tier 2 containers **keep running**. A Recorder that ends is restarted by Podman (`on-failure`, at most 5 times); a worker that ends stays down until the Controller is back. |
 | **Controller restart**        | Reconciles via label query, adopts existing containers without restarting them.            |
 
 > **Priority:** Data Capture Integrity > Clean Shutdown. A Recorder must never be interrupted by a Controller restart.

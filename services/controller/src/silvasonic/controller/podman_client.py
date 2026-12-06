@@ -52,6 +52,29 @@ def container_info(c: Any) -> dict[str, object]:
     return {"id": c.id, "name": name, "status": status, "labels": c.labels}
 
 
+def exit_reason(c: Any) -> dict[str, object]:
+    """Why a container ended: ``exit_code`` and ``oom_killed``, where readable.
+
+    Only the full inspect data (``containers.get``) carries them, not a
+    listing's sparse data.  Never raises: what cannot be read is left out,
+    so logging the reason can never keep a container from being replaced.
+    """
+    try:
+        state = c.attrs.get("State")
+        if not isinstance(state, dict):
+            return {}
+        reason: dict[str, object] = {}
+        exit_code = state.get("ExitCode")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+            reason["exit_code"] = exit_code
+        oom_killed = state.get("OOMKilled")
+        if isinstance(oom_killed, bool):
+            reason["oom_killed"] = oom_killed
+        return reason
+    except Exception:
+        return {}
+
+
 class SilvasonicPodmanClient:
     """Managed Podman client with reconnect logic.
 
