@@ -9,11 +9,11 @@ database (SQLite, ADR-0037) in a pytest temp dir: SQLite needs every
 client to see the same files, which a per-container tmpfs cannot give.
 """
 
-import subprocess
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from silvasonic.test_utils.built_images import check_built_images, require_image
 from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
@@ -29,21 +29,24 @@ def _container(image: str) -> DockerContainer:
     return DockerContainer(image).with_kwargs(log_config={"type": "k8s-file"})
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _images_of_this_build() -> None:
+    """Fail before the first test if the images to start are not this run's build.
+
+    Two gate runs on 2026-12-06 tested an older build under the same name.
+    """
+    check_built_images("Smoke tests")
+
+
 # ── Helper ────────────────────────────────────────────────────────────────────
 
 
 def _require_image(image: str) -> None:
-    """Skip the test if a container image is not available locally.
+    """Skip the test if an image is missing, or inside ``just ci`` not built by this run.
 
-    Uses ``podman image exists`` to check. Produces a clear skip reason
-    instead of a cryptic container-start failure.
+    Produces a clear skip reason instead of a cryptic container-start failure.
     """
-    result = subprocess.run(
-        ["podman", "image", "exists", image],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip(f"Image '{image}' not found — run 'just build' first")
+    require_image(image)
 
 
 # ── Shared Network ────────────────────────────────────────────────────────────
@@ -372,7 +375,8 @@ def api_container(
     """Start an isolated Station API on the shared database, Redis and workspaces.
 
     Session-scoped. The Controller creates the database first; the workspaces
-    are mounted read-only, as in ``compose.yml``.
+    are mounted read-only, as in ``compose.yml``. The alias ``api`` is the
+    upstream the Caddyfile names, so a test can reach it through the gateway.
     """
     _require_image("silvasonic_api")
     _ = controller_container
@@ -385,6 +389,7 @@ def api_container(
         .with_volume_mapping(str(api_workspace / "birdnet"), "/data/birdnet", "ro,z")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
         .with_network(smoke_network)
+        .with_network_aliases("api")
     )
     container.start()
     wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(8000)))

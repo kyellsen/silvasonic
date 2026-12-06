@@ -190,12 +190,32 @@ class TestSpeciesQueries:
             first_us=7,
         )
         assert species.sort_key("-detection_count", row, []) == (0, "turdus-merula")
+        never = (species.NEVER_DETECTED, "turdus-merula")
+        assert species.sort_key("detection_count", row, []) == never
         assert species.sort_key("-last_detected_at", row, []) == (-1, "turdus-merula")
         assert species.sort_key("-first_detected_at", row, []) == (7, "turdus-merula")
         assert species.sort_key("name", row, ["de"]) == ("Amsel", "turdus-merula")
         assert species.sort_key("name", row, ["fr"]) == ("Blackbird", "turdus-merula")
         row.Species.common_names = {}
         assert species.sort_key("name", row, []) == ("Turdus merula", "turdus-merula")
+        row.detection_count = 3
+        assert species.sort_key("detection_count", row, []) == (3, "turdus-merula")
+
+    def test_rarest_first_order(self) -> None:
+        """Fewest detections first, ascending; the never detected sort above any count."""
+        order = species.sort_order("detection_count", species.window_stats(None, None, None), [])
+        count, ident = (_sql(clause) for clause in order.order_by())
+        assert count == f"coalesce(window_stats.detection_count, {species.NEVER_DETECTED}) ASC"
+        assert ident == "species.id ASC"
+
+    def test_first_ever_reads_the_page_species_only(self) -> None:
+        """The first detection ever is asked for the given species, never for the whole table."""
+        sql = _sql(species.first_ever(["turdus-merula", "erithacus-rubecula"], 0.5))
+        assert "detections.species_id IN ('turdus-merula', 'erithacus-rubecula')" in sql
+        assert "detections.review_state != 'rejected'" in sql
+        assert "detections.confidence >= 0.5" in sql
+        window_only = _sql(species.statement(species.window_stats(None, None, None)))
+        assert window_only.count("FROM detections") == 1
 
 
 @pytest.mark.unit
@@ -240,6 +260,21 @@ class TestStatistics:
         assert "detection_rollups.model_id IN (SELECT analysis_models.id" in analyzer
         assert "WHERE analysis_models.analyzer IN ('birdnet')" in analyzer
         assert model == "detection_rollups.model_id IN ('m-1')"
+
+    def test_rollup_category_goes_through_the_species(self) -> None:
+        """A category selects the rollup rows of the species of that category."""
+        [condition] = stats.rollup_conditions(None, None, [], [], [], categories=["bird", "bat"])
+        sql = _sql(condition)
+        assert "detection_rollups.species_id IN (SELECT species.id" in sql
+        assert "WHERE species.category IN ('bird', 'bat')" in sql
+
+    def test_confidence_bands_are_all_ten(self) -> None:
+        """Counts add up per band; a band without detections is there with 0."""
+        bands = stats.confidence_bands([(9, 2), (3, 1), (9, 4)])
+        assert [band.detection_count for band in bands] == [0, 0, 0, 1, 0, 0, 0, 0, 0, 6]
+        assert (bands[0].confidence_from, bands[0].confidence_to) == (0.0, 0.1)
+        assert (bands[-1].confidence_from, bands[-1].confidence_to) == (0.9, 1.0)
+        assert [band.detection_count for band in stats.confidence_bands([])] == [0] * 10
 
     def test_half_hour_time_zone_is_refused(self) -> None:
         """India is 5:30 from UTC: its local hours are not UTC hours."""

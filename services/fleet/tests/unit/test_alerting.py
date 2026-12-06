@@ -92,6 +92,15 @@ class TestVerdict:
             "last_segment_at": since,
         }
 
+    def test_a_stall_keeps_the_microphones_name_short(self, example: dict[str, Any]) -> None:
+        """An alert is kept for good: a long name would fill the disk (review S3)."""
+        example["microphones"][0]["name"] = "Mic\u202e " + "y" * 250_000
+        _stall(example["microphones"][0], example["sent_at"], minutes=15)
+
+        [condition] = _verdict(example).conditions
+
+        assert condition.params["microphone_name"] == "Mic " + "y" * 75 + "…"
+
     def test_a_microphone_is_not_stalled_one_second_before_the_period(
         self, example: dict[str, Any]
     ) -> None:
