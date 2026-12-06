@@ -1087,7 +1087,13 @@ export interface paths {
         };
         /**
          * Live log lines as Server-Sent Events
-         * @description Each SSE message carries one `LogLine` as JSON. Nothing is replayed on reconnect.
+         * @description Each SSE message carries one `LogLine` as JSON. Nothing is replayed on
+         *     reconnect. A comment line every 15 s keeps the connection open. A
+         *     client that reads too slowly loses lines rather than delaying the
+         *     station. A station allows a few streams at once and answers one more
+         *     with `429` (`rate_limited`); while its log lines cannot be read it
+         *     answers `503` (`log_source_unavailable`) with `Retry-After`, and an
+         *     open stream ends. Reconnect with backoff.
          */
         get: operations["streamLogs"];
         put?: never;
@@ -1105,7 +1111,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Stored log lines */
+        /**
+         * Recent log lines, newest first
+         * @description The lines the station keeps in memory: what `/logs/stream` carried since the API started, up to a fixed number of the newest. They do not survive a restart of the API. While the station's log lines cannot be read it answers `503` (`log_source_unavailable`) with `Retry-After`.
+         */
         get: operations["listLogs"];
         put?: never;
         post?: never;
@@ -2381,11 +2390,15 @@ export interface components {
         };
         /** @description The schema named by the `section` path parameter */
         SettingsSectionValue: components["schemas"]["RecordingSettings"] | components["schemas"]["StorageSettings"] | components["schemas"]["SyncSettings"] | components["schemas"]["BirdnetSettings"] | components["schemas"]["BatsSettings"] | components["schemas"]["WeatherSettings"] | components["schemas"]["NotificationSettings"];
+        /** @description A log line is data, never markup; a client shows it as plain text. */
         LogLine: {
             time: components["schemas"]["Timestamp"];
+            /** @description The service, and after a colon the instance where it runs more than once, e.g. `birdnet`, `recorder:<hardware id>` */
             component_id: string;
             level: components["schemas"]["LogLevel"];
+            /** @description Without control characters */
             message: string;
+            /** @description Context, e.g. `service`, `instance_id`, `container_name`; `raw` for a line that was not structured, `truncated` for a message that was cut */
             fields?: {
                 [key: string]: unknown;
             };
@@ -4540,6 +4553,7 @@ export interface operations {
     streamLogs: {
         parameters: {
             query?: {
+                /** @description Components to receive; a value also matches every id that starts with it and a colon (`recorder` matches `recorder:<hardware id>`). All when absent. */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
             };
@@ -4564,8 +4578,10 @@ export interface operations {
     listLogs: {
         parameters: {
             query?: {
+                /** @description As for `/logs/stream` */
                 component_id?: string[];
                 min_level?: components["schemas"]["LogLevel"];
+                /** @description Text the message contains */
                 q?: string;
                 /** @description Start of the time range, inclusive */
                 from?: components["parameters"]["From"];

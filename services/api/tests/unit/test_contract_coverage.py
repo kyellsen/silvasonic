@@ -52,6 +52,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/sync"),
         ("GET", "/sync/uploads"),
         ("GET", "/alerts"),
+        ("GET", "/logs"),
+        ("GET", "/logs/stream"),
     }
 )
 
@@ -93,12 +95,11 @@ CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/settings"),
         ("GET", "/settings/{section}"),
         ("PATCH", "/settings/{section}"),
-        ("GET", "/logs/stream"),
     }
 )
 
 #: ``x-maturity: planned`` operations: none is implemented.
-PLANNED_COUNT = 22
+PLANNED_COUNT = 21
 
 
 @cache
