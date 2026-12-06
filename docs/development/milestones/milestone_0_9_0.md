@@ -155,7 +155,7 @@ What the audit against `dev` f1266e5f (2026-12-06) found open and the release di
 
 ## Release Notes
 
-> **AS-IS:** the state of the second release commit of v0.9.0, 2026-12-06, the commit of the candidate `v0.9.0-rc.2`.
+> **AS-IS:** the state of the third release commit of v0.9.0, 2026-12-06, the commit of the candidate `v0.9.0-rc.2`.
 
 v0.9.0 is the first tag since v0.8.0 (2026-04-12). It carries the fixes of [v0.8.1](milestone_0_8_1.md) and this milestone, and beside them work of later milestones that is in the tree but not finished.
 
@@ -164,7 +164,8 @@ v0.9.0 is the first tag since v0.8.0 (2026-04-12). It carries the fixes of [v0.8
 - **`v0.9.0-rc.1`** (commit `c03e747f`) failed its station run. On the measurement device, running from an SD card with one ultrasonic microphone at 384 kHz, three of the four criteria of the [Release Checklist](../release_checklist.md) §4 were met: the database stood at schema version 2, every service was healthy and no container restarted, no service logged a locked database, and the analysis kept up with the recordings. The third was not: in about three hours (11:52 to 15:01 UTC) five segments lost audio, 3.78 s in all (0.390, 0.665, 0.655, 0.982 and 1.089 s), each while the card stalled its writes, with 427 to 846 ms per write in the worst second.
     - The cause, measured on the device: while a write hung, FFmpeg stopped reading the microphone; the ALSA ring buffer, 0.341 s at 384 kHz, overran, and the device restarted with the ring's content discarded. The loss is the whole time the reader stood still. The PCM status, sampled every 100 ms, showed the read pointer standing and the overrun; a trace of the USB host controller showed no error before it.
     - The Recorder did not notice: FFmpeg prints a line that repeats the one before it only once, and the Recorder logged FFmpeg's lines at debug level.
-- **`v0.9.0-rc.2`** is this commit.
+- The second release commit (`932603d8`) got no tag. Its CI run (47670308705) failed in four cases of the Recorder's write-stall test: they read packets smaller than the FFmpeg 6.1 of the CI runner accepts, which the FFmpeg 7.1 of the Recorder image and the workstation's read, so the local gate had passed. The test now skips such a case with the limit in its reason and has a case every FFmpeg runs. The Recorder itself is the same in both commits.
+- **`v0.9.0-rc.2`** is this commit, the third release commit.
     - Its Recorder regroups the input into packets of 10 ms and queues up to 20 s of them in memory before each output, so the reader goes on while a write hangs; it logs and counts every FFmpeg warning and error, and reports a segment that comes out short ([Recorder: Input Buffer](https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md#input-buffer)).
     - What is shown: a stall of 5 s costs no sample in the integration tests, and 19 s were lossless with the FFmpeg of the Recorder image, both on the workstation. On the station it is not measured yet: this candidate's station run measures it, with the same sampling of the PCM status.
     - Known with it: a segment whose end falls in a stall the queues carried is named up to 20 s late, and a stop during a stall can lose what the queues still hold.
@@ -208,7 +209,7 @@ The gates of a feature release ([Release Checklist](../release_checklist.md) §0
 | No new test anti-patterns | A sample of the twelve test files that grew most is clean, but for a mocked database session in one integration test (`services/controller/tests/integration/test_podman_hang.py`) and the placeholder in `tests/e2e/` |
 | Critical path verification | Migrations, the Janitor's stages, the Recorder's promotion and watchdog, the Controller's reconciliation, the workers' claims, uploads, the API's write switch, the fleet server's intake and admin listener, and the resource limits each have named tests. Two notes: no test reads the limits from a running container, and the compose template for BirdNET states other limits than the Controller's registry, which is the one in use |
 | Smoke tests | Every service of the release has one; those of `bats`, the fleet server and the Fleet-Agent were added for this release |
-| `just ci` | Passed in the local gate, together with the web gate and the Playwright suite in its container: for the first candidate on the tree of its release commit, for the second on the tree this commit adds its notes to (gate run 35 of 2026-12-06): unit 3890, integration 1312, system 58, smoke 35, the stack specs 8 of 8, the web gate's 274 unit tests and 292 Playwright tests, and the check stages under the Python 3.12 of the CI runner. The final tag names the CI run of the release commit |
+| `just ci` | Passed in the local gate, together with the web gate and the Playwright suite in its container: for the first candidate on the tree of its release commit, for the second on the tree this commit adds its notes to (gate run 36 of 2026-12-06): unit 3890, integration 1314, system 58, smoke 35, the stack specs 8 of 8, the web gate's 274 unit tests and 292 Playwright tests, and the check stages under the Python 3.12 of the CI runner. The final tag names the CI run of the release commit |
 | Station run | `v0.9.0-rc.1` failed it ([Candidates](#candidates)). The final tag records the run of the candidate it is set on. Before the first candidate, `dev` f1266e5f ran on the measurement device (Phase 7) |
 | Hardware tests (recommended) | Not run for this release |
 
