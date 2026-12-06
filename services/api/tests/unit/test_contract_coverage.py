@@ -211,3 +211,62 @@ class TestContractCoverage:
         from silvasonic.core.schemas.api import API_VERSION
 
         assert _contract()["info"]["version"] == API_VERSION
+
+
+# ── The figures ROADMAP.md and the v0.10.0 milestone repeat (release consistency R5) ──
+
+REPO = CONTRACT.parents[2]
+#: Where the figures stand, each with the wording that carries them: served, total, writes.
+FIGURE_PLACES: dict[str, str] = {
+    "ROADMAP.md": r"(\w+) of (\w+) operations served, (\w+) writes",
+    "docs/development/milestones/milestone_0_10_0.md": (
+        r"^> \*\*Status:\*\*.*?(\w+) of the contract's (\w+) operations, (\w+) writes"
+    ),
+}
+_NUMBER_WORDS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+
+def _number(word: str) -> int:
+    """A figure as the documents write it: digits, or a word up to twenty."""
+    return int(word) if word.isdigit() else _NUMBER_WORDS[word.lower()]
+
+
+@pytest.mark.unit
+class TestTheDocumentsRepeatTheFigures:
+    """ROADMAP.md and the milestone document say what IMPLEMENTED and the contract say."""
+
+    @pytest.mark.parametrize("place", sorted(FIGURE_PLACES))
+    def test_served_total_and_writes(self, place: str) -> None:
+        """Served operations, the contract's total and the writes among the served ones."""
+        import re
+
+        text = (REPO / place).read_text(encoding="utf-8")
+        found = re.search(FIGURE_PLACES[place], text, re.MULTILINE)
+        assert found is not None, f"{place}: the sentence with the figures is gone"
+        writes = sum(1 for method, _ in IMPLEMENTED if method != "GET")
+        wanted = (len(IMPLEMENTED), len(_contract_operations()), writes)
+        assert tuple(_number(word) for word in found.groups()) == wanted, (
+            f"{place} says {found.group(0)!r}; served, total and writes are {wanted}"
+        )

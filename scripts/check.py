@@ -8,13 +8,14 @@ Runs (in order):
     2. ruff check          - lint (no autofix)
     3. Type-ignore Syntax  - no ``# type: ignore`` where ty checks
     4. Test Tiers          - one tier marker per test, in its tier's directory
-    5. ty check            - static type checking ([tool.ty] in pyproject.toml)
-    6. pytest -m unit      - fast isolated tests
+    5. Release Consistency - version, ROADMAP.md, README.md, milestone documents
+    6. ty check            - static type checking ([tool.ty] in pyproject.toml)
+    7. pytest -m unit      - fast isolated tests
 
 Paths narrow ruff and ty to those files or folders; without them both
 check the whole workspace (``.``).
 
-Ruff, the type-ignore scan, the tier check and ty always all run so the developer gets
+Ruff, the type-ignore scan, the tier and release checks and ty always all run so the developer gets
 full lint+type feedback in a single pass.  If any fails the pipeline
 aborts before moving on to the test stages.
 """
@@ -41,7 +42,13 @@ NON_CRITICAL_STAGES: set[str] = {"Lock-File Check"}
 # Stages that always run even if a sibling fails.
 # After all ALWAYS_RUN stages have executed, the pipeline aborts if
 # any of them failed.
-ALWAYS_RUN_STAGES: set[str] = {"Ruff Lint", "Type-ignore Syntax", "Test Tiers", "ty"}
+ALWAYS_RUN_STAGES: set[str] = {
+    "Ruff Lint",
+    "Type-ignore Syntax",
+    "Test Tiers",
+    "Release Consistency",
+    "ty",
+}
 
 # A mypy-style suppression comment, bare or with codes.
 TYPE_IGNORE = re.compile(r"#\s*type:\s*ignore\b")
@@ -237,6 +244,118 @@ def check_test_tiers() -> None:
     print(f"{tests} tests in {len(files)} files, each in one tier and its directory")
 
 
+#: Where the release's version and the milestones' states are written (release_checklist.md §1).
+CORE_INIT = "packages/core/src/silvasonic/core/__init__.py"
+MILESTONES = "docs/development/milestones"
+_CURRENT, _DONE = "✅ Current", "✅ Done"
+_STATUS_LINE = re.compile(r"^> \*\*Status:\*\* (\S+)", re.MULTILINE)
+_PLAN_LINK = re.compile(r"^- \*\*\[Milestone ([^\]]+)\]\([^)]*/(milestone_[a-z0-9_]+\.md)\)", re.M)
+
+
+def _section(text: str, heading: str) -> str:
+    """The body of the ``## heading`` section of a Markdown document, up to the next one."""
+    _, _, rest = text.partition(f"\n## {heading}\n")
+    return rest.split("\n## ", 1)[0]
+
+
+def _roadmap_rows(roadmap: str) -> list[tuple[str, str, str]]:
+    """The milestone table of ROADMAP.md: version, milestone and status of each row."""
+    rows = []
+    for line in _section(roadmap, "Milestone Roadmap").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or not line.startswith("| ") or set(cells[0]) <= {"-"}:
+            continue
+        if cells[0] == "Version":
+            continue
+        rows.append((cells[0].strip("*"), cells[1], cells[2]))
+    return rows
+
+
+def release_findings(root: Path) -> list[str]:
+    """What disagrees between the version, ROADMAP.md, README.md and the milestone documents.
+
+    R1  the version in packages/core, the root pyproject.toml and uv.lock is one;
+    R2  the status lines of ROADMAP.md and README.md name it;
+    R3  the table has exactly one ``✅ Current`` row, this version: every row
+        before it is ``✅ Done``, none after it Done or Current (any number of
+        ``🔨 In Progress`` rows: milestones are built side by side);
+    R4  each milestone document linked under "Detailed Implementation Plans"
+        opens its status with the emoji of its row (``✅`` for Current and Done).
+
+    The candidate and the final tag of a release sit on one commit (release
+    checklist §4), so the documents cannot tell them apart: from the release
+    commit on, the current milestone's document says ``✅``, worded freely.
+    """
+    import tomllib
+
+    found: list[str] = []
+    core = re.search(r'^__version__ = "([^"]+)"', (root / CORE_INIT).read_text(), re.M)
+    with (root / "pyproject.toml").open("rb") as f:
+        project = str(tomllib.load(f)["project"]["version"])
+    with (root / "uv.lock").open("rb") as f:
+        locked = [
+            str(p["version"]) for p in tomllib.load(f)["package"] if p["name"] == "silvasonic"
+        ]
+    version = core.group(1) if core else None
+    versions = {CORE_INIT: version, "pyproject.toml": project, "uv.lock": next(iter(locked), None)}
+    if len(set(versions.values())) != 1 or version is None:
+        named = ", ".join(f"{where} {value}" for where, value in versions.items())
+        found.append(f"R1: the version differs: {named}")
+        return found
+
+    for document in ("ROADMAP.md", "README.md"):
+        status = re.search(r"^> \*\*Status:\*\* v(\S+) —", (root / document).read_text(), re.M)
+        if status is None or status.group(1) != version:
+            named = f"v{status.group(1)}" if status else "no version"
+            found.append(f"R2: {document}'s status line names {named}, the version is {version}")
+
+    roadmap = (root / "ROADMAP.md").read_text(encoding="utf-8")
+    rows = _roadmap_rows(roadmap)
+    current = [i for i, (_, _, status) in enumerate(rows) if status == _CURRENT]
+    if len(current) != 1:
+        found.append(f"R3: the milestone table has {len(current)} rows '{_CURRENT}', wants one")
+    else:
+        (at,) = current
+        if rows[at][0] != f"v{version}":
+            found.append(f"R3: '{_CURRENT}' is {rows[at][0]}, the version is {version}")
+        for row_version, _, status in rows[:at]:
+            if status != _DONE:
+                found.append(f"R3: {row_version} comes before the current one: '{status}'")
+        for row_version, _, status in rows[at + 1 :]:
+            if status in (_DONE, _CURRENT):
+                found.append(f"R3: {row_version} comes after the current one: '{status}'")
+
+    for label, filename in _PLAN_LINK.findall(_section(roadmap, "Detailed Implementation Plans")):
+        row = next(
+            (r for r in rows if r[0] == label or (label[:1] != "v" and r[1].startswith(label))),
+            None,
+        )
+        document = root / MILESTONES / filename
+        if row is None:
+            found.append(f"R4: the plan 'Milestone {label}' has no row in the table")
+            continue
+        if not document.is_file():
+            found.append(f"R4: {MILESTONES}/{filename} does not exist")
+            continue
+        wanted = row[2].split(" ", 1)[0]
+        status = _STATUS_LINE.search(document.read_text(encoding="utf-8"))
+        if status is None or status.group(1) != wanted:
+            named = status.group(1) if status else "no status line"
+            found.append(f"R4: {MILESTONES}/{filename} says {named}, its row {row[0]} '{row[2]}'")
+    return found
+
+
+def check_release_consistency() -> None:
+    """Fail when the version, ROADMAP.md, README.md and the milestone documents disagree."""
+    found = release_findings(PROJECT_ROOT)
+    for line in found:
+        print(line)
+    if found:
+        print("  fix: docs/development/release_checklist.md §1 says what each place holds")
+        sys.exit(1)
+    print("version, ROADMAP.md, README.md and the milestone documents agree")
+
+
 #: pytest's exit code when it collected no test.
 PYTEST_NO_TESTS_COLLECTED = 5
 
@@ -298,6 +417,7 @@ def main() -> None:
         ("Ruff Lint", make_cmd_runner(["uv", "run", "ruff", "check", *targets])),
         ("Type-ignore Syntax", check_type_ignores),
         ("Test Tiers", check_test_tiers),
+        ("Release Consistency", check_release_consistency),
         # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
         ("ty", make_cmd_runner(["uv", "run", "ty", "check", *targets])),
         ("Unit Tests", lambda: _run_pytest_stage(cmd_unit, "Unit Tests")),
