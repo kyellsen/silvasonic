@@ -64,6 +64,9 @@ CYCLE_SLOW_S = 10.0
 CYCLE_STUCK_S = 180.0
 #: How often the watchdog looks at the running cycle.
 CYCLE_WATCH_INTERVAL_S = 5.0
+#: Seconds without a change of the scan's state after which the next change
+#: is logged again in any case (a scan that flips logs at 1, 2, 4, 8 … changes).
+SCAN_QUIET_S = 600.0
 
 
 #: ``io.silvasonic.service`` of a Recorder container (``build_recorder_spec``).
@@ -170,7 +173,7 @@ class ReconciliationLoop:
     Can be triggered immediately via the ``trigger()`` method (from NudgeSubscriber).
 
     Each cycle:
-    1. Rescan hardware (scan_all → match → upsert) to keep the DB in sync.
+    1. Rescan hardware (scan → match → upsert) to keep the DB in sync.
     2. Evaluate desired state from DB (connected + enrolled + profiled microphones).
     3. Compare desired vs. actual Podman containers → start/stop as needed.
     """
@@ -203,8 +206,12 @@ class ReconciliationLoop:
         # USB-Audio cards the last scan could not identify (logged on change)
         self._unknown_cards: list[int] = []
         # Why the card list could not be read in the last cycle, or None
-        # (logged on change; the Recorders are frozen while it is set)
+        # (logged on change; no Recorder is stopped while it is set)
         self._scan_error: str | None = None
+        # Changes of the scan's state in a row, for the damped log, and when
+        # the last one was (monotonic)
+        self._scan_changes = 0
+        self._scan_changed_at = -SCAN_QUIET_S
         # Container name → monotonic time it was first seen unhealthy
         self._unhealthy_since: dict[str, float] = {}
         # Analysis workers kept although their heartbeat reports an error,
@@ -249,28 +256,49 @@ class ReconciliationLoop:
     def _report_scan(self) -> None:
         """Show the hardware scan in the optional ``device_scan`` health component.
 
-        Unhealthy while the card list cannot be read (the Recorders are
-        frozen) or a USB-Audio card cannot be identified (no microphone is
-        marked disconnected).  Optional: the Recorders keep recording.
+        Unhealthy while the card list cannot be read (no Recorder is stopped,
+        none is marked disconnected) or a USB-Audio card cannot be identified
+        (no microphone is marked disconnected).  Optional: the Recorders keep
+        recording.
         """
         if self._health is None:
             return
         if self._scan_error is not None:
-            healthy, details = False, f"card list unreadable, Recorders frozen: {self._scan_error}"
+            healthy, details = (
+                False,
+                f"card list unreadable, no Recorder stopped: {self._scan_error}",
+            )
         elif self._unknown_cards:
             healthy, details = False, f"cards not identified: {self._unknown_cards}"
         else:
             healthy, details = True, "ok"
         self._health.update_status("device_scan", healthy, details, required=False)
 
+    def _log_scan_change(self) -> bool:
+        """Whether to log this change of the scan's state.
+
+        Each change counts; a change after ``SCAN_QUIET_S`` without one
+        starts the count again.  Logged at 1, 2, 4, 8 … changes, so a scan
+        that flips every cycle does not log every second.
+        """
+        now = time.monotonic()
+        if now - self._scan_changed_at >= SCAN_QUIET_S:
+            self._scan_changes = 0
+        self._scan_changed_at = now
+        self._scan_changes += 1
+        return self._scan_changes & (self._scan_changes - 1) == 0
+
     def _set_scan_error(self, error: str | None) -> None:
-        """Record whether the card list could be read; log only a change."""
+        """Record whether the card list could be read; log only a change (damped)."""
         if error == self._scan_error:
             return
-        if error is not None and self._scan_error is None:
-            log.warning("reconciler.device_scan_failed", error=error)
-        elif error is None:
-            log.info("reconciler.device_scan_recovered")
+        if (error is None) != (self._scan_error is None) and self._log_scan_change():
+            if error is not None:
+                log.warning(
+                    "reconciler.device_scan_failed", error=error, changes=self._scan_changes
+                )
+            else:
+                log.info("reconciler.device_scan_recovered", changes=self._scan_changes)
         self._scan_error = error
         self._report_scan()
 
@@ -396,15 +424,15 @@ class ReconciliationLoop:
         # Step 1: Rescan hardware → persist to DB.  A card list that cannot
         # be read is unknown, not empty: taking it for "nothing plugged in"
         # would mark every microphone disconnected and stop its Recorder.
-        # Instead the Recorders are frozen for this cycle: no Recorder is
-        # started, stopped or recreated, and the workers are reconciled as
-        # always, so a host whose card list stays unreadable still analyses.
-        recorders_frozen = False
+        # Instead nothing is written, so the evaluator below returns the
+        # Recorders of the last good scan: a missing one is started, a hung
+        # one recreated, and none is stopped (step 3.6).
+        scan_failed = False
         if self._scanner is not None:
             try:
                 await self._rescan_hardware()
             except DeviceScanError as e:
-                recorders_frozen = True
+                scan_failed = True
                 self._set_scan_error(str(e)[:200])
             else:
                 self._set_scan_error(None)
@@ -413,9 +441,8 @@ class ReconciliationLoop:
         desired: list[Tier2ServiceSpec] = []
         async with get_session() as session:
             try:
-                if not recorders_frozen:
-                    hardware_specs = await self._evaluator.evaluate(session)
-                    desired.extend(hardware_specs)
+                hardware_specs = await self._evaluator.evaluate(session)
+                desired.extend(hardware_specs)
             except Exception:
                 # The desired state is unknown, not empty: reconciling against
                 # an empty list would stop every running Recorder as orphaned
@@ -444,11 +471,6 @@ class ReconciliationLoop:
             log.warning("reconciler.listing_failed", error=str(e)[:200])
             raise CycleAbortedError from None
 
-        # Step 3.1: Frozen Recorders are out of this cycle altogether: no
-        # heartbeat check removes one, and no sync stops one as orphaned.
-        if recorders_frozen:
-            actual = [c for c in actual if not _is_recorder(c)]
-
         # Step 3.5: Health Evaluation (Issue 006)
         # Verify heartbeat freshness via Redis. A container whose heartbeat has
         # not changed for `stale_timeout_s` (measured on the Controller's
@@ -474,6 +496,12 @@ class ReconciliationLoop:
         kept = self._evaluator.failed_hardware_ids
         if kept:
             actual = [c for c in actual if _device_id(c) not in kept]
+        # Without a card list nothing says a microphone is gone: a running
+        # Recorder without a desired spec is hidden from the sync, not
+        # stopped as orphaned.
+        if scan_failed:
+            wanted = {spec.name for spec in desired}
+            actual = [c for c in actual if not _is_recorder(c) or c.get("name") in wanted]
 
         # Step 3.7: A worker that keeps ending soon after its start waits
         # before the next one; a Recorder never does (start_backoff.py).
@@ -736,14 +764,17 @@ class ReconciliationLoop:
         devices = scan.devices
         if scan.unknown_cards != self._unknown_cards:
             self._unknown_cards = list(scan.unknown_cards)
-            if scan.unknown_cards:
+            if not self._log_scan_change():
+                pass
+            elif scan.unknown_cards:
                 log.warning(
                     "reconciler.cards_unknown",
                     unknown_cards=scan.unknown_cards,
                     errors=scan.errors,
+                    changes=self._scan_changes,
                 )
             else:
-                log.info("reconciler.cards_known_again")
+                log.info("reconciler.cards_known_again", changes=self._scan_changes)
             self._report_scan()
 
         async with get_session() as session:
