@@ -12,6 +12,18 @@ dependencies = [
 ]
 dynamic = ["version"]
 
+[dependency-groups]
+# What the integration tests need in the image's `test` stage (Containerfile).
+# The runtime stage never installs it: uv installs a group other than `dev`
+# only where it is named.
+test = [
+    "silvasonic-test-utils",
+    "pytest-asyncio>=0.23.0",
+    "pytest-dotenv>=0.5.2",
+    "pytest-timeout>=2.3.1",
+    "pytest-xdist>=3.5.0",
+]
+
 [tool.hatch.version]
 path = "../../packages/core/src/silvasonic/core/__init__.py"
 

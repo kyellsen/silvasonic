@@ -104,7 +104,11 @@ its own systemd user scope (`scripts/memory_cap.py`): `MemoryMax`
 `SILVASONIC_TEST_MEMORY_MAX` (default `8G`, swap off) and `RuntimeMaxSec`
 `SILVASONIC_TEST_RUNTIME_MAX_S` (default `3600`). The scope is stopped when
 the stage returns, so no worker outlives it; a stage over the cap ends with a
-message instead of the whole session being ended by systemd-oomd. The cap is
+message instead of the whole session being ended by systemd-oomd. Recorder
+Image Tests (§6) runs its pytest in a container, which lives in Podman's
+cgroup and not in the scope: the container gets the same cap (`--memory`,
+no swap), a process limit and an init, and the stage removes it by name
+however it ends. The cap is
 off on CI, whose runner limits the job, and wherever `systemd-run --user
 --scope` does not work; there the stage leads a process group of its own,
 which is ended the same way, on Ctrl-C and on SIGTERM too.
@@ -263,6 +267,7 @@ The `just ci` command runs these stages in order:
 | Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
 | Clear              | Always   | Clean workspace                                   |
 | Build Images       | Always   | `just build`                                      |
+| Recorder Image Tests | Yes    | Recorder integration tests in its image           |
 | System Tests       | Yes      | `@pytest.mark.system` (real Podman, needs images) |
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
@@ -304,6 +309,22 @@ check:
 
 Run on their own (`just test-system`, `just test-smoke`), the stages check
 no ID: they warn and give the images' age.
+
+**Recorder Image Tests** proves the Recorder's FFmpeg statements with the
+FFmpeg a station records with (§4). It builds the `test` target of
+`services/recorder/Containerfile`, which shares its base (system, FFmpeg,
+sources) with the `runtime` stage Build Images just made, from the build
+cache, and installs the Recorder with the lockfile's `test` group, the root
+`conftest.py` and the audio fixtures. It fails when the test image's
+`ffmpeg -version` differs from the runtime image's. Then it runs the
+Recorder's integration tests in it with `--network none` and four workers;
+`test_recorder_lifecycle.py` needs Redis and stays in the host's Integration
+Tests. A test that skips there fails the stage: a case the host's older
+FFmpeg may skip is exactly what the image must run. `runtime` is the
+Containerfile's last stage, which compose, the deploy playbook and the arm64
+workflow build without naming a target (Buildah skips the unused `test`
+stage by default, Podman 4.9 on the runners included), so no station image
+holds the test group.
 
 ---
 
