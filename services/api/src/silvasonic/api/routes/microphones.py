@@ -5,17 +5,16 @@ The recording state comes from the database and the Recorders' heartbeats
 """
 
 import uuid
-from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any
 
-import structlog
 from fastapi import APIRouter, Query
 from pydantic import ValidationError
 from silvasonic.api.activity import activity_of
 from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.problems import not_found
+from silvasonic.api.routes.microphone_profiles import log_unreadable, profile_document
 from silvasonic.core.database.models import Microphone, MicrophoneProfile, Recording
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -23,32 +22,30 @@ from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConf
 from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-logger = structlog.get_logger()
-
 router = APIRouter(tags=["Microphones"])
 
 
-def capture_of(config: Mapping[str, Any] | None, slug: str | None) -> v1.CaptureConfig | None:
+def capture_of(profile: MicrophoneProfile | None) -> v1.CaptureConfig | None:
     """What the assigned profile makes the microphone record, or ``None``.
 
-    ``microphone_profiles.config`` holds the full profile (ADR-0016); one that
-    no longer validates is logged and shown as no capture configuration.
+    ``None`` without a profile, and for one that no longer validates, which
+    is logged (``silvasonic.api.routes.microphone_profiles``).
     """
-    if config is None:
+    if profile is None:
         return None
     try:
-        profile = ProfileConfig.model_validate(config)
+        config = ProfileConfig.model_validate(profile_document(profile))
     except ValidationError as exc:
-        logger.warning("api.profile_unreadable", profile_slug=slug, error=str(exc))
+        log_unreadable(profile.slug, exc)
         return None
     return v1.CaptureConfig(
-        sample_rate_hz=profile.audio.sample_rate_hz,
-        channels=profile.audio.channels,
-        sample_format=profile.audio.sample_format,
-        segment_duration_s=profile.stream.segment_duration_s,
-        raw_enabled=profile.stream.raw_enabled,
-        processed_enabled=profile.stream.processed_enabled,
-        gain_db=profile.processing.gain_db,
+        sample_rate_hz=config.audio.sample_rate_hz,
+        channels=config.audio.channels,
+        sample_format=config.audio.sample_format,
+        segment_duration_s=config.stream.segment_duration_s,
+        raw_enabled=config.stream.raw_enabled,
+        processed_enabled=config.stream.processed_enabled,
+        gain_db=config.processing.gain_db,
     )
 
 
@@ -60,7 +57,7 @@ def _statement() -> Select[*tuple[Any, ...]]:
         .scalar_subquery()
     )
     return (
-        select(Microphone, MicrophoneProfile.config, last_segment.label("last_segment_at"))
+        select(Microphone, MicrophoneProfile, last_segment.label("last_segment_at"))
         .outerjoin(MicrophoneProfile, MicrophoneProfile.slug == Microphone.profile_slug)
         .order_by(Microphone.first_seen_at, Microphone.id)
     )
@@ -81,7 +78,7 @@ def _item(row: Any, heartbeats: Heartbeats) -> v1.Microphone:
         enrollment_state=microphone.enrollment_state,  # ty: ignore[invalid-argument-type]
         enabled=microphone.enabled,
         profile_slug=microphone.profile_slug,
-        capture=capture_of(row.config, microphone.profile_slug),
+        capture=capture_of(row.MicrophoneProfile),
         recording=activity_of(microphone, _utc(row.last_segment_at), heartbeats),
         hardware=dict(microphone.hardware or {}),
     )
