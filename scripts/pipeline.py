@@ -4,6 +4,7 @@ Provides the `run_pipeline` orchestration and the beautiful timing
 summary output used by `just ci`, `just check`, and `just verify`.
 """
 
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -194,6 +195,19 @@ def _print_summary(
         print(f"{footer_msg}\n")
 
 
+def line_buffer_stdout() -> None:
+    """Write every printed line at once, also when stdout is a pipe or a file.
+
+    A stage's child process writes straight to the same descriptor.  With the
+    block buffering Python uses for a pipe, the pipeline's own lines (a stage's
+    header, "Linting ...") would reach the log after the children's output,
+    in a later stage's place.  A terminal is line-buffered already.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(line_buffering=True)
+
+
 def run_pipeline(
     all_stages: Sequence[tuple[str, Callable[[], StageReturn]]],
     non_critical_stages: set[str] | None = None,
@@ -212,6 +226,7 @@ def run_pipeline(
     if skipped_by_default is None:
         skipped_by_default = set()
 
+    line_buffer_stdout()
     pipeline_start = time.monotonic()
     total_stages = len(all_stages)
     stages: list[StageResult] = []

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -265,6 +266,50 @@ class TestFindTool:
             [str(in_brew), "--offline", "deploy/prototype/station.yml"]
         ]
         assert "env" not in run.call_args.kwargs
+
+
+_STAGE_WITH_A_CHILD = """
+import subprocess, sys
+sys.path.insert(0, {scripts!r})
+from pipeline import run_pipeline
+
+
+def stage():
+    print("  own line before the child")
+    subprocess.run([sys.executable, "-c", "print('  the child output')"], check=True)
+    print("  own line after the child")
+
+
+run_pipeline([("Stage", stage)])
+"""
+
+
+@pytest.mark.unit
+class TestOutputOrder:
+    """A log written through a pipe reads in the order things happened."""
+
+    def test_a_stages_own_lines_stay_around_its_childs_output(self) -> None:
+        """A child writes straight to the pipe; the stage's lines must not wait in a buffer.
+
+        Block-buffered, they reached the log after the child's output: the
+        lint findings of stage 3 stood in front of the stage's header.
+        """
+        done = subprocess.run(
+            [sys.executable, "-c", _STAGE_WITH_A_CHILD.format(scripts=str(_SCRIPTS))],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        marks = [
+            "Stage",
+            "own line before the child",
+            "the child output",
+            "own line after the child",
+            "FULL PIPELINE SUMMARY",
+        ]
+        positions = [done.stdout.index(mark) for mark in marks]
+        assert positions == sorted(positions), done.stdout
 
 
 @pytest.mark.unit
