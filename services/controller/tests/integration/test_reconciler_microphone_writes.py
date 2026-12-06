@@ -9,13 +9,14 @@ does, on a real station database, runs both steps and shows that each change
 starts or stops the Recorder of that microphone and leaves every other
 Recorder running with its configuration unchanged.  Podman is a mock.
 
-What it does not cover: the device scan never runs here, the microphones'
-serials end in distinct suffixes, and the cheap microphone gets a profile
-no other one uses.  So it shows that distinct workspace names stay
-distinct; it does not show that a profile assigned before the scan has
-claimed the microphone's ``workspace_name`` can never take another
-microphone's container name.  That is a Controller guard of its own, with
-its own test.
+The scan runs only as its repository step (``upsert_microphone`` for each
+plugged device), which stores the workspace name a first profile needs.
+What it does not cover: the microphones' serials end in distinct suffixes,
+and the cheap microphone gets a profile no other one uses.  So it shows
+that distinct workspace names stay distinct; it does not show that a
+profile assigned before the scan has claimed the microphone's
+``workspace_name`` can never take another microphone's container name.
+That is a Controller guard of its own, with its own test.
 """
 
 from __future__ import annotations
@@ -70,6 +71,14 @@ def _device(serial: str, card: int) -> DeviceInfo:
     )
 
 
+#: The plugged devices: name, USB serial, ALSA card and the profile seeded.
+DEVICES = (
+    ("a", "WRITE-A", 60, "write_test_a"),
+    ("b", "WRITE-B", 61, "write_test_a"),
+    ("cheap", "WRITE-C", 62, None),
+)
+
+
 class Station:
     """Three microphones: two recording, one plugged in without a profile."""
 
@@ -95,11 +104,7 @@ class Station:
             (profiles / f"{slug}.yml").write_text(PROFILE.format(slug=slug, rate=rate))
         async with self.sessions() as session:
             await ProfileBootstrapper(profiles_dir=profiles).seed(session)
-            for name, serial, card, slug in (
-                ("a", "WRITE-A", 60, "write_test_a"),
-                ("b", "WRITE-B", 61, "write_test_a"),
-                ("cheap", "WRITE-C", 62, None),
-            ):
+            for name, serial, card, slug in DEVICES:
                 mic = await upsert_microphone(
                     _device(serial, card),
                     session,
@@ -117,6 +122,14 @@ class Station:
             await connection.execute(
                 update(Microphone).where(Microphone.id == self.ids[which]).values(**values)
             )
+
+    async def scan(self) -> None:
+        """The scan's repository step: every plugged device found again."""
+        async with self.sessions() as session:
+            for _, serial, card, _ in DEVICES:
+                await upsert_microphone(_device(serial, card), session)
+                await session.flush()
+            await session.commit()
 
     async def cycle(self) -> dict[str, Tier2ServiceSpec]:
         """One reconcile cycle; the specs by microphone, and what runs afterwards."""
@@ -165,9 +178,10 @@ class TestOneMicrophoneAtATime:
     async def test_enrolling_the_cheap_microphone_starts_only_its_recorder(
         self, station: Station
     ) -> None:
-        """A first profile and ``enrolled``: one start, no stop."""
+        """A first profile and ``enrolled``: one start after the next scan, no stop."""
         before = await station.cycle()
         await station.write("cheap", profile_slug="write_test_b", enrollment_state="enrolled")
+        await station.scan()
         after = await station.cycle()
         assert station.started() == ["cheap"]
         assert station.stopped() == []
