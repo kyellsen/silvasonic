@@ -12,6 +12,7 @@ and reconciles against actual state from Podman (running containers queried by l
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, NoReturn
@@ -26,6 +27,7 @@ from silvasonic.controller.container_spec import (
 from silvasonic.controller.device_scanner import DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
+from silvasonic.controller.start_backoff import HeldStart, StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
@@ -167,6 +169,7 @@ class ReconciliationLoop:
         grace_period_s: float = 3.0,
         redis_url: str | None = None,
         stale_timeout_s: float = 45.0,
+        start_backoff: StartBackoff | None = None,
     ) -> None:
         """Initialize with a ContainerManager and reconciliation interval."""
         self._manager = container_manager
@@ -192,6 +195,9 @@ class ReconciliationLoop:
         self._stats: ControllerStats | None = None
         self._health: HealthMonitor | None = None
         self._failed_cycles = 0
+        self._backoff = start_backoff or StartBackoff()
+        # Cycles in a row whose backoff step raised
+        self._backoff_failures = 0
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
@@ -207,6 +213,7 @@ class ReconciliationLoop:
         """
         self._health = health
         health.update_status("reconciler", True, "running", required=False)
+        health.update_status("start_backoff", True, "no short runs", required=False)
 
     def _report_cycle(self, *, ok: bool) -> None:
         """Count the cycle in stats and health."""
@@ -324,6 +331,17 @@ class ReconciliationLoop:
         if kept:
             actual = [c for c in actual if _device_id(c) not in kept]
 
+        # Step 3.7: A worker that keeps ending soon after its start waits
+        # before the next one; a Recorder never does (start_backoff.py).
+        # The backoff spares workers; it must never cost a Recorder its
+        # start: on any fault here, start everything (fail open).
+        try:
+            desired = self._admit(desired, actual)
+        except Exception as exc:
+            self._backoff_failed(exc)
+        else:
+            self._backoff_failures = 0
+
         # Step 4: Track container actions in stats (before sync)
         if self._stats is not None:
             desired_specs = {spec.name: spec for spec in desired}
@@ -353,6 +371,76 @@ class ReconciliationLoop:
             self._manager.sync_state,
             desired,
             actual,
+        )
+
+    def _admit(
+        self, desired: list[Tier2ServiceSpec], actual: list[dict[str, object]]
+    ) -> list[Tier2ServiceSpec]:
+        """Leave out the specs whose start waits; log and report the short runs.
+
+        A container that ``_filter_healthy`` removed in this cycle is not in
+        ``actual``, so a watchdog that lapses soon after the start counts as
+        a short run too.
+        """
+        running = {str(c.get("name", "")) for c in actual}
+        admission = self._backoff.admit(desired, running, time.monotonic())
+        for run in admission.short_runs:
+            if run.delay_s:
+                log.warning(
+                    "reconciler.start_held",
+                    container=run.name,
+                    service=run.service,
+                    short_runs=run.count,
+                    ran_s=round(run.ran_s, 1),
+                    retry_in_s=run.delay_s,
+                )
+            elif run.count & (run.count - 1) == 0:
+                # Never held (a Recorder): logged at 1, 2, 4, 8 … short runs,
+                # not once a second while it keeps failing
+                log.warning(
+                    "reconciler.short_run",
+                    container=run.name,
+                    service=run.service,
+                    short_runs=run.count,
+                    ran_s=round(run.ran_s, 1),
+                )
+        self._report_backoff(admission.held)
+        return admission.specs
+
+    def _backoff_failed(self, exc: Exception) -> None:
+        """Log and show a fault of the backoff step; the cycle goes on without it.
+
+        Logged with its traceback at 1, 2, 4, 8 … faults in a row, not once a
+        second while it keeps failing.  Nothing in here may raise.
+        """
+        self._backoff_failures += 1
+        count = self._backoff_failures
+        with contextlib.suppress(Exception):
+            if count & (count - 1) == 0:
+                log.exception("reconciler.start_backoff_failed", failures=count)
+            if self._health is not None:
+                self._health.update_status(
+                    "start_backoff",
+                    False,
+                    f"failed, every start goes through: {type(exc).__name__}: {exc}"[:300],
+                    required=False,
+                )
+
+    def _report_backoff(self, held: list[HeldStart]) -> None:
+        """Show the containers with short runs in the ``start_backoff`` component."""
+        if self._health is None:
+            return
+        parts = [
+            f"{h.name}: {h.short_runs} short runs, next start in {h.retry_in_s:.0f} s" for h in held
+        ]
+        held_names = {h.name for h in held}
+        parts += [
+            f"{name}: {count} short runs"
+            for name, count in sorted(self._backoff.short_runs().items())
+            if name not in held_names
+        ]
+        self._health.update_status(
+            "start_backoff", not parts, "; ".join(parts) or "no short runs", required=False
         )
 
     def _heartbeat_problem(

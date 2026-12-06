@@ -53,6 +53,13 @@ class TestBuildWorkerSpec:
         assert spec.cpu_limit == 1.0
         assert spec.oom_score_adj == 500
 
+    @patch.dict("os.environ", {"SILVASONIC_DEVELOPMENT_MODE": "true"})
+    def test_worker_logs_json(self) -> None:
+        """A worker logs structlog JSON, whatever the Controller's own mode."""
+        spec = build_worker_spec(_make_worker())
+
+        assert spec.environment["SILVASONIC_DEVELOPMENT_MODE"] == "false"
+
     @patch.dict(
         "os.environ",
         {
