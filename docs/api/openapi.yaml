@@ -2325,7 +2325,7 @@ components:
             Bytes the pace allows by now: the budget times the days since `budget_start`, plus
             one, over the days of the period; `null` without a budget or outside the period.
         budget_start: {type: [string, 'null'], format: date, description: First day of the period (UTC)}
-        budget_end: {type: [string, 'null'], format: date, description: Last day of the period (UTC), inclusive}
+        budget_end: {type: [string, 'null'], format: date, description: 'Last day of the period (UTC), inclusive'}
         exhausted_on:
           type: [string, 'null']
           format: date
@@ -2470,7 +2470,7 @@ components:
         analysis_wait_h: {type: number, minimum: 0, maximum: 336, default: 24, description: Hours such a file waits for the bat analysis; without a result by then it goes up}
         budget_bytes: {type: [integer, 'null'], minimum: 1, default: null, description: Bytes the station expects to upload in the period; `null` is no budget and no warning}
         budget_start: {type: [string, 'null'], format: date, default: null, description: First day of the period (UTC)}
-        budget_end: {type: [string, 'null'], format: date, default: null, description: Last day of the period (UTC), inclusive}
+        budget_end: {type: [string, 'null'], format: date, default: null, description: 'Last day of the period (UTC), inclusive'}
     BirdnetSettings:
       type: object
       properties:
