@@ -4,7 +4,9 @@ Verifies that modifying a ``settings`` row via SQLAlchemy
 automatically updates the ``updated_at`` timestamp — the foundation
 of the Snapshot Refresh staleness check (ADR-0031).
 
-Requires a real PostgreSQL (Testcontainers, via ``station_db`` fixture).
+Each test gets a database file of its own in ``tmp_path``: both commit a
+settings row, which the database a test process shares (``station_db``)
+would hand to the next test.
 """
 
 from pathlib import Path
@@ -20,14 +22,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 class TestSettingsSectionOnUpdate:
     """Verify that SQLAlchemy's onupdate= triggers on JSONB modifications."""
 
-    async def test_updated_at_changes_on_value_modification(self, station_db: Path) -> None:
+    async def test_updated_at_changes_on_value_modification(self, tmp_path: Path) -> None:
         """Modifying a settings row updates its updated_at timestamp.
 
         This is the core contract that _refresh_config() relies on:
         if updated_at doesn't change, the staleness check won't detect
         modifications and workers will run with stale configuration.
         """
-        engine = create_station_engine(station_db)
+        engine = create_station_engine(tmp_path / "silvasonic.db")
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
         # Phase 1: Insert a config row
@@ -58,9 +60,9 @@ class TestSettingsSectionOnUpdate:
 class TestSettingsRevision:
     """The settings trigger bumps revision on every write (backs If-Match)."""
 
-    async def test_revision_starts_at_one_and_increments(self, station_db: Path) -> None:
+    async def test_revision_starts_at_one_and_increments(self, tmp_path: Path) -> None:
         """Revision is 1 on insert and grows by one with each UPDATE."""
-        engine = create_station_engine(station_db)
+        engine = create_station_engine(tmp_path / "silvasonic.db")
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
         async with session_factory() as session:
