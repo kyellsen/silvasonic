@@ -273,6 +273,10 @@ class FFmpegConfig(BaseModel):
             if mock_file:
                 cmd.extend(
                     [
+                        # Real time, as a microphone delivers it: without it a
+                        # file is read as fast as the disk allows, hundreds of
+                        # segments a second (gate run 32)
+                        "-re",
                         "-stream_loop",
                         "-1",
                         "-i",

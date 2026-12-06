@@ -159,6 +159,16 @@ class TestFFmpegConfig:
         assert "-f" in args
         assert "alsa" not in args
 
+    def test_a_mock_file_is_read_in_real_time(self) -> None:
+        """A looped file comes at the rate a microphone would deliver (gate run 32)."""
+        cfg = FFmpegConfig(sample_rate_hz=48000, channels=1, sample_format="S16LE")
+        args = cfg.build_ffmpeg_args(
+            "hw:1,0", Path("/app/ws"), run_id="123", mock_source=True, mock_file=Path("/f.wav")
+        )
+
+        assert args.index("-re") < args.index("-stream_loop") < args.index("-i")
+        assert args[args.index("-i") + 1] == "/f.wav"
+
     def test_build_ffmpeg_args_alsa_source(self) -> None:
         """ALSA source uses the device string."""
         cfg = FFmpegConfig(sample_rate_hz=384000, channels=1, sample_format="S24LE")
