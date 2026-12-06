@@ -50,7 +50,8 @@ class StationState {
 
   /** Reads everything once and starts the refresh; returns what stops it. */
   start(): () => void {
-    void this.info.load(() => call(api.GET("/info")));
+    // The start of the app has read it already to know it faces a station (mode.svelte.ts).
+    if (this.info.state.kind !== "ok") void this.info.load(() => call(api.GET("/info")));
     void this.identity.load(() => call(api.GET("/station")));
     void this.refresh();
     this.#timer = setInterval(() => {
