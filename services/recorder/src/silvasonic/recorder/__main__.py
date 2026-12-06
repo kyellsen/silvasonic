@@ -59,6 +59,7 @@ class RecorderService(SilvaService):
     # Clock sync state (Issue 002): None until checked or if unreadable
     _clock_synced: bool | None = None
     _clock_checked: bool = False
+    _stats: RecordingStats | None = None
 
     def __init__(self) -> None:
         """Initialize with settings from environment."""
@@ -111,6 +112,10 @@ class RecorderService(SilvaService):
                 else None,
                 "clock_synchronized": self._clock_synced,
                 "oom_score_adj": oom_score_adj(),
+                # FFmpeg's warnings, errors and overruns, with the last line
+                "ffmpeg": self._pipeline.ffmpeg_log.snapshot() if self._pipeline else None,
+                # Segments shorter than nominal, per stream: audio lost inside
+                "short_segments": self._stats.short_segments() if self._stats else {},
             },
         }
         return meta
@@ -144,6 +149,7 @@ class RecorderService(SilvaService):
             startup_duration_s=self._cfg.RECORDER_LOG_STARTUP_S,
             summary_interval_s=self._cfg.RECORDER_LOG_SUMMARY_INTERVAL_S,
         )
+        self._stats = stats
         self._pipeline = FFmpegPipeline(
             config=self._pipeline_config,
             workspace=workspace,
@@ -215,7 +221,8 @@ class RecorderService(SilvaService):
             segments = self._pipeline.segments_promoted
             errors = len(self._pipeline.stderr_errors)
             if is_recording:
-                details = f"Recording active (segments: {segments}, errors: {errors})"
+                ffmpeg = self._pipeline.ffmpeg_log.summary()
+                details = f"Recording active (segments: {segments}, {ffmpeg})"
             else:
                 log.warning(
                     "recording.ffmpeg_exited_unexpectedly",
