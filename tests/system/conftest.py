@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import structlog
@@ -43,30 +43,34 @@ _DEFAULT_ROOTLESS_SOCKET = f"/run/user/{os.getuid()}/podman/podman.sock"
 PODMAN_SOCKET = os.environ.get("SILVASONIC_PODMAN_SOCKET", _DEFAULT_ROOTLESS_SOCKET)
 
 
-def _is_podman_reachable() -> bool:
-    """Check if the Podman engine is reachable.
+def _podman_info() -> Literal["answers", "absent", "silent"]:
+    """Ask the Podman engine once, when the system tests are imported.
 
     Uses ``podman info`` instead of ``Path.exists()`` because systemd
     socket-activated sockets are invisible to ``stat()`` /
     ``socket.connect()`` — the file lives in kernel space only
     (visible in ``/proc/net/unix`` but not in the filesystem).
+
+    ``absent`` is a machine without Podman or without its socket; ``silent``
+    is a Podman that is there and did not answer within its budget.
     """
-    import subprocess
-
     try:
-        return (
-            subprocess.run(
-                ["podman", "info"],
-                capture_output=True,
-                timeout=PODMAN_CLI_TIMEOUT_S,
-            ).returncode
-            == 0
+        result = subprocess.run(
+            ["podman", "info"],
+            capture_output=True,
+            timeout=PODMAN_CLI_TIMEOUT_S,
         )
-    except FileNotFoundError, subprocess.TimeoutExpired:
-        return False
+    except FileNotFoundError:
+        return "absent"
+    except subprocess.TimeoutExpired:
+        return "silent"
+    return "answers" if result.returncode == 0 else "absent"
 
 
-SOCKET_AVAILABLE = _is_podman_reachable()
+_PODMAN_INFO = _podman_info()
+# Only an absent Podman skips its tests.  A silent one is an error of the run:
+# its tests are not skipped, and ``_podman_answered`` fails each of them.
+SOCKET_AVAILABLE = _PODMAN_INFO != "absent"
 # SILVASONIC_RECORDER_IMAGE points the tests at another build of the Recorder,
 # such as one on a new base image, without replacing the shared ``latest``.
 RECORDER_IMAGE = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
@@ -78,10 +82,27 @@ TEST_RUN_ID = uuid.uuid4().hex[:8]
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _images_of_this_build() -> None:
+def _podman_answered() -> None:
+    """Fail every test of this directory if Podman was there and did not answer.
+
+    A worker whose ``podman info`` ran into its budget used to count as one
+    without a socket and skipped its tests, which a green run does not show.
+    """
+    if _PODMAN_INFO == "silent":
+        pytest.fail(
+            f"`podman info` did not answer within {PODMAN_CLI_TIMEOUT_S} s when the system "
+            "tests were imported. Podman is installed but busy or hung: an error of this "
+            "run, not a missing socket, so the tests are not skipped.",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _images_of_this_build(_podman_answered: None) -> None:
     """Fail before the first test if the images to start are not this run's build.
 
     Two gate runs on 2026-12-06 tested an older build under the same name.
+    Asks for ``_podman_answered`` so that a silent Podman is named first.
     """
     check_built_images("System tests")
 
