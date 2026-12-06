@@ -21,7 +21,7 @@ import StorageCard from "#lib/station/StorageCard.svelte";
 import SyncCard from "#lib/station/SyncCard.svelte";
 import UploadsCard from "#lib/station/UploadsCard.svelte";
 
-const storage = new Query<Schemas["Storage"]>();
+const storage = new Query<Schemas["Storage"]>({ within: REFRESH_MS });
 
 function load(): void {
   // Skipped while the last read is still on its way.

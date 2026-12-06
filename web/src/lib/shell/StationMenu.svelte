@@ -9,7 +9,7 @@ import Mic from "@lucide/svelte/icons/mic";
 import StateDot from "#lib/components/StateDot.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.ts";
-import { syncStateLabel } from "#lib/labels.ts";
+import { reportedLabel, syncStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";
@@ -19,6 +19,8 @@ import { dotLabel, dotTone } from "./status.ts";
 let name = $derived(station.identity.data?.name ?? m.shell_station());
 let status = $derived(station.status.data);
 let sync = $derived(station.sync.data);
+let statusPast = $derived(station.status.stale !== null);
+let syncPast = $derived(station.sync.stale !== null);
 </script>
 
 <DropdownMenu.Root>
@@ -43,10 +45,13 @@ let sync = $derived(station.sync.data);
         <span class="block">{m.status_recording()}</span>
         <span class="block text-xs text-muted-foreground">
           {#if status}
-            {m.status_recording_count({
-              recording: String(status.recording.recording_count),
-              expected: String(status.recording.expected_count),
-            })} · {dotLabel(station.dot)}
+            {reportedLabel(
+              m.status_recording_count({
+                recording: String(status.recording.recording_count),
+                expected: String(status.recording.expected_count),
+              }),
+              statusPast,
+            )} · {dotLabel(station.dot)}
           {:else}
             {m.status_not_reported()}
           {/if}
@@ -59,7 +64,10 @@ let sync = $derived(station.sync.data);
         <span class="block">{m.status_clock()}</span>
         <span class="block text-xs text-muted-foreground">
           {#if status && status.clock.synced !== null}
-            {status.clock.synced ? m.status_clock_synced() : m.status_clock_unsynced()}
+            {reportedLabel(
+              status.clock.synced ? m.status_clock_synced() : m.status_clock_unsynced(),
+              statusPast,
+            )}
           {:else}
             {m.status_not_reported()}
           {/if}
@@ -73,9 +81,12 @@ let sync = $derived(station.sync.data);
         <span class="block text-xs text-muted-foreground">
           {#if sync}
             <!-- Without an archive nothing waits for one: the state says which it is. -->
-            {sync.pending_count === null
-              ? syncStateLabel(sync.state)
-              : m.status_upload_pending({ count: String(sync.pending_count) })}
+            {reportedLabel(
+              sync.pending_count === null
+                ? syncStateLabel(sync.state)
+                : m.status_upload_pending({ count: String(sync.pending_count) }),
+              syncPast,
+            )}
           {:else}
             {m.status_not_reported()}
           {/if}

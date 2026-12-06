@@ -16,7 +16,7 @@ import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
-import { station } from "#lib/shell/station.svelte.ts";
+import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
 
 const summary = new Query<Schemas["StatsSummary"]>();
@@ -25,7 +25,7 @@ const species = new Query<Schemas["SpeciesPage"]>();
 const timeline = new Query<Schemas["DetectionTimeline"]>();
 const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const coverage = new Query<Schemas["RecordingCoverage"]>();
-const storage = new Query<Schemas["Storage"]>();
+const storage = new Query<Schemas["Storage"]>({ within: REFRESH_MS });
 
 const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage];
 

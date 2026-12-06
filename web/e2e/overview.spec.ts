@@ -123,6 +123,101 @@ test("the cards fill in as soon as the operations answer", async ({ page }) => {
   await expect(page.locator('[data-state="unavailable"]')).toHaveCount(0);
 });
 
+test("a station that stops answering is nowhere shown recording in green", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const status = reported["/station/status"];
+  const microphones = reported["/microphones"];
+  await playBack(
+    page,
+    {
+      ...reported,
+      "/station/status": {
+        ...status,
+        state: "ok",
+        recording: { ...status.recording, recording_count: 2, expected_count: 2 },
+      },
+      "/microphones": {
+        ...microphones,
+        items: microphones.items.map((microphone) => ({
+          ...microphone,
+          recording: { ...microphone.recording, state: "recording" },
+        })),
+      },
+    },
+    { ticking: true },
+  );
+  await page.goto("/");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: .+, recording$/ });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "success");
+  await expect(page.getByTestId("tile-recording-label")).toHaveText("Microphones recording");
+
+  // From now on the station answers nothing.
+  await page.route("**/api/v1/**", (route) => route.abort());
+  await page.clock.runFor(30_000);
+  const tile = page.getByTestId("tile-recording");
+  await expect(tile.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\. The page tries again by itself\.$/,
+  );
+  await expect(tile).toContainText("2 of 2");
+  await expect(page.getByTestId("tile-recording-label")).toHaveText(
+    "Last reported: Microphones recording",
+  );
+  const stale = page.getByRole(phone ? "link" : "button", { name: /^Station: .+, not current$/ });
+  await expect(stale.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+  await expect(page.locator('[data-tone="success"]')).toHaveCount(0);
+  if (!phone) {
+    await stale.click();
+    await expect(page.getByRole("menuitem").first()).toContainText(
+      "Last reported: 2 of 2 microphones · not current",
+    );
+    await page.keyboard.press("Escape");
+  }
+
+  // The microphone cards say the same.
+  const nav = phone ? page.getByTestId("tab-bar") : page.getByTestId("menu");
+  await nav.getByRole("link", { name: "Station" }).click();
+  await expect(page).toHaveURL(/\/station\b/);
+  const cards = page.getByTestId("microphone-card");
+  await expect(cards).toHaveCount(microphones.items.length);
+  for (const card of await cards.all()) {
+    await expect(card).toContainText("Last reported: Recording");
+    await expect(card.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+  }
+  await expect(page.getByTestId("query-stale")).toHaveCount(1);
+  await expect(page.locator('[data-tone="success"]')).toHaveCount(0);
+});
+
+test("a status read that hangs is given up by the next tick, and the status shown as old", async ({
+  page,
+}) => {
+  let hang = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route(
+    (url) => url.pathname === "/api/v1/station/status",
+    async (route) => {
+      // An answer that never comes, as from a station gone behind a half-open connection.
+      if (hang) return;
+      await route.fallback();
+    },
+  );
+  await page.goto("/");
+  const tile = page.getByTestId("tile-recording");
+  await expect(tile).toContainText("1 of 2");
+  hang = true;
+  await page.clock.runFor(30_000);
+  // The read under way: nothing is old yet.
+  await expect(tile.getByTestId("query-stale")).toHaveCount(0);
+  await page.clock.runFor(30_000);
+  await expect(tile.getByTestId("query-stale")).toHaveText(
+    /^\s*As of 07:50\sPM · The station does not answer\./,
+  );
+  await expect(page.getByTestId("tile-recording-label")).toHaveText(
+    "Last reported: Microphones recording",
+  );
+});
+
 test("a detection opens in the details and closes again", async ({ page }, testInfo) => {
   const phone = onPhone(testInfo.project.name);
   await playBack(page);

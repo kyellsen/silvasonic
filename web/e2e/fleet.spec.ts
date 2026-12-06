@@ -2,8 +2,8 @@
 // the everyday view of the stations, the one most in need first, with the
 // alerts open across all of them; and the addresses of the other app, which
 // lead to the home of the one the server serves.
-import { expect, test } from "@playwright/test";
-import { playBack, recorded } from "./api.ts";
+import { expect, type Route, test } from "@playwright/test";
+import { clock, playBack, recorded } from "./api.ts";
 import { fleet, healthy, silent as silentStation } from "./fleet.ts";
 
 /** The station's reads that a fleet server does not serve. */
@@ -162,6 +162,48 @@ test("the stations are read again at once when the tab is shown again", async ({
   expect(reads).toBe(1);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect.poll(() => reads).toBe(2);
+});
+
+test("a list the server does not give again stays, as of when it came, and claims no present", async ({
+  page,
+}) => {
+  await playBack(page, fleet, { ticking: true });
+  await page.goto("/stations");
+  const ok = page.getByTestId("fleet-station").last();
+  await expect(ok.getByTestId("fleet-station-recording")).toHaveText("2 of 2 microphones");
+  await expect(page.locator('[data-tone="success"]')).toHaveCount(
+    recorded.microphones.items.length + 1,
+  );
+
+  const list = (url: URL) => url.pathname === "/api/v1/stations";
+  const away = (route: Route) => route.abort();
+  await page.route(list, away);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  const stale = page.getByTestId("query-stale");
+  await expect(stale).toHaveText(
+    /^\s*As of 07:50\sPM · The fleet server does not answer\. The page tries again by itself\.$/,
+  );
+  // The list stays, every station in it as the server last judged it.
+  await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+  await expect(ok).toContainText("Last reported: In order · Last contact:");
+  await expect(ok.getByTestId("fleet-station-recording")).toHaveText(
+    "Last reported: 2 of 2 microphones",
+  );
+  for (const row of await ok.getByTestId("fleet-station-microphones").getByRole("listitem").all()) {
+    await expect(row).toContainText("Last reported: Recording");
+  }
+  await expect(page.locator('[data-tone="success"]')).toHaveCount(0);
+
+  // A day later the line names the date; it stays as long as the list is old.
+  await page.clock.setSystemTime(new Date(Date.parse(clock.now) + 24 * 3600_000));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(stale).toHaveText(/^\s*As of Dec 5, 07:50\sPM · The fleet server does not answer\./);
+
+  // The server answers again: the list is the present once more.
+  await page.unroute(list, away);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(stale).toHaveCount(0);
+  await expect(ok.getByTestId("fleet-station-recording")).toHaveText("2 of 2 microphones");
 });
 
 test.describe("in German", () => {

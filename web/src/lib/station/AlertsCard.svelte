@@ -13,7 +13,7 @@ import AlertList from "#lib/shell/AlertList.svelte";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 import { stationAlertHref } from "#lib/shell/station-alerts.ts";
 
-const alerts = new Query<Schemas["AlertPage"]>();
+const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
 function load(): void {
   if (alerts.state.kind === "unavailable") return;

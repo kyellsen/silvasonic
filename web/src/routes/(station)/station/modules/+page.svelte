@@ -6,6 +6,9 @@
 // while the station takes changes (`writes_enabled` of `GET /info`); else a
 // sentence says the station is read only. After a switch the card shows what
 // the API answers, not what was asked for: `state` follows on its own.
+// While the list could not be read again, every state is what the station
+// last reported, with a hollow dot: nothing runs in green for a station
+// that does not answer.
 import { Switch } from "bits-ui";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
@@ -23,13 +26,14 @@ import {
   moduleCategoryLabel,
   moduleLabel,
   moduleStateLabel,
+  reportedLabel,
   type Tone,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 
-const modules = new Query<Schemas["ModulePage"]>();
+const modules = new Query<Schemas["ModulePage"]>({ within: REFRESH_MS });
 
 /** Whether the station takes changes; until `GET /info` says so, it does not. */
 let writable = $derived(station.info.data?.writes_enabled === true);
@@ -163,7 +167,7 @@ function facts(module: Schemas["Module"]) {
   lines={4}
   unavailable={{ title: m.modules_unavailable_title(), text: m.modules_unavailable_text() }}
 >
-  {#snippet children(page)}
+  {#snippet children(page, stale)}
     {#if station.info.data && !writable}
       <p class="mb-3.5 text-sm text-muted-foreground" data-testid="modules-read-only">
         {m.modules_read_only()}
@@ -177,8 +181,10 @@ function facts(module: Schemas["Module"]) {
           <Panel title={moduleLabel(module.id)} follows="now">
             <div data-testid="module" data-module={module.id}>
               <p class="flex items-center gap-2 text-base font-medium">
-                <StateDot tone={tone(module.state)} />
-                <span data-testid="module-state">{moduleStateLabel(module.state)}</span>
+                <StateDot tone={stale ? "unknown" : tone(module.state)} />
+                <span data-testid="module-state">
+                  {reportedLabel(moduleStateLabel(module.state), stale !== null)}
+                </span>
               </p>
               {#if module.message}
                 <p class="mt-1 text-sm text-muted-foreground">{componentMessage(module.message)}</p>

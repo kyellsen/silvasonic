@@ -1,6 +1,15 @@
 // Instants for a person, in the active locale and the zone the charts are
 // read in. Everything goes through Intl; no pattern is assembled by hand.
 
+/** The zone of the device the page is read on. */
+export const DEVICE_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/** Whether two instants fall on the same day in a zone. */
+export function sameDay(a: Date, b: Date, zone: string): boolean {
+  const day = (instant: Date) => format(instant, "en-CA", zone, { dateStyle: "short" });
+  return day(a) === day(b);
+}
+
 function format(instant: Date, locale: string, zone: string, options: Intl.DateTimeFormatOptions) {
   return new Intl.DateTimeFormat(locale, { timeZone: zone, ...options }).format(instant);
 }
