@@ -31,6 +31,8 @@ from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileS
 from silvasonic.test_utils.built_images import check_built_images, require_image
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S
+
 log = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
@@ -56,7 +58,7 @@ def _is_podman_reachable() -> bool:
             subprocess.run(
                 ["podman", "info"],
                 capture_output=True,
-                timeout=5,
+                timeout=PODMAN_CLI_TIMEOUT_S,
             ).returncode
             == 0
         )
@@ -116,14 +118,14 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
     subprocess.run(
         ["podman", "network", "create", hw_network],
         capture_output=True,
-        timeout=10,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
 
     # Force-remove any stale container from a previous interrupted run
     subprocess.run(
         ["podman", "rm", "-f", container_name],
         capture_output=True,
-        timeout=10,
+        timeout=PODMAN_REMOVE_TIMEOUT_S,
     )
 
     # Start Redis with network alias + published port for host access
@@ -161,7 +163,7 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
                 ["podman", "exec", container_name, "redis-cli", "ping"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=PODMAN_CLI_TIMEOUT_S,
             )
             if ping.stdout.strip() == "PONG":
                 break
@@ -183,13 +185,13 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
             subprocess.run(
                 ["podman", "rm", "-f", container_name],
                 capture_output=True,
-                timeout=10,
+                timeout=PODMAN_REMOVE_TIMEOUT_S,
             )
         with contextlib.suppress(Exception):
             subprocess.run(
                 ["podman", "network", "rm", "-f", hw_network],
                 capture_output=True,
-                timeout=10,
+                timeout=PODMAN_REMOVE_TIMEOUT_S,
             )
 
 

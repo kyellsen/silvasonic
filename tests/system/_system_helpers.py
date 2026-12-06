@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+import warnings
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 
@@ -105,6 +106,29 @@ def require_bats_image() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Budgets of the podman CLI
+# ---------------------------------------------------------------------------
+
+# One short podman call: inspect, logs, exec, port, start, network create.
+# With the store to itself `podman ps` answered within 1.19 s (89 samples in
+# gate run 12).  With another heavy run beside it one call took 19.11 s (gate
+# run 11), and the 5 s and 10 s budgets of that time failed 22 tests.  The
+# budget is the net for a run that has company after all, not what a call takes.
+# A test's pytest timeout leaves room for one such wait beside its own work:
+# 60 s where the test only needs its network, 90 s where it starts a container.
+PODMAN_CLI_TIMEOUT_S = 30
+
+# ``podman run``: the same wait, then creating and starting the container.
+PODMAN_RUN_TIMEOUT_S = 60
+
+# podman's own default between SIGTERM and SIGKILL.  ``podman stop``,
+# ``podman rm -f`` and ``podman network rm -f`` wait that long for a container
+# that does not end on SIGTERM, before their own work starts.
+PODMAN_STOP_GRACE_S = 10
+PODMAN_REMOVE_TIMEOUT_S = PODMAN_STOP_GRACE_S + PODMAN_CLI_TIMEOUT_S
+
+
+# ---------------------------------------------------------------------------
 # Container management
 # ---------------------------------------------------------------------------
 
@@ -179,7 +203,7 @@ def podman_run(
             cmd.extend(["-v", vol])
     cmd.append(image)
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=PODMAN_RUN_TIMEOUT_S)
     if result.returncode != 0:
         pytest.fail(
             f"podman run failed for {name}: exit {result.returncode}\n"
@@ -188,14 +212,34 @@ def podman_run(
     return result.stdout.strip()
 
 
-def podman_stop_rm(name: str) -> None:
-    """Force-stop and remove a container."""
-    with contextlib.suppress(Exception):
-        subprocess.run(
-            ["podman", "rm", "-f", name],
-            capture_output=True,
-            timeout=15,
+def _podman_cleanup(cmd: list[str], *, exit_code_matters: bool) -> None:
+    """Run one removing podman call and report, never raise, when it did not work.
+
+    Cleanup runs in ``finally`` blocks: an exception here would skip the
+    cleanup after it and hide the error of the test.  A call that outlasts its
+    budget is killed and may be half done, so what it should have removed can
+    still hold its name.  The warning names the call, so that a later
+    "name is already in use" has its cause in the same report.
+    """
+    call = " ".join(cmd)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=PODMAN_REMOVE_TIMEOUT_S
         )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.warn(f"`{call}` did not finish: {exc}", RuntimeWarning, stacklevel=3)
+        return
+    if exit_code_matters and result.returncode != 0:
+        warnings.warn(
+            f"`{call}` failed with exit {result.returncode}: {result.stderr.strip()}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def podman_stop_rm(name: str) -> None:
+    """Force-stop and remove a container; one that is not there is fine."""
+    _podman_cleanup(["podman", "rm", "-f", "--ignore", name], exit_code_matters=True)
 
 
 def podman_stop(name: str) -> None:
@@ -204,7 +248,7 @@ def podman_stop(name: str) -> None:
         subprocess.run(
             ["podman", "stop", name],
             capture_output=True,
-            timeout=15,
+            timeout=PODMAN_REMOVE_TIMEOUT_S,
         )
 
 
@@ -214,7 +258,7 @@ def podman_start(name: str) -> None:
         ["podman", "start", name],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     if result.returncode != 0:
         pytest.fail(
@@ -228,7 +272,7 @@ def podman_is_running(name: str) -> bool:
         ["podman", "inspect", "--format", "{{.State.Running}}", name],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     return result.returncode == 0 and result.stdout.strip() == "true"
 
@@ -240,7 +284,7 @@ def podman_logs(name: str) -> str:
             ["podman", "logs", name],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=PODMAN_CLI_TIMEOUT_S,
         )
         return f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     except Exception as e:
@@ -525,21 +569,18 @@ def system_network(run_id: str) -> Iterator[str]:
     Cleaned up in teardown.
     """
     network_name = f"silvasonic-test-{run_id}"
-    subprocess.run(
-        ["podman", "network", "create", network_name],
-        capture_output=True,
-        check=True,
-        timeout=10,
-    )
     try:
+        # Inside the try: a create that outlasted its budget may have made the network.
+        subprocess.run(
+            ["podman", "network", "create", network_name],
+            capture_output=True,
+            check=True,
+            timeout=PODMAN_CLI_TIMEOUT_S,
+        )
         yield network_name
     finally:
-        with contextlib.suppress(Exception):
-            subprocess.run(
-                ["podman", "network", "rm", "-f", network_name],
-                capture_output=True,
-                timeout=10,
-            )
+        # The exit code says nothing here: a network that was never made is fine.
+        _podman_cleanup(["podman", "network", "rm", "-f", network_name], exit_code_matters=False)
 
 
 @pytest.fixture()
@@ -581,23 +622,25 @@ def system_redis(
     name = f"silvasonic-redis-{run_id}"
     podman_stop_rm(name)
 
-    podman_run(
-        name,
-        REDIS_IMAGE,
-        publish=[":6379"],
-        network=system_network,
-        network_aliases=["redis", "silvasonic-redis"],
-    )
-
-    result = subprocess.run(
-        ["podman", "port", name, "6379"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    mapped_port = int(result.stdout.strip().split(":")[-1])
-
     try:
+        # Inside the try: a run that outlasted its budget may have made the container.
+        podman_run(
+            name,
+            REDIS_IMAGE,
+            publish=[":6379"],
+            network=system_network,
+            network_aliases=["redis", "silvasonic-redis"],
+        )
+
+        result = subprocess.run(
+            ["podman", "port", name, "6379"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PODMAN_CLI_TIMEOUT_S,
+        )
+        mapped_port = int(result.stdout.strip().split(":")[-1])
+
         wait_for_redis("127.0.0.1", mapped_port, timeout=15)
         yield ("127.0.0.1", mapped_port, name)
     finally:

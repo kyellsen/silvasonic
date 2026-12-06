@@ -36,7 +36,7 @@ pytestmark = [
 class TestRecorderWatchdogRecovery:
     """Verify Recorder Watchdog container exit behavior."""
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(90)
     def test_recorder_exits_on_watchdog_exhaustion(
         self,
         system_network: str,

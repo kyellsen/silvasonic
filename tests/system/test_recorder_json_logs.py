@@ -33,7 +33,13 @@ from silvasonic.controller.log_forwarder import LOGS_CHANNEL, LogForwarder
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.core.schemas import api as v1
 
-from ._system_helpers import make_recorder_env, podman_logs, podman_run, podman_stop_rm
+from ._system_helpers import (
+    PODMAN_CLI_TIMEOUT_S,
+    make_recorder_env,
+    podman_logs,
+    podman_run,
+    podman_stop_rm,
+)
 from .conftest import PODMAN_SOCKET, RECORDER_IMAGE, SOCKET_AVAILABLE, require_recorder_image
 
 pytestmark = [
@@ -117,7 +123,7 @@ def _exit_code(name: str) -> int:
         ["podman", "inspect", "--format", "{{.State.ExitCode}}", name],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=PODMAN_CLI_TIMEOUT_S,
     )
     return int(result.stdout.strip())
 
@@ -195,12 +201,15 @@ class TestRecorderJsonLogs:
                 ["podman", "stop", "--time", "20", name],
                 capture_output=True,
                 text=True,
-                timeout=40,
+                timeout=20 + PODMAN_CLI_TIMEOUT_S,
             )
             assert stop.returncode == 0, stop.stderr
             logs = podman_logs(name)
             stdout = subprocess.run(
-                ["podman", "logs", name], capture_output=True, text=True, timeout=10
+                ["podman", "logs", name],
+                capture_output=True,
+                text=True,
+                timeout=PODMAN_CLI_TIMEOUT_S,
             ).stdout
             exit_code = _exit_code(name)
         finally:
