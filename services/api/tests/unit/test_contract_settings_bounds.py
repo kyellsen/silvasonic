@@ -9,7 +9,9 @@ A bound is the field's own: a rule across fields (the storage thresholds
 rise) is in the schema's description, not in a property, so a value the
 model refuses only for such a rule counts as accepted.  A field that refers
 to another schema (``$ref``) is checked for its presence only; the schema it
-refers to has an entry of its own.
+refers to has an entry of its own.  A field marked ``STATION_ONLY`` is left
+out: ``GET /settings`` never serves it, so the contract does not name it, and
+every other field the model has is one the API serves.
 """
 
 import math
@@ -27,6 +29,8 @@ from silvasonic.core.schemas.settings import (
     BirdnetSettings,
     RecordingSettings,
     StorageSettings,
+    SyncSettings,
+    station_only_fields,
 )
 
 CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
@@ -38,6 +42,7 @@ SECTIONS: dict[str, type[BaseModel]] = {
     "StorageSettings": StorageSettings,
     "RecordingSettings": RecordingSettings,
     "ArchiveSettings": ArchiveSettings,
+    "SyncSettings": SyncSettings,
 }
 
 BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
@@ -56,8 +61,11 @@ def contract_properties(name: str) -> dict[str, Any]:
 
 def model_properties(model: type[BaseModel]) -> dict[str, Any]:
     """The property schemas of one core model, nullable ones written as the contract does."""
+    hidden = station_only_fields(model)
     return {
-        field: nullable(schema) for field, schema in model.model_json_schema()["properties"].items()
+        field: nullable(schema)
+        for field, schema in model.model_json_schema()["properties"].items()
+        if field not in hidden
     }
 
 
@@ -121,7 +129,7 @@ class TestFields:
     """Same fields, defaults and choices."""
 
     def test_same_fields(self, name: str) -> None:
-        """The contract names every model field and no other."""
+        """The contract names every field the API serves, and no other."""
         assert set(contract_properties(name)) == set(model_properties(SECTIONS[name]))
 
     def test_same_defaults(self, name: str) -> None:
