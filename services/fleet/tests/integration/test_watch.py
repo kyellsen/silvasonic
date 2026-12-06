@@ -874,6 +874,58 @@ class TestTheTask:
         contract.assert_conforms(stalled)
         assert stalled.json()["code"] == "watch_stalled"
 
+    async def test_stopping_lets_the_pass_under_way_end(
+        self, watch: Watch, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancelled while the driver opens a connection, a pass would leave it open."""
+        entered, release = asyncio.Event(), asyncio.Event()
+        ended: list[str] = []
+
+        async def slow() -> None:
+            entered.set()
+            await release.wait()
+            ended.append("pass")
+
+        monkeypatch.setattr(watch, "judge_once", slow)
+        watch.start()
+        await asyncio.wait_for(entered.wait(), 5)
+        stopping = asyncio.create_task(watch.stop())
+        await asyncio.sleep(0.05)
+        waited = not stopping.done()
+        release.set()
+        await asyncio.wait_for(stopping, 5)
+
+        assert waited, "stop did not wait for the pass"
+        assert ended == ["pass"]
+
+    async def test_stopping_cuts_short_only_the_wait_for_a_channel(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A channel that hangs does not hold up the stop; its message stays due."""
+        never = asyncio.Event()
+        asked: list[str] = []
+
+        class Hanging:
+            async def send(self, message: Message) -> None:
+                asked.append(message.title)
+                await never.wait()
+
+        monkeypatch.setattr(watch, "_notifier", Hanging())
+        await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        watch.start()
+        await _until(lambda: asked == ["Garten Nord is silent"])
+        await asyncio.wait_for(watch.stop(), 5)
+
+        async with sessions() as session:
+            [alert] = (await session.execute(select(models.Alert))).scalars()
+        assert alert.raise_notified_at is None
+
 
 async def _store_into_report(
     sessions: Sessions, station_id: str, change: Callable[[dict[str, Any]], None]
