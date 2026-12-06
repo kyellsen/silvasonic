@@ -36,7 +36,10 @@ a quarter of those blocks free; a feeding buzz is too short to raise the
 floor of a whole recording. A horseshoe bat's constant-frequency call lasts
 20 to 60 ms and fills half of the time: a cell that stays above the plain
 floor for :data:`SUSTAINED_FRAMES` counts against that floor, so a long call
-is not swallowed by an average it raises itself.
+is not swallowed by an average it raises itself. That holds up to about
+70 % of a recording's time. A constant-frequency call that fills more
+leaves the plain quartile no gaps, so it sets the plain floor as well: calls
+20 dB above the noise then rise about 12 dB above it.
 
 The threshold is a comparison at the very end. The level itself does not
 depend on it, so the level stored with a recording tells what any other

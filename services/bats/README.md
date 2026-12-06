@@ -182,7 +182,7 @@ What the floors take as background:
 
 - **A steady tone** is its own floor in both.
 - **Electronics.** Switching power supplies, LED drivers and displays emit pulses of 2 to 6 ms, 60 to 240 times a second, 100 times from the mains. A train like that leaves the plain floor in its gaps, but averaged over 40 ms it is as steady as a tone. In a quiet room beside the first station, such a train at 37 kHz made every window active under the plain floor alone. The model named it *Pipistrellus kuhlii* (2026-12-05).
-- **Bats.** A bat calling up to about 15 times a second leaves more than a quarter of the 40 ms blocks without a call, so its calls stay above the averaged floor. A horseshoe bat's constant-frequency call lasts 20 to 60 ms and fills half of the time. Averaged, it would be its own floor; it counts against the plain floor because it lasts longer than 16 ms. No electronic pulse seen does.
+- **Bats.** A bat calling up to about 15 times a second leaves more than a quarter of the 40 ms blocks without a call, so its calls stay above the averaged floor. A horseshoe bat's constant-frequency call lasts 20 to 60 ms and fills half of the time. Averaged, it would be its own floor; it counts against the plain floor because it lasts longer than 16 ms. No electronic pulse seen does. That holds up to about 70 % of the recording's time. A bat that calls for longer than that with constant-frequency calls is its own floor, and its windows stay about 12 dB above it.
 
 A window is active when its level reaches `trigger_threshold_db`. The band starts at `trigger_min_frequency_hz`: mel bins centred below it are not looked at.
 
