@@ -13,8 +13,9 @@ subscription, from start to shutdown, whether anyone watches or not:
 
 *   It keeps the newest lines in a ring buffer (``GET /logs``): what arrived
     since the API started, at most ``capacity`` lines, gone with a restart.
-*   It hands each line to the open streams (``GET /logs/stream``).  A stream
-    is a bounded queue, filtered as the line is handed over; a client that
+*   It hands each line to the open streams (``GET /logs/stream``), serialised
+    once for all of them.  A stream is a bounded queue, filtered as the line
+    is handed over, and sends what it holds as one chunk; a client that
     reads too slowly loses lines, never the API's memory.  A stream holds no
     Redis connection of its own, so an idle open stream costs one queue, one
     task and one heartbeat comment per interval.
@@ -26,11 +27,12 @@ subscription, from start to shutdown, whether anyone watches or not:
 *   While Redis cannot be read the hub is unavailable: the routes answer
     ``503``, open streams end, and it reconnects with backoff.
 
-**A log line is data.**  It is turned into a ``LogLine`` here, once: control
-characters and terminal escapes are removed, the credentials of a URL
-(``scheme://user:password@``) are masked, texts are cut to a fixed length,
-and a payload too large or not of the forwarder's shape is dropped and
-counted.  The client shows the text as text.
+**A log line is data.**  It is turned into a ``LogLine`` here, once: texts
+are cut to a fixed length, then control characters, terminal escapes and
+bidirectional overrides are removed and what looks like a secret is masked
+(best effort: a URL's user information, ``password=``-style values, bearer
+tokens, ``enc:`` values); a payload too large or not of the forwarder's
+shape is dropped and counted.  The client shows the text as text.
 
 **Levels.**  A structlog JSON line has its level.  A line the forwarder
 marks ``raw`` (not JSON) is read for the console renderer's ``[level]``
@@ -123,11 +125,35 @@ PING_MESSAGE = "silvasonic-api-logs"
 #: Seconds between two warnings about rejected messages; never one per line.
 REJECT_LOG_INTERVAL_S = 60.0
 
-# Terminal escape sequences (CSI) and C0 control characters but tab and newline.
-_CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f]")
+# Terminal escape sequences (CSI); C0 control characters but tab and newline;
+# DEL and the C1 controls (``\x9b`` is an 8-bit CSI); zero-width characters,
+# line and paragraph separators and the bidirectional overrides and isolates,
+# which can make a line read in another order than it was written.
+_CONTROL = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏ -‮⁠-⁩﻿]"
+)
 
-# The credentials of a URL: ``scheme://user:password@``.
-_URL_CREDENTIALS = re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]*:[^\s/@]*@")
+# What looks like a secret, masked on a best-effort basis: a log line should
+# hold none (and no Tier 2 service logs one today).  Every pattern is bounded,
+# so the cost is linear in the length of the (already cut) text.
+_SECRETS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # The user information of a URL, password or token alike: ``scheme://…@``.
+    (re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#]{1,256}@"), r"\g<scheme>***@"),
+    # ``password=…``, ``token: …``, ``Authorization: Bearer …``.
+    (
+        re.compile(
+            r"(?i)\b(?P<key>password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
+            r"|authorization)(?P<sep>[\"']?[ \t]{0,8}[=:][ \t]{0,8}[\"']?)"
+            r"(?:(?:bearer|basic)[ \t]{1,8})?[^\s\"',;]{1,512}"
+        ),
+        r"\g<key>\g<sep>***",
+    ),
+    # A bearer token on its own.
+    (re.compile(r"(?i)\b(?P<kind>bearer)[ \t]{1,8}[A-Za-z0-9._~+/=-]{8,512}"), r"\g<kind> ***"),
+    # A value the station stores encrypted (``enc:…``).
+    (re.compile(r"\benc:[A-Za-z0-9+/=_-]{1,512}"), "enc:***"),
+)
 
 # The console renderer's prefix: ``10:01:58 [info     ] event  key=value``.
 _CONSOLE_PREFIX = re.compile(r"^(?:[0-9][0-9:T.+\-Z]* )?\[(?P<level>[a-z]+)\s*\] ?")
@@ -137,15 +163,21 @@ _CONSOLE_PREFIX = re.compile(r"^(?:[0-9][0-9:T.+\-Z]* )?\[(?P<level>[a-z]+)\s*\]
 
 
 def clean_text(value: object, limit: int) -> tuple[str, bool]:
-    """``value`` as plain text without control characters or URL credentials.
+    """``value`` as plain text without control characters and with secrets masked.
+
+    The text is cut before it is cleaned, so no pattern ever reads more than
+    twice ``limit`` characters, whatever the payload holds.
 
     Returns:
         The text, cut to ``limit`` characters (``…`` marks the cut), and
         whether it was cut.
     """
     text = value if isinstance(value, str) else json.dumps(value, default=str)
-    text = _URL_CREDENTIALS.sub(r"\g<scheme>***@", _CONTROL.sub("", text))
-    if len(text) <= limit:
+    cut = len(text) > 2 * limit
+    text = _CONTROL.sub("", text[: 2 * limit])
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    if not cut and len(text) <= limit:
         return text, False
     return text[: limit - 1] + "…", True
 
@@ -282,7 +314,8 @@ HEARTBEAT = _Marker("heartbeat")
 #: Queue item: end the stream.
 END = _Marker("end")
 
-type StreamItem = v1.LogLine | _Marker
+#: A line as its SSE message (serialised once, by the hub), or a marker.
+type StreamItem = bytes | _Marker
 
 #: The first bytes of a stream: sent at once, so a proxy passes the headers on.
 STREAM_OPENING = b": stream open\n\n"
@@ -324,19 +357,28 @@ class LogStream:
     async def events(self) -> AsyncGenerator[bytes]:
         """The bytes of the response, until the hub ends the stream.
 
-        A client that goes away cancels the iteration (Starlette listens for
-        the disconnect); either way the stream leaves the hub.
+        Whatever the queue holds when the stream wakes up goes out as one
+        chunk, so a flood of lines costs one write per wake-up, not one per
+        line.  A client that goes away cancels the iteration (Starlette
+        listens for the disconnect); either way the stream leaves the hub.
         """
         try:
             yield STREAM_OPENING
             while True:
                 item = await self.queue.get()
+                chunk: list[bytes] = []
+                while item is not END:
+                    if isinstance(item, bytes):
+                        chunk.append(item)
+                    elif item is HEARTBEAT:
+                        chunk.append(HEARTBEAT_COMMENT)
+                    if self.queue.empty():
+                        break
+                    item = self.queue.get_nowait()
+                if chunk:
+                    yield b"".join(chunk)
                 if item is END:
                     return
-                if item is HEARTBEAT:
-                    yield HEARTBEAT_COMMENT
-                elif isinstance(item, v1.LogLine):
-                    yield sse_message(item)
         finally:
             self.close()
 
@@ -502,9 +544,13 @@ class LogHub:
         self._seq += 1
         entry = LogEntry(self._seq, line)
         self._lines.append(entry)
+        # Serialised once for every stream that wants it, and only if one does.
+        data: bytes | None = None
         for stream in list(self._streams):
             if stream.filter.matches(line):
-                stream.offer(line)
+                if data is None:
+                    data = sse_message(line)
+                stream.offer(data)
         return entry
 
     def receive(self, message: object) -> None:
