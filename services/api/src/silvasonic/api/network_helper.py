@@ -8,13 +8,17 @@ talks to the socket, and it answers every route in one of three ways:
 - the helper's result, read with the operation's model;
 - the helper's refusal as a problem: ``last_uplink`` → ``409 last_uplink``,
   ``trial_running`` → ``409 conflict``, ``not_found`` → ``404``, ``invalid``
-  → ``422 validation_failed`` with the fields it names;
+  → ``422 validation_failed`` with the fields it names; each only where the
+  operation may refuse so (``network.REFUSALS``);
 - ``503 network_unavailable`` for everything else: no socket, a refused or
-  timed-out connection, an answer that is not one line of JSON, another
-  interface version, another request's id, an unknown error code, or an
-  answer that does not fit the operation.  Never ``500``: a station without
-  the helper (a development machine, a station before its installation)
-  is expected, not a bug.
+  timed-out connection, an answer that is not one line of JSON or is longer
+  than 64 KiB, another interface version, another request's id, an error
+  code the operation does not answer, or an answer that does not fit the
+  operation.  Never ``500``: a station without the helper (a development
+  machine, a station before its installation) is expected, not a bug.
+
+A ``503`` after a write leaves open whether the change happened: the helper
+may have applied it, or started a trial, after the API stopped waiting.
 
 The problem texts are the API's own; the helper's ``detail`` is not passed
 on, so nothing the helper writes reaches a client unread.  The log names the
@@ -34,7 +38,7 @@ from typing import Final
 
 import structlog
 from pydantic import BaseModel, ValidationError
-from silvasonic.api.problems import ApiError
+from silvasonic.api.problems import ApiError, pointer
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas import network
 from silvasonic.core.schemas.api import ProblemFieldError
@@ -59,8 +63,13 @@ _FIELD_CODES: Final = frozenset(
     }
 )
 
-#: Path parameters of the routes; every other field is in the body.
-_PATH_FIELDS: Final = frozenset({"network_id"})
+#: Parameters of the routes outside the body: the path's ``network_id``, the query's ``confirm``.
+_PARAMETERS: Final = frozenset({"network_id", "confirm"})
+
+
+def _pointer(field: str) -> str:
+    """Name a field the helper refused: a parameter by its name, a body field by a JSON Pointer."""
+    return field if field in _PARAMETERS else pointer(("body", field))
 
 
 def network_unavailable() -> ApiError:
@@ -72,8 +81,10 @@ def network_unavailable() -> ApiError:
     )
 
 
-def _refusal(error: network.HelperError) -> ApiError:
-    """The problem a refusal of the helper answers."""
+def _refusal(op: network.Operation, error: network.HelperError) -> ApiError:
+    """The problem a refusal of the helper answers; one ``op`` cannot give is 503."""
+    if error.code not in network.REFUSALS[op]:
+        return network_unavailable()
     match error.code:
         case "last_uplink":
             return ApiError(
@@ -97,7 +108,7 @@ def _refusal(error: network.HelperError) -> ApiError:
                 "The station's network setup refused the request.",
                 errors=[
                     ProblemFieldError(
-                        pointer=field.field if field.field in _PATH_FIELDS else f"/{field.field}",
+                        pointer=_pointer(field.field),
                         code=field.code if field.code in _FIELD_CODES else "invalid",
                     )
                     for field in error.errors or ()
@@ -125,8 +136,10 @@ class NetworkHelper:
     async def _exchange(self, line: bytes, timeout_s: float) -> bytes:
         """Write one line, read one line back; the connection ends with it."""
         async with asyncio.timeout(timeout_s):
+            # The reader refuses a separator beyond ``limit``: a line of at most
+            # MAX_MESSAGE_BYTES, newline included.
             reader, writer = await asyncio.open_unix_connection(
-                self.path, limit=network.MAX_MESSAGE_BYTES
+                self.path, limit=network.MAX_MESSAGE_BYTES - 1
             )
             try:
                 writer.write(line)
@@ -141,8 +154,15 @@ class NetworkHelper:
         """Send ``request`` and read the answer as ``result``, or raise the problem it is."""
         timeout_s = self.scan_timeout_s if request.op == "scan" else self.timeout_s
         context = {"op": request.op, "helper_request_id": str(request.id)}
+        encoded = network.encode_request(request)
+        if len(encoded) > network.MAX_MESSAGE_BYTES:
+            # Only an unbounded path parameter can grow a request this far.
+            log.warning("api.network_helper_request_too_large", **context, size=len(encoded))
+            raise ApiError(
+                422, "validation_failed", "The request is too large for the network setup."
+            )
         try:
-            line = await self._exchange(network.encode_request(request), timeout_s)
+            line = await self._exchange(encoded, timeout_s)
         except (OSError, TimeoutError, EOFError, asyncio.LimitOverrunError) as error:
             # IncompleteReadError is an EOFError: the helper closed without an answer.
             log.warning("api.network_helper_unreachable", **context, error=type(error).__name__)
@@ -162,9 +182,9 @@ class NetworkHelper:
             raise network_unavailable()
         if not answer.ok and answer.error is not None:
             code = answer.error.code
-            known = code in network.ERROR_CODES
-            log.info("api.network_helper", **context, outcome=code if known else "unknown_error")
-            raise _refusal(answer.error)
+            expected = code in network.REFUSALS[request.op] or code in network.FAILURE_CODES
+            log.info("api.network_helper", **context, outcome=code if expected else "unexpected")
+            raise _refusal(request.op, answer.error)
         try:
             value = result.model_validate(answer.result)
         except ValidationError as error:

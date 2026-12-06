@@ -9,7 +9,7 @@ as it starts; and the password shows in no answer and no log line.
 """
 
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -205,12 +205,22 @@ class TestWritesOff:
         assert_conforms(contract, response)
         assert fake.received == []
 
-    async def test_even_an_invalid_body_is_403(
+    async def test_a_body_that_parses_is_403_even_when_invalid(
         self, read_only_api: httpx.AsyncClient, fake: FakeNetworkHelper
     ) -> None:
-        """The switch comes first: a too-short password does not get a 422."""
+        """The switch comes before validation: a too-short password does not get a 422."""
         response = await read_only_api.post(NETWORKS, json={"ssid": "x", "password": "short"})
         _assert_problem(response, 403, "writes_disabled")
+        assert fake.received == []
+
+    async def test_a_body_that_is_not_json_is_422(
+        self, read_only_api: httpx.AsyncClient, fake: FakeNetworkHelper
+    ) -> None:
+        """FastAPI reads the body before the dependencies: broken JSON is refused first."""
+        response = await read_only_api.post(
+            NETWORKS, content=b'{"ssid":', headers={"Content-Type": "application/json"}
+        )
+        _assert_problem(response, 422, "validation_failed")
         assert fake.received == []
 
 
@@ -285,6 +295,15 @@ class TestAddNetwork:
         assert _args(fake) == [
             {"ssid": "example-guest", "password": None, "hidden": False, "priority": 0}
         ]
+
+    async def test_refused_while_a_trial_runs(
+        self, api: httpx.AsyncClient, fake: FakeNetworkHelper, contract: dict[str, Any]
+    ) -> None:
+        """409 ``conflict``: a profile added during a trial would go with its rollback."""
+        fake.answers["add_network"] = refusal("trial_running")
+        response = await api.post(NETWORKS, json={"ssid": "example-guest"})
+        _assert_problem(response, 409, "conflict")
+        assert_conforms(contract, response)
 
     async def test_helper_refuses_as_invalid(
         self, api: httpx.AsyncClient, fake: FakeNetworkHelper, contract: dict[str, Any]
@@ -468,6 +487,101 @@ class TestConnect:
         response = await api.post(f"{NETWORKS}/gone/connect")
         _assert_problem(response, 404, "not_found")
         assert_conforms(contract, response)
+
+
+def _writes(logs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in entry.items() if key not in {"at", "log_level", "event"}}
+        for entry in logs
+        if entry.get("event") == "api.write"
+    ]
+
+
+@pytest.mark.integration
+class TestAudit:
+    """Every accepted change logs one ``api.write`` line, without the password (ADR-0048 §2.3)."""
+
+    async def test_radio(self, api: httpx.AsyncClient) -> None:
+        """The changed fields, their new values and ``confirm``."""
+        with structlog.testing.capture_logs() as logs:
+            await _send(
+                api, "PATCH", f"{NETWORK}/wifi", {"enabled": False}, params={"confirm": True}
+            )
+        assert _writes(logs) == [
+            {
+                "resource": "wifi",
+                "op": "update_wifi",
+                "id": "radio",
+                "fields": ["enabled"],
+                "confirm": True,
+                "enabled": False,
+            }
+        ]
+
+    async def test_add(self, api: httpx.AsyncClient) -> None:
+        """The new network's id and name, ``password: set``, never the password."""
+        body = network.golden_message("add_network.request")["args"]
+        with structlog.testing.capture_logs() as logs:
+            await api.post(NETWORKS, json=body)
+        assert _writes(logs) == [
+            {
+                "resource": "wifi_network",
+                "op": "add_network",
+                "id": _result("add_network.response")["id"],
+                "fields": ["hidden", "password", "priority", "ssid"],
+                "ssid": "example-network",
+                "password": "set",
+            }
+        ]
+        assert PASSWORD not in repr(logs)
+
+    async def test_new_password_names_the_trial_profile(self, api: httpx.AsyncClient) -> None:
+        """A password change: ``password: set`` and the profile being tried."""
+        with structlog.testing.capture_logs() as logs:
+            await _send(api, "PATCH", f"{NETWORKS}/{NETWORK_ID}", {"password": "another-password"})
+        (line,) = _writes(logs)
+        assert line["password"] == "set" and line["fields"] == ["password"]
+        assert line["trial_network_id"] == _result("update_network.response")["trial"]["network_id"]
+        assert "another-password" not in repr(logs)
+
+    async def test_password_removed(self, api: httpx.AsyncClient, fake: FakeNetworkHelper) -> None:
+        """Making a network open is ``password: removed``."""
+        fake.answers["update_network"] = golden("update_network.response-open")
+        with structlog.testing.capture_logs() as logs:
+            await _send(api, "PATCH", f"{NETWORKS}/{NETWORK_ID}", {"password": None})
+        (line,) = _writes(logs)
+        assert line["password"] == "removed"
+
+    async def test_remove_with_confirm(self, api: httpx.AsyncClient) -> None:
+        """Which network went, and that it was confirmed."""
+        with structlog.testing.capture_logs() as logs:
+            await api.delete(f"{NETWORKS}/{NETWORK_ID}", params={"confirm": "true"})
+        assert _writes(logs) == [
+            {
+                "resource": "wifi_network",
+                "op": "remove_network",
+                "id": NETWORK_ID,
+                "fields": [],
+                "confirm": True,
+            }
+        ]
+
+    async def test_connect(self, api: httpx.AsyncClient) -> None:
+        """Which network is being tried."""
+        with structlog.testing.capture_logs() as logs:
+            await api.post(f"{NETWORKS}/{NETWORK_ID}/connect")
+        assert _writes(logs) == [
+            {"resource": "wifi_network", "op": "connect", "id": NETWORK_ID, "fields": []}
+        ]
+
+    async def test_refused_change_logs_no_write(
+        self, api: httpx.AsyncClient, fake: FakeNetworkHelper
+    ) -> None:
+        """Nothing changed, nothing in the audit."""
+        fake.answers["remove_network"] = golden("remove_network.error")
+        with structlog.testing.capture_logs() as logs:
+            await api.delete(f"{NETWORKS}/{NETWORK_ID}")
+        assert _writes(logs) == []
 
 
 @pytest.mark.integration

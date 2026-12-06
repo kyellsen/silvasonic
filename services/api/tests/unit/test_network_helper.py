@@ -7,6 +7,7 @@ a refusal is the problem the contract names; the password crosses the
 socket once, in plain text, and nowhere else.
 """
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -216,15 +217,71 @@ class TestRefusals:
         ]
         assert PASSWORD not in str(error.detail) + repr(error.errors)
 
-    async def test_invalid_path_field_and_unknown_code(
+    async def test_pointers_and_unknown_codes(
         self, client: NetworkHelper, fake: FakeNetworkHelper
     ) -> None:
-        """``network_id`` is a path parameter; a code the contract lacks is ``invalid``."""
-        fake.answers["connect"] = refusal(
-            "invalid", [{"field": "network_id", "code": "not_a_wifi_profile"}]
+        """Parameters by name, body fields as escaped JSON Pointers; an unknown code is invalid."""
+        fake.answers["update_network"] = refusal(
+            "invalid",
+            [
+                {"field": "network_id", "code": "unheard_of"},
+                {"field": "pass/word~", "code": "too_short"},
+            ],
         )
+        error = await refused(
+            client.update_network(network.UpdateNetworkArgs(network_id="n", priority=1))
+        )
+        assert [(e.pointer, e.code) for e in error.errors] == [
+            ("network_id", "invalid"),
+            ("/pass~1word~0", "too_short"),
+        ]
+        fake.answers["update_wifi"] = refusal("invalid", [{"field": "confirm", "code": "invalid"}])
+        error = await refused(client.update_wifi(network.UpdateWifiArgs(enabled=False)))
+        assert [e.pointer for e in error.errors] == ["confirm"]
+
+    async def test_ethernet_profile_is_not_found(
+        self, client: NetworkHelper, fake: FakeNetworkHelper
+    ) -> None:
+        """A profile that is not a Wi-Fi client profile, such as Ethernet's, is ``not_found``."""
+        fake.answers["connect"] = golden("connect.error")
         error = await refused(client.connect("eth0"))
-        assert [(e.pointer, e.code) for e in error.errors] == [("network_id", "invalid")]
+        assert (error.status, error.code) == (404, "not_found")
+
+    @pytest.mark.parametrize(
+        ("op", "code"),
+        [
+            ("connect", "last_uplink"),
+            ("add_network", "last_uplink"),
+            ("update_network", "last_uplink"),
+            ("status", "not_found"),
+            ("update_wifi", "not_found"),
+            ("list_networks", "invalid"),
+            ("remove_network", "invalid"),
+            ("connect", "invalid"),
+            ("scan", "trial_running"),
+        ],
+    )
+    async def test_refusal_the_operation_cannot_give_is_503(
+        self, client: NetworkHelper, fake: FakeNetworkHelper, op: str, code: str
+    ) -> None:
+        """Only the refusals ``network.REFUSALS`` lists per operation reach the client as such."""
+        calls = {
+            "connect": lambda: client.connect("n"),
+            "add_network": lambda: client.add_network(add_args()),
+            "update_network": lambda: client.update_network(
+                network.UpdateNetworkArgs(network_id="n", priority=1)
+            ),
+            "status": client.status,
+            "update_wifi": lambda: client.update_wifi(network.UpdateWifiArgs(enabled=False)),
+            "list_networks": client.list_networks,
+            "remove_network": lambda: client.remove_network(
+                network.RemoveNetworkArgs(network_id="n")
+            ),
+            "scan": client.scan,
+        }
+        fake.answers[op] = refusal(code, [] if code == "invalid" else None)
+        error = await refused(calls[op]())
+        assert (error.status, error.code) == (503, "network_unavailable")
 
     async def test_helper_detail_is_not_passed_on(
         self, client: NetworkHelper, fake: FakeNetworkHelper
@@ -302,10 +359,42 @@ class TestUnavailable:
         fake.answers["status"] = raw(json.dumps(network.golden_message("status.response")).encode())
         await self.assert_unavailable(client)
 
+    @staticmethod
+    def padded_status(size: int) -> bytes:
+        """A valid ``status`` answer of exactly ``size`` bytes, newline included."""
+        message = {**network.golden_message("status.response"), "pad": ""}
+        base = len(json.dumps(message, separators=(",", ":"))) + 1
+        message["pad"] = "x" * (size - base)
+        line = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        assert len(line) == size
+        return line
+
+    async def test_answer_of_64_kib_is_read(
+        self, client: NetworkHelper, fake: FakeNetworkHelper
+    ) -> None:
+        """64 KiB, newline included, is the largest answer; it is read."""
+
+        async def echo(request: dict[str, Any]) -> bytes:
+            line = self.padded_status(network.MAX_MESSAGE_BYTES)
+            return line.replace(
+                network.golden_message("status.response")["id"].encode(), request["id"].encode()
+            )
+
+        fake.answers["status"] = echo
+        assert (await client.status()).uplink is not None
+
     async def test_oversized_answer(self, client: NetworkHelper, fake: FakeNetworkHelper) -> None:
-        """An answer beyond 64 KiB is not read to its end."""
-        fake.answers["status"] = raw(b'{"pad": "' + b"x" * network.MAX_MESSAGE_BYTES + b'"}\n')
+        """One byte more than 64 KiB is not read to its end."""
+        fake.answers["status"] = raw(self.padded_status(network.MAX_MESSAGE_BYTES + 1))
         await self.assert_unavailable(client)
+
+    async def test_oversized_request_is_not_sent(
+        self, client: NetworkHelper, fake: FakeNetworkHelper
+    ) -> None:
+        """A request beyond 64 KiB (a huge path id) is refused before the socket."""
+        error = await refused(client.connect("x" * network.MAX_MESSAGE_BYTES))
+        assert (error.status, error.code) == (422, "validation_failed")
+        assert fake.received == []
 
     async def test_other_version(self, client: NetworkHelper, fake: FakeNetworkHelper) -> None:
         """An answer of interface version 2."""
@@ -342,6 +431,46 @@ class TestUnavailable:
         """The helper's own failures, an unknown op or version, and codes it may add later."""
         fake.answers["connect"] = refusal(code)
         await self.assert_unavailable(client, "connect")
+
+
+@pytest.mark.unit
+class TestFakeHelperRefusesLikeTheHelper:
+    """The fake answers an unreadable request the way the module docstring prescribes."""
+
+    async def exchange(self, fake: FakeNetworkHelper, line: bytes) -> dict[str, Any]:
+        reader, writer = await asyncio.open_unix_connection(fake.path)
+        writer.write(line)
+        await writer.drain()
+        answer: dict[str, Any] = json.loads(await reader.readuntil(b"\n"))
+        writer.close()
+        return answer
+
+    @pytest.mark.parametrize(
+        ("message", "code"),
+        [
+            ({"v": 2, "op": "status", "args": {}}, "unsupported_version"),
+            ({"v": 1, "op": "reboot", "args": {}}, "unsupported_operation"),
+            ({"v": 1, "op": "connect", "args": {}}, "invalid"),
+        ],
+        ids=["version", "operation", "arguments"],
+    )
+    async def test_readable_id_is_echoed(
+        self, fake: FakeNetworkHelper, message: dict[str, Any], code: str
+    ) -> None:
+        """Another ``v``, an unknown ``op``, a missing argument: refused, ``id`` echoed."""
+        request_id = "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4eff"
+        answer = await self.exchange(
+            fake, json.dumps({**message, "id": request_id}).encode() + b"\n"
+        )
+        assert answer["id"] == request_id and answer["v"] == 1
+        assert answer["error"]["code"] == code
+        if code == "invalid":
+            assert answer["error"]["errors"] == [{"field": "network_id", "code": "invalid"}]
+
+    async def test_unreadable_request(self, fake: FakeNetworkHelper) -> None:
+        """Not JSON: the golden answer with ``"id": null``."""
+        answer = await self.exchange(fake, b"not json\n")
+        assert answer == network.golden_message("unreadable.error")
 
 
 @pytest.mark.unit
