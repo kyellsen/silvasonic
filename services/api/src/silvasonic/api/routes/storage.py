@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+import structlog
 from fastapi import APIRouter
 from silvasonic.api.deps import Session, Settings
 from silvasonic.api.problems import ApiError
@@ -20,9 +21,11 @@ from silvasonic.api.routes.sync import target_state
 from silvasonic.core.database.models import Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us
 from silvasonic.core.schemas import api as v1
-from silvasonic.core.schemas.settings import StorageSettings
+from silvasonic.core.schemas.settings import StorageSettings, valid_section
 from sqlalchemy import Integer, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger()
 
 
 class DiskUsage(Protocol):
@@ -97,9 +100,23 @@ async def disk_usage(path: Path) -> DiskUsage:
 
 
 async def thresholds_of(session: AsyncSession) -> StorageSettings:
-    """The retention thresholds of the ``storage`` settings section."""
+    """The retention thresholds of the ``storage`` settings section.
+
+    Core's rule for every service (:func:`valid_section`): a stored value the
+    model refuses costs that field alone, so ``GET /storage`` answers instead
+    of failing.  The API runs on no earlier value, so a refused field takes
+    its default, as the Processor does at its first start.
+    """
     row = await session.get(SettingsSection, "storage")
-    return StorageSettings.model_validate(row.value) if row is not None else StorageSettings()
+    if row is None:
+        return StorageSettings()
+    thresholds, rejected = valid_section(StorageSettings, row.value, None)
+    if rejected:
+        # Field names only: a refused value may be anything the row holds.
+        logger.warning(
+            "api.storage_settings_invalid", fields=sorted({field.field for field in rejected})
+        )
+    return thresholds
 
 
 def usage_of(usage: DiskUsage, thresholds: StorageSettings) -> v1.StorageUsage:

@@ -106,6 +106,49 @@ class TestStorageSettingsBounds:
         with pytest.raises(ValidationError, match="cleanup_interval_s"):
             StorageSettings(cleanup_interval_s=value)
 
+    @pytest.mark.parametrize("value", [None, 0, 1, 3650])
+    def test_detection_max_age_accepts_none_zero_and_days(self, value: int | None) -> None:
+        """``None`` and 0 keep every detection; a positive number is the horizon."""
+        assert StorageSettings(detection_max_age_days=value).detection_max_age_days == value
+
+    def test_detection_max_age_refuses_negative_days(self) -> None:
+        """A negative horizon is no "keep everything": it is refused."""
+        with pytest.raises(ValidationError, match="detection_max_age_days"):
+            StorageSettings(detection_max_age_days=-1)
+
+    @pytest.mark.parametrize("value", [1, 500, 1000])
+    def test_detection_batch_rows_accepts_1_to_1000(self, value: int) -> None:
+        """A retention batch holds 1 to 1000 rows."""
+        settings = StorageSettings(detection_cleanup_batch_rows=value)
+        assert settings.detection_cleanup_batch_rows == value
+
+    @pytest.mark.parametrize("value", [0, -5, 1001])
+    def test_detection_batch_rows_outside_range_refused(self, value: int) -> None:
+        """0 deletes nothing, a negative LIMIT is unlimited, more than 1000 holds the lock."""
+        with pytest.raises(ValidationError, match="detection_cleanup_batch_rows"):
+            StorageSettings(detection_cleanup_batch_rows=value)
+
+    @pytest.mark.parametrize("value", [0, 60, 3600, 86400])
+    def test_wal_checkpoint_interval_accepts_zero_and_up(self, value: int) -> None:
+        """0 switches the Janitor's checkpoint off; any positive interval is valid."""
+        settings = StorageSettings(wal_checkpoint_interval_s=value)
+        assert settings.wal_checkpoint_interval_s == value
+
+    def test_wal_checkpoint_interval_refuses_negative(self) -> None:
+        """A negative interval is refused, not read as off."""
+        with pytest.raises(ValidationError, match="wal_checkpoint_interval_s"):
+            StorageSettings(wal_checkpoint_interval_s=-1)
+
+    def test_a_refused_field_costs_only_itself(self) -> None:
+        """A stored value outside the bounds falls back alone (valid_section)."""
+        stored = {"warning_percent": 60.0, "detection_cleanup_batch_rows": 5000}
+
+        settings, rejected = valid_section(StorageSettings, stored, None)
+
+        assert settings.warning_percent == 60.0
+        assert settings.detection_cleanup_batch_rows == 500
+        assert [item.field for item in rejected] == ["detection_cleanup_batch_rows"]
+
     @pytest.mark.parametrize("field", ["warning_percent", "critical_percent", "emergency_percent"])
     @pytest.mark.parametrize("value", [0.0, -10.0, 100.5])
     def test_threshold_outside_percent_range_rejected(self, field: str, value: float) -> None:
