@@ -79,11 +79,17 @@ class TestGapsAndSpreading:
         """An enabled, enrolled microphone is expected from first sight or first recording."""
         first_seen = utc(2026, 11, 9, 6)
         mic = Microphone(enabled=True, enrollment_state="enrolled", first_seen_at=first_seen)
-        earlier = Island(0, S, S)
-        assert expected_since(mic, ()) == int(first_seen.timestamp() * S)
-        assert expected_since(mic, (earlier,)) == 0
+        assert expected_since(mic, None) == int(first_seen.timestamp() * S)
+        assert expected_since(mic, 0) == 0
         mic.enabled = False
-        assert expected_since(mic, (earlier,)) is None
+        assert expected_since(mic, 0) is None
+
+    def test_bucket_starts_stop_past_the_limit(self) -> None:
+        """A window far too long is told by one start beyond the limit, not counted out."""
+        zone = ZoneInfo("UTC")
+        starts = bucket_starts(utc(1970, 1, 1), utc(2026, 1, 1), "hour", zone, limit=24)
+        assert len(starts) == 25
+        assert len(bucket_starts(utc(2026, 1, 1), utc(2026, 1, 2), "hour", zone, limit=24)) == 24
 
 
 def _request(**headers: str) -> Request:
