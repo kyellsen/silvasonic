@@ -1,5 +1,5 @@
-// How often the Overview reads its cards again while the window stays the
-// same. The clock ticks once a minute (routes/+layout.svelte); a window cut
+// How often a page of figures (the Overview, Discover › Statistics) reads its
+// cards again while the window stays the same. The clock ticks once a minute (routes/+layout.svelte); a window cut
 // into hours gets a new figure every minute, but one cut into days barely
 // moves between two ticks, while a long window costs the station most to
 // count (recording coverage over a season: minutes of a Pi's half core).
@@ -27,4 +27,29 @@ export function refreshDue(
   visible: boolean,
 ): boolean {
   return visible && now - lastRead >= refreshEvery(bucket) - SLACK_MS;
+}
+
+/** What a page of figures does at a tick of the clock. */
+export type Reading = "anew" | "again" | null;
+
+/**
+ * The reads of a page of figures over the ticks of the clock: `anew` when
+ * what the page shows changes (`key`: the window, a group), `again` for the
+ * same once the pause of its bucket has passed and only while the page can
+ * be seen, `null` otherwise. One per page, kept across its ticks.
+ */
+export class ReadPace {
+  #key: string | null = null;
+  #at = 0;
+
+  next(key: string, bucket: Bucket, now: number, visible: boolean): Reading {
+    if (key !== this.#key) {
+      this.#key = key;
+      this.#at = now;
+      return "anew";
+    }
+    if (!refreshDue(bucket, this.#at, now, visible)) return null;
+    this.#at = now;
+    return "again";
+  }
 }

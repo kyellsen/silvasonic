@@ -24,7 +24,15 @@ export type Selection =
       detectionCount: number;
       /** Distinct species; the heat map does not count them. */
       speciesCount: number | null;
+      /** What the counts cover, where the page narrows them (an animal group), worded. */
+      scope?: PeriodScope;
     };
+
+/** What the counts of a period cover, as a row of the inspector. */
+export interface PeriodScope {
+  term: string;
+  value: string;
+}
 
 /** What tells two selections apart. */
 export function selectionKey(selection: Selection): string {
@@ -42,7 +50,7 @@ export function selectionKey(selection: Selection): string {
     case "coverage":
       return `coverage:${selection.cell.microphoneId}/${selection.cell.window.from.toISOString()}`;
     case "period":
-      return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}`;
+      return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}|${selection.scope?.value ?? ""}`;
   }
 }
 

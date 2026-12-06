@@ -375,7 +375,8 @@ def api_container(
     """Start an isolated Station API on the shared database, Redis and workspaces.
 
     Session-scoped. The Controller creates the database first; the workspaces
-    are mounted read-only, as in ``compose.yml``.
+    are mounted read-only, as in ``compose.yml``. The alias ``api`` is the
+    upstream the Caddyfile names, so a test can reach it through the gateway.
     """
     _require_image("silvasonic_api")
     _ = controller_container
@@ -388,6 +389,7 @@ def api_container(
         .with_volume_mapping(str(api_workspace / "birdnet"), "/data/birdnet", "ro,z")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
         .with_network(smoke_network)
+        .with_network_aliases("api")
     )
     container.start()
     wait_for_http(container.get_container_host_ip(), int(container.get_exposed_port(8000)))

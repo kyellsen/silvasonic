@@ -804,7 +804,44 @@ paths:
       tags: [Detections]
       operationId: exportDetections
       summary: Download detections as a file
-      description: Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+      description: |
+        Streams every detection matching the filters, without paging. Works as a plain link in the dashboard.
+        The filters are those of `GET /detections`, so a file holds what that list shows; the order is
+        always `started_at`, oldest first.
+
+        **Limit.** A station exports at most 250 000 detections in one file unless it is configured
+        otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
+        narrow the time range or the filters. Without filters the limit applies to the whole history.
+
+        **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it, every value as
+        stored: the format for scripts, without the spreadsheet escaping of `csv`.
+
+        **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
+        and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
+        `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
+        `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
+        `review_state`, `corrected_species_id`, `review_note`, `reviewed_at` (the fields of `review`
+        without `reviewed_by`). Timestamps are RFC 3339 in UTC; an absent
+        value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
+        `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
+        a formula.
+
+        **What the file holds.** Every detection that matched when the request arrived, except one deleted
+        while the file streams. A detection written after the request arrived is not in it (rarely, after
+        a deletion or database maintenance, one may be). The file is read in chunks, not as one snapshot:
+        a detection changed while it streams is in it as it was when its chunk was read. Should more
+        detections than the limit turn up while it streams, because changes made more of them match, the
+        server breaks the connection instead of finishing the file; a client then reports a failed
+        download, never a complete-looking short file.
+
+        **One at a time.** A station streams one export at a time. While one streams, another request is
+        answered `429` (`rate_limited`) with `Retry-After`; the slot is free again when the transfer ends,
+        also when its client goes away.
+
+        **Deadline.** A transfer may take ten minutes unless the station is configured otherwise. One that
+        takes longer, because the client paused or stopped reading or the selection is very slow to read,
+        is aborted like an overflow: the connection breaks before the file ends and the client reports a
+        failed download. Narrow the time range or the filters.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -815,8 +852,13 @@ paths:
         - {$ref: '#/components/parameters/CategoryFilter'}
         - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/MicrophoneFilter'}
+        - {name: recording_id, in: query, schema: {$ref: '#/components/schemas/Uuid'}}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ReviewStateFilter'}
+        - name: lang
+          in: query
+          description: 'One language tag for `common_name`, as `Accept-Language` names it; wins over that header. A plain link cannot set the header, so a client passes the language of its own interface here. Then English, then the scientific name (see Localisation)'
+          schema: {type: string, pattern: '^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$', examples: [de]}
         - {$ref: '#/components/parameters/AcceptLanguage'}
       responses:
         '200':
@@ -825,6 +867,10 @@ paths:
           content:
             text/csv: {schema: {type: string}}
             application/x-ndjson: {schema: {type: string}}
+        '422':
+          description: A parameter is invalid (`validation_failed`), or more detections match than the station exports in one file (`export_too_large`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+        '429': {$ref: '#/components/responses/RateLimited'}
         default: {$ref: '#/components/responses/Problem'}
   /detections/{detection_id}:
     parameters: [{$ref: '#/components/parameters/DetectionId'}]
@@ -1275,32 +1321,50 @@ paths:
       tags: [Logs]
       operationId: streamLogs
       summary: Live log lines as Server-Sent Events
-      description: Each SSE message carries one `LogLine` as JSON. Nothing is replayed on reconnect.
+      description: |
+        Each SSE message carries one `LogLine` as JSON. Nothing is replayed on
+        reconnect. A comment line every 15 s keeps the connection open. A
+        client that reads too slowly loses lines rather than delaying the
+        station. A station allows a few streams at once and answers one more
+        with `429` (`rate_limited`); while its log lines cannot be read it
+        answers `503` (`log_source_unavailable`) with `Retry-After`, and an
+        open stream ends. Reconnect with backoff.
       x-maturity: core
       x-required-role: operator
       parameters:
-        - {name: component_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
+        - {name: component_id, in: query, description: 'Components to receive; a value also matches every id that starts with it and a colon (`recorder` matches `recorder:<hardware id>`). All when absent. At most 20 values of at most 200 characters each.', schema: {type: array, maxItems: 20, items: {type: string, maxLength: 200}}, style: form, explode: false}
         - {name: min_level, in: query, schema: {$ref: '#/components/schemas/LogLevel'}}
       responses:
         '200': {description: Log stream, content: {text/event-stream: {schema: {$ref: '#/components/schemas/LogLine'}}}}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/LogSourceUnavailable'}
         default: {$ref: '#/components/responses/Problem'}
   /logs:
     get:
       tags: [Logs]
       operationId: listLogs
-      summary: Stored log lines
-      x-maturity: planned
+      summary: Recent log lines, newest first
+      description: >-
+        The lines the station keeps in memory: what `/logs/stream` carried since the API
+        started, up to a fixed number of the newest. They do not survive a restart of the
+        API. While the station's log lines cannot be read, or it cannot confirm that their
+        source is live, it answers `503` (`log_source_unavailable`) with `Retry-After`
+        rather than lines that may be stale.
+      x-maturity: core
       x-required-role: operator
       parameters:
-        - {name: component_id, in: query, schema: {type: array, items: {type: string}}, style: form, explode: false}
+        - {name: component_id, in: query, description: As for `/logs/stream`, schema: {type: array, maxItems: 20, items: {type: string, maxLength: 200}}, style: form, explode: false}
         - {name: min_level, in: query, schema: {$ref: '#/components/schemas/LogLevel'}}
-        - {name: q, in: query, schema: {type: string}}
+        - {name: q, in: query, description: 'Text the message contains, ignoring case', schema: {type: string, maxLength: 200}}
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/Limit'}
         - {$ref: '#/components/parameters/Cursor'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/LogLinePage'}}}}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503': {$ref: '#/components/responses/LogSourceUnavailable'}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Weather ───────────────────────────────
@@ -1539,6 +1603,10 @@ components:
       description: Too many requests or too many failed sign-ins (`rate_limited`)
       headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    LogSourceUnavailable:
+      description: The station cannot read its log lines now, or cannot confirm that its source is live (`log_source_unavailable`); retry after `Retry-After` seconds
+      headers: {Retry-After: {$ref: '#/components/headers/RetryAfter'}}
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Audio:
       description: Audio data; `206` for a byte range
       headers:
@@ -1591,7 +1659,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, export_too_large, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, log_source_unavailable, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
@@ -2542,12 +2610,13 @@ components:
     LogLine:
       type: object
       required: [time, component_id, level, message]
+      description: A log line is data, never markup; a client shows it as plain text.
       properties:
         time: {$ref: '#/components/schemas/Timestamp'}
-        component_id: {type: string}
+        component_id: {type: string, description: 'The service, and after a colon the instance where it runs more than once, e.g. `birdnet`, `recorder:<hardware id>`'}
         level: {$ref: '#/components/schemas/LogLevel'}
-        message: {type: string}
-        fields: {type: object, additionalProperties: true}
+        message: {type: string, description: 'Without control characters, cut to a fixed length'}
+        fields: {type: object, additionalProperties: true, description: 'Context, e.g. `service`, `instance_id`, `container_name`; `raw` for a line that was not structured, `truncated` for a message that was cut'}
     LogLinePage:
       type: object
       required: [items, next_cursor]

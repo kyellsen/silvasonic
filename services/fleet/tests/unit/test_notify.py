@@ -9,6 +9,7 @@ from silvasonic.fleet import notify as notify_module
 from silvasonic.fleet.messages import Message
 from silvasonic.fleet.notify import (
     AppriseNotifier,
+    ChannelsRestingError,
     LogNotifier,
     NotifyError,
     notifier_from,
@@ -238,7 +239,7 @@ class TestAppriseNotifier:
         with pytest.raises(NotifyError):
             await asyncio.wait_for(notifier.send(RAISED), 5)
 
-        with pytest.raises(NotifyError, match=r"none of 1 channels took the message \(1 resting\)"):
+        with pytest.raises(ChannelsRestingError, match="all 1 channels rest"):
             await asyncio.wait_for(notifier.send(RAISED), 0.04)
 
         assert len(silent.calls) == 1

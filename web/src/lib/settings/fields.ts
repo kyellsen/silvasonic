@@ -8,9 +8,9 @@
 // - The value is formatted by the unit its name ends in (contract,
 //   Conventions; ADR-0033): `_percent`, `_bytes_per_s`, `_bytes`, `_s`, `_h`,
 //   `_days`, `_hz`, `_db`; a `confidence` is 0–1. A daily window `{start,
-//   end}` reads as a span, a day (`2026-12-06`) as a date, a nested object as
-//   its own rows. Where `null`, `0` or `""` has a meaning of its own, the
-//   tables below say it.
+//   end}` reads as a span on the station's clock, a day (`2026-12-06`) as a
+//   date, a nested object as its own rows. Where `null`, `0` or `""` has a
+//   meaning of its own, the tables below say it.
 import type { Schemas } from "#lib/api/client.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDays, formatDuration, formatSampleRate } from "#lib/format/duration.ts";
@@ -133,8 +133,23 @@ function number(name: string, value: number, locale: string): string {
   return decimal(value, locale, 2);
 }
 
-/** One value for a person; `where` is `section.path`, for the meaning of `null`. */
-export function formatSetting(where: string, value: unknown, locale: string): string {
+/**
+ * Windows a service reads in UTC while the station has no time zone, and on
+ * the station's wall clock once it has one (the uploader, `sync.window`).
+ */
+const UTC_WITHOUT_ZONE = new Set(["sync.window"]);
+
+/**
+ * One value for a person; `where` is `section.path`, for the meaning of
+ * `null`. `zoneless`: the station has no time zone, so a window that then
+ * counts in UTC says so.
+ */
+export function formatSetting(
+  where: string,
+  value: unknown,
+  locale: string,
+  zoneless = false,
+): string {
   const name = where.split(".").at(-1) ?? where;
   if (value === null || value === undefined)
     return own(NULL_WORDS, where)?.() ?? m.settings_value_not_set();
@@ -155,9 +170,12 @@ export function formatSetting(where: string, value: unknown, locale: string): st
   if (Array.isArray(value)) {
     return value.length === 0
       ? m.settings_value_none()
-      : value.map((item) => formatSetting(where, item, locale)).join(", ");
+      : value.map((item) => formatSetting(where, item, locale, zoneless)).join(", ");
   }
-  if (isWindow(value)) return `${value.start}\u2013${value.end}`;
+  if (isWindow(value)) {
+    const span = `${value.start}\u2013${value.end}`;
+    return zoneless && UTC_WITHOUT_ZONE.has(where) ? `${span} (UTC)` : span;
+  }
   return JSON.stringify(value);
 }
 
@@ -167,17 +185,18 @@ export function settingRows(
   values: Values,
   locale: string,
   path: string[] = [],
+  zoneless = false,
 ): SettingRow[] {
   return Object.entries(values).flatMap(([name, value]) => {
     const here = [...path, name];
     const nested =
       typeof value === "object" && value !== null && !Array.isArray(value) && !isWindow(value);
-    if (nested) return settingRows(section, value as Values, locale, here);
+    if (nested) return settingRows(section, value as Values, locale, here, zoneless);
     return [
       {
         key: here.join("."),
         term: fieldLabel(section, here),
-        value: formatSetting([section, ...here].join("."), value, locale),
+        value: formatSetting([section, ...here].join("."), value, locale, zoneless),
       },
     ];
   });
@@ -185,16 +204,21 @@ export function settingRows(
 
 /**
  * The sections of `GET /settings` in the order the station sends them, the
- * ones it cannot read after them with their problem.
+ * ones it cannot read after them with their problem. `zoneless`: the station
+ * has no time zone (formatSetting).
  */
-export function settingsSections(settings: Schemas["Settings"], locale: string): SettingsSection[] {
+export function settingsSections(
+  settings: Schemas["Settings"],
+  locale: string,
+  zoneless = false,
+): SettingsSection[] {
   const invalid = settings.invalid_sections ?? {};
   const read = Object.entries(settings as Record<string, unknown>)
     .filter(([name, values]) => name !== INVALID_KEY && typeof values === "object" && values)
     .map(([name, values]) => ({
       name,
       title: sectionTitle(name),
-      rows: settingRows(name, values as Values, locale),
+      rows: settingRows(name, values as Values, locale, [], zoneless),
       problem: null,
     }));
   const broken = Object.entries(invalid).map(([name, problem]) => ({

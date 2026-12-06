@@ -1,22 +1,27 @@
 """``POST /reports``: a station with a token can deliver a report, nobody else can."""
 
+import asyncio
+import copy
 import json
 import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
+from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, MAX_REPORT_BYTES
 from silvasonic.fleet import models
-from silvasonic.fleet.reports import MAX_REPORT_BYTES
+from silvasonic.fleet.reports import TIMELINE_AFTER, TIMELINE_BEFORE
+from silvasonic.fleet.routes import reports as reports_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._support import PREFIX, Contract, FakeClock, bearer, build_report, new_station_id
+from ._support import PREFIX, Contract, FakeClock, bearer, build_report, iso, new_station_id
 
 REPORTS = PREFIX + "/reports"
 
@@ -401,6 +406,7 @@ class TestRefusingReports:
             (("storage", "used_percent"), "1e400"),
             (("dropped_count",), str(2**63)),
             (("dropped_count",), "1e30"),
+            (("dropped_count",), '"99999999999999999999"'),
             (("status", "uptime_s"), str(2**64)),
             (("status", "uptime_s"), str(-(2**63) - 1)),
         ],
@@ -610,3 +616,273 @@ class TestRefusingReports:
 
         assert (first.status_code, second.status_code) == (204, 204)
         assert await _count(sessions, models.Station) == 2
+
+
+@pytest.mark.integration
+class TestClientsThatHoldTheServer:
+    """What a client may hold of the server before it is known (review P1)."""
+
+    @staticmethod
+    def _stalled_body(sent: asyncio.Event) -> AsyncIterator[bytes]:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b'{"id": "'
+            sent.set()
+            await asyncio.Event().wait()  # the rest never comes
+            yield b""
+
+        return chunks()
+
+    async def test_a_client_without_a_known_token_is_answered_before_its_body_is_read(
+        self, client: httpx.AsyncClient, contract: Contract
+    ) -> None:
+        sent = asyncio.Event()
+        headers = {**bearer("sft_" + "x" * 43), "Content-Length": str(MAX_REPORT_BYTES)}
+
+        response = await asyncio.wait_for(
+            client.post(REPORTS, content=self._stalled_body(sent), headers=headers), 5
+        )
+
+        assert response.status_code == 401
+        assert not sent.is_set()
+        contract.assert_conforms(response)
+
+    async def test_a_body_that_does_not_arrive_in_time_is_refused(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        secret: str,
+        contract: Contract,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 0.2)
+        sent = asyncio.Event()
+
+        response = await asyncio.wait_for(
+            client.post(REPORTS, content=self._stalled_body(sent), headers=bearer(secret)), 5
+        )
+
+        assert sent.is_set()
+        assert response.status_code == 408
+        assert response.json()["code"] == "request_timeout"
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Station) == 0
+
+    async def test_a_body_that_trickles_is_refused_when_its_time_is_up(
+        self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The time is for the whole body: a byte now and then does not extend it."""
+        monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 0.2)
+
+        async def trickle() -> AsyncIterator[bytes]:
+            while True:
+                yield b" "
+                await asyncio.sleep(0.05)
+
+        response = await asyncio.wait_for(
+            client.post(REPORTS, content=trickle(), headers=bearer(secret)), 5
+        )
+
+        assert response.status_code == 408
+
+
+def _post_raw(client: httpx.AsyncClient, secret: str, body: str | bytes) -> Any:
+    headers = {**bearer(secret), "content-type": "application/json"}
+    return client.post(REPORTS, content=body, headers=headers)
+
+
+@pytest.mark.integration
+class TestWhatOneTokenMaySend:
+    """A station token lives on a device in the field; what it sends is bounded (review P2-P4)."""
+
+    async def test_an_integer_given_as_text_must_fit_64_bits_as_well(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        """Validation turns the text into an integer; only the server's own check refuses it."""
+        report = build_report(example, clock(), dropped_count="99999999999999999999")
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == "Integers must fit 64 bits."
+
+    @pytest.mark.parametrize(
+        ("where", "value"),
+        [
+            ("segment", "0001-01-01T00:00:00+05:00"),
+            ("segment", "9999-12-31T23:59:59-05:00"),
+            ("status_time", "1969-12-31T23:59:59Z"),
+            ("status_time", "2200-01-01T00:00:00Z"),
+        ],
+    )
+    async def test_a_time_outside_1970_to_2200_is_refused(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+        where: str,
+        value: str,
+    ) -> None:
+        """Year 1 with an offset leaves the calendar when moved to UTC, in every later pass."""
+        report = build_report(example, clock())
+        if where == "segment":
+            report["microphones"][0]["recording"]["last_segment_at"] = value
+        else:
+            report["status"]["time"] = value
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == "Times must lie between 1970 and 2200."
+        contract.assert_conforms(response)
+        assert await _count(sessions, models.Station) == 0
+
+    async def test_a_station_whose_clock_was_never_set_is_taken(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        report = build_report(example, clock())
+        report["sent_at"] = report["status"]["time"] = "1970-01-01T00:00:42Z"
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+
+    async def test_a_body_nested_too_deeply_is_refused_not_a_500(
+        self, client: httpx.AsyncClient, secret: str
+    ) -> None:
+        """On a large stack the parser took this; GitHub's runner did (2026-12-06)."""
+        response = await _post_raw(client, secret, "[" * 100_000 + "]" * 100_000)
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
+
+    @pytest.mark.parametrize("field", ["hardware", "notes"], ids=["known", "unknown"])
+    @pytest.mark.parametrize(("levels", "status"), [(60, 204), (61, 422), (1000, 422)])
+    async def test_a_report_is_nested_64_levels_at_most(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        levels: int,
+        status: int,
+        field: str,
+    ) -> None:
+        """SQLite stops at 1000 levels; a field the models drop is kept all the same."""
+        report = build_report(example, clock())
+        nested: dict[str, Any] = {}
+        for _ in range(levels):
+            nested = {"n": nested}
+        # The report, its list of microphones, the microphone, the field: four levels.
+        report["microphones"][0][field] = nested
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == status, response.text
+        if status == 422:
+            assert response.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
+            assert await _count(sessions, models.Station) == 0
+
+    async def test_brackets_inside_strings_are_no_nesting(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        """Only structure counts: a name may hold brackets, quotes and backslashes."""
+        name = "[" * 100 + '"' + "{" * 100 + "\\" + "[" * 100
+        report = build_report(example, clock(), name=name)
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+
+    async def test_a_body_nested_too_deeply_never_reaches_the_parser(
+        self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refusal does not depend on where the parser's stack ends."""
+        parsed: list[bytes] = []
+        real = reports_route.load_json
+
+        def load_json(body: bytes) -> Any:
+            parsed.append(body)
+            return real(body)
+
+        monkeypatch.setattr(reports_route, "load_json", load_json)
+
+        deep = await _post_raw(client, secret, '{"a": ' + "[" * 65 + "]" * 65 + "}")
+        shallow = await _post_raw(client, secret, '{"a": ' + "[" * 63 + "]" * 63 + "}")
+
+        assert deep.json()["detail"] == reports_route.NESTED_TOO_DEEPLY
+        assert shallow.json()["detail"] == "The report is invalid."
+        assert len(parsed) == 1, "only the shallow body was parsed"
+
+    async def test_a_report_with_more_microphones_than_are_judged_is_taken(
+        self, client: httpx.AsyncClient, clock: FakeClock, secret: str, example: dict[str, Any]
+    ) -> None:
+        """A station lists every microphone it has seen; refusing it would silence it (S2)."""
+        count = JUDGED_MICROPHONES + 8
+        report = build_report(example, clock())
+        first = report["microphones"][0]
+        microphones = []
+        for number in range(count):
+            microphone = copy.deepcopy(first)
+            microphone["id"] = new_station_id()
+            microphone["hardware_id"] = f"usb-{number}"
+            microphones.append(microphone)
+        report["microphones"] = microphones
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+
+    async def test_the_timeline_keeps_only_midnights_near_the_servers_clock(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """3500 starts fit 256 KB; every report would add as many rows, kept forever."""
+        report = build_report(example, clock())
+        midnight = clock().replace(hour=0, minute=0, second=0, microsecond=0)
+        starts = [midnight - timedelta(minutes=10 * step) for step in range(3500)]
+        tomorrow = midnight + timedelta(days=1)
+        starts += [tomorrow, midnight + timedelta(days=5), midnight - timedelta(days=40), midnight]
+        report["detection_timeline"]["timezone"] = "UTC"
+        report["detection_timeline"]["items"] = [
+            {"start": iso(start), "detection_count": 1, "species_count": 1} for start in starts
+        ]
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        async with sessions() as session:
+            days = (await session.execute(select(models.DailyCount.day_start))).scalars().all()
+        # The midnights from nine days back to tomorrow, each once.
+        assert len(days) == (TIMELINE_BEFORE + TIMELINE_AFTER).days == 10
+        assert all(day.time() == datetime.min.time() for day in days)
+        assert min(days) >= clock() - TIMELINE_BEFORE
+        assert max(days) == tomorrow
+
+    async def test_a_timeline_in_a_zone_the_server_cannot_load_keeps_utc_midnights(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        report = build_report(example, clock())
+        midnight = clock().replace(hour=0, minute=0, second=0, microsecond=0)
+        report["detection_timeline"]["timezone"] = "x" * 300
+        report["detection_timeline"]["items"] = [
+            {"start": iso(midnight), "detection_count": 1, "species_count": 1},
+            {"start": "2027-01-01T00:00:00+05:00", "detection_count": 1, "species_count": 1},
+        ]
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        assert await _count(sessions, models.DailyCount) == 1

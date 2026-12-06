@@ -6,7 +6,9 @@ Schema of the operation's response for that status, or of its ``default``
 (the problem document) where the contract names no schema for the status.
 Formats are checked too: ``date-time`` must be RFC 3339 in UTC (``Z``),
 ``uuid`` a UUID, ``date`` a date.  A media response (audio, a picture) is
-checked for its declared media type, ``image/*`` included, and its headers.
+checked for its declared media type, ``image/*`` included, and its headers;
+a text file (the detections export) for its media type, its headers and
+that it is UTF-8.
 """
 
 import re
@@ -114,6 +116,10 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
     if schema.get("format") == "binary":
         assert response.content, f"{response.request.url}: empty {media_type}"
         assert response.headers["content-length"] == str(len(response.content))
+        return
+    if schema.get("type") == "string":
+        # A text file (CSV, NDJSON): the contract describes it in prose.
+        response.content.decode("utf-8")
         return
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -256,6 +262,9 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/detections", {"category": "bird,bat"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}", {}, de
     yield "/detections", {"review_state": "maybe"}, none
+    yield "/detections/export", {"format": "csv"}, de
+    yield "/detections/export", {"format": "ndjson", "category": "bird"}, none
+    yield "/detections/export", {"format": "xlsx"}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, none
     yield f"/detections/{ids.get('detection', UNKNOWN)}/clip", {}, {"Range": "bytes=-10"}
     yield "/species", {}, de

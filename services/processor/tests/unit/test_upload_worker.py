@@ -1,53 +1,120 @@
 """Unit tests for the main UploadWorker."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.modules.work_poller import PendingRecording
-from silvasonic.processor.upload_worker import UploadWorker, _is_within_window
+from silvasonic.processor.upload_worker import UploadWorker, _is_within_window, station_zone
+from structlog.testing import capture_logs
+
+BERLIN = ZoneInfo("Europe/Berlin")
 
 
 @pytest.mark.unit
 def test_within_window() -> None:
-    """A window crossing midnight (22:00-06:00) is evaluated in UTC."""
+    """A window crossing midnight (22:00-06:00), here in UTC."""
     window = TimeWindow(start="22:00", end="06:00")
-    with patch("silvasonic.processor.upload_worker.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2024, 1, 1, 23, tzinfo=UTC)
-        assert _is_within_window(window) is True
-
-        mock_dt.now.return_value = datetime(2024, 1, 1, 12, tzinfo=UTC)
-        assert _is_within_window(window) is False
-
-        mock_dt.now.return_value = datetime(2024, 1, 1, 3, tzinfo=UTC)
-        assert _is_within_window(window) is True
+    assert _is_within_window(window, UTC, datetime(2024, 1, 1, 23, tzinfo=UTC)) is True
+    assert _is_within_window(window, UTC, datetime(2024, 1, 1, 12, tzinfo=UTC)) is False
+    assert _is_within_window(window, UTC, datetime(2024, 1, 1, 3, tzinfo=UTC)) is True
 
 
 @pytest.mark.unit
 def test_window_has_minute_resolution() -> None:
     """Window bounds are HH:MM; start is inclusive, end exclusive."""
     window = TimeWindow(start="08:30", end="17:45")
-    with patch("silvasonic.processor.upload_worker.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2024, 1, 1, 8, 29, tzinfo=UTC)
-        assert _is_within_window(window) is False
-        mock_dt.now.return_value = datetime(2024, 1, 1, 8, 30, tzinfo=UTC)
-        assert _is_within_window(window) is True
-        mock_dt.now.return_value = datetime(2024, 1, 1, 17, 44, tzinfo=UTC)
-        assert _is_within_window(window) is True
-        mock_dt.now.return_value = datetime(2024, 1, 1, 17, 45, tzinfo=UTC)
-        assert _is_within_window(window) is False
+    cases = [((8, 29), False), ((8, 30), True), ((17, 44), True), ((17, 45), False)]
+    for (hour, minute), inside in cases:
+        now = datetime(2024, 1, 1, hour, minute, tzinfo=UTC)
+        assert _is_within_window(window, UTC, now) is inside
 
 
 @pytest.mark.unit
 def test_null_window_always_active() -> None:
     """No window means always active."""
     assert _is_within_window(None) is True
+
+
+@pytest.mark.unit
+def test_window_is_the_station_wall_clock() -> None:
+    """22:00-06:00 in Berlin opens at 21:00 UTC in winter and 20:00 UTC in summer."""
+    window = TimeWindow(start="22:00", end="06:00")
+    assert _is_within_window(window, BERLIN, datetime(2026, 1, 15, 20, 59, tzinfo=UTC)) is False
+    assert _is_within_window(window, BERLIN, datetime(2026, 1, 15, 21, 0, tzinfo=UTC)) is True
+    assert _is_within_window(window, BERLIN, datetime(2026, 1, 16, 4, 59, tzinfo=UTC)) is True
+    assert _is_within_window(window, BERLIN, datetime(2026, 1, 16, 5, 0, tzinfo=UTC)) is False
+    assert _is_within_window(window, BERLIN, datetime(2026, 7, 15, 20, 0, tzinfo=UTC)) is True
+    assert _is_within_window(window, BERLIN, datetime(2026, 7, 16, 4, 0, tzinfo=UTC)) is False
+
+
+@pytest.mark.unit
+def test_window_over_midnight_on_the_days_the_clocks_change() -> None:
+    """22:00-06:00 lasts seven hours the night the clocks go forward, nine when they go back."""
+    window = TimeWindow(start="22:00", end="06:00")
+
+    def open_minutes(night_start: datetime) -> int:
+        return sum(
+            _is_within_window(window, BERLIN, night_start + timedelta(minutes=step))
+            for step in range(16 * 60)
+        )
+
+    # Berlin: 2026-03-29 02:00 CET → 03:00 CEST; 2026-10-25 03:00 CEST → 02:00 CET.
+    assert open_minutes(datetime(2026, 3, 28, 17, tzinfo=UTC)) == 7 * 60
+    assert open_minutes(datetime(2026, 10, 24, 17, tzinfo=UTC)) == 9 * 60
+    assert open_minutes(datetime(2026, 1, 10, 17, tzinfo=UTC)) == 8 * 60
+
+
+@pytest.mark.unit
+def test_window_in_the_skipped_hour_does_not_happen() -> None:
+    """02:00-02:30 does not exist on the wall clock the night the clocks go forward."""
+    window = TimeWindow(start="02:00", end="02:30")
+    night = datetime(2026, 3, 28, 23, tzinfo=UTC)  # 00:00 CET
+    opened = [
+        _is_within_window(window, BERLIN, night + timedelta(minutes=step)) for step in range(6 * 60)
+    ]
+    assert not any(opened)
+
+
+@pytest.mark.unit
+def test_window_in_the_repeated_hour_opens_twice() -> None:
+    """02:00-02:30 comes round twice the night the clocks go back."""
+    window = TimeWindow(start="02:00", end="02:30")
+    first = datetime(2026, 10, 25, 0, 0, tzinfo=UTC)  # 02:00 CEST
+    second = datetime(2026, 10, 25, 1, 0, tzinfo=UTC)  # 02:00 CET
+    for moment in (first, second):
+        assert _is_within_window(window, BERLIN, moment) is True
+        assert _is_within_window(window, BERLIN, moment + timedelta(minutes=29)) is True
+        assert _is_within_window(window, BERLIN, moment + timedelta(minutes=30)) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "problem"),
+    [
+        (None, "no_timezone"),
+        ("", "no_timezone"),
+        ("Mars/Olympus_Mons", "unknown_timezone"),
+        ("../etc/passwd", "unknown_timezone"),
+        ("Europe/", "unknown_timezone"),
+    ],
+)
+def test_without_a_loadable_zone_the_window_is_utc(name: str | None, problem: str) -> None:
+    """A missing or unknown time zone never stops the upload: the window is read in UTC."""
+    assert station_zone(name) == (UTC, problem)
+
+
+@pytest.mark.unit
+def test_a_loadable_zone_is_used() -> None:
+    """The name in ``station.timezone`` is the window's zone."""
+    assert station_zone("Europe/Berlin") == (BERLIN, None)
 
 
 def _pending(number: int, raw_path: Path) -> PendingRecording:
@@ -427,6 +494,36 @@ async def test_fetch_config_defaults_when_no_db_entry(
 
 
 @pytest.mark.unit
+async def test_fetch_config_takes_the_station_time_zone(worker: UploadWorker) -> None:
+    """The window follows ``station.timezone``; an unusable zone is logged once, not each poll."""
+    station_conf = MagicMock()
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(
+        side_effect=lambda model, key: station_conf if key == "station" else None
+    )
+
+    with capture_logs() as logs:
+        station_conf.value = {"name": "x", "timezone": "Europe/Berlin"}
+        await worker._fetch_config()
+        assert worker.zone == BERLIN
+        assert logs == []
+
+        station_conf.value = {"name": "x", "timezone": "Mars/Olympus_Mons"}
+        await worker._fetch_config()
+        await worker._fetch_config()
+        assert worker.zone == UTC
+
+        station_conf.value = {"name": "x"}
+        await worker._fetch_config()
+        assert worker.zone == UTC
+
+    assert [(entry["log_level"], entry["reason"], entry["timezone"]) for entry in logs] == [
+        ("warning", "unknown_timezone", "Mars/Olympus_Mons"),
+        ("info", "no_timezone", None),
+    ]
+
+
+@pytest.mark.unit
 async def test_fetch_config_extracts_station_name(
     worker: UploadWorker,
 ) -> None:
@@ -687,3 +784,37 @@ async def test_file_vanishing_before_encoding_skips_only_that_file(
     # Only the kept file's attempt is audited; the vanished one is no failure
     assert mock_log.call_count == 1
     assert mock_log.call_args.args[1] == uuid.UUID(int=2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("value", "reasons"),
+    [
+        (
+            {"remote_type": "sftp", "remote_config": "host=nas pass=geheim-123"},
+            "remote_config: Input should be a valid dictionary",
+        ),
+        (
+            {"poll_interval_s": "geheim-123", "remote_type": "sftp"},
+            "poll_interval_s: Input should be a valid integer, "
+            "unable to parse string as an integer",
+        ),
+        (["geheim-123"], "TypeError"),
+    ],
+)
+async def test_invalid_sync_settings_are_logged_without_their_values(
+    worker: UploadWorker, value: Any, reasons: str
+) -> None:
+    """The log names the field and the reason; a credential in the row never reaches it."""
+    sync_conf = MagicMock()
+    sync_conf.value = value
+    session = cast("MagicMock", worker.session_factory)().__aenter__.return_value
+    session.get = AsyncMock(side_effect=lambda model, key: sync_conf if key == "sync" else None)
+
+    with capture_logs() as logs:
+        _, settings, _ = await worker._fetch_config()
+
+    assert settings is None
+    [entry] = [entry for entry in logs if entry["event"] == "upload_worker.config_invalid"]
+    assert entry["reasons"] == reasons
+    assert "geheim" not in repr(logs)

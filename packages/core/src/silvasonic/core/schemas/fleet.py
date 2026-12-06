@@ -54,6 +54,28 @@ class StationReport(BaseModel):
     dropped_count: int = Field(ge=0)
 
 
+# The bounds of a report, which the fleet server holds every station to
+# (review of 2026-12-06).  A station within them is always taken.
+
+#: Largest body of a report, in bytes.
+MAX_REPORT_BYTES = 256 * 1024
+
+#: Years a time in a report may lie in: from the first, up to and not
+#: including the second.  Near year 1 or 9999 a time leaves the calendar
+#: when it is moved to another zone; a station whose clock was never set
+#: reports 1970.
+REPORT_YEARS = (1970, 2200)
+
+#: Levels a report may be nested; a report has about six.  SQLite refuses a
+#: JSON document deeper than 1000 levels.
+MAX_REPORT_DEPTH = 64
+
+#: Microphones the server judges of one report: the first that should
+#: record.  A station lists every microphone it has seen, so a report may
+#: hold more; it is taken, and the rest are not judged.
+JUDGED_MICROPHONES = 32
+
+
 # --- What the fleet server makes of it -----------------------------------------
 
 

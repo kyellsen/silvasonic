@@ -16,6 +16,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { problemRows, settingsSections } from "#lib/settings/fields.ts";
+import { station } from "#lib/shell/station.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import type { ThemeChoice } from "#lib/theme/theme.ts";
 
@@ -29,6 +30,11 @@ const OPTION =
   "flex min-h-11 flex-1 items-center justify-center rounded-md px-3 text-base text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring";
 
 const settings = new Query<Schemas["Settings"]>();
+
+// A station known to have no time zone: the upload window counts in UTC then.
+let zoneless = $derived(
+  station.identity.state.kind === "ok" && station.identity.state.data.timezone === null,
+);
 
 // Read once on opening: settings change rarely, and not from here.
 onMount(() => {
@@ -89,7 +95,7 @@ onMount(() => {
     <QueryView state={settings.state} lines={8}>
       {#snippet children(data)}
         <div class="space-y-5" data-testid="station-settings">
-          {#each settingsSections(data, i18n.locale) as section (section.name)}
+          {#each settingsSections(data, i18n.locale, zoneless) as section (section.name)}
             <section data-section={section.name}>
               <h3 class="mb-1 text-sm font-medium">{section.title}</h3>
               {#if section.problem}
