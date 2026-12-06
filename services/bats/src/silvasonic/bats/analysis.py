@@ -66,7 +66,7 @@ class RecordingAnalysis:
     windows: int
     #: Windows the activity trigger found active; these reached the model.
     windows_active: int
-    #: Level of the strongest window in decibels above the noise floor: the
+    #: Level of the strongest window in decibels above the background: the
     #: highest threshold at which the trigger would still have fired.
     activity_db: float
     #: Lower edge of the band the trigger listened in.
