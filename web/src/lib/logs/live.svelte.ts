@@ -14,6 +14,7 @@
 // `stop` ends everything: it calls the request off (which closes the
 // connection) and the wait for the next attempt. The page stops when it is
 // left or its tab is hidden, and starts again when it is shown.
+import type { Client } from "openapi-fetch";
 import {
   type ApiResult,
   api,
@@ -23,6 +24,7 @@ import {
   type Schemas,
 } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
+import type { paths } from "#lib/api/schema.d.ts";
 import { reconnectDelay } from "./backoff.ts";
 import { RingBuffer } from "./ring.ts";
 import { SseParser } from "./sse.ts";
@@ -71,13 +73,22 @@ export interface LogSource {
   ): Promise<ApiResult<ReadableStream<Uint8Array> | null>>;
 }
 
+/**
+ * The two reads through a client of the contract. The stream is read as a
+ * body (`parseAs: "stream"`); an answer that is no success is read as a
+ * problem all the same, so a 404, 501 or 503 reaches `call` as one.
+ */
+export function logsOf(client: Client<paths>): LogSource {
+  return {
+    recent: (query, signal) =>
+      call(client.GET("/logs", { params: { query: { ...query, limit: RECENT_LINES } }, signal })),
+    stream: (query, signal) =>
+      call(client.GET("/logs/stream", { params: { query }, parseAs: "stream", signal })),
+  };
+}
+
 /** The station's own logs. */
-export const stationLogs: LogSource = {
-  recent: (query, signal) =>
-    call(api.GET("/logs", { params: { query: { ...query, limit: RECENT_LINES } }, signal })),
-  stream: (query, signal) =>
-    call(api.GET("/logs/stream", { params: { query }, parseAs: "stream", signal })),
-};
+export const stationLogs: LogSource = logsOf(api);
 
 /** Runs a function before the next frame is drawn. */
 export type Schedule = (show: () => void) => void;

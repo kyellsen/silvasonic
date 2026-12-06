@@ -1,7 +1,16 @@
+import createClient from "openapi-fetch";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiResult } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
-import { LiveLogs, type LogLine, type LogQuery, type LogSource, STEADY_MS } from "./live.svelte.ts";
+import type { paths } from "#lib/api/schema.d.ts";
+import {
+  LiveLogs,
+  type LogLine,
+  type LogQuery,
+  type LogSource,
+  logsOf,
+  STEADY_MS,
+} from "./live.svelte.ts";
 
 function line(n: number, component_id = "birdnet"): LogLine {
   return {
@@ -305,5 +314,86 @@ describe("LiveLogs", () => {
     expect(source.streamCalls.at(-1)).toEqual({ min_level: "error" });
     expect(source.pipes).toHaveLength(2);
     expect(logs.state).toEqual({ kind: "live" });
+  });
+});
+
+/** A problem document as the station answers with it. */
+function problemAnswer(status: number, code: string, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify({ title: code, status, code }), {
+    status,
+    headers: { "Content-Type": "application/problem+json", ...headers },
+  });
+}
+
+describe("LiveLogs through the contract's client", () => {
+  let streamAnswer: () => Response;
+  let streamRequests: number;
+  let logs: LiveLogs;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    streamRequests = 0;
+    // The stream is read as a body; its answer here is whatever the test sets.
+    const fetch = async (request: Request): Promise<Response> => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/v1/logs/stream") {
+        streamRequests += 1;
+        return streamAnswer();
+      }
+      return Response.json({ items: [line(1)], next_cursor: null });
+    };
+    const client = createClient<paths>({ baseUrl: "http://station.test/api/v1", fetch });
+    logs = new LiveLogs(logsOf(client), { capacity: 5, schedule: atOnce });
+  });
+
+  afterEach(() => {
+    logs.stop();
+    vi.useRealTimers();
+  });
+
+  it("reads the lines of a stream that opens", async () => {
+    streamAnswer = () =>
+      new Response(sse(line(2)), { headers: { "Content-Type": "text/event-stream" } });
+    logs.start({});
+    await settle();
+    expect(messages(logs)).toEqual(["line 1", "line 2"]);
+  });
+
+  it.each([
+    [404, "not_found"],
+    [501, "not_implemented"],
+  ])("takes a %i to the stream as a station that does not offer it", async (status, code) => {
+    streamAnswer = () => problemAnswer(status, code);
+    logs.start({});
+    await settle();
+    expect(logs.state).toEqual({ kind: "unavailable" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(streamRequests).toBe(1);
+  });
+
+  it("takes a 503 problem with Retry-After as the station's wait, and asks again after it", async () => {
+    streamAnswer = () => problemAnswer(503, "log_source_unavailable", { "Retry-After": "5" });
+    logs.start({});
+    await settle();
+    expect(logs.state).toMatchObject({ kind: "waiting", seconds: 5 });
+    if (logs.state.kind === "waiting") {
+      expect(logs.state.problem?.code).toBe("log_source_unavailable");
+    }
+    // The recent lines stay while it waits.
+    expect(messages(logs)).toEqual(["line 1"]);
+    streamAnswer = () =>
+      new Response(sse(line(2)), { headers: { "Content-Type": "text/event-stream" } });
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    expect(streamRequests).toBe(2);
+    expect(messages(logs)).toEqual(["line 1", "line 2"]);
+  });
+
+  it("takes a gateway's 503 without a problem as no answer, and waits by its own backoff", async () => {
+    streamAnswer = () => new Response("Service Unavailable", { status: 503 });
+    logs.start({});
+    await settle();
+    expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
   });
 });
