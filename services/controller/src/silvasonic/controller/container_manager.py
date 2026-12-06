@@ -31,7 +31,11 @@ from pathlib import Path
 import structlog
 from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
-from silvasonic.controller.container_spec import KEEP_HOST_GROUPS, Tier2ServiceSpec
+from silvasonic.controller.container_spec import (
+    KEEP_HOST_GROUPS,
+    Tier2ServiceSpec,
+    without_optional_mounts,
+)
 from silvasonic.controller.podman_client import (
     PodmanUnavailableError,
     SilvasonicPodmanClient,
@@ -162,8 +166,7 @@ class ContainerManager:
             spec = self._ensure_mount_dirs(spec)
             # Ensure the owner label matches this manager's identity (test isolation).
             spec.labels["io.silvasonic.owner"] = self._owner_profile
-            run_kwargs = self._build_run_kwargs(spec)
-            container = self._podman.create_and_start(**run_kwargs)
+            container = self._create_and_start(spec)
 
             log.info(
                 "container_manager.started",
@@ -179,6 +182,31 @@ class ContainerManager:
                 "container_manager.start.failed", name=spec.name, error_type=type(e).__name__
             )
             return None, _unknown_outcome(e)
+
+    def _create_and_start(self, spec: Tier2ServiceSpec) -> object:
+        """Create and start ``spec``; a refused start is tried once without optional mounts.
+
+        Podman refuses a bind mount whose source is missing on the host,
+        which the Controller cannot see from its container: the runtime
+        directory may have been made anew since the Controller started.  A
+        status file must never keep a Recorder from recording (ADR-0041 §5),
+        so the start is repeated without it.  A start whose outcome is
+        unknown (a timeout) is not repeated: Podman may still be starting it.
+        """
+        try:
+            return self._podman.create_and_start(**self._build_run_kwargs(spec))
+        except Exception as e:
+            if _unknown_outcome(e) or not any(m.optional for m in spec.mounts):
+                raise
+            log.warning(
+                "container_manager.start_without_optional_mounts",
+                name=spec.name,
+                error_type=type(e).__name__,
+                error=str(e),
+            )
+        return self._podman.create_and_start(
+            **self._build_run_kwargs(without_optional_mounts(spec))
+        )
 
     def _start_created(
         self, spec: Tier2ServiceSpec, age_s: float | None
@@ -242,7 +270,7 @@ class ContainerManager:
             kept.append(mount_spec)
         if len(kept) == len(spec.mounts):
             return spec
-        return spec.model_copy(update={"mounts": kept})
+        return without_optional_mounts(spec)
 
     @staticmethod
     def _build_run_kwargs(spec: Tier2ServiceSpec) -> dict[str, object]:

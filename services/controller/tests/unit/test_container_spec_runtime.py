@@ -12,9 +12,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from podman.errors import NotFound
+from podman.errors import APIError, NotFound
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
+    RUNTIME_MOUNT_LABEL,
     MountSpec,
     Tier2ServiceSpec,
     build_recorder_spec,
@@ -259,3 +260,82 @@ class TestOptionalMountNeverBlocksAStart:
         with patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")):
             assert mgr.start(spec) is None
         client.create_and_start.assert_not_called()
+
+
+def _runtime_spec(tmp_path: Path) -> Tier2ServiceSpec:
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    return _spec_with(
+        [
+            MountSpec(source=str(tmp_path / "ws"), target="/app/workspace"),
+            MountSpec(
+                source="/host/rt/mic",
+                target="/run/silvasonic/mic",
+                controller_source=str(runtime / "mic"),
+                optional=True,
+            ),
+        ]
+    )
+
+
+@pytest.mark.unit
+class TestRefusedStartIsRetriedWithoutTheRuntimeMount:
+    """Podman refuses a mount whose host source is gone: the Recorder starts anyway."""
+
+    def test_refused_start_is_repeated_without_the_optional_mount(self, tmp_path: Path) -> None:
+        """The second start has the workspace only, and says so in a label."""
+        mgr, client = _manager()
+        container = client.create_and_start.return_value
+        client.create_and_start.side_effect = [
+            APIError("statfs /host/rt/mic: no such file or directory"),
+            container,
+        ]
+        spec = _runtime_spec(tmp_path)
+
+        assert mgr.start(spec) is not None
+
+        first, second = client.create_and_start.call_args_list
+        assert "/host/rt/mic" in first.kwargs["volumes"]
+        assert set(second.kwargs["volumes"]) == {str(tmp_path / "ws")}
+        labels = second.kwargs["labels"]
+        assert labels[RUNTIME_MOUNT_LABEL] == "absent"
+        assert labels["io.silvasonic.config_hash"] == spec.labels["io.silvasonic.config_hash"]
+        assert RUNTIME_MOUNT_LABEL not in spec.labels  # the desired spec is untouched
+
+    def test_dropped_mount_is_labelled_too(self, tmp_path: Path) -> None:
+        """A mount left out before the start carries the same label."""
+        mgr, client = _manager()
+        spec = _spec_with(
+            [
+                MountSpec(
+                    source="/host/rt/mic",
+                    target="/run/silvasonic/mic",
+                    controller_source=str(tmp_path / "not-mounted" / "mic"),
+                    optional=True,
+                )
+            ]
+        )
+        assert mgr.start(spec) is not None
+        assert client.create_and_start.call_args.kwargs["labels"][RUNTIME_MOUNT_LABEL] == "absent"
+
+    def test_a_timed_out_start_is_not_repeated(self, tmp_path: Path) -> None:
+        """Podman may still be starting it: no second container under the name."""
+        mgr, client = _manager()
+        client.create_and_start.side_effect = TimeoutError("read timed out")
+        assert mgr.start(_runtime_spec(tmp_path)) is None
+        assert client.create_and_start.call_count == 1
+
+    def test_without_optional_mounts_a_refusal_is_final(self, tmp_path: Path) -> None:
+        """Only the runtime mount is given up; anything else fails as before."""
+        mgr, client = _manager()
+        client.create_and_start.side_effect = APIError("image not known")
+        spec = _spec_with([MountSpec(source=str(tmp_path / "ws"), target="/app/workspace")])
+        assert mgr.start(spec) is None
+        assert client.create_and_start.call_count == 1
+
+    def test_a_second_refusal_fails_the_start(self, tmp_path: Path) -> None:
+        """Refused also without the mount: the start fails, as it would have before."""
+        mgr, client = _manager()
+        client.create_and_start.side_effect = APIError("image not known")
+        assert mgr.start(_runtime_spec(tmp_path)) is None
+        assert client.create_and_start.call_count == 2
