@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import threading
 import wave
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -841,7 +842,6 @@ class TestOnePromoterPerBuffer:
 
     def test_a_successor_waits_for_the_buffer_lock(self, tmp_path: Path) -> None:
         """A promoter started while another holds its buffer touches nothing until it ends."""
-        import threading
         import time
 
         buffer_dir, data_dir = self._dirs(tmp_path)
@@ -871,7 +871,6 @@ class TestOnePromoterPerBuffer:
 
     def test_two_promoters_of_one_buffer_never_run_together(self, tmp_path: Path) -> None:
         """However many outlive their join, one promoter at a time holds a buffer (N-M3)."""
-        import threading
         import time
 
         buffer_dir, data_dir = self._dirs(tmp_path)
@@ -917,8 +916,6 @@ class TestOnePromoterPerBuffer:
 
     def test_a_waiter_stopped_before_its_turn_promotes_nothing(self, tmp_path: Path) -> None:
         """A promoter that never got the buffer leaves its files to the next one."""
-        import threading
-
         buffer_dir, data_dir = self._dirs(tmp_path)
         closed = buffer_dir / "1a2b3c4d_00000000.wav"
         closed.write_text("audio")
@@ -1057,8 +1054,6 @@ class TestAlsaCaptureParams:
 
     def test_a_device_that_opens_late_is_read_again(self, tmp_path: Path) -> None:
         """Review L5: a single read 2 s after the start missed a slow open."""
-        import threading
-
         pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
         with (
             patch(
@@ -1072,8 +1067,6 @@ class TestAlsaCaptureParams:
         assert [c.args[0] for c in log.info.call_args_list] == ["pipeline.alsa_buffer"]
 
     def test_unknown_only_after_the_last_read(self, tmp_path: Path) -> None:
-        import threading
-
         pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
         with (
             patch(
@@ -1087,8 +1080,6 @@ class TestAlsaCaptureParams:
         log.info.assert_called_once_with("pipeline.alsa_buffer_unknown", device="hw:2,0", reads=3)
 
     def test_a_stop_ends_the_reads_without_a_report(self, tmp_path: Path) -> None:
-        import threading
-
         pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="hw:2,0")
         stop = threading.Event()
         stop.set()
@@ -1100,6 +1091,79 @@ class TestAlsaCaptureParams:
 
         read.assert_not_called()
         log.info.assert_not_called()
+
+    def test_another_device_is_read_once(self, tmp_path: Path) -> None:
+        """``default`` has no hw_params to wait for (review N2)."""
+        pipeline = FFmpegPipeline(FFmpegConfig(), tmp_path, device="default")
+        with (
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params", return_value=None
+            ) as read,
+            patch("silvasonic.recorder.ffmpeg_pipeline.log") as log,
+        ):
+            pipeline._watch_alsa_buffer(threading.Event(), waits=(0.0, 0.0, 0.0))
+
+        assert read.call_count == 1
+        log.info.assert_called_once_with("pipeline.alsa_buffer_unknown", device="default", reads=1)
+
+    def test_not_utf8_hw_params_is_unknown(self, tmp_path: Path) -> None:
+        sub = tmp_path / "card2" / "pcm0c" / "sub0"
+        sub.mkdir(parents=True)
+        (sub / "hw_params").write_bytes(b"\xff\xfe rate: 1")
+        assert alsa_capture_params("hw:2,0", tmp_path) is None
+
+
+def _watchers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "alsa-buffer-report"]
+
+
+@pytest.mark.unit
+class TestAlsaReportWiring:
+    """start() runs the watcher for a device, stop() ends it (review L7)."""
+
+    def _start(self, tmp_path: Path, *, mock_source: bool) -> FFmpegPipeline:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        proc = MagicMock()
+        proc.pid = 1
+        proc.poll.return_value = None
+        proc.stderr = iter([])
+        pipeline = FFmpegPipeline(FFmpegConfig(), ws, device="hw:2,0", mock_source=mock_source)
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline.subprocess.Popen", return_value=proc),
+            patch(
+                "silvasonic.recorder.ffmpeg_pipeline.probe_alsa_channel_option",
+                return_value="-channels",
+            ),
+            patch("silvasonic.recorder.ffmpeg_pipeline.SegmentPromoter"),
+        ):
+            pipeline.start()
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        return pipeline
+
+    def test_a_stop_ends_the_watcher_before_its_first_read(self, tmp_path: Path) -> None:
+        before = set(_watchers())
+        with (
+            patch("silvasonic.recorder.ffmpeg_pipeline._ALSA_REPORT_WAITS_S", (0.5, 0.5, 0.5)),
+            patch("silvasonic.recorder.ffmpeg_pipeline.alsa_capture_params") as read,
+        ):
+            pipeline = self._start(tmp_path, mock_source=False)
+            started = [t for t in _watchers() if t not in before]
+            pipeline.stop()
+            for thread in started:
+                thread.join(5)
+
+        assert len(started) == 1
+        assert not started[0].is_alive()
+        read.assert_not_called()
+
+    def test_the_mock_source_starts_no_watcher(self, tmp_path: Path) -> None:
+        before = set(_watchers())
+        pipeline = self._start(tmp_path, mock_source=True)
+        started = [t for t in _watchers() if t not in before]
+        pipeline.stop()
+        assert started == []
 
 
 @pytest.mark.unit

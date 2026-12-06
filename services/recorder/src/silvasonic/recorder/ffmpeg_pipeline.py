@@ -521,7 +521,7 @@ def alsa_capture_params(
     path = proc_asound / f"card{match['card']}" / f"pcm{match['device'] or 0}c" / "sub0"
     try:
         text = (path / "hw_params").read_text()
-    except OSError:
+    except OSError, ValueError:  # ValueError: not UTF-8
         return None
     params: dict[str, int] = {}
     for line in text.splitlines():
@@ -928,7 +928,6 @@ class FFmpegPipeline:
         # FFmpeg's stderr: counted and logged at its level for the
         # pipeline's lifetime (heartbeat, health detail)
         self._ffmpeg_log = FFmpegLog(stats)
-        self._alsa_report: threading.Thread | None = None
         self._alsa_report_stop = threading.Event()
         self._final_promoted = 0  # cached count surviving past stop()
         self._last_returncode: int | None = None
@@ -1064,19 +1063,26 @@ class FFmpegPipeline:
         log.info("pipeline.started", ffmpeg_pid=self._proc.pid)
 
         if not self._mock_source:
+            # Each start its own Event: a stop ends only the watcher of its run.
             self._alsa_report_stop = threading.Event()
-            self._alsa_report = threading.Thread(
+            threading.Thread(
                 target=self._watch_alsa_buffer,
                 args=(self._alsa_report_stop,),
                 name="alsa-buffer-report",
                 daemon=True,
-            )
-            self._alsa_report.start()
+            ).start()
 
     def _watch_alsa_buffer(
-        self, stop: threading.Event, waits: tuple[float, ...] = _ALSA_REPORT_WAITS_S
+        self, stop: threading.Event, waits: tuple[float, ...] | None = None
     ) -> None:
-        """Report the device's buffer once it is open; unknown only after the last read."""
+        """Report the device's buffer once it is open; unknown only after the last read.
+
+        A device not named ``hw:``/``plughw:`` has no buffer to read: one try.
+        """
+        if waits is None:
+            waits = _ALSA_REPORT_WAITS_S
+        if _HW_DEVICE.match(self._device) is None:
+            waits = waits[:1]
         for wait in waits:
             if stop.wait(wait):
                 return
@@ -1125,7 +1131,6 @@ class FFmpegPipeline:
         """
         self._active = False
         self._alsa_report_stop.set()
-        self._alsa_report = None
 
         if self._proc is not None and self._proc.poll() is None:
             try:
