@@ -1,6 +1,6 @@
 # ADR-0048: Network Setup of a Station — Wi-Fi
 
-> **Status:** Proposed • **Date:** 2026-12-06 • **Builds on:** [ADR-0038](0038-connection-classes-and-upload-path.md) (reads the connection type), [ADR-0034](0034-authentication-and-authorization.md) (roles), [ADR-0035](0035-https-and-certificates.md) (HTTPS), ADR-0042 (host component, not yet written)
+> **Status:** Accepted • **Date:** 2026-12-06 • **Decided by Kyell on 2026-12-06:** the four questions of §4 • **Builds on:** [ADR-0038](0038-connection-classes-and-upload-path.md) (reads the connection type), [ADR-0034](0034-authentication-and-authorization.md) (roles), [ADR-0035](0035-https-and-certificates.md) (HTTPS), ADR-0042 (host component, not yet written)
 
 ## 1. Context & Problem
 
@@ -60,13 +60,18 @@ It talks to NetworkManager over D-Bus, not through `nmcli`. A command line is re
     *   The API answers `has_password: true`. NetworkManager's `GetSettings` never includes secrets either.
     *   The audit log ([ADR-0034](0034-authentication-and-authorization.md)) records who added or changed which network, without the password.
     *   The Gateway and the API do not log request bodies of these operations.
-*   **Write access is `admin` only.** Reading the known networks is `viewer`. A scan shows the networks around the station, and so where it is, so it is `admin`.
-*   **Only over an encrypted link.** A password typed on a shared Wi-Fi is readable over plain HTTP ([ADR-0035](0035-https-and-certificates.md)). The write operations therefore need HTTPS, or the station's own setup access point (§2.5), whose link layer is encrypted with a password unique to the unit. What applies before ADR-0034 and ADR-0035 are built is open question 1.
+*   **Write access is `admin` only.** Reading the known networks is `viewer`. A scan shows the networks around the station, and so where it is, so it is `admin`. Until ADR-0034 is built there are no roles: whoever holds the Gateway's credential may read and write, as for every other operation.
+*   **Plain HTTP until HTTPS exists, with a warning.** The write operations do not wait for [ADR-0035](0035-https-and-certificates.md). Until it is built they go over plain HTTP behind the Gateway's credential, and the page warns as long as its connection is not encrypted.
+    *   The warning says what can be read: the password, by anyone who can listen on the path between the browser and the station.
+    *   It says when that does not matter: when the browser is connected through the very network whose password is typed. Anyone who can listen there knows that password already.
+    *   It says when it does matter: the password of another network, typed over a Wi-Fi that others share.
+    *   There is no mode and no switch for it. The warning is a hint, shown while the connection is plain HTTP, and it disappears by itself once the station serves HTTPS.
+    *   Over the setup access point (§2.5) the link itself is encrypted with the unit's own password.
 
 ### 2.4 Not locking a station out
 
 *   **Adding a network does not switch to it.** The new profile is stored and becomes a candidate. A station with one radio cannot join a second network while it stays on the first, so a password can only be proven by switching.
-*   **Switching is a trial under a checkpoint.** "Connect now" makes the helper call NetworkManager's `CheckpointCreate` for the Wi-Fi device only, with a rollback timeout (90 s proposed) and `DELETE_NEW_CONNECTIONS`. The helper then activates the profile.
+*   **Switching is a trial under a checkpoint.** "Connect now" makes the helper call NetworkManager's `CheckpointCreate` for the Wi-Fi device only, with a rollback timeout (90 s, to be confirmed by measurement) and `DELETE_NEW_CONNECTIONS`. The helper then activates the profile.
     *   If the device reaches the activated state with an address and a default route before the timeout, the helper calls `CheckpointDestroy` and the change stays.
     *   Otherwise NetworkManager rolls back by itself when the timeout expires, even if the helper has died in between.
     *   Ethernet is outside the checkpoint and is not disturbed.
@@ -74,7 +79,7 @@ It talks to NetworkManager over D-Bus, not through `nmcli`. A command line is re
 *   **The answer survives the switch.** A user connected over the old Wi-Fi loses the page while the station tries the new network. The helper keeps the outcome of the last trial (network, outcome, time). `GET /network` serves it once the user is back on either network.
 *   **Cutting the uplink needs an explicit request.** Switching Wi-Fi off, or removing the active network, while no Ethernet link is up leaves the station unreachable. The API refuses that with `409` unless the request carries `confirm: true`. Then it is a decision, for example for a station meant to run offline.
 
-### 2.5 No known network in reach: the setup access point (proposed, open question 2)
+### 2.5 No known network in reach: the setup access point (from v0.13.0)
 
 A station in the field with no Ethernet link and no known network in reach opens its own access point after 10 minutes.
 
@@ -83,7 +88,7 @@ A station in the field with no Ethernet link and no known network in reach opens
 *   **It closes when a known network is joined.** Every 15 minutes it also steps aside for a scan, so a network that comes back is found.
 *   **`admin` can switch it off.**
 
-This turns the old hotspot sketch into a recovery path, not an operating mode. NetworkManager creates such a profile with `802-11-wireless.mode ap`, and the profile belongs to the helper. While the access point is open, the radio is not a client.
+It is built with v0.13.0, when the helper becomes part of the host component; until then a station without a network is reached with a cable. This turns the old hotspot sketch into a recovery path, not an operating mode. NetworkManager creates such a profile with `802-11-wireless.mode ap`, and the profile belongs to the helper. While the access point is open, the radio is not a client.
 
 ### 2.6 The first network of a fresh station
 
@@ -91,9 +96,9 @@ All paths end in the same NetworkManager profile, so the station behaves the sam
 
 1.  **Installation sets the country**, and optionally the first network, as Raspberry Pi Imager does today. With v0.14.0 that is the installer of the A/B image; until then it is the prototype playbook and the `nmcli` command at the device.
 2.  **Ethernet and the web interface:** plug in a cable, sign in, add the network, try it, unplug.
-3.  **The setup access point** (§2.5), where there is neither.
+3.  **The setup access point** (§2.5), where there is neither; from v0.13.0.
 
-*   **The country** is needed before the radio may transmit at all. Installation asks for it. The web interface shows it and proposes the country of the station's time zone when the two differ (open question 3).
+*   **The country** is needed before the radio may transmit at all. Installation asks for it. The web interface shows it and proposes the country of the station's time zone when the two differ. The station never changes the country by itself: a wrong country breaks the law of the place, not only the link.
 *   **With the A/B image** NetworkManager's profiles and the country setting live on the persistent partition, not in the image. Which directory that is gets decided in ADR-0044.
 
 ### 2.7 What the station shows, and what the fleet sees
@@ -109,9 +114,9 @@ ADR-0038 decides what the connection type means for uploads (its classes). This 
 
 The fleet ([ADR-0047](0047-fleet-stage-1-status-reports.md)) gets type, signal, link rate and connected-since as optional fields of the station report. A weak signal is the most likely reason a station goes quiet. The fleet does not get the SSID or addresses. A network name can be looked up in public Wi-Fi maps and locate a station more precisely than the coarsened location of ADR-0047 §2.5.
 
-### 2.8 Proposed operations (for the contract, [ADR-0032](0032-api-first-station-contract.md))
+### 2.8 Operations for the contract ([ADR-0032](0032-api-first-station-contract.md))
 
-Not yet in `docs/api/openapi.yaml`. They go in with v0.10.0, after this ADR is accepted.
+Not yet in `docs/api/openapi.yaml`. They go in with v0.10.0, as a contract change of their own.
 
 | Operation | Role | Purpose |
 | --- | --- | --- |
@@ -140,6 +145,11 @@ Without the helper (a development machine, a station before its installation) th
 *   **systemd-networkd or wpa_supplicant directly:** Rejected. The operating system ships NetworkManager, ADR-0038 reads from it, and its checkpoints are what makes §2.4 safe.
 *   **Wi-Fi off by default, switched on per station:** Rejected. Kyell wants Wi-Fi as the default way to operate a station.
 *   **The setup access point as a permanent mode** (as the old sketch had it): Rejected. An access point open all the time exposes the station to anybody in reach, and it keeps the radio from joining a network.
+*   **Wi-Fi passwords through the web interface only over HTTPS** (the draft's recommendation): Rejected by Kyell on 2026-12-06. It would hold the settings page back until ADR-0034 and ADR-0035 are built, although the common case, the password of the network the browser is using, exposes nothing an eavesdropper there does not know. The warning of §2.3 covers the other case.
+*   **A mode or a switch for "own stations" that allows plain HTTP:** Rejected. Silvasonic has one professional behaviour for everybody; ease comes from defaults and hints, never from modes.
+*   **No setup access point; a station without a network is visited with a cable:** Rejected by Kyell on 2026-12-06. A station in the field would need a visit for a changed household password.
+*   **The country derived from the time zone alone, or fixed to `DE`:** Rejected. A time zone can span several countries, and a station can be set up before its time zone is; a fixed country is wrong for the first station abroad.
+*   **The SSID in the fleet report:** Rejected. It can locate a station through public Wi-Fi maps (§2.7), and the fleet needs the link's quality, not its name.
 
 ## 4. Consequences
 
@@ -153,21 +163,22 @@ Without the helper (a development machine, a station before its installation) th
     *   A password change of the active Wi-Fi briefly drops a user connected over it.
     *   A station restored onto new hardware has no Wi-Fi password, because no backup carries one. The operator enters it again, or uses Ethernet or the setup access point.
     *   The country setting is outside NetworkManager. Its mechanism on Raspberry Pi OS (raspi-config writes it; the documentation does not say where) is read off the station before the helper is built.
-    *   The setup access point, if accepted, puts a radio service on a station in the field. Its password must be unique per unit, and it must close by itself.
+    *   The setup access point puts a radio service on a station in the field. Its password must be unique per unit, and it must close by itself.
+    *   Until ADR-0035 is built, a password typed over another shared network is readable on the way. The page says so; it cannot prevent it.
 *   **Open:**
     *   Where NetworkManager's profiles and the country live on the A/B image (ADR-0044).
     *   The trial's rollback timeout and the access point's waiting times, after measurement on the station.
 
-### Open: Kyell decides
+### Decided by Kyell on 2026-12-06
 
-| # | Question | Recommended | Alternatives |
-| --- | --- | --- | --- |
-| 1 | A Wi-Fi password through the web interface before HTTPS (ADR-0035) and sign-in (ADR-0034) exist | Not before. Until then the network is entered at installation or with `nmcli --ask` at the device. The page shows the networks read-only | Over plain HTTP behind the Gateway's Basic credential, for the house's own stations, with a warning on the page |
-| 2 | Setup access point when neither Ethernet nor a known network is in reach | Yes: after 10 minutes, unique password on the unit, closes by itself, `admin` can switch it off | No access point: a station without a network is visited with a cable |
-| 3 | Where the Wi-Fi country comes from | Asked at installation; the web interface proposes the country of the station's time zone when the two differ | Derived from the time zone alone; a fixed `DE` for the house's stations |
-| 4 | What the fleet sees of the network | Type, signal, link rate, connected since | Also the SSID; nothing beyond what ADR-0038 reports |
+| # | Question | Decision |
+| --- | --- | --- |
+| 1 | A Wi-Fi password through the web interface before HTTPS (ADR-0035) and sign-in (ADR-0034) exist | Yes, over plain HTTP behind the Gateway's credential, with the warning of §2.3 on the page |
+| 2 | Setup access point when neither Ethernet nor a known network is in reach | Yes, built with v0.13.0 (§2.5) |
+| 3 | Where the Wi-Fi country comes from | Asked at installation; the web interface proposes the country of the station's time zone when the two differ |
+| 4 | What the fleet sees of the network | Type, signal, link rate, connected since; no network name, no addresses |
 
-### On acceptance these documents change
+### These documents change
 
 *   [Frontend features](../arch/frontend_features.md#tab-network) and [web interface §4.7](../services/web_interface.md#47-settings-tabs): the Network tab becomes the known networks, the radio and the country, and the hotspot entry becomes the setup access point.
 *   [ADR-0038](0038-connection-classes-and-upload-path.md): the connection type is read through the helper.
