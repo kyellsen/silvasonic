@@ -39,8 +39,10 @@ function load(how: "anew" | "again"): void {
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   // Detections and species of animal species only: sound classes such as
-  // engines or speech are no species (ANIMAL_CATEGORIES). The recording
-  // figures do not depend on a species.
+  // engines or speech are no species (ANIMAL_CATEGORIES), so the charts count
+  // what *All* counts on Discover › Statistics. The latest detections show
+  // every detection, as the list of Discover does; the recording figures do
+  // not depend on a species.
   const category = [...ANIMAL_CATEGORIES];
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
@@ -67,14 +69,17 @@ function load(how: "anew" | "again"): void {
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone } },
+        params: { query: { bucket: range.bucket, from, to, timezone, category } },
         signal,
       }),
     ),
   );
   read(heatmap, (signal) =>
     call(
-      api.GET("/stats/detections/heatmap", { params: { query: { from, to, timezone } }, signal }),
+      api.GET("/stats/detections/heatmap", {
+        params: { query: { from, to, timezone, category } },
+        signal,
+      }),
     ),
   );
   if (coverage.state.kind !== "unavailable") {
