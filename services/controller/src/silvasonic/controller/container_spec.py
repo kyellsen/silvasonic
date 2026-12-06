@@ -121,10 +121,19 @@ class Tier2ServiceSpec(BaseModel):
 
         Excludes labels, enabling the system to detect when a container's
         hardware mapping or environment has drifted (e.g., ALSA index change).
+
+        An optional mount counts by its target alone: its host directory is
+        the runtime directory, which ``scripts/compose.py`` may choose anew
+        on any start (a fallback, or the return from one).  A running
+        container keeps its old mount and at most loses its status file's
+        visibility, instead of being recreated with a gap in its recording.
         """
         import hashlib
 
         data = self.model_dump(exclude={"labels"}, mode="json")
+        for mount, dumped in zip(self.mounts, data["mounts"], strict=True):
+            if mount.optional:
+                del dumped["source"], dumped["controller_source"]
         payload = json.dumps(data, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
