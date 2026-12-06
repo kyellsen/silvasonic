@@ -104,6 +104,7 @@ tags:
   - {name: Logs, description: Component logs}
   - {name: Weather, description: Environmental observations}
   - {name: Exports, description: Bulk data exports}
+  - {name: Network, description: 'The uplink, the Wi-Fi radio and the known networks (ADR-0048)'}
   - {name: System, description: 'Updates, power, network and diagnostics'}
 security:
   - sessionCookie: []
@@ -1457,6 +1458,163 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         default: {$ref: '#/components/responses/Problem'}
 
+  # ─────────────────────────────── Network ───────────────────────────────
+  /network:
+    get:
+      tags: [Network]
+      operationId: getNetworkStatus
+      summary: The uplink, the Wi-Fi radio and the outcome of the last trial
+      description: |-
+        Read from NetworkManager through the station's network helper (ADR-0048). The helper is
+        the only part of the station that talks to NetworkManager; without it (a development
+        machine, a station before its installation) every operation under `/network` answers
+        `503 network_unavailable`. How the station is reached by name is `GET /system/network`.
+      x-maturity: core
+      x-required-role: viewer
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/NetworkStatus'}}}}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+  /network/wifi:
+    patch:
+      tags: [Network]
+      operationId: updateWifi
+      summary: Switch the Wi-Fi radio on or off, or set the Wi-Fi country
+      description: |-
+        Switching the radio off while it carries the station's only uplink (no Ethernet link
+        is up) would cut the station off: refused with `409 last_uplink` unless `confirm=true`
+        is passed. The station never changes the country by itself. While the station accepts
+        no changes (`Info.writes_enabled: false`) this answers `403 writes_disabled`.
+      x-maturity: core
+      x-required-role: admin
+      parameters: [{$ref: '#/components/parameters/Confirm'}]
+      requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/WifiUpdate'}}}}
+      responses:
+        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/WifiRadio'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+  /network/wifi/scan:
+    get:
+      tags: [Network]
+      operationId: scanWifiNetworks
+      summary: The Wi-Fi networks in reach of the station
+      description: |-
+        One page, strongest first. A scan shows the networks around the station and so where
+        it is, which is why it needs `admin`. While the setup access point is open the radio
+        is not a client, and the list is the one of the last scan.
+      x-maturity: core
+      x-required-role: admin
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/VisibleWifiNetworkPage'}}}}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+  /network/wifi/networks:
+    get:
+      tags: [Network]
+      operationId: listKnownWifiNetworks
+      summary: The known Wi-Fi networks in the order the station tries them
+      description: |-
+        One page, highest `priority` first. Every Wi-Fi client profile of NetworkManager is a
+        known network, whoever created it: the web interface, the installer or `nmcli` at the
+        device. No answer ever carries a password; `has_password` says whether one is stored.
+      x-maturity: core
+      x-required-role: viewer
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetworkPage'}}}}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [Network]
+      operationId: addKnownWifiNetwork
+      summary: Add a Wi-Fi network; the station does not switch to it
+      description: |-
+        The network is stored as a candidate. A station with one radio cannot join a second
+        network while it stays on the first, so the password is proven only by
+        `POST /network/wifi/networks/{network_id}/connect` or when the station next chooses a
+        network. The password goes to NetworkManager and nowhere else (ADR-0048 §2.3).
+
+        While a trial runs (ADR-0048 §2.4) adding is refused with `409 conflict`: the trial's
+        checkpoint rolls back with `DELETE_NEW_CONNECTIONS`, so a profile added meanwhile would
+        be deleted by a rollback.
+      x-maturity: core
+      x-required-role: admin
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetworkCreate'}}}}
+      responses:
+        '201': {description: Stored, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetwork'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+  /network/wifi/networks/{network_id}:
+    parameters: [{$ref: '#/components/parameters/WifiNetworkId'}]
+    patch:
+      tags: [Network]
+      operationId: updateKnownWifiNetwork
+      summary: Change the password, the priority or the hidden flag of a known network
+      description: |-
+        `200` for a network that does not carry the uplink. A new password for the network
+        that does carry it is stored as a new profile and tried under a checkpoint (ADR-0048
+        §2.4): `202` with the trial, whose outcome `GET /network` serves. The trial's
+        `network_id` is the new profile and `replaces_network_id` the old one: when it succeeds
+        the old profile is deleted and the network goes on under the new id; when it fails the
+        new profile is deleted and the old id stays. A profile that is not a Wi-Fi client
+        profile answers `404`.
+      x-maturity: core
+      x-required-role: admin
+      requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/KnownWifiNetworkUpdate'}}}}
+      responses:
+        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/KnownWifiNetwork'}}}}
+        '202': {description: Trial started, content: {application/json: {schema: {$ref: '#/components/schemas/WifiTrial'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Network]
+      operationId: deleteKnownWifiNetwork
+      summary: Forget a known network and its password
+      description: |-
+        Removing the network that carries the station's only uplink would cut the station off:
+        refused with `409 last_uplink` unless `confirm=true` is passed.
+      x-maturity: core
+      x-required-role: admin
+      parameters: [{$ref: '#/components/parameters/Confirm'}]
+      responses:
+        '204': {description: Removed}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+  /network/wifi/networks/{network_id}/connect:
+    parameters: [{$ref: '#/components/parameters/WifiNetworkId'}]
+    post:
+      tags: [Network]
+      operationId: connectKnownWifiNetwork
+      summary: Switch to a known network now, as a trial that rolls back by itself
+      description: |-
+        The helper takes a NetworkManager checkpoint of the Wi-Fi device and activates the
+        network. If the device has an address and a default route before the rollback
+        timeout, the change stays; otherwise NetworkManager restores the previous connection
+        by itself (ADR-0048 §2.4). Ethernet is not touched. A client connected over the old
+        Wi-Fi loses the connection meanwhile and reads the outcome from `GET /network` once it
+        is back. A trial already running answers `409 conflict`.
+      x-maturity: core
+      x-required-role: admin
+      responses:
+        '202': {description: Trial started, content: {application/json: {schema: {$ref: '#/components/schemas/WifiTrial'}}}}
+        '403': {$ref: '#/components/responses/WritesDisabled'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/NetworkUnavailable'}
+        default: {$ref: '#/components/responses/Problem'}
+
   # ─────────────────────────────── System ───────────────────────────────
   /system/network:
     get:
@@ -1540,6 +1698,8 @@ components:
     RetryAfter: {description: Seconds to wait before retrying, schema: {type: integer}}
 
   parameters:
+    WifiNetworkId: {name: network_id, in: path, required: true, description: Opaque id of a known Wi-Fi network, schema: {type: string, examples: ['5b1e0c55-6a1d-4f0e-9d0a-3c2b1a0f9e8d']}}
+    Confirm: {name: confirm, in: query, description: '`true` to go ahead with a change that cuts the station''s only uplink', schema: {type: boolean, default: false}}
     Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
     Cursor: {name: cursor, in: query, description: The `next_cursor` of the previous page, schema: {type: string}}
     From: {name: from, in: query, description: 'Start of the time range, inclusive', schema: {type: string, format: date-time}}
@@ -1579,13 +1739,16 @@ components:
       description: No such resource (`not_found`), or the feature is absent on this station (`module_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Conflict:
-      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`)
+      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     WritesDisabled:
       description: The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     DatabaseBusy:
       description: The station database stayed locked (`database_busy`); retry after `Retry-After` seconds
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    NetworkUnavailable:
+      description: The station's network helper does not answer (`network_unavailable`), as on a development machine or before the station's installation
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Gone:
       description: The entry exists but its media was deleted (`media_unavailable`)
@@ -2795,6 +2958,131 @@ components:
         next_cursor: {$ref: '#/components/schemas/Cursor'}
 
     # ───── system ─────
+    # ───── network (ADR-0048) ─────
+    WifiBand: {type: string, enum: ['2.4ghz', 5ghz, 6ghz], description: Open enum}
+    WifiSecurity:
+      type: string
+      enum: [open, personal, enterprise, other]
+      description: 'Open enum. `personal`: WPA2 or WPA3 with a password, the kind the station joins. `enterprise` (802.1X) and `other` are shown but not supported.'
+    NetworkStatus:
+      type: object
+      required: [uplink, wifi, last_trial]
+      properties:
+        uplink:
+          oneOf: [{$ref: '#/components/schemas/NetworkUplink'}, {type: 'null'}]
+          description: The connection that carries the station's default route; `null` while there is none
+        wifi: {$ref: '#/components/schemas/WifiRadio'}
+        last_trial:
+          oneOf: [{$ref: '#/components/schemas/WifiTrial'}, {type: 'null'}]
+          description: The latest trial of a network; kept across the switch it caused
+    NetworkUplink:
+      type: object
+      description: 'The connection that carries the default route. On `wifi` the network, its signal and its rate are in `WifiRadio.link`'
+      required: [type, connected_at, ipv4_address, metered]
+      properties:
+        type: {type: string, enum: [ethernet, wifi], description: Open enum}
+        connected_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        ipv4_address: {type: [string, 'null'], format: ipv4}
+        metered: {type: boolean, description: 'NetworkManager''s `connection.metered`, `yes` or `guess-yes`; ADR-0038 chooses the connection class from it'}
+    WifiRadio:
+      type: object
+      required: [enabled, country, access_point_open, link]
+      properties:
+        enabled: {type: boolean, default: true, description: 'Whether the Wi-Fi radio is on; on by default'}
+        country: {type: [string, 'null'], pattern: '^[A-Z]{2}$', description: 'ISO 3166-1 alpha-2 code of the Wi-Fi regulatory country; `null` until set, and the radio does not transmit before it is', examples: [DE]}
+        access_point_open: {type: boolean, description: Whether the station's own setup access point is open (ADR-0048 §2.5)}
+        link:
+          oneOf: [{$ref: '#/components/schemas/WifiLink'}, {type: 'null'}]
+          description: 'The Wi-Fi network the station is in, whether or not it carries the uplink; `null` while the station is in none'
+    WifiLink:
+      type: object
+      description: 'The station''s connection to a Wi-Fi network. It is shown whether or not Wi-Fi carries the default route, so that the signal can be read while Ethernet is still plugged in'
+      required: [network_id, ssid, connected_at, signal_percent, band, link_rate_bits_per_s]
+      properties:
+        network_id: {type: string, description: The known network (`KnownWifiNetwork.id`) the station is in}
+        ssid: {type: string, examples: [example-network]}
+        connected_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        signal_percent: {type: [integer, 'null'], minimum: 0, maximum: 100, description: Signal strength; `null` while the driver does not report it}
+        band:
+          oneOf: [{$ref: '#/components/schemas/WifiBand'}, {type: 'null'}]
+        link_rate_bits_per_s: {type: [integer, 'null'], format: int64, description: Negotiated link rate}
+    WifiUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        enabled: {type: boolean}
+        country: {type: string, pattern: '^[A-Z]{2}$', examples: [DE]}
+    WifiTrial:
+      type: object
+      required: [network_id, ssid, outcome, started_at, finished_at]
+      properties:
+        network_id: {type: string, description: 'The id of the profile being tried. After a new password for the network carrying the uplink it is the id of the new profile, which the network keeps once the trial succeeds; the old id then no longer exists'}
+        replaces_network_id: {type: [string, 'null'], description: 'The profile the trial replaces when it succeeds: the old profile of a network whose password changed; `null` for a plain switch'}
+        ssid: {type: string, examples: [example-network]}
+        outcome:
+          type: string
+          enum: [running, connected, rolled_back]
+          description: 'Open enum. `rolled_back`: the network did not come up before the timeout and NetworkManager restored the previous connection.'
+        reason: {type: [string, 'null'], enum: [wrong_password, not_in_reach, no_address, timeout, null], description: Open enum; why a trial rolled back}
+        started_at: {$ref: '#/components/schemas/Timestamp'}
+        finished_at: {$ref: '#/components/schemas/NullableTimestamp'}
+    KnownWifiNetwork:
+      type: object
+      required: [id, ssid, hidden, priority, has_password, active]
+      properties:
+        id: {type: string, description: 'Opaque; changes when a new password replaces the profile of the network carrying the uplink'}
+        ssid: {type: string, examples: [example-network]}
+        hidden: {type: boolean, description: The network does not broadcast its name}
+        priority: {type: integer, minimum: -999, maximum: 999, description: 'NetworkManager''s `connection.autoconnect-priority`; among networks in reach the highest is joined'}
+        has_password: {type: boolean, description: 'Whether a password is stored. The password itself never leaves the station''s network setup'}
+        active: {type: boolean, description: Whether this network carries the station's Wi-Fi connection now}
+    KnownWifiNetworkPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/KnownWifiNetwork'}}
+        next_cursor: {$ref: '#/components/schemas/Cursor'}
+    WifiPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 8
+      maxLength: 64
+      description: 'WPA2/WPA3 Personal passphrase: 8 to 63 characters, or 64 hexadecimal digits. Sent once; no answer ever returns it'
+    KnownWifiNetworkCreate:
+      type: object
+      required: [ssid]
+      properties:
+        ssid: {type: string, minLength: 1, maxLength: 32, description: 'Network name, at most 32 bytes as UTF-8', examples: [example-network]}
+        password:
+          oneOf: [{$ref: '#/components/schemas/WifiPassword'}, {type: 'null'}]
+          description: '`null` or absent for an open network'
+        hidden: {type: boolean, default: false}
+        priority: {type: integer, minimum: -999, maximum: 999, default: 0}
+    KnownWifiNetworkUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        password:
+          oneOf: [{$ref: '#/components/schemas/WifiPassword'}, {type: 'null'}]
+          description: '`null` makes it an open network'
+        hidden: {type: boolean}
+        priority: {type: integer, minimum: -999, maximum: 999}
+    VisibleWifiNetwork:
+      type: object
+      required: [ssid, signal_percent, band, security, known]
+      properties:
+        ssid: {type: string, examples: [example-network]}
+        signal_percent: {type: integer, minimum: 0, maximum: 100}
+        band: {$ref: '#/components/schemas/WifiBand'}
+        security: {$ref: '#/components/schemas/WifiSecurity'}
+        known: {type: boolean, description: Whether a known network has this name}
+    VisibleWifiNetworkPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/VisibleWifiNetwork'}}
+        next_cursor: {$ref: '#/components/schemas/Cursor'}
     Network:
       type: object
       required: [hostnames]
