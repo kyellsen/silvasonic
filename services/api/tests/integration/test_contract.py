@@ -143,6 +143,8 @@ async def _populate(station: Station, workspace: Path, status: StaticStatus) -> 
             },
         )
     )
+    # A section the model rejects: answered as settings_invalid, never a 500.
+    await station.add(SettingsSection(section="birdnet", value={"overlap_s": 5.0}))
     await station.add(profile())
     mic = microphone(profile_slug="ultramic_384_evo")
     blackbird = species(
@@ -289,6 +291,10 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/modules/weather", {}, none
     yield "/alerts", {}, none
     yield "/alerts", {"state": "active", "min_severity": "warning", "limit": 1}, none
+    yield "/microphone-profiles", {}, none
+    yield "/settings", {}, none
+    for section in ("recording", "storage", "sync", "birdnet", "bats", "weather", "no-such"):
+        yield f"/settings/{section}", {}, none
 
 
 @pytest.mark.integration
@@ -311,7 +317,7 @@ class TestContract:
             assert response.status_code < 500, response.text
             assert_conforms(contract, response)
             statuses.add(response.status_code)
-        assert statuses == {200, 206, 404, 410, 416, 422}
+        assert statuses == {200, 206, 404, 409, 410, 416, 422}
 
     async def test_empty_station(self, client: httpx.AsyncClient, contract: dict[str, Any]) -> None:
         """On a fresh database every response conforms too, the 503 of /station included."""
