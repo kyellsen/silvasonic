@@ -1,8 +1,9 @@
 """Unit tests: a settings merge patch judged against its model (``silvasonic.api.settings_patch``).
 
 The contract and the route must accept the same patches: the fields the
-contract marks ``readOnly`` are :data:`READ_ONLY`, and each section's patch
-schema lists exactly the fields an operator sets.
+contract marks ``readOnly`` are :data:`READ_ONLY`, each section's patch
+schema lists exactly the fields an operator sets, less those :data:`HELD`,
+and the bounds an operator keeps are core's constants.
 """
 
 from functools import cache
@@ -11,9 +12,30 @@ from typing import Any
 
 import pytest
 import yaml
+from annotated_types import Le
+from pydantic import BaseModel, ValidationError
 from silvasonic.api.routes.settings import SECTIONS
-from silvasonic.api.settings_patch import READ_ONLY, leaves, merge, patch_errors, value_at
-from silvasonic.core.schemas.settings import station_only_fields
+from silvasonic.api.settings_patch import (
+    HELD,
+    READ_ONLY,
+    THRESHOLDS,
+    horizon_lowered,
+    leaves,
+    lowered_thresholds,
+    merge,
+    merged_errors,
+    operator_errors,
+    patch_errors,
+    value_at,
+)
+from silvasonic.core.schemas.settings import (
+    API_DETECTION_MIN_AGE_DAYS,
+    API_STORAGE_THRESHOLD_BOUNDS,
+    ArchiveSettings,
+    StorageSettings,
+    TimeWindow,
+    station_only_fields,
+)
 
 CONTRACT = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 
@@ -26,6 +48,9 @@ SCHEMAS = {
     "bats": ("BatsSettings", "BatsSettingsPatch"),
 }
 
+#: The thresholds the Janitor starts its modes at, as the seeder stores them.
+SEEDED = {"warning_percent": 70.0, "critical_percent": 80.0, "emergency_percent": 90.0}
+
 
 @cache
 def _schemas() -> dict[str, Any]:
@@ -33,20 +58,36 @@ def _schemas() -> dict[str, Any]:
     return loaded["components"]["schemas"]
 
 
-def _patch_fields(name: str) -> set[str]:
-    """The fields a patch schema lets through: its own, or those of the schema it extends."""
-    schema = _schemas()[name]
-    if "allOf" in schema:
-        assert schema.get("unevaluatedProperties") is False, name
-        target = schema["allOf"][0]["$ref"].rsplit("/", 1)[-1]
-        return set(_schemas()[target]["properties"])
+def _property_list(schema: dict[str, Any], name: str) -> set[str]:
+    """The fields of a patch schema: an explicit list, nothing else let through.
+
+    openapi-typescript reads every property with a ``default`` as required,
+    and ``allOf`` with ``unevaluatedProperties`` as the section itself: a
+    patch schema lists its fields, by ``$ref`` or inline without a default.
+    """
+    assert "allOf" not in schema, name
     assert schema.get("additionalProperties") is False, name
+    for field, spec in schema["properties"].items():
+        assert "default" not in spec, (name, field)
     return set(schema["properties"])
 
 
-def _codes(model: Any, patch: dict[str, Any], section: str = "") -> list[tuple[str, str]]:
-    errors = patch_errors(model, patch, read_only=READ_ONLY.get(section, frozenset()))
+def _codes(section: str, patch: dict[str, Any]) -> list[tuple[str, str]]:
+    errors = patch_errors(
+        SECTIONS[section],
+        patch,
+        read_only=READ_ONLY.get(section, frozenset()),
+        held=HELD.get(section, frozenset()),
+    )
     return [(error.pointer, error.code) for error in errors]
+
+
+def _operator(section: str, patch: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(error.pointer, error.code) for error in operator_errors(section, patch)]
+
+
+def _maximum(model: type[BaseModel], field: str) -> Any:
+    return next(meta.le for meta in model.model_fields[field].metadata if isinstance(meta, Le))
 
 
 @pytest.mark.unit
@@ -69,14 +110,46 @@ class TestBoundToTheContract:
 
     @pytest.mark.parametrize("section", sorted(SCHEMAS))
     def test_patch_schema_lists_the_writable_fields(self, section: str) -> None:
-        """Model fields, minus read-only and station-only ones, are the patch schema's."""
+        """Model fields, minus read-only, held and station-only ones, are the patch schema's."""
         model = SECTIONS[section]
+        held = {path[0] for path in HELD.get(section, frozenset()) if len(path) == 1}
         writable = (
             set(model.model_fields)
             - READ_ONLY.get(section, frozenset())
+            - held
             - station_only_fields(model)
         )
-        assert _patch_fields(SCHEMAS[section][1]) == writable
+        name = SCHEMAS[section][1]
+        assert _property_list(_schemas()[name], name) == writable
+
+    def test_nested_patch_schemas(self) -> None:
+        """``window`` and ``archive`` list their fields too; ``release_silent`` is held."""
+        sync = _schemas()["SyncSettingsPatch"]["properties"]
+        archive = _property_list(sync["archive"], "archive")
+        held = {path[1] for path in HELD["sync"] if path[0] == "archive"}
+        assert archive == set(ArchiveSettings.model_fields) - held
+        (window,) = (option for option in sync["window"]["anyOf"] if option.get("type") == "object")
+        assert _property_list(window, "window") == set(TimeWindow.model_fields)
+
+    def test_operator_bounds_are_cores(self) -> None:
+        """The patch schema's bounds are core's constants, not numbers of their own."""
+        storage = _schemas()["StorageSettingsPatch"]["properties"]
+        for field, (low, high) in API_STORAGE_THRESHOLD_BOUNDS.items():
+            assert (storage[field]["minimum"], storage[field]["maximum"]) == (low, high)
+        horizon = storage["detection_max_age_days"]["anyOf"]
+        assert {"type": "integer", "minimum": API_DETECTION_MIN_AGE_DAYS} in horizon
+
+    @pytest.mark.parametrize(
+        ("schema", "model", "field"),
+        [
+            ("RecordingSettings", SECTIONS["recording"], "max_microphones"),
+            ("SyncSettings", SECTIONS["sync"], "bandwidth_limit_bytes_per_s"),
+            ("ArchiveSettings", ArchiveSettings, "budget_bytes"),
+        ],
+    )
+    def test_integer_caps_match(self, schema: str, model: type[BaseModel], field: str) -> None:
+        """Every integer an operator sets has a maximum, in the model and the contract alike."""
+        assert _schemas()[schema]["properties"][field]["maximum"] == _maximum(model, field)
 
 
 @pytest.mark.unit
@@ -85,14 +158,13 @@ class TestPatchErrors:
 
     def test_a_valid_patch_has_none(self) -> None:
         """Fields of the model, values of their types, nested ones too."""
-        sync = SECTIONS["sync"]
         patch = {
             "bandwidth_limit_bytes_per_s": None,
             "window": {"start": "22:00"},
-            "archive": {"budget_bytes": 10, "budget_start": "2027-01-01", "release_silent": []},
+            "archive": {"budget_bytes": 10, "budget_start": "2027-01-01"},
         }
-        assert _codes(sync, patch, "sync") == []
-        assert _codes(SECTIONS["storage"], {"warning_percent": 60}, "storage") == []
+        assert _codes("sync", patch) == []
+        assert _codes("storage", {"detection_max_age_days": 30, "warning_percent": 60}) == []
 
     @pytest.mark.parametrize(
         ("section", "patch", "expected"),
@@ -104,27 +176,56 @@ class TestPatchErrors:
             ("sync", {"poll_interval_s": 60}, [("/poll_interval_s", "not_allowed")]),
             ("sync", {"remote_config": {"url": "x"}}, [("/remote_config", "not_allowed")]),
             ("sync", {"remote_type": "webdav"}, [("/remote_type", "not_allowed")]),
+            (
+                "sync",
+                {"archive": {"release_silent": []}},
+                [("/archive/release_silent", "not_allowed")],
+            ),
             ("bats", {"trigger_threshold_db": "20"}, [("/trigger_threshold_db", "invalid_type")]),
             ("bats", {"trigger_threshold_db": True}, [("/trigger_threshold_db", "invalid_type")]),
             ("bats", {"thread_count": 1.5}, [("/thread_count", "invalid_type")]),
             ("bats", {"thread_count": None}, [("/thread_count", "invalid_type")]),
             ("recording", {"auto_enrollment": 1}, [("/auto_enrollment", "invalid_type")]),
             ("recording", {"auto_enrollment": "true"}, [("/auto_enrollment", "invalid_type")]),
+            ("recording", {"max_microphones": 33}, [("/max_microphones", "out_of_range")]),
             ("birdnet", {"model": "birdnet-9"}, [("/model", "not_allowed")]),
             ("birdnet", {"min_confidence": 0}, [("/min_confidence", "out_of_range")]),
             ("sync", {"window": {"start": "25:00"}}, [("/window/start", "invalid_format")]),
-            ("sync", {"window": "always"}, [("/window", "invalid")]),
+            ("sync", {"window": "always"}, [("/window", "invalid_type")]),
             (
                 "sync",
                 {"archive": {"budget_start": "tomorrow"}},
-                [("/archive/budget_start", "invalid")],  # date errors are unmapped in problems.py
+                [("/archive/budget_start", "invalid_format")],
             ),
             (
                 "sync",
-                {"archive": {"release_silent": "mic"}},
-                [("/archive/release_silent", "invalid")],
+                {"archive": {"budget_bytes": "10"}},
+                [("/archive/budget_bytes", "invalid_type")],
             ),
-            ("storage", {"warning_percent": float("nan")}, [("/warning_percent", "invalid_type")]),
+            (
+                "sync",
+                {"archive": {"budget_bytes": 10**400}},
+                [("/archive/budget_bytes", "out_of_range")],
+            ),
+            (
+                "sync",
+                {"bandwidth_limit_bytes_per_s": 10**400},
+                [("/bandwidth_limit_bytes_per_s", "out_of_range")],
+            ),
+            (
+                "sync",
+                {"bandwidth_limit_bytes_per_s": float("nan")},
+                [("/bandwidth_limit_bytes_per_s", "invalid_type")],
+            ),
+            (
+                "sync",
+                {"window": {"begin": "1"}, "poll_interval_s": 1, "archive": {"budget": 1}},
+                [
+                    ("/window/begin", "invalid"),
+                    ("/poll_interval_s", "not_allowed"),
+                    ("/archive/budget", "invalid"),
+                ],
+            ),
         ],
         ids=[
             "unknown-field",
@@ -134,28 +235,150 @@ class TestPatchErrors:
             "read-only-sync",
             "station-only-config",
             "station-only-type",
+            "held-release-silent",
             "string-number",
             "boolean-number",
             "fraction-integer",
             "null-not-nullable",
             "number-boolean",
             "string-boolean",
+            "too-many-microphones",
             "unknown-model",
             "below-floor",
             "bad-time",
             "string-window",
             "bad-date",
-            "string-list",
+            "string-budget",
+            "huge-budget",
+            "huge-bandwidth",
             "nan",
+            "three-faults",
         ],
     )
     def test_refused(
         self, section: str, patch: dict[str, Any], expected: list[tuple[str, str]]
     ) -> None:
-        """Each fault named where it is, with the contract's code."""
-        assert [(pointer, code) for pointer, code in _codes(SECTIONS[section], patch, section)][
-            : len(expected)
-        ] == expected
+        """Each fault named where it is, with the contract's code, and nothing else."""
+        assert _codes(section, patch) == expected
+
+
+@pytest.mark.unit
+class TestOperatorBounds:
+    """What an operator sets through the API keeps tighter bounds than the stored model."""
+
+    @pytest.mark.parametrize("field", THRESHOLDS)
+    def test_floor(self, field: str) -> None:
+        """At the floor a threshold is taken; just below it, refused."""
+        low, _ = API_STORAGE_THRESHOLD_BOUNDS[field]
+        assert _operator("storage", {field: low}) == []
+        assert _operator("storage", {field: low - 0.1}) == [(f"/{field}", "out_of_range")]
+
+    @pytest.mark.parametrize("field", THRESHOLDS)
+    def test_cap(self, field: str) -> None:
+        """At the cap a threshold is taken; just above it, refused."""
+        _, high = API_STORAGE_THRESHOLD_BOUNDS[field]
+        assert _operator("storage", {field: high}) == []
+        assert _operator("storage", {field: high + 0.1}) == [(f"/{field}", "out_of_range")]
+
+    def test_the_decided_bounds(self) -> None:
+        """50 to 93, 60 to 94, 70 to 95."""
+        assert API_STORAGE_THRESHOLD_BOUNDS == {
+            "warning_percent": (50.0, 93.0),
+            "critical_percent": (60.0, 94.0),
+            "emergency_percent": (70.0, 95.0),
+        }
+
+    @pytest.mark.parametrize(
+        ("days", "refused"),
+        [(None, False), (0, False), (30, False), (3650, False), (1, True), (29, True)],
+    )
+    def test_detection_horizon(self, days: int | None, refused: bool) -> None:
+        """Off (0, ``null``) or at least 30 days."""
+        expected = [("/detection_max_age_days", "out_of_range")] if refused else []
+        assert _operator("storage", {"detection_max_age_days": days}) == expected
+
+    def test_other_sections_keep_their_models_bounds(self) -> None:
+        """Only ``storage`` has bounds of its own."""
+        assert _operator("bats", {"trigger_threshold_db": 3}) == []
+
+    def test_the_stored_model_stays_wider(self) -> None:
+        """Tests and ``defaults.override.yml`` may store thresholds the API refuses."""
+        StorageSettings(warning_percent=1, critical_percent=2, emergency_percent=100)
+        patch = {"warning_percent": 1, "critical_percent": 2, "emergency_percent": 3}
+        assert _operator("storage", patch) == [
+            (f"/{field}", "out_of_range") for field in THRESHOLDS
+        ]
+
+
+@pytest.mark.unit
+class TestMergedRules:
+    """Rules on the merged section the API keeps beyond the model's."""
+
+    def test_an_empty_window_is_refused(self) -> None:
+        """A window whose start is its end uploads nothing."""
+        merged = {"window": {"start": "22:00", "end": "22:00"}}
+        assert [e.pointer for e in merged_errors("sync", {"window": {"end": "22:00"}}, merged)] == [
+            "/window"
+        ]
+
+    def test_only_when_the_patch_sets_the_window(self) -> None:
+        """A window stored on the station does not block a change of something else."""
+        merged = {"window": {"start": "22:00", "end": "22:00"}, "bandwidth_limit_bytes_per_s": 2048}
+        assert merged_errors("sync", {"bandwidth_limit_bytes_per_s": 2048}, merged) == []
+        assert merged_errors("sync", {"window": None}, {"window": None}) == []
+
+
+@pytest.mark.unit
+class TestWhatWouldBeDeleted:
+    """Which valid change deletes stored data at once."""
+
+    @pytest.mark.parametrize(
+        ("after", "used", "reached"),
+        [
+            ({"warning_percent": 60.0}, 65.0, ["warning_percent"]),
+            ({"warning_percent": 60.0}, 59.0, []),
+            ({"warning_percent": 60.0}, 72.0, []),
+            (
+                {"warning_percent": 60.0, "critical_percent": 65.0},
+                66.0,
+                ["warning_percent", "critical_percent"],
+            ),
+            ({"warning_percent": 75.0}, 72.0, []),
+            ({"emergency_percent": 85.0}, 85.0, ["emergency_percent"]),
+        ],
+        ids=[
+            "now-reached",
+            "still-below",
+            "already-above",
+            "two-reached",
+            "raised",
+            "at-threshold",
+        ],
+    )
+    def test_lowered_thresholds(
+        self, after: dict[str, float], used: float, reached: list[str]
+    ) -> None:
+        """A threshold counts only where the disk reaches it now and stayed below it before."""
+        assert lowered_thresholds(SEEDED, {**SEEDED, **after}, used) == reached
+
+    @pytest.mark.parametrize(
+        ("before", "after", "lowered"),
+        [
+            (None, 365, True),
+            (0, 365, True),
+            (400, 365, True),
+            (365, 400, False),
+            (365, 0, False),
+            (0, None, False),
+            (365, 365, False),
+        ],
+    )
+    def test_horizon_lowered(self, before: int | None, after: int | None, lowered: bool) -> None:
+        """A shorter horizon deletes; off (0, ``null``) keeps everything."""
+        assert (
+            horizon_lowered({"detection_max_age_days": before}, {"detection_max_age_days": after})
+            is lowered
+        )
 
 
 @pytest.mark.unit
@@ -192,3 +415,34 @@ class TestMerge:
         assert list(leaves(patch)) == [("a",), ("b", "c"), ("b", "d"), ("e",)]
         assert value_at({"b": {"c": 2}}, ("b", "c")) == 2
         assert value_at({"b": None}, ("b", "c")) is None
+
+
+@pytest.mark.unit
+class TestStorageThresholds:
+    """What the core model enforces on the thresholds on its own."""
+
+    @pytest.mark.parametrize(
+        "values",
+        [(80, 70, 90), (70, 90, 80), (90, 80, 70), (70, 70, 90), (70, 90, 90), (80, 80, 80)],
+        ids=[
+            "critical-below-warning",
+            "emergency-below-critical",
+            "falling",
+            "equal-low",
+            "equal-high",
+            "all-equal",
+        ],
+    )
+    def test_order_is_enforced(self, values: tuple[float, float, float]) -> None:
+        """No mode starts below the one before it: Panic never below Housekeeping."""
+        with pytest.raises(ValidationError):
+            StorageSettings(**dict(zip(THRESHOLDS, values, strict=True)))
+
+    @pytest.mark.parametrize(
+        "value", [0, 0.9, 100.1, -5], ids=["zero", "fraction", "above", "negative"]
+    )
+    @pytest.mark.parametrize("field", THRESHOLDS)
+    def test_bounds_are_enforced(self, field: str, value: float) -> None:
+        """Each threshold is a percent from 1 to 100; a fraction typed for a percent is refused."""
+        with pytest.raises(ValidationError):
+            StorageSettings(**{**SEEDED, field: value})

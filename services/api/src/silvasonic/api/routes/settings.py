@@ -41,8 +41,16 @@ written.  None of these sections reaches a Recorder: ``recording`` is read
 by the Controller's profile matcher, ``storage`` and ``sync`` by the
 Processor, ``birdnet`` and ``bats`` by their workers, which watch the
 revision (ADR-0031).  Each changed field logs one ``api.write`` line after
-the commit; no section served here holds a secret, since the station-only
-fields are refused.
+the commit, and a repaired invalid section one more; no section served here
+holds a secret, since the station-only fields are refused.
+
+A valid change may still delete stored data at once: a lowered storage
+threshold the disk already reaches makes the Janitor delete recordings in
+its next cycle, a shorter detection horizon deletes detections and their
+clips.  Such a change is ``409 would_delete_recordings`` or
+``409 would_delete_detections`` unless the client sends ``confirm=true``;
+a disk that cannot be measured is ``503 storage_unavailable``, never a
+change let through unjudged.
 """
 
 import hashlib
@@ -50,27 +58,39 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Body, Header, Request
+from fastapi import APIRouter, Body, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
-from silvasonic.api.deps import API_PREFIX, Session
+from silvasonic.api.deps import API_PREFIX, Session, Settings
 from silvasonic.api.problems import ApiError, field_error_code, problem_document
 from silvasonic.api.redaction import is_encrypted, is_secret_key
+from silvasonic.api.routes.storage import disk_usage
 from silvasonic.api.settings_patch import (
+    HELD,
     READ_ONLY,
     field_errors,
+    horizon_lowered,
     leaves,
+    lowered_thresholds,
     merge,
+    merged_errors,
+    operator_errors,
     patch_errors,
     value_at,
 )
 from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
 from silvasonic.core.database.models import SettingsSection
+from silvasonic.core.disk import used_percent
 from silvasonic.core.schemas.api import ProblemFieldError
-from silvasonic.core.schemas.settings import SETTINGS_SECTIONS, station_only_fields
+from silvasonic.core.schemas.settings import (
+    SETTINGS_SECTIONS,
+    station_only_fields,
+    valid_section,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -239,6 +259,67 @@ def _refused(errors: list[ProblemFieldError]) -> ApiError:
     )
 
 
+#: What each threshold starts the Janitor deleting, for the 409's detail.
+_MODES = {
+    "warning_percent": (
+        "Housekeeping deletes recordings that are analysed and uploaded, "
+        "or owed to no archive"
+    ),
+    "critical_percent": (
+        "Defensive deletes uploaded recordings, analysed or not, and without an "
+        "archive target any recording by age"
+    ),
+    "emergency_percent": "Panic deletes the oldest recordings whatever their state",
+}
+
+ConfirmDeletion = Annotated[
+    bool,
+    Query(description="`true` to go ahead with a change that deletes stored data at once"),
+]
+
+
+async def _deletions_refused(
+    section: str, before: Mapping[str, Any], after: Mapping[str, Any], storage_path: Path
+) -> None:
+    """Refuse a valid change that would delete recordings or detections at once (409)."""
+    if section != "storage":
+        return
+    if any(after[field] < before[field] for field in _MODES):
+        usage = await disk_usage(storage_path)  # 503 if it cannot be measured
+        percent = used_percent(usage)
+        if reached := lowered_thresholds(before, after, percent):
+            raise ApiError(
+                409,
+                "would_delete_recordings",
+                f"The disk is at {percent:.1f} % of its writable space; at the thresholds "
+                "sent, retention starts deleting recordings in its next cycle. "
+                "Send confirm=true to go ahead.",
+                errors=[
+                    ProblemFieldError(
+                        pointer=f"/{field}",
+                        code="would_delete_recordings",
+                        detail=f"{after[field]:g} is at or below the disk's {percent:.1f} %: "
+                        f"{_MODES[field]}.",
+                    )
+                    for field in reached
+                ],
+            )
+    if horizon_lowered(before, after):
+        raise ApiError(
+            409,
+            "would_delete_detections",
+            "Detections older than the new horizon are deleted with their clips in the "
+            "next cleanup; the hourly counts stay. Send confirm=true to go ahead.",
+            errors=[
+                ProblemFieldError(
+                    pointer="/detection_max_age_days",
+                    code="would_delete_detections",
+                    detail="Shorter than the horizon stored.",
+                )
+            ],
+        )
+
+
 @router.get("/settings/{section}")
 async def get_settings_section(section: str, session: Session) -> JSONResponse:
     """One section, with the ETag of the version shown, a valid one or not."""
@@ -256,8 +337,9 @@ async def update_settings_section(
     section: str,
     patch: Annotated[dict[str, Any], Body(media_type="application/merge-patch+json")],
     writers: Writers,
-    session: Session,
+    settings: Settings,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+    confirm: ConfirmDeletion = False,
 ) -> JSONResponse:
     """Change fields of one section; the whole section is validated before it is stored."""
     if if_match is None or not if_match.strip():
@@ -269,7 +351,12 @@ async def update_settings_section(
         raise _refused(
             [ProblemFieldError(pointer="", code="required", detail="Name a field to change.")]
         )
-    if errors := patch_errors(model, patch, read_only=READ_ONLY.get(section, frozenset())):
+    if errors := patch_errors(
+        model,
+        patch,
+        read_only=READ_ONLY.get(section, frozenset()),
+        held=HELD.get(section, frozenset()),
+    ) or operator_errors(section, patch):
         raise _refused(errors)
     defaults = model().model_dump(mode="json")
     now = datetime.now(UTC)
@@ -288,20 +375,43 @@ async def update_settings_section(
             model.model_validate(merged)
         except ValidationError as exc:
             raise _refused(field_errors(exc)) from None
+        if errors := merged_errors(section, patch, merged):
+            raise _refused(errors)
         before, after = merge(defaults, stored), merge(defaults, merged)
+        if not confirm:
+            # Judged against what the services run on now: a rejected stored
+            # value is in use as its default (valid_section), as they read it.
+            in_use = valid_section(model, row.value if row is not None else None, None)[0]
+            await _deletions_refused(
+                section, in_use.model_dump(mode="json"), after, settings.API_STORAGE_PATH
+            )
         changes = [
             (path, value_at(before, path), value_at(after, path))
             for path in leaves(patch)
             if value_at(before, path) != value_at(after, path)
         ]
+        # A section that did not validate is stored as patched even when no
+        # value differs from what it showed: it validates now.
+        repaired = row is not None and reading.problem is not None
+        discarded = row is not None and repaired and not isinstance(row.value, Mapping)
         if row is None:
             if changes:
-                writer.add(SettingsSection(section=section, value=after))
-        elif changes or reading.problem is not None:
-            # A section that did not validate is stored as patched even when
-            # no value differs from what it showed: it validates now.
-            row.value = merged  # a new dict: the JSON column notices assignment
+                row = SettingsSection(section=section, value=after)
+                writer.add(row)
+        elif changes or repaired:
+            # Every field, the defaults included, so the row holds its whole model.
+            row.value = after  # a new dict: the JSON column notices assignment
+        # The answer is read in this transaction, the revision the trigger
+        # set included: nothing after the commit can fail a stored change.
+        if row is not None:
+            await writer.flush()
+            await writer.refresh(row)
+        answer = read_section(section, row)
+    if repaired:
+        # The whole section: what was stored did not validate, and an object
+        # that was none is replaced by the defaults with the patch.
+        audit("settings", section, "", "discarded" if discarded else "invalid", "repaired", now)
     for path, old, new in changes:
         audit("settings", section, ".".join(path), old, new, now)
-    # The read session has not read yet: its snapshot holds the change.
-    return await get_settings_section(section, session)
+    assert answer.values is not None  # the merged section validated above
+    return JSONResponse(answer.values, headers={"ETag": etag_of(answer)})
