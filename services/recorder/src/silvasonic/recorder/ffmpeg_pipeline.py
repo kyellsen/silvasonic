@@ -98,8 +98,17 @@ MUX_QUEUE_PACKETS: int = round(WRITE_STALL_BUFFER_S / PACKET_S)
 SHORT_SEGMENT_TOLERANCE_S: float = 0.1
 """A segment this much shorter than nominal is reported (``segment.short``)."""
 
-CLOCK_JUMP_S: float = 0.5
-"""A change of wall clock against monotonic clock this large is a jump."""
+CLOCK_JUMP_S: float = SHORT_SEGMENT_TOLERANCE_S / 2
+"""A change of wall clock against monotonic clock this large spares a segment.
+
+FFmpeg's ALSA input stamps its packets from the wall clock, and the segment
+muxer cuts on those stamps, so a step or a slew of the clock between two
+promotions (one segment apart) moves a boundary by as much without a sample
+lost.  Below half the tolerance, plus one packet of :data:`PACKET_S`, such a
+shift stays under :data:`SHORT_SEGMENT_TOLERANCE_S`; above it the segment is
+not judged (``segment.short_after_clock_jump``), so a clock correction never
+raises a false loss.  While chrony slews the clock fast, segments go unjudged.
+"""
 
 # ---------------------------------------------------------------------------
 # Format mapping: ADR-0011 format strings → FFmpeg codec names
@@ -459,6 +468,11 @@ def segment_start_time(path: Path, nominal_duration_s: float) -> datetime.dateti
     after the last sample, so the file's mtime marks the segment's end. The
     start is that end minus the audio duration; the nominal segment duration
     stands in when the header cannot be read.
+
+    After a write stall the output queues carried, FFmpeg closes the files
+    late by as long as its queue held, up to :data:`WRITE_STALL_BUFFER_S`:
+    a segment whose end falls in the stall is named up to 20 s late.  Taking
+    the start from FFmpeg's own timestamps is a follow-up.
 
     Args:
         path: Completed segment in ``.buffer/``.
