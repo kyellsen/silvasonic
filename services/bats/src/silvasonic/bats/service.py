@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-import traceback
 import uuid
 from pathlib import Path
 from typing import Any
@@ -427,9 +426,8 @@ class BatsService(SilvaService):
 
         It lets go of the failed model before either wait, so that a waiting
         worker keeps no ONNX session in its memory limit. The exception's
-        frames (the self-test's in the executor among them) hold the model as
-        a local, and the event loop and the executor's future keep the
-        exception after the ``except`` clause: their locals are cleared.
+        frames hold the model as well; the event loop and the executor let go
+        of them as soon as the wait first yields.
         """
         while True:
             self.health.update_status("bats", True, "loading model")
@@ -443,11 +441,9 @@ class BatsService(SilvaService):
             except PERMANENT_INIT_ERRORS as e:
                 permanent, reason = True, str(e)
                 log.error("bats.init_failed", error=reason)
-                traceback.clear_frames(e.__traceback__)
             except Exception as e:
                 reason = str(e)
                 log.warning("bats.init_retry", error=reason, retry_in_s=INIT_RETRY_INTERVAL_S)
-                traceback.clear_frames(e.__traceback__)
             del model
             self._model = None
             if permanent:
