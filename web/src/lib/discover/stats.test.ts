@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hourProfile, total } from "./stats.ts";
+import { beyondTop, hourProfile, total } from "./stats.ts";
 
 describe("hourProfile", () => {
   it("sums the cells of every date into the 24 hours of a day", () => {
@@ -18,6 +18,22 @@ describe("hourProfile", () => {
     const zeros = Array.from({ length: 24 }, () => 0);
     expect(hourProfile([])).toEqual(zeros);
     expect(hourProfile([{ hour: 24, detection_count: 9 }])).toEqual(zeros);
+  });
+});
+
+describe("beyondTop", () => {
+  it("keeps the rarest species that the most heard do not list, in their order", () => {
+    const top = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    expect(beyondTop([{ id: "e" }, { id: "d" }, { id: "c" }], top)).toEqual([
+      { id: "e" },
+      { id: "d" },
+    ]);
+  });
+
+  it("leaves nothing when every rare species is among the most heard", () => {
+    const few = [{ id: "a" }, { id: "b" }];
+    expect(beyondTop([...few].reverse(), few)).toEqual([]);
+    expect(beyondTop(few, [])).toEqual(few);
   });
 });
 
