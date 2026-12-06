@@ -35,6 +35,7 @@ Segment Timestamps:
 from __future__ import annotations
 
 import datetime
+import re
 import signal
 import subprocess
 import threading
@@ -51,6 +52,7 @@ from pydantic import BaseModel, Field, PositiveInt
 from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.recorder.clock import clock_synchronized
 from silvasonic.recorder.durable import DurableMover
+from silvasonic.recorder.ffmpeg_log import FFmpegLog, with_log_flags
 
 if TYPE_CHECKING:
     from silvasonic.recorder.recording_stats import RecordingStats
@@ -65,6 +67,48 @@ PROCESSED_SAMPLE_RATE: int = 48000
 
 PROCESSED_FORMAT: str = "S16LE"
 """Target sample format for the processed stream. Always 16-bit signed LE."""
+
+# ---------------------------------------------------------------------------
+# Write-stall buffer (README, Input Buffer)
+# ---------------------------------------------------------------------------
+WRITE_STALL_BUFFER_S: int = 20
+"""Seconds of audio each output queues while its writes hang (README, Input Buffer).
+
+FFmpeg's ALSA input holds at most 131072 frames (0.34 s at 384 kHz), and
+the demuxer cannot be given more.  Behind it, every queue of the ffmpeg
+tool holds 8 packets, except the one before each muxer, which
+``-thread_queue_size`` sets (FFmpeg 7.1 ignores the option on an input).
+A write that hangs longer than these queues stops the ALSA reads, and the
+device overruns: audio lost.
+"""
+
+PACKET_S: float = 0.01
+"""Audio per packet in the output queues.
+
+FFmpeg reads a USB microphone in periods of 125 µs to 1 ms, as the device
+allows, and a queue counts packets.  ``asetnsamples`` regroups the samples
+into packets of this length before the queue, without padding: no sample
+changes, the raw stream stays bit-perfect, and the queue holds the same
+time on every device with little overhead per packet.
+"""
+
+MUX_QUEUE_PACKETS: int = round(WRITE_STALL_BUFFER_S / PACKET_S)
+"""``-thread_queue_size`` of each output."""
+
+SHORT_SEGMENT_TOLERANCE_S: float = 0.1
+"""A segment this much shorter than nominal is reported (``segment.short``)."""
+
+CLOCK_JUMP_S: float = SHORT_SEGMENT_TOLERANCE_S / 2
+"""A change of wall clock against monotonic clock this large spares a segment.
+
+FFmpeg's ALSA input stamps its packets from the wall clock, and the segment
+muxer cuts on those stamps, so a step or a slew of the clock between two
+promotions (one segment apart) moves a boundary by as much without a sample
+lost.  Below half the tolerance, plus one packet of :data:`PACKET_S`, such a
+shift stays under :data:`SHORT_SEGMENT_TOLERANCE_S`; above it the segment is
+not judged (``segment.short_after_clock_jump``), so a clock correction never
+raises a false loss.  While chrony slews the clock fast, segments go unjudged.
+"""
 
 # ---------------------------------------------------------------------------
 # Format mapping: ADR-0011 format strings → FFmpeg codec names
@@ -173,6 +217,12 @@ class FFmpegConfig(BaseModel):
         return _ALSA_FORMAT_MAP[self.sample_format]
 
     @property
+    def packet_filter(self) -> str:
+        """Return the filter that regroups the input into packets of :data:`PACKET_S`."""
+        samples = max(1, round(self.sample_rate_hz * PACKET_S))
+        return f"asetnsamples=n={samples}:p=0"
+
+    @property
     def ffmpeg_volume_filter(self) -> str | None:
         """Return the FFmpeg volume filter string, or None if gain is 0 dB."""
         if self.gain_db == 0.0:
@@ -224,7 +274,7 @@ class FFmpegConfig(BaseModel):
             "-y",
             "-nostdin",
             "-loglevel",
-            loglevel,
+            with_log_flags(loglevel),
         ]
 
         # Input source
@@ -232,6 +282,10 @@ class FFmpegConfig(BaseModel):
             if mock_file:
                 cmd.extend(
                     [
+                        # Real time, as a microphone delivers it: without it a
+                        # file is read as fast as the disk allows, hundreds of
+                        # segments a second (gate run 32)
+                        "-re",
                         "-stream_loop",
                         "-1",
                         "-i",
@@ -263,17 +317,33 @@ class FFmpegConfig(BaseModel):
                 ]
             )
 
-        seg_time = str(self.segment_duration_s)
+        cmd.extend(self.output_args(workspace, run_id))
+        return cmd
 
-        # Output 1: Raw stream — bit-perfect (ADR-0011), never filtered.
-        # ``-af`` is an output option: it binds only to the output that
-        # follows it, so the gain lives inside the Processed block below.
+    def output_args(self, workspace: Path, run_id: str) -> list[str]:
+        """Return the output part of the FFmpeg command: raw and processed segments.
+
+        Each output regroups its samples into packets of :data:`PACKET_S`
+        and queues up to :data:`MUX_QUEUE_PACKETS` of them while its writes
+        hang (``-thread_queue_size``), so a stalled card does not stop the
+        capture.
+        """
+        cmd: list[str] = []
+        seg_time = str(self.segment_duration_s)
+        queue = ["-thread_queue_size", str(MUX_QUEUE_PACKETS)]
+
+        # Output 1: Raw stream — bit-perfect (ADR-0011): its only filter
+        # regroups samples into packets and changes none.  ``-af`` is an
+        # output option: it binds only to the output that follows it, so the
+        # gain lives inside the Processed block below.
         if self.raw_enabled:
             raw_buffer = workspace / ".buffer" / "raw"
             cmd.extend(
                 [
                     "-map",
                     "0:a",
+                    "-af",
+                    self.packet_filter,
                     "-c:a",
                     self.ffmpeg_codec,
                     "-f",
@@ -284,6 +354,7 @@ class FFmpegConfig(BaseModel):
                     "wav",
                     "-reset_timestamps",
                     "1",
+                    *queue,
                     str(raw_buffer) + f"/{run_id}_%08d.wav",
                 ]
             )
@@ -292,9 +363,10 @@ class FFmpegConfig(BaseModel):
         if self.processed_enabled:
             proc_buffer = workspace / ".buffer" / "processed"
             cmd.extend(["-map", "0:a"])
-            volume_filter = self.ffmpeg_volume_filter
-            if volume_filter:
-                cmd.extend(["-af", volume_filter])
+            filters = [self.packet_filter]
+            if self.ffmpeg_volume_filter:
+                filters.append(self.ffmpeg_volume_filter)
+            cmd.extend(["-af", ",".join(filters)])
             cmd.extend(
                 [
                     "-ar",
@@ -309,6 +381,7 @@ class FFmpegConfig(BaseModel):
                     "wav",
                     "-reset_timestamps",
                     "1",
+                    *queue,
                     str(proc_buffer) + f"/{run_id}_%08d.wav",
                 ]
             )
@@ -396,6 +469,11 @@ def segment_start_time(path: Path, nominal_duration_s: float) -> datetime.dateti
     start is that end minus the audio duration; the nominal segment duration
     stands in when the header cannot be read.
 
+    After a write stall the output queues carried, FFmpeg closes the files
+    late by as long as its queue held, up to :data:`WRITE_STALL_BUFFER_S`:
+    a segment whose end falls in the stall is named up to 20 s late.  Taking
+    the start from FFmpeg's own timestamps is a follow-up.
+
     Args:
         path: Completed segment in ``.buffer/``.
         nominal_duration_s: Configured segment duration (fallback).
@@ -403,11 +481,56 @@ def segment_start_time(path: Path, nominal_duration_s: float) -> datetime.dateti
     Returns:
         Timezone-aware UTC datetime of the first sample.
     """
+    return segment_start_from(path, wav_duration_s(path), nominal_duration_s)
+
+
+def segment_start_from(
+    path: Path, duration_s: float | None, nominal_duration_s: float
+) -> datetime.datetime:
+    """:func:`segment_start_time` for a duration the caller has read already.
+
+    ``duration_s`` is :func:`wav_duration_s`'s result, ``None`` for a header
+    that cannot be read.
+    """
     end = datetime.datetime.fromtimestamp(path.stat().st_mtime_ns / 1e9, datetime.UTC)
-    duration = wav_duration_s(path)
-    if duration is None:
-        duration = float(nominal_duration_s)
+    duration = float(nominal_duration_s) if duration_s is None else duration_s
     return end - datetime.timedelta(seconds=duration)
+
+
+# ---------------------------------------------------------------------------
+# ALSA capture parameters
+# ---------------------------------------------------------------------------
+_HW_DEVICE = re.compile(r"^(?:plug)?hw:(?P<card>\d+)(?:,(?P<device>\d+))?")
+
+
+def alsa_capture_params(
+    device: str, proc_asound: Path = Path("/proc/asound")
+) -> dict[str, int] | None:
+    """Return rate, period and buffer size of an open ALSA capture device.
+
+    Read from ``/proc/asound/card<N>/pcm<D>c/sub0/hw_params`` while FFmpeg
+    holds the device.  ``None`` for a device not named ``hw:N[,D]`` or
+    ``plughw:N[,D]``, or one that is not open.
+    """
+    match = _HW_DEVICE.match(device)
+    if match is None:
+        return None
+    path = proc_asound / f"card{match['card']}" / f"pcm{match['device'] or 0}c" / "sub0"
+    try:
+        text = (path / "hw_params").read_text()
+    except OSError:
+        return None
+    params: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() in ("rate", "period_size", "buffer_size") and value.split():
+            try:
+                params[key.strip()] = int(value.split()[0])
+            except ValueError:
+                return None
+    if {"rate", "period_size", "buffer_size"} - params.keys() or params["rate"] <= 0:
+        return None
+    return params
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +664,10 @@ class SegmentPromoter(threading.Thread):
         self._run_id = run_id
         self._buffer_lock = buffer_lock or threading.Lock()
         self._running = False
+        # Wall clock minus monotonic clock at the last promotion: a change
+        # is a clock jump, which shifts FFmpeg's segment boundaries.
+        self._wall_offset: float | None = None
+        self._jump_grace = 0
         self._promoted_count = 0
         self._promoted_lock = threading.Lock()
 
@@ -621,11 +748,62 @@ class SegmentPromoter(threading.Thread):
         shutdown).  They are moved at once and synced in the background.
         Files of other runs are left to the next promoter or the rescue.
         """
-        for src in sorted(self._buffer_dir.glob("*.wav")):
-            if self._own(src):
-                self._promote_segment(src, wait_s=0.0)
+        own = [src for src in sorted(self._buffer_dir.glob("*.wav")) if self._own(src)]
+        for src in own:
+            # The newest one ended with the stop, not at its boundary.
+            self._promote_segment(src, wait_s=0.0, last=src == own[-1])
 
-    def _promote_segment(self, src: Path, wait_s: float | None = None) -> None:
+    def _clock_jumped(self) -> bool:
+        """Whether the wall clock jumped since the last promotion, or just before it.
+
+        The segment being written while the clock jumped can be promoted one
+        step after the jump is seen, so two segments are spared the check.
+        """
+        offset = time.time() - time.monotonic()
+        previous, self._wall_offset = self._wall_offset, offset
+        if previous is not None and abs(offset - previous) > CLOCK_JUMP_S:
+            self._jump_grace = 2
+        if self._jump_grace:
+            self._jump_grace -= 1
+            return True
+        return False
+
+    def _check_length(self, src: Path, target_name: str, duration: float | None) -> None:
+        """Report a segment shorter than nominal: audio lost inside it.
+
+        FFmpeg cuts segments on the capture's wall-clock timestamps, so an
+        overrun leaves its segment short, not its neighbours shifted.  Not
+        checked: a file of an earlier run (the newest of it ended with that
+        run), the last file of a stop, a segment around a clock jump.
+        """
+        jumped = self._clock_jumped()
+        if duration is None or self._run_id is None or not self._own(src):
+            return
+        missing = self._segment_duration_s - duration
+        if missing <= SHORT_SEGMENT_TOLERANCE_S:
+            return
+        if jumped:
+            log.info(
+                "segment.short_after_clock_jump",
+                stream=self._stream_name,
+                segment=target_name,
+                missing_s=round(missing, 3),
+            )
+            return
+        log.warning(
+            "segment.short",
+            stream=self._stream_name,
+            segment=target_name,
+            expected_s=self._segment_duration_s,
+            actual_s=round(duration, 3),
+            missing_s=round(missing, 3),
+        )
+        if self._stats is not None:
+            self._stats.record_short(self._stream_name, missing)
+
+    def _promote_segment(
+        self, src: Path, wait_s: float | None = None, *, last: bool = False
+    ) -> None:
         """Atomically move a segment from .buffer/ to data/ taking safe timestamps."""
         # filename format in .buffer/: {run_id}_{seq}.wav
         stem = src.stem
@@ -638,17 +816,21 @@ class SegmentPromoter(threading.Thread):
             log.warning("segment.invalid_name", filename=src.name, stream=self._stream_name)
         else:
             # Identical start timestamp for this exact (run_id, seq) pair in both streams
+            duration = wav_duration_s(src)
             try:
-                start = segment_start_time(src, self._segment_duration_s)
+                end = datetime.datetime.fromtimestamp(src.stat().st_mtime_ns / 1e9, datetime.UTC)
             except OSError:  # pragma: no cover — file vanished between glob and stat
-                start = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
-                    seconds=self._segment_duration_s
-                )
+                end = datetime.datetime.now(datetime.UTC)
+            start = end - datetime.timedelta(
+                seconds=duration if duration is not None else self._segment_duration_s
+            )
             stamp = self._registry.get_stamp((run_id, seq), start, self._clock_state())
             marker = UNSYNCED_SUFFIX if stamp.unsynced else ""
             target_name = (
                 f"{stamp.timestamp}_{self._segment_duration_s}s_{run_id}_{seq:08d}{marker}.wav"
             )
+            if not last:
+                self._check_length(src, target_name, duration)
 
         dst = self._data_dir / target_name
 
@@ -740,8 +922,10 @@ class FFmpegPipeline:
         self._stderr_thread: threading.Thread | None = None
         self._promoters: list[SegmentPromoter] = []
         self._active = False
-        self._stderr_errors: list[str] = []
-        self._stderr_lock = threading.Lock()
+        # FFmpeg's stderr: counted and logged at its level for the
+        # pipeline's lifetime (heartbeat, health detail)
+        self._ffmpeg_log = FFmpegLog(stats)
+        self._alsa_report: threading.Timer | None = None
         self._final_promoted = 0  # cached count surviving past stop()
         self._last_returncode: int | None = None
         # Probed on the first ALSA start and kept: a watchdog restart must not
@@ -769,9 +953,13 @@ class FFmpegPipeline:
 
     @property
     def stderr_errors(self) -> list[str]:
-        """FFmpeg stderr lines containing warnings/errors."""
-        with self._stderr_lock:
-            return list(self._stderr_errors)
+        """FFmpeg's warnings and errors of the current run."""
+        return self._ffmpeg_log.recent()
+
+    @property
+    def ffmpeg_log(self) -> FFmpegLog:
+        """FFmpeg's warnings and errors since the pipeline was made."""
+        return self._ffmpeg_log
 
     @property
     def ffmpeg_pid(self) -> int | None:
@@ -796,8 +984,7 @@ class FFmpegPipeline:
             subprocess.SubprocessError: If FFmpeg fails to start.
         """
         # Clear stale state from previous run (re-entrant support)
-        with self._stderr_lock:
-            self._stderr_errors.clear()
+        self._ffmpeg_log.new_run()
 
         # Generate a unique run ID for this pipeline execution to prevent fast-restart collisions
         # 8 Hex Chars (32-bit) is perfect for short-term directory disambiguation
@@ -872,30 +1059,38 @@ class FFmpegPipeline:
         self._active = True
         log.info("pipeline.started", ffmpeg_pid=self._proc.pid)
 
+        if not self._mock_source:
+            # FFmpeg opens the device within a second; its buffer is known then.
+            self._alsa_report = threading.Timer(2.0, self._report_alsa_buffer)
+            self._alsa_report.daemon = True
+            self._alsa_report.start()
+
+    def _report_alsa_buffer(self) -> None:
+        """Log the capture device's period and buffer, and the stall they and the queues hold."""
+        params = alsa_capture_params(self._device)
+        if params is None:
+            log.info("pipeline.alsa_buffer_unknown", device=self._device)
+            return
+        rate = params["rate"]
+        buffer_s = params["buffer_size"] / rate
+        log.info(
+            "pipeline.alsa_buffer",
+            device=self._device,
+            rate=rate,
+            period_size=params["period_size"],
+            buffer_size=params["buffer_size"],
+            alsa_buffer_s=round(buffer_s, 3),
+            period_s=round(params["period_size"] / rate, 6),
+            write_stall_s=round(WRITE_STALL_BUFFER_S + buffer_s, 2),
+        )
+
     def _monitor_stderr(self) -> None:
         """Read FFmpeg stderr and capture warnings/errors."""
         if self._proc is None or self._proc.stderr is None:
             return  # pragma: no cover
 
         for raw_line in self._proc.stderr:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue  # pragma: no cover — integration-tested
-
-            # Log all FFmpeg output at debug level
-            log.debug("ffmpeg.stderr", line=line)
-
-            lowered = line.lower()
-            # Counted at the default log level: lost input audio (README, Power Loss)
-            if self._stats is not None and ("overrun" in lowered or "xrun" in lowered):
-                self._stats.record_overrun()
-            # Capture warnings and errors for health reporting
-            if any(kw in lowered for kw in ("error", "overrun", "xrun", "warning")):
-                with self._stderr_lock:
-                    self._stderr_errors.append(line)
-                    # Keep only last 100 errors to prevent memory growth
-                    if len(self._stderr_errors) > 100:
-                        self._stderr_errors = self._stderr_errors[-50:]  # pragma: no cover
+            self._ffmpeg_log.feed(raw_line.decode("utf-8", errors="replace"))
 
     def stop(self) -> None:
         """Stop FFmpeg gracefully and promote remaining segments.
@@ -905,6 +1100,9 @@ class FFmpegPipeline:
         not exit within the timeout.
         """
         self._active = False
+        if self._alsa_report is not None:
+            self._alsa_report.cancel()
+            self._alsa_report = None
 
         if self._proc is not None and self._proc.poll() is None:
             try:
