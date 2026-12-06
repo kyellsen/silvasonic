@@ -14,6 +14,18 @@
 # `env_file:`).
 # ==============================================================================
 
+# The project, not the checkout's directory, names the images: podman-compose
+# builds <project>_<service>, and the Controller (container_spec.py,
+# worker_registry.py) and the system and smoke tests start
+# localhost/silvasonic_<service>. Built in a clone or worktree under another
+# name, the images were never the ones started (2026-12-06).
+name: silvasonic
+
+# Every image `just ci` builds carries that run's build ID, and its system and
+# smoke stages check it (silvasonic.test_utils.built_images). Empty otherwise.
+x-build-labels: &build-labels
+  org.silvasonic.build: ${SILVASONIC_BUILD_ID:-}
+
 services:
   # --- Gateway (Caddy) ---
   # Tier 1 - Unified Entry Point for all web services
@@ -23,6 +35,7 @@ services:
     build:
       context: .
       dockerfile: services/gateway/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     ports:
@@ -57,6 +70,7 @@ services:
     build:
       context: .
       dockerfile: services/controller/Containerfile
+      labels: *build-labels
     restart: "no"
     env_file: .env
     command: [ "silvasonic.core.database.migrate" ]
@@ -77,6 +91,7 @@ services:
     build:
       context: .
       dockerfile: services/controller/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     environment:
@@ -119,6 +134,7 @@ services:
     build:
       context: .
       dockerfile: services/processor/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     environment:
@@ -163,6 +179,7 @@ services:
     build:
       context: .
       dockerfile: services/recorder/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     profiles: [ "managed" ]
     # No host port exposure — Controller reaches Recorder via container-internal IP.
@@ -197,6 +214,7 @@ services:
     build:
       context: .
       dockerfile: services/birdnet/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     profiles: [ "managed" ]
     networks:
@@ -218,6 +236,7 @@ services:
     build:
       context: .
       dockerfile: services/bats/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     profiles: [ "managed" ]
     networks:
@@ -266,6 +285,7 @@ services:
     build:
       context: .
       dockerfile: services/web-mock/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     environment:
@@ -302,6 +322,7 @@ services:
     build:
       context: .
       dockerfile: services/api/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     environment:
@@ -353,6 +374,7 @@ services:
     build:
       context: .
       dockerfile: services/fleet-agent/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     # No env_file: the one container that connects to the internet gets its
     # own variables, not the station's keys and passwords in .env.
@@ -391,6 +413,7 @@ services:
     build:
       context: .
       dockerfile: services/db-viewer/Containerfile
+      labels: *build-labels
     restart: unless-stopped
     env_file: .env
     environment:

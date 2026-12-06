@@ -212,10 +212,13 @@ class BirdnetSettings(BaseModel):
     model: BirdnetModelKey = "birdnet-2.4"
     #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
     min_confidence: float = Field(0.65, ge=0.01, le=1.0)
-    clip_padding_s: float = 3.0
+    #: Audio kept before and after a detection's window in its clip; at most
+    #: 10 s, so a clip stays under half a minute.
+    clip_padding_s: float = Field(3.0, ge=0.0, le=10.0)
     #: Below the 3 s analysis window, or the window step would be 0 or less.
     overlap_s: float = Field(0.0, ge=0.0, lt=3.0)
-    sensitivity: float = 1.0
+    #: Slope on the model's logit; BirdNET-Analyzer's own range, 0.5 to 1.5.
+    sensitivity: float = Field(1.0, ge=0.5, le=1.5)
     #: Inference threads of the model, read when a model loads. At most the
     #: reference station's four cores; above the worker's CPU limit
     #: (ADR-0020) more threads are only throttled.

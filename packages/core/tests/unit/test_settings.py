@@ -211,6 +211,39 @@ class TestBirdnetSettingsBounds:
 
 
 @pytest.mark.unit
+class TestBirdnetSensitivityAndPadding:
+    """The bounds of ``sensitivity`` and ``clip_padding_s``, as the API contract states them."""
+
+    @pytest.mark.parametrize("value", [0.49, 1.51, 0.0])
+    def test_sensitivity_outside_its_range_rejected(self, value: float) -> None:
+        with pytest.raises(ValidationError, match="sensitivity"):
+            BirdnetSettings(sensitivity=value)
+
+    @pytest.mark.parametrize("value", [0.5, 1.0, 1.5])
+    def test_sensitivity_range_inclusive(self, value: float) -> None:
+        assert BirdnetSettings(sensitivity=value).sensitivity == value
+
+    @pytest.mark.parametrize("value", [-0.1, 10.1])
+    def test_clip_padding_outside_its_range_rejected(self, value: float) -> None:
+        with pytest.raises(ValidationError, match="clip_padding_s"):
+            BirdnetSettings(clip_padding_s=value)
+
+    @pytest.mark.parametrize("value", [0.0, 10.0])
+    def test_clip_padding_range_inclusive(self, value: float) -> None:
+        assert BirdnetSettings(clip_padding_s=value).clip_padding_s == value
+
+    def test_an_old_value_beyond_a_bound_costs_only_its_field(self) -> None:
+        """A row stored before these bounds keeps every other value."""
+        stored = {"sensitivity": 2.0, "clip_padding_s": 15.0, "min_confidence": 0.4}
+        in_use = BirdnetSettings(sensitivity=1.2)
+
+        value, rejected = valid_section(BirdnetSettings, stored, in_use)
+
+        assert value == BirdnetSettings(sensitivity=1.2, clip_padding_s=3.0, min_confidence=0.4)
+        assert sorted(item.field for item in rejected) == ["clip_padding_s", "sensitivity"]
+
+
+@pytest.mark.unit
 class TestValidSection:
     """A stored value the model rejects costs only its own field."""
 

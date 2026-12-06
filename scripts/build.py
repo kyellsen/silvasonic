@@ -6,6 +6,7 @@ so no manual build ordering is needed.
 Includes per-service timing to identify bottlenecks.
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -28,6 +29,14 @@ SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api", "g
 
 # Managed-profile services (require --profile managed to be visible)
 MANAGED_SERVICES = ["recorder", "birdnet", "bats"]
+
+# The build ID that `just ci` gives each run (scripts/ci.py): compose.yml
+# writes it into every image as BUILD_LABEL, and the system and smoke stages
+# check it on the images BUILT_SERVICES_VAR names (silvasonic.test_utils.
+# built_images, which uses the same names).
+BUILD_ID_VAR = "SILVASONIC_BUILD_ID"
+BUILT_SERVICES_VAR = "SILVASONIC_BUILT_SERVICES"
+BUILD_LABEL = "org.silvasonic.build"
 
 
 def services_to_build(*, db_viewer: bool, fleet: bool) -> list[str]:
@@ -77,8 +86,6 @@ def main() -> None:
         build_services = target_services
     else:
         print_header("Building Silvasonic Container Images")
-        import os
-
         env_db_viewer = os.environ.get("SILVASONIC_DB_VIEWER_RUN")
         env_file_db_viewer = load_env_value("SILVASONIC_DB_VIEWER_RUN")
         db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in (
@@ -87,6 +94,10 @@ def main() -> None:
             "yes",
         )
         build_services = services_to_build(db_viewer=db_viewer_run, fleet=fleet_agent_runs())
+
+    if os.environ.get(BUILD_ID_VAR):
+        # The stages after this one, in this process's environment, check these.
+        os.environ[BUILT_SERVICES_VAR] = ",".join(build_services)
 
     timings: list[tuple[str, float]] = []
     total_start = time.monotonic()
