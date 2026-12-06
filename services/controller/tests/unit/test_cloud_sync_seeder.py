@@ -208,16 +208,14 @@ class TestCloudSyncSeeder:
     async def test_sftp_seeds_host_port_and_no_shell(self) -> None:
         """sftp://host:port → host and port split out, shell_type none, module on (ADR-0040)."""
         key = Fernet.generate_key().decode()
-        env = _make_env(
-            remote_type="sftp", remote_url="sftp://192.168.188.123:2222", encryption_key=key
-        )
+        env = _make_env(remote_type="sftp", remote_url="sftp://192.0.2.10:2222", encryption_key=key)
         session, add = _session_with()
 
         with patch.dict("os.environ", env, clear=True):
             await CloudSyncSeeder().seed(session)
 
         config = _added(add, SettingsSection)[0].value["remote_config"]
-        assert config["host"] == "192.168.188.123"
+        assert config["host"] == "192.0.2.10"
         assert config["port"] == "2222"
         assert config["shell_type"] == "none"
         assert "url" not in config
@@ -239,7 +237,7 @@ class TestCloudSyncSeeder:
         assert "port" not in config
 
     @pytest.mark.parametrize(
-        "remote_url", ["https://nas.local/", "sftp://", "192.168.188.123", "sftp://nas:99999"]
+        "remote_url", ["https://nas.local/", "sftp://", "192.0.2.10", "sftp://nas:99999"]
     )
     async def test_sftp_url_without_host_is_rejected(self, remote_url: str) -> None:
         """An SFTP URL that names no host (or a bad port) → error, nothing stored, no secret."""
