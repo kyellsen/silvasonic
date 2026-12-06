@@ -130,7 +130,7 @@ A class is a preset of four values:
     *   Bundling delays an upload by up to an hour and adds an encoding step.
     *   The collection policy decides how much storage a fleet consumes. The station cannot make that decision, so it must be set deliberately.
 *   **Open:**
-    *   How a station proves its identity to the fleet server ([ADR-0034](0034-authentication-and-authorization.md) leaves this open).
+    *   How a station proves its identity to the fleet server ([ADR-0034](0034-authentication-and-authorization.md) leaves this open). *Amended 2026-12-06:* decided by [ADR-0047](0047-fleet-stage-1-status-reports.md) §2.3, a station token issued by the fleet server.
     *   Default budgets and limits, after measurement.
     *   The fleet server's database and storage.
 *   **On acceptance these documents change:**
