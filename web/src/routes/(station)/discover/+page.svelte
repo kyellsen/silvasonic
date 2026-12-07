@@ -16,11 +16,12 @@ import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import ConfidenceSlider from "#lib/discover/ConfidenceSlider.svelte";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import ExportMenu from "#lib/discover/ExportMenu.svelte";
 import {
-  CONFIDENCE_STEPS,
   categoryOf,
+  confidenceFloor,
   type Filters,
   filtersKey,
   NO_FILTERS,
@@ -31,8 +32,6 @@ import {
   type Sort,
   withFilters,
 } from "#lib/discover/filters.ts";
-import { formatConfidence } from "#lib/format/number.ts";
-import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -56,11 +55,18 @@ const SORT_LABELS: Record<Sort, () => string> = {
 };
 
 const species = new Query<Schemas["SpeciesPage"]>();
+/** The station's settings, for where the confidence slider starts. */
+const settings = new Query<Schemas["Settings"]>();
+void settings.load((signal) => call(api.GET("/settings", { signal })));
 const listing = new Listing<Schemas["Detection"]>();
 /** The range and group the species were read for. */
 let speciesFor = "";
 
 let filters = $derived(parseFilters(page.url.searchParams));
+/** Where the confidence slider starts: the analyzers' least confidence today. */
+let floor = $derived(confidenceFloor(settings.data ?? null, filters.group));
+/** The least confidence asked for, also one below the floor (an older link). */
+let least = $derived(filters.confidence);
 let key = $derived(filtersKey(filters));
 
 /** The species of the group detected in the range, for the species filter; read once per range and group. */
@@ -107,7 +113,7 @@ function load(): void {
             category: category ? [category] : undefined,
             species_id: chosen.species ? [chosen.species] : undefined,
             microphone_id: chosen.microphone ? [chosen.microphone] : undefined,
-            min_confidence: chosen.confidence ?? undefined,
+            min_confidence: least ?? undefined,
             sort: SORT_PARAM[chosen.sort],
             limit: PAGE_SIZE,
             cursor,
@@ -127,8 +133,11 @@ $effect(() => {
   untrack(load);
 });
 
-// Leaving the page calls off the list's request still under way.
-$effect(() => () => listing.abort());
+// Leaving the page calls off the requests still under way.
+$effect(() => () => {
+  listing.abort();
+  settings.abort();
+});
 
 function hrefOf(change: Partial<Filters>): string {
   const search = withFilters(page.url.searchParams, { ...filters, ...change }).toString();
@@ -158,12 +167,6 @@ let microphoneOptions = $derived(
     filters.microphone,
   ),
 );
-let confidenceOptions = $derived(
-  CONFIDENCE_STEPS.map((step) => ({
-    value: String(step),
-    label: m.discover_confidence_min({ value: formatConfidence(step, i18n.locale) }),
-  })),
-);
 let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABELS[sort]() })));
 </script>
 
@@ -192,12 +195,10 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
     onchange={(value) => set({ microphone: value === "" ? null : value })}
     testid="filter-microphone"
   />
-  <SelectField
-    label={m.discover_confidence()}
-    value={filters.confidence === null ? "" : String(filters.confidence)}
-    none={m.discover_confidence_any()}
-    options={confidenceOptions}
-    onchange={(value) => set({ confidence: value === "" ? null : Number(value) })}
+  <ConfidenceSlider
+    value={least}
+    {floor}
+    onchange={(value) => set({ confidence: value })}
     testid="filter-confidence"
   />
   <SelectField
@@ -216,6 +217,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
         {m.discover_reset()}
       </Button>
     {/if}
+    <!-- The export asks for what the list shows. -->
     <ExportMenu {filters} />
   {/snippet}
   <QueryView state={listing.state} lines={8}>

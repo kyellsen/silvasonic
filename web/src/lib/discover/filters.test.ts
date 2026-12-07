@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import {
+  CONFIDENCE_MAX,
+  CONFIDENCE_STEP,
   categoryOf,
+  confidenceFloor,
+  confidenceStart,
   type Filters,
   filtersKey,
   groupOf,
   NO_FILTERS,
   narrows,
   parseFilters,
+  roundConfidence,
   speciesCategories,
   tabSearch,
   withFilters,
@@ -123,5 +128,83 @@ describe("the group across the tabs", () => {
       "?range=7d&group=bats",
     );
     expect(tabSearch(new URLSearchParams("species=bubo-bubo"))).toBe("");
+  });
+});
+
+describe("the least confidence", () => {
+  it("rounds to steps of 5 % between 0 and the highest on offer", () => {
+    expect(roundConfidence(0.83)).toBe(0.85);
+    expect(roundConfidence(0.82)).toBe(0.8);
+    expect(roundConfidence(0.7000000001)).toBe(0.7);
+    expect(roundConfidence(-0.2)).toBe(0);
+    expect(roundConfidence(1)).toBe(CONFIDENCE_MAX);
+  });
+
+  it("reads a step from the address, the former steps 0.5, 0.7 and 0.9 included", () => {
+    for (const value of ["0.5", "0.7", "0.9", "0.65", "0.85", "0.95"]) {
+      expect(parse(`confidence=${value}`).confidence).toBe(Number(value));
+    }
+  });
+
+  it("reads no filter from a value off the steps, out of range or unreadable", () => {
+    for (const value of ["0.33", "0", "-0.5", "1", "1.5", "", "abc", "NaN", "Infinity"]) {
+      expect(parse(`confidence=${value}`).confidence).toBeNull();
+    }
+  });
+
+  it("writes the step as a fraction and drops it for all detections", () => {
+    const params = new URLSearchParams("range=7d");
+    expect(withFilters(params, { ...NO_FILTERS, confidence: 0.85 }).toString()).toBe(
+      "range=7d&confidence=0.85",
+    );
+    expect(withFilters(params, { ...NO_FILTERS, confidence: null }).toString()).toBe("range=7d");
+  });
+
+  it("starts at the analyzers' least confidence of the group, rounded down to a step", () => {
+    const settings = { birdnet: { min_confidence: 0.65 }, bats: { min_confidence: 0.5 } };
+    const station = settings as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(station, "birds")).toBe(0.65);
+    expect(confidenceFloor(station, "bats")).toBe(0.5);
+    // All groups: the lower one, so nothing stored is out of reach.
+    expect(confidenceFloor(station, "all")).toBe(0.5);
+    const odd = { birdnet: { min_confidence: 0.62 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(odd, "birds")).toBe(0.6);
+  });
+
+  it("starts at 0 without settings or without the group's analyzer", () => {
+    expect(confidenceFloor(null, "all")).toBe(0);
+    const birds = { birdnet: { min_confidence: 0.65 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(birds, "bats")).toBe(0);
+    expect(confidenceFloor(birds, "all")).toBe(0.65);
+  });
+
+  it("rounds a floor near 0 down to 0 and one above the highest step to it", () => {
+    const low = { birdnet: { min_confidence: 0.03 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(low, "birds")).toBe(0);
+    const high = { birdnet: { min_confidence: 0.99 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(high, "birds")).toBe(CONFIDENCE_MAX);
+  });
+
+  it("starts at the floor, or one step below a chosen value at or under it", () => {
+    expect(confidenceStart(0.65, null)).toBe(0.65);
+    expect(confidenceStart(0.65, 0.8)).toBe(0.65);
+    // A link from before the threshold was raised keeps its value.
+    expect(confidenceStart(0.65, 0.5)).toBe(0.45);
+    expect(confidenceStart(0.65, 0.65)).toBe(0.6);
+    expect(confidenceStart(0, 0.05)).toBe(0);
+  });
+
+  it("reads a value with a trailing zero", () => {
+    expect(parse("confidence=0.50").confidence).toBe(0.5);
+  });
+
+  it("writes and reads every step unchanged", () => {
+    const steps = Math.round(CONFIDENCE_MAX / CONFIDENCE_STEP);
+    for (let step = 1; step <= steps; step += 1) {
+      const value = roundConfidence(step * CONFIDENCE_STEP);
+      const search = withFilters(new URLSearchParams(), { ...NO_FILTERS, confidence: value });
+      expect(search.get("confidence")).toMatch(/^0\.\d{1,2}$/);
+      expect(parse(search.toString()).confidence).toBe(value);
+    }
   });
 });
