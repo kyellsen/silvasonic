@@ -178,7 +178,6 @@ Services without `_config_sections` (e.g. Recorder) incur zero overhead.
 | **Processor** | Yes | `settings` section `storage` | Snapshot Refresh per loop iteration |
 | **BirdNET** | Yes | `settings` sections `birdnet`, `station` | Snapshot Refresh + Lat/Lon species mask recompute |
 | **UploadWorker** | Yes | `settings` sections `sync`, `station`; `modules` row `cloud_sync` | Native per-iteration `_fetch_config()` |
-| **Web-Mock** | Yes | `settings` section `station` | Per HTTP request (FastAPI Dependency) |
 
 ---
 
