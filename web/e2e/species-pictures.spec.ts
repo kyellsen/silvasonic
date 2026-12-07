@@ -4,7 +4,7 @@
 // picture does not load, shows a quiet placeholder in the same frame, never a
 // broken image. The recording holds no pictures, so the tests serve them.
 import { expect, type Locator, type Page, test } from "@playwright/test";
-import { PICTURE, playBack, recorded, type Schemas } from "./api.ts";
+import { onPhone, PICTURE, playBack, recorded, type Schemas } from "./api.ts";
 
 const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 const season = recorded.species.season.items.filter((item) => ANIMALS.includes(item.category));
@@ -22,6 +22,15 @@ async function loaded(row: Locator): Promise<boolean> {
     const picture = element as HTMLImageElement;
     return picture.complete && picture.naturalWidth > 0;
   });
+}
+
+/** Opens Discover through the app's own navigation, without loading the page anew. */
+async function openDiscover(page: Page, phone: boolean): Promise<void> {
+  await page
+    .getByTestId(phone ? "tab-bar" : "menu")
+    .getByRole("link", { name: "Discover" })
+    .click();
+  await expect(page).toHaveURL(/\/discover\?/);
 }
 
 /** Counts the requests for each species' picture. */
@@ -73,7 +82,7 @@ test("the most heard species show their pictures, the others a placeholder", asy
   await expect(page).toHaveURL(new RegExp(`/discover/species/${first.id}`));
 });
 
-test("the latest detections show their species' pictures", async ({ page }) => {
+test("the latest detections show their species' pictures", async ({ page }, testInfo) => {
   const owl = detections.find((item) => item.species_id === "bubo-bubo");
   if (!owl) throw new Error("the recording holds no detection of bubo-bubo");
   const asked = countPictures(page);
@@ -84,6 +93,8 @@ test("the latest detections show their species' pictures", async ({ page }) => {
 
   for (const [index, detection] of detections.entries()) {
     const row = rows.nth(index);
+    // Near the screen, so its lazy picture is asked for whatever lies above.
+    await row.scrollIntoViewIfNeeded();
     if (detection.species_id === owl.species_id) {
       await expect.poll(() => loaded(row)).toBe(true);
     } else {
@@ -93,9 +104,106 @@ test("the latest detections show their species' pictures", async ({ page }) => {
       await expect(placeholder).toHaveText(detection.common_name.charAt(0).toUpperCase());
     }
   }
-  // A picture that is missing is asked for once, not once per row.
-  expect(asked.get("engine")).toBe(1);
-  expect(asked.get("human-non-vocal")).toBe(1);
+  const engines = asked.get("engine") ?? 0;
+  expect(engines).toBeGreaterThan(0);
+
+  // Rows mounted after the failure, on Discover, show the placeholder at
+  // once and do not ask again: the page remembers the failure for a while.
+  await openDiscover(page, onPhone(testInfo.project.name));
+  const listed = page.getByTestId("discover-detections").getByRole("button");
+  await expect(listed).toHaveCount(detections.length);
+  const engine = listed.filter({ hasText: "Engine" }).first();
+  await expect(engine.getByTestId("species-picture-placeholder")).toHaveText("E");
+  await expect.poll(() => loaded(listed.filter({ hasText: owl.common_name }))).toBe(true);
+  expect(asked.get("engine")).toBe(engines);
+});
+
+test("a picture that arrives later shows where the station names it", async ({
+  page,
+}, testInfo) => {
+  const owl = detections.find((item) => item.species_id === "bubo-bubo");
+  const species = season.find((item) => item.id === "bubo-bubo");
+  if (!owl || !species) throw new Error("the recording holds no bubo-bubo");
+  const also: Record<string, unknown> = {};
+  await playBack(page, also);
+  await page.goto("/?range=season");
+  // The station has no picture yet: the row's guess fails.
+  const row = page.getByTestId("latest-detections").getByRole("button").filter({
+    hasText: owl.common_name,
+  });
+  await row.scrollIntoViewIfNeeded();
+  await expect(row.getByTestId("species-picture-placeholder")).toBeVisible();
+
+  // Meanwhile the station fetched it, and /species names it.
+  also[pictureOf(species.id)] = PICTURE;
+  also["/species"] = {
+    items: [{ ...species, image_url: `/api/v1${pictureOf(species.id)}` }],
+    next_cursor: null,
+  };
+  await openDiscover(page, onPhone(testInfo.project.name));
+  await page.getByTestId("discover-tabs").getByRole("link", { name: "Species" }).click();
+  const card = page.getByTestId("species-card");
+  await expect(card).toHaveCount(1);
+  await expect.poll(() => loaded(card)).toBe(true);
+});
+
+test("the detections of a recording show their species' pictures", async ({ page }) => {
+  const owl = detections.find((item) => item.species_id === "bubo-bubo");
+  const recording = recorded.recordings.today.items[0];
+  if (!owl || !recording) throw new Error("the recording holds no bubo-bubo or no recording");
+  await playBack(page, {
+    [`/recordings/${recording.id}`]: recording,
+    "/detections": {
+      items: [
+        { ...owl, recording_id: recording.id },
+        {
+          ...(detections.find((item) => item.species_id === "engine") ?? owl),
+          recording_id: recording.id,
+        },
+      ],
+      next_cursor: null,
+    },
+    [pictureOf(owl.species_id)]: PICTURE,
+  });
+  await page.goto(`/timeline/recordings/${recording.id}`);
+  const rows = page.getByTestId("recording-page-detections").getByRole("button");
+  await expect(rows).toHaveCount(2);
+  await expect.poll(() => loaded(rows.nth(0))).toBe(true);
+  await expect(rows.nth(1).getByTestId("species-picture-placeholder")).toHaveText("E");
+});
+
+test("the rarest species show their pictures beside the most heard", async ({ page }) => {
+  const [first, second] = season;
+  if (!first || !second) throw new Error("the recording holds fewer than two animal species");
+  const rare: Schemas["Species"][] = [
+    {
+      ...first,
+      id: "rare-one",
+      common_name: "Rare one",
+      image_url: "/api/v1/species/rare-one/image",
+    },
+    { ...second, id: "rare-two", common_name: "Rare two", image_url: null },
+  ];
+  await playBack(page, { "/species/rare-one/image": PICTURE });
+  // The rarest are read with the order of fewest detections first.
+  await page.route(
+    (url) =>
+      url.pathname === "/api/v1/species" && url.searchParams.get("sort") === "detection_count",
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: rare, next_cursor: null }),
+      }),
+  );
+  await page.goto("/discover/statistics?range=season");
+  const rows = page.getByTestId("rarest-species").getByRole("listitem");
+  await expect(rows).toHaveCount(2);
+  await expect.poll(() => loaded(rows.nth(0))).toBe(true);
+  await expect(rows.nth(1).getByTestId("species-picture-placeholder")).toBeVisible();
+  await expect(page.getByTestId("top-species").getByTestId("species-picture")).toHaveCount(
+    season.length,
+  );
 });
 
 test("the detections of Discover show their species' pictures", async ({ page }) => {

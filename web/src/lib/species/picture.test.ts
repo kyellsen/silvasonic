@@ -1,14 +1,19 @@
 import { render } from "svelte/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import {
+  FAILURE_MS,
   forgetFailedPictures,
   pictureFailed,
+  pictureLoaded,
   pictureToShow,
   speciesPictureUrl,
 } from "./picture.svelte.ts";
 
-afterEach(() => forgetFailedPictures());
+afterEach(() => {
+  forgetFailedPictures();
+  vi.useRealTimers();
+});
 
 describe("speciesPictureUrl", () => {
   it("is the station's picture route of the species", () => {
@@ -36,6 +41,51 @@ describe("pictureToShow", () => {
     expect(pictureToShow("/api/v1/species/x/image")).toBeNull();
     expect(pictureToShow("/api/v1/species/y/image")).toBe("/api/v1/species/y/image");
   });
+
+  it("asks for a failed picture again after a few minutes", () => {
+    vi.useFakeTimers();
+    const url = "/api/v1/species/x/image";
+    pictureFailed(url, "guessed");
+    pictureFailed(url, "named");
+    vi.advanceTimersByTime(FAILURE_MS - 1);
+    expect(pictureToShow(url)).toBeNull();
+    expect(pictureToShow(url, "guessed")).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(pictureToShow(url)).toBe(url);
+    expect(pictureToShow(url, "guessed")).toBe(url);
+  });
+
+  it("counts the minutes from the latest failure", () => {
+    vi.useFakeTimers();
+    const url = "/api/v1/species/x/image";
+    pictureFailed(url);
+    vi.advanceTimersByTime(FAILURE_MS - 1_000);
+    pictureFailed(url);
+    vi.advanceTimersByTime(2_000);
+    expect(pictureToShow(url)).toBeNull();
+  });
+
+  it("never hides a picture the contract names for a guess that failed", () => {
+    const url = "/api/v1/species/x/image";
+    // A detection row asked too early: the station had no picture yet.
+    pictureFailed(url, "guessed");
+    expect(pictureToShow(url, "guessed")).toBeNull();
+    // /species names it now: the card shows it.
+    expect(pictureToShow(url, "named")).toBe(url);
+  });
+
+  it("lets a named picture that failed stand for its guess too", () => {
+    const url = "/api/v1/species/x/image";
+    pictureFailed(url, "named");
+    expect(pictureToShow(url, "guessed")).toBeNull();
+  });
+
+  it("shows a picture everywhere again once it loaded", () => {
+    const url = "/api/v1/species/x/image";
+    pictureFailed(url, "guessed");
+    pictureLoaded(url);
+    expect(pictureToShow(url, "guessed")).toBe(url);
+  });
 });
 
 function html(props: Record<string, unknown>): string {
@@ -52,6 +102,18 @@ describe("SpeciesPicture", () => {
     expect(body).toContain('width="44"');
     expect(body).toContain("size-11");
     expect(body).not.toContain("species-picture-placeholder");
+  });
+
+  it("takes the initial by code point", () => {
+    const body = html({ url: null, name: "\u{1D49C}lpha" });
+    expect(body).toContain(">\u{1D49C}</span>");
+  });
+
+  it("shows the placeholder of a guessed picture that failed, the named one not", () => {
+    const url = "/api/v1/species/turdus-merula/image";
+    pictureFailed(url, "guessed");
+    expect(html({ url, source: "guessed" })).not.toContain("<img");
+    expect(html({ url })).toContain(`src="${url}"`);
   });
 
   it("shows the initial of the name without a picture or a category", () => {
