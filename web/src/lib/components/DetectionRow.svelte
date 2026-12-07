@@ -3,8 +3,8 @@
 // at which microphone, and how sure the analyzer is. A row is a thing: it
 // opens in the inspector (web_interface_shell.md §4) by click, Enter or Space.
 // The picture comes from the station's route of the species (a detection
-// names no picture); its author and licence are on the species' page, one
-// step from the inspector.
+// names no picture); its author and licence are on the species' page, two
+// steps away: the row opens the inspector, its *Species* button the page.
 import type { Schemas } from "#lib/api/client.ts";
 import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatConfidence } from "#lib/format/number.ts";
@@ -53,6 +53,7 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
   {#if picture}
     <SpeciesPicture
       url={speciesPictureUrl(detection.species_id)}
+      source="guessed"
       name={detection.common_name}
       width={44}
       height={44}

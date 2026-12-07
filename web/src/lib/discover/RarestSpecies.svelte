@@ -2,12 +2,14 @@
 // The species heard least in the range, fewest first (`GET /species` with
 // `sort=detection_count`): the rare guests beside the most heard. Only those
 // the most heard do not list already, so that a range with few species (a new
-// station, the bats) does not show the same species twice in reverse. A row
-// links to the species' page.
+// station, the bats) does not show the same species twice in reverse. A row,
+// its picture included, links to the species' page, which names the
+// picture's author and licence.
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
+import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -45,8 +47,17 @@ let topItems = $derived(top.kind === "ok" ? top.data.items : []);
             <li>
               <a
                 href={range.href(speciesPath(entry.id))}
-                class="flex min-h-11 items-baseline gap-3 rounded-md px-2 py-1.5 hover:bg-muted"
+                class="flex min-h-11 items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted"
               >
+                <SpeciesPicture
+                  url={entry.image_url}
+                  name={entry.common_name}
+                  category={entry.category}
+                  width={44}
+                  height={44}
+                  class="size-11 rounded-md"
+                  sign="size-5"
+                />
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-base">{entry.common_name}</span>
                   {#if entry.stats?.last_detected_at}
