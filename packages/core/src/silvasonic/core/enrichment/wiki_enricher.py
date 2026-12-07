@@ -68,8 +68,11 @@ log = structlog.get_logger()
 _WIKI_API = "https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title}"
 # Wikimedia Commons API: author and licence of a file
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
-# Original files on Commons; a language Wikipedia's own uploads live elsewhere
-_COMMONS_UPLOAD = "upload.wikimedia.org/wikipedia/commons/"
+# Hosts that serve Commons files: originals on ``upload``, thumbnails on
+# both.  The path says whose file it is: ``/wikipedia/commons/`` is Commons,
+# ``/wikipedia/<lang>/`` a language Wikipedia's own upload.
+_WIKIMEDIA_FILE_HOSTS = frozenset({"upload.wikimedia.org", "thumb.wikimedia.org"})
+_COMMONS_PATH = "/wikipedia/commons/"
 
 # Licence of all Wikipedia article text
 TEXT_LICENSE = "CC BY-SA 4.0"
@@ -82,14 +85,27 @@ _USER_AGENT = "Silvasonic/1.0 (https://github.com/kyellsen/silvasonic; bioacoust
 # ``species.image_path`` holds this directory plus the file name.
 _WIKI_IMG_DIR = Path("wiki/img")
 
-# Default thumbnail width to download (good balance: card + hero banner)
-_THUMB_WIDTH = 800
+# Thumbnail width to download (good balance: card + hero banner).  Wikimedia
+# renders thumbnails only in its standard widths (… 330, 500, 960, 1280 …);
+# any other width is answered with HTTP 400.
+_THUMB_WIDTH = 960
+
+# File types whose Wikimedia thumbnail keeps the original's name, mapped to
+# the suffix the picture is stored under; the Station API serves exactly
+# these.  An SVG's thumbnail is a PNG named ``<width>px-<name>.svg.png``.
+_THUMB_SUFFIXES = {
+    ".jpg": ".jpg",
+    ".jpeg": ".jpg",
+    ".png": ".png",
+    ".gif": ".gif",
+    ".webp": ".webp",
+}
 
 # Raster formats a Wikimedia thumbnail comes in.  SVG is left out on purpose:
 # it can carry script, and the thumbnail of an SVG original is a PNG.
 _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 
-# Upper size of one cached picture.  An 800 px thumbnail is a few hundred kB
+# Upper size of one cached picture.  A 960 px thumbnail is a few hundred kB
 # as JPEG and seldom above 2 MB as PNG; 8 MiB leaves room for a tall PNG and
 # still bounds what a wrong or hostile answer can take from memory and disk.
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -116,6 +132,9 @@ _TAG = re.compile(r"<[^>]+>")
 # A "<" that would open a tag, comment or declaration: before a letter, "/", "!" or "?"
 _TAG_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SPACE = re.compile(r"\s+")
+# Hash directories of a Commons file: ``a/a9/Name.jpg``
+_HASH_DIR_1 = re.compile(r"[0-9a-f]")
+_HASH_DIR_2 = re.compile(r"[0-9a-f]{2}")
 
 
 class WikiUnreachableError(Exception):
@@ -200,44 +219,106 @@ def _http_url(value: object) -> str | None:
     return url
 
 
-def _is_commons(url: str | None) -> bool:
-    return bool(url) and _COMMONS_UPLOAD in str(url)
+def _commons_path(url: object) -> str | None:
+    """Path of a Commons file below ``/wikipedia/commons/``, or ``None``.
+
+    Only scheme, host and path count.  Wikipedia's REST API appends a
+    tracking query to the picture URLs it names
+    (``?utm_source=…&utm_campaign=api&utm_content=thumbnail``); query and
+    fragment are dropped, so they never end up in a file name.  The path stays
+    percent-encoded, as Wikimedia serves it.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or parts.hostname not in _WIKIMEDIA_FILE_HOSTS:
+        return None
+    if not parts.path.startswith(_COMMONS_PATH):
+        return None
+    return parts.path[len(_COMMONS_PATH) :] or None
+
+
+def _commons_url(url: object) -> str | None:
+    """``url`` without query and fragment if it names a Commons file, otherwise ``None``."""
+    path = _commons_path(url)
+    if path is None:
+        return None
+    host = urlsplit(str(url).strip()).hostname
+    return f"https://{host}{_COMMONS_PATH}{path}"
+
+
+def _commons_segments(url: object) -> tuple[str, str, str, str | None] | None:
+    """Hash directories, file name and thumbnail name of a Commons URL.
+
+    ``a/a9/Name.jpg`` gives ``("a", "a9", "Name.jpg", None)``;
+    ``thumb/a/a9/Name.jpg/330px-Name.jpg`` gives the thumbnail name last.
+    """
+    path = _commons_path(url)
+    if path is None:
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if parts[0] == "thumb" and len(parts) == 5:
+        first, second, name, thumb = parts[1:]
+    elif len(parts) == 3:
+        (first, second, name), thumb = parts, None
+    else:
+        return None
+    if not (_HASH_DIR_1.fullmatch(first) and _HASH_DIR_2.fullmatch(second)):
+        return None
+    return first, second, name, thumb
+
+
+def _is_commons(url: object) -> bool:
+    """Whether ``url`` names a file on Commons, as an original or a thumbnail."""
+    return _commons_segments(url) is not None
 
 
 def _make_thumb_url(original_url: str, width: int = _THUMB_WIDTH) -> str | None:
-    """Convert a Wikimedia original image URL to a resized thumbnail URL.
+    """Wikimedia thumbnail URL of a Commons original or thumbnail, ``width`` px wide.
 
     Wikimedia thumb URL pattern:
         .../commons/thumb/{hash}/{filename}/{width}px-{filename}
 
     Example:
         Input:  https://upload.wikimedia.org/wikipedia/commons/a/a9/Common_Blackbird.jpg
-        Output: https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Common_Blackbird.jpg/800px-Common_Blackbird.jpg
+        Output: https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Common_Blackbird.jpg/960px-Common_Blackbird.jpg
+
+    ``None`` for a URL that names no Commons file, and for a file type whose
+    thumbnail is named otherwise (TIFF, PDF, video): the thumbnail the
+    article names is used for those.
     """
-    if not original_url or "upload.wikimedia.org" not in original_url:
+    segments = _commons_segments(original_url)
+    if segments is None:
         return None
-
-    # Already a thumb URL — just replace width
-    if "/thumb/" in original_url:
-        parts = original_url.rsplit("/", 1)
-        if len(parts) == 2:
-            filename = parts[0].rsplit("/", 1)[-1]
-            return f"{parts[0]}/{width}px-{filename}"
+    first, second, name, _thumb = segments
+    suffix = Path(unquote(name)).suffix.lower()
+    if suffix == ".svg":
+        thumb_name = f"{width}px-{name}.png"
+    elif suffix in _THUMB_SUFFIXES:
+        thumb_name = f"{width}px-{name}"
+    else:
         return None
-
-    # Original URL → construct thumb URL
-    original_url = original_url.replace("/commons/", "/commons/thumb/", 1)
-    filename = original_url.rsplit("/", 1)[-1]
-    return f"{original_url}/{width}px-{filename}"
+    host = urlsplit(original_url.strip()).hostname
+    return f"https://{host}{_COMMONS_PATH}thumb/{first}/{second}/{name}/{thumb_name}"
 
 
-def _commons_file_name(url: str) -> str:
-    """``File:…`` title of a Commons upload or thumbnail URL."""
-    path = url.split(_COMMONS_UPLOAD, 1)[1]
-    parts = path.split("/")
-    # thumb/a/a9/Name.jpg/800px-Name.jpg  or  a/a9/Name.jpg
-    name = parts[3] if parts[0] == "thumb" else parts[2]
-    return "File:" + unquote(name)
+def _commons_file_name(url: str) -> str | None:
+    """``File:…`` title of a Commons upload or thumbnail URL, ``None`` if it names none."""
+    segments = _commons_segments(url)
+    if segments is None:
+        return None
+    return "File:" + unquote(segments[2])
+
+
+def _stored_suffix(download_url: str) -> str | None:
+    """Suffix a downloaded thumbnail is stored under, ``None`` if the API would not serve it."""
+    name = unquote(urlsplit(download_url).path.rsplit("/", 1)[-1])
+    return _THUMB_SUFFIXES.get(Path(name).suffix.lower())
 
 
 async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] | None:
@@ -249,7 +330,8 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
 
     Returns:
         Dict with keys: extract (plain text), thumbnail_url, original_image_url,
-        wiki_page_url, short_description. Or None on failure.
+        original_image_width, wiki_page_url, short_description. Or None on
+        failure.
 
     Raises:
         WikiUnreachableError: No answer at all (no route, DNS failure,
@@ -300,6 +382,7 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     "extract": plain_text(data.get("extract", "")),
                     "thumbnail_url": (data.get("thumbnail") or {}).get("source"),
                     "original_image_url": (data.get("originalimage") or {}).get("source"),
+                    "original_image_width": (data.get("originalimage") or {}).get("width"),
                     "wiki_page_url": _http_url(
                         (data.get("content_urls", {}).get("desktop") or {}).get("page")
                     ),
@@ -335,14 +418,15 @@ async def fetch_commons_attribution(image_url: str) -> ImageAttribution | None:
         WikiUnreachableError: Commons gave no answer, a server error or a
             rate limit.  The caller decides when to try again.
     """
-    if not _is_commons(image_url):
+    title = _commons_file_name(image_url)
+    if title is None:
         return None
     params = {
         "action": "query",
         "format": "json",
         "prop": "imageinfo",
         "iiprop": "extmetadata|url",
-        "titles": _commons_file_name(image_url),
+        "titles": title,
     }
     try:
         async with httpx.AsyncClient(
@@ -492,10 +576,42 @@ def _cached(species: Species, workspace_dir: Path, scientific_name: str) -> Wiki
     )
 
 
+def _download_candidates(source_data: dict[str, Any]) -> list[str]:
+    """Thumbnail URLs to try, best first, without query.
+
+    The ``_THUMB_WIDTH`` thumbnail of the original first, unless the summary
+    says the original is narrower (Wikimedia renders no thumbnail wider than
+    its original); then the one the article names, if it is a rendering of
+    the same file, whose attribution was read.  A URL whose picture the
+    Station API would not serve is left out.
+    """
+    original = source_data.get("original_image_url")
+    original_segments = _commons_segments(original)
+    width = source_data.get("original_image_width")
+    candidates: list[str | None] = []
+    if not (isinstance(width, int) and width < _THUMB_WIDTH):
+        candidates.append(_make_thumb_url(str(original or ""), _THUMB_WIDTH))
+    thumb = source_data.get("thumbnail_url")
+    thumb_segments = _commons_segments(thumb)
+    if original_segments and thumb_segments and thumb_segments[:3] == original_segments[:3]:
+        candidates.append(_commons_url(thumb))
+    return list(dict.fromkeys(url for url in candidates if url and _stored_suffix(url)))
+
+
 async def _fetch_picture(
     source_data: dict[str, Any], species_id: str, workspace_dir: Path, force: bool
 ) -> tuple[str, ImageAttribution] | None:
-    """Download the article's picture if Commons can attribute it; return path and attribution."""
+    """Download the article's picture if Commons can attribute it; return path and attribution.
+
+    The ``_THUMB_WIDTH`` thumbnail of the original is tried first.  If
+    Wikimedia does not serve it (an original narrower than that, a file type
+    named otherwise, a rate limit or a server error for that rendering), the
+    thumbnail the article names is taken instead.
+
+    Raises:
+        WikiUnreachableError: No candidate came through and at least one
+            failed for now (no answer, a server error, a rate limit).
+    """
     original_url = source_data.get("original_image_url")
     if not _is_commons(original_url):
         if original_url:
@@ -505,24 +621,23 @@ async def _fetch_picture(
     if attribution is None:
         return None
 
-    download_url = _make_thumb_url(str(original_url), _THUMB_WIDTH)
-    thumb_url = source_data.get("thumbnail_url")
-    if not download_url and _is_commons(thumb_url):
-        download_url = str(thumb_url)  # Fallback to API thumbnail
-    if not download_url:
-        return None
-
-    ext = ".jpg"
-    if ".png" in download_url.lower():
-        ext = ".png"
-    elif ".svg" in download_url.lower():
-        ext = ".svg"
-    image_path = str(_WIKI_IMG_DIR / f"{species_id}{ext}")
-    dest = workspace_dir / image_path
-    if (not dest.exists() or force) and not await _download_image(download_url, dest):
-        log.warning("wiki_image_failed", species=species_id)
-        return None
-    return image_path, attribution
+    unavailable: WikiUnreachableError | None = None
+    for download_url in _download_candidates(source_data):
+        image_path = str(_WIKI_IMG_DIR / f"{species_id}{_stored_suffix(download_url)}")
+        dest = workspace_dir / image_path
+        if dest.exists() and not force:
+            return image_path, attribution
+        try:
+            if await _download_image(download_url, dest):
+                return image_path, attribution
+        except WikiUnreachableError as exc:
+            # Not now for this rendering: the next candidate may be cached
+            log.info("wiki_image_unavailable", url=download_url, error=str(exc))
+            unavailable = exc
+    if unavailable is not None:
+        raise unavailable
+    log.warning("wiki_image_failed", species=species_id)
+    return None
 
 
 async def labels_to_enrich(analyzer: str) -> list[str]:
@@ -572,7 +687,7 @@ async def enrich_if_needed(
        is not a species, or was looked up recently
     3. Otherwise (or with force=True), with no transaction open: fetches the
        EN and DE summaries, reads the picture's attribution from Commons and
-       downloads it (800 px) to the workspace
+       downloads it (960 px) to the workspace
     4. Writes descriptions, their sources and the picture with its
        attribution in a second short transaction
 

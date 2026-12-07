@@ -15,6 +15,9 @@ runs a task of its own, for its own species and into its own workspace.
     and one whose lookup stayed incomplete (no article, no usable picture)
     not before the enricher's retry interval has passed.  So a label detected
     in every recording costs the station database nothing.
+*   **Polite.**  While more labels are queued, the task pauses
+    ``LOOKUP_PAUSE_S`` between two lookups, so a full queue after an upgrade
+    does not reach Wikimedia as one burst.
 *   **Offline.**  When Wikimedia gives no usable answer (no connection, a
     server error, a rate limit) the label stays queued and the task sleeps,
     one minute doubling up to one hour, until a lookup gets through again.
@@ -55,6 +58,11 @@ LOOKUP_TIMEOUT_S = 300.0
 
 # Pause after an unexpected failure, so a broken database is not hammered
 FAILURE_PAUSE_S = 30.0
+
+# Pause between two lookups while more are queued.  A lookup is four or five
+# requests; after an upgrade some sixty species may be queued at once, and
+# Wikimedia throttles bursts of thumbnail renderings.  Only this task waits.
+LOOKUP_PAUSE_S = 1.5
 
 
 def _log_unexpected_end(task: asyncio.Task[None]) -> None:
@@ -192,3 +200,5 @@ class EnrichmentTask:
                 self._not_before.pop(label, None)
             else:
                 self._not_before[label] = time.monotonic() + RETRY_INTERVAL_S
+            if self._pending:
+                await asyncio.sleep(LOOKUP_PAUSE_S)
