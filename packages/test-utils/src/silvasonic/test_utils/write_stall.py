@@ -2,8 +2,13 @@
 
 :func:`write_stall` sets the ``io.max`` of the container's cgroup to one write
 operation and 4 KiB per second on the disk a host directory lies on, and sets
-it back to ``max`` on the way out, also when the body raises.  Only that
-container is held; the host and every other container write on.  No root is
+it back to ``max`` on the way out, also when the body raises.  The limit is
+on that container alone, but on btrfs not its effect: a commit that any
+process starts during the stall waits for the held writes, and every
+``fsync`` on the same file system that waits for that commit is held until
+the stall ends, the host's and Podman's own included (measured 2026-12-07:
+a host ``fsync`` on ``/var/tmp`` took 9 s after a ``sync -f`` there, 0.01 s
+before it).  Two stalls on one file system must not overlap.  No root is
 needed, but the user session must have the ``io`` controller delegated to it:
 without that :func:`write_stall` raises :class:`WriteStallUnavailableError`, which
 names the missing step.  It never skips.
