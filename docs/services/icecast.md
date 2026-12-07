@@ -41,7 +41,7 @@
 
 | Aspect           | Value / Rule                                                        |
 | ---------------- | ------------------------------------------------------------------- |
-| **Immutable**    | No (managed by Compose/Quadlet, standard Icecast config)            |
+| **Immutable**    | No (standard Icecast config)                                        |
 | **DB Access**    | No — Icecast is independent of the station database                           |
 | **Concurrency**  | Multi-threaded (Icecast default, one thread per source + listeners) |
 | **State**        | Stateless — no persistent data, ephemeral stream relay              |

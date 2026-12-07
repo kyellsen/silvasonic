@@ -113,5 +113,5 @@ The API reads status from the files alone once `SILVASONIC_RUNTIME_PATH` is set,
 
 ## What It Leaves Out
 
-*   Quadlets, updates and rollback: the stack runs under `podman-compose`, as in development.
+*   Supervision by systemd units (v0.13.0), updates and rollback: the stack runs under `podman-compose`, as in development.
 *   Anything that needs `sudo` after the first run. The packages, the `audio` group, the memory controller of cgroups (`cgroup_enable=memory` on the kernel command line) and lingering are set once; the group change and the command line reboot the station.
