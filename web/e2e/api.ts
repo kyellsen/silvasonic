@@ -4,7 +4,8 @@
 // "season" are the ranges the answers were recorded for. What the recording
 // does not hold is answered as the API answers it today: 404 with a problem
 // document. A test passes `also` to add or replace an answer, for the
-// endpoints the API does not serve yet (e2e/reported.ts). The recording
+// endpoints the API does not serve yet (e2e/reported.ts), or bytes, such as
+// a species' picture, which are served as a PNG. The recording
 // coverage is recorded but passed the same way until the Overview's tests
 // follow an API that answers it.
 import { readFileSync } from "node:fs";
@@ -52,6 +53,12 @@ export const recorded = {
 
 /** The spectrogram of one recording, played back for every one. */
 const SPECTROGRAM = readFileSync(new URL("./recorded/spectrogram.png", import.meta.url));
+
+/**
+ * A picture for a test to serve as a species' picture: the recording holds
+ * none, so the spectrogram's PNG stands in for one.
+ */
+export const PICTURE: Uint8Array = SPECTROGRAM;
 
 const FIXED: Record<string, unknown> = {
   "/info": recorded.info,
@@ -193,6 +200,10 @@ async function answer(route: Route, also: Record<string, unknown>): Promise<void
   let body: unknown;
   if (path in also) {
     body = also[path];
+    if (body instanceof Uint8Array) {
+      await route.fulfill({ status: 200, contentType: "image/png", body: Buffer.from(body) });
+      return;
+    }
   } else if (path in FIXED) {
     body = FIXED[path];
   } else if (path in RANGED) {
