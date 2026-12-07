@@ -1,7 +1,8 @@
 """Unit tests for the Wikipedia enricher.
 
 Tests cover:
-- Wikimedia thumbnail URL construction and Commons file names
+- Wikimedia thumbnail URL construction and Commons file names, also from
+  the URLs as the REST API names them today (tracking query, thumb host)
 - Wikipedia and Commons API response parsing: plain text only
 - What is skipped: no species row, sound classes, recent lookups, complete rows
 - The row is found by the analyzer's species id, the article by the row's
@@ -248,15 +249,15 @@ async def _run(db: FakeDatabase, tmp_path: Path, label: str = BLACKBIRD, **kwarg
 class TestUrlsAndText:
     """Thumbnail URLs, Commons file names, and HTML reduced to text."""
 
-    def test_converts_original_to_800px_thumb(self) -> None:
+    def test_converts_original_to_960px_thumb(self) -> None:
         assert _make_thumb_url(COMMONS_IMAGE) == (
-            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Blackbird.jpg/800px-Blackbird.jpg"
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Blackbird.jpg/960px-Blackbird.jpg"
         )
 
     def test_resizes_existing_thumb_url(self) -> None:
         url = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Blackbird.jpg/320px-Blackbird.jpg"
         assert _make_thumb_url(url) == (
-            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Blackbird.jpg/800px-Blackbird.jpg"
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Blackbird.jpg/960px-Blackbird.jpg"
         )
 
     def test_non_wikimedia_url_returns_none(self) -> None:
@@ -1143,3 +1144,242 @@ class TestDownload:
         assert result.image_path == "wiki/img/turdus-merula.jpg"
         assert dest.read_bytes() == b"\xff\xd8whole-picture"
         assert [path.name for path in dest.parent.iterdir()] == [dest.name]
+
+
+# ---------------------------------------------------------------------------
+# §  Picture URLs as Wikipedia's REST API names them
+# ---------------------------------------------------------------------------
+
+#: Query the REST API appends to every picture URL it names (since 2026)
+UTM = "?utm_source=en.wikipedia.org&utm_campaign=api&utm_content="
+GREENFINCH = "Chloris chloris_European Greenfinch"
+GREENFINCH_NAME = "Chloris_chloris_%28profile%29.jpg"
+GREENFINCH_ORIGINAL = (
+    f"https://upload.wikimedia.org/wikipedia/commons/2/29/{GREENFINCH_NAME}{UTM}thumbnail_unscaled"
+)
+GREENFINCH_THUMB = (
+    f"https://thumb.wikimedia.org/wikipedia/commons/thumb/2/29/{GREENFINCH_NAME}/"
+    f"330px-{GREENFINCH_NAME}{UTM}thumbnail"
+)
+GREENFINCH_960 = (
+    "https://upload.wikimedia.org/wikipedia/commons/thumb/2/29/"
+    f"{GREENFINCH_NAME}/960px-{GREENFINCH_NAME}"
+)
+#: An SVG original: the REST API names a PNG rendering on the thumb host
+SVG_ORIGINAL = (
+    "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b4/Bird_icon.svg/"
+    f"1280px-Bird_icon.svg.png{UTM}thumbnail_unscaled"
+)
+
+
+@pytest.mark.unit
+class TestRestApiPictureUrls:
+    """Query and fragment never reach a file name, a Commons title or a download.
+
+    Regression: the REST API began to append ``?utm_source=…`` to picture
+    URLs; the query ended up in the Commons title, Commons knew no such file,
+    and no species got a picture (station on v0.9.1, 2026-12-07).
+    """
+
+    @pytest.mark.parametrize(
+        ("url", "title"),
+        [
+            (GREENFINCH_ORIGINAL, "File:Chloris_chloris_(profile).jpg"),
+            (GREENFINCH_THUMB, "File:Chloris_chloris_(profile).jpg"),
+            (f"{COMMONS_IMAGE}{UTM}thumbnail_unscaled#top", "File:Blackbird.jpg"),
+            (SVG_ORIGINAL, "File:Bird_icon.svg"),
+            (
+                "https://upload.wikimedia.org/wikipedia/commons/c/c4/Pica_pica.PNG?x=1",
+                "File:Pica_pica.PNG",
+            ),
+        ],
+    )
+    def test_commons_title_has_no_query(self, url: str, title: str) -> None:
+        assert _commons_file_name(url) == title
+
+    @pytest.mark.parametrize(
+        ("url", "thumb"),
+        [
+            (GREENFINCH_ORIGINAL, GREENFINCH_960),
+            (
+                GREENFINCH_THUMB,
+                GREENFINCH_960.replace("https://upload.", "https://thumb."),
+            ),
+            (
+                f"https://upload.wikimedia.org/wikipedia/commons/c/c4/Pica_pica.png{UTM}x",
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c4/Pica_pica.png/"
+                "960px-Pica_pica.png",
+            ),
+            (
+                SVG_ORIGINAL,
+                "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b4/Bird_icon.svg/"
+                "960px-Bird_icon.svg.png",
+            ),
+        ],
+    )
+    def test_thumbnail_url_has_no_query_and_a_served_width(self, url: str, thumb: str) -> None:
+        assert _make_thumb_url(url) == thumb
+
+    def test_file_type_with_another_thumbnail_name_gives_no_thumbnail(self) -> None:
+        """A TIFF's thumbnail is ``lossy-page1-…tif.jpg``: the article's own is taken."""
+        tif = f"https://upload.wikimedia.org/wikipedia/commons/1/12/Owl.tif{UTM}x"
+        assert _make_thumb_url(tif) is None
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            # A language Wikipedia's own upload, with or without query
+            f"{LOCAL_IMAGE}{UTM}thumbnail_unscaled",
+            "https://thumb.wikimedia.org/wikipedia/en/thumb/b/ba/Flag.svg/1280px-Flag.svg.png",
+            # The Commons path in another host's path, query or fragment
+            "https://example.com/upload.wikimedia.org/wikipedia/commons/a/a9/X.jpg",
+            "https://example.com/x.jpg?u=upload.wikimedia.org/wikipedia/commons/a/a9/X.jpg",
+            "javascript://upload.wikimedia.org/wikipedia/commons/a/a9/X.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/",
+            "https://upload.wikimedia.org/wikipedia/commons/a/X.jpg",
+            "",
+            None,
+        ],
+    )
+    def test_only_commons_files_count(self, url: str | None) -> None:
+        assert not wiki_enricher._is_commons(url)
+        assert _commons_file_name(str(url or "")) is None
+        assert _make_thumb_url(str(url or "")) is None
+
+    @pytest.mark.parametrize(
+        ("url", "suffix"),
+        [
+            (GREENFINCH_960, ".jpg"),
+            ("https://upload.wikimedia.org/x/960px-Bird.JPEG", ".jpg"),
+            ("https://thumb.wikimedia.org/x/960px-Bird_icon.svg.png", ".png"),
+            ("https://upload.wikimedia.org/x/960px-Bird.webp", ".webp"),
+            ("https://upload.wikimedia.org/x/Bird.svg", None),
+            ("https://upload.wikimedia.org/x/Bird.tif", None),
+        ],
+    )
+    def test_picture_is_stored_under_a_suffix_the_api_serves(
+        self, url: str, suffix: str | None
+    ) -> None:
+        assert wiki_enricher._stored_suffix(url) == suffix
+
+
+class PlayedWikimedia:
+    """Wikipedia, Commons and the picture servers, answering as they do today.
+
+    Summaries name their pictures with the REST API's tracking query.
+    Commons knows a file only by its exact title, as the real API does: a
+    title with a query in it is a missing page without ``imageinfo``.
+    Pictures are served only in Wikimedia's standard widths, others get 400.
+    """
+
+    PICTURE = b"\xff\xd8greenfinch-960"
+    SMALL_PICTURE = b"\xff\xd8greenfinch-330"
+
+    def __init__(self, *, original_width: int = 3508) -> None:
+        """Serve the greenfinch; thumbnails wider than ``original_width`` get 400."""
+        self.original_width = original_width
+        self.requests: list[httpx.URL] = []
+        self.real_client = httpx.AsyncClient
+
+    def client(self, **kwargs: Any) -> httpx.AsyncClient:
+        return self.real_client(transport=httpx.MockTransport(self.answer), **kwargs)
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request.url)
+        url = request.url
+        if url.host.endswith("wikipedia.org"):
+            return httpx.Response(
+                200,
+                json={
+                    "extract": "The European greenfinch is a small passerine bird.",
+                    "description": "Species of bird",
+                    "thumbnail": {"source": GREENFINCH_THUMB, "width": 330},
+                    "originalimage": {"source": GREENFINCH_ORIGINAL, "width": 3508},
+                    "content_urls": {
+                        "desktop": {"page": f"https://{url.host}/wiki/European_greenfinch"}
+                    },
+                },
+            )
+        if url.host == "commons.wikimedia.org":
+            title = url.params["titles"]
+            if title != "File:Chloris_chloris_(profile).jpg":
+                return httpx.Response(
+                    200, json={"query": {"pages": {"-1": {"title": title, "missing": ""}}}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": {
+                            "7": {
+                                "imageinfo": [
+                                    {
+                                        "descriptionurl": "https://commons.wikimedia.org/wiki/"
+                                        "File:Chloris_chloris_(profile).jpg",
+                                        "extmetadata": {
+                                            "Artist": {"value": "<a href='x'>A. Photographer</a>"},
+                                            "LicenseShortName": {"value": "CC BY 4.0"},
+                                            "LicenseUrl": {
+                                                "value": "https://creativecommons.org/licenses/by/4.0"
+                                            },
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if url.host in ("upload.wikimedia.org", "thumb.wikimedia.org"):
+            width = int(url.path.rsplit("/", 1)[-1].split("px-", 1)[0])
+            if width not in (330, 500, 960, 1280) or width > self.original_width:
+                return httpx.Response(400, text="<html>Bad request</html>")
+            picture = self.PICTURE if width == 960 else self.SMALL_PICTURE
+            return httpx.Response(200, content=picture, headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+
+@pytest.mark.unit
+class TestPictureFromRestApiAnswers:
+    """A lookup over played HTTP answers stores picture and attribution."""
+
+    async def _enrich(self, tmp_path: Path, wikimedia: PlayedWikimedia) -> FakeDatabase:
+        db = FakeDatabase(
+            _species_row("chloris-chloris", scientific_name="Chloris chloris"),
+        )
+        with (
+            patch("silvasonic.core.enrichment.wiki_enricher.get_session", side_effect=db.session),
+            patch.object(wiki_enricher.httpx, "AsyncClient", new=wikimedia.client),
+        ):
+            result = await _lookup(GREENFINCH, tmp_path)
+        assert result.settled
+        return db
+
+    async def test_picture_and_attribution_are_stored(self, tmp_path: Path) -> None:
+        wikimedia = PlayedWikimedia()
+
+        db = await self._enrich(tmp_path, wikimedia)
+
+        (write,) = db.writes
+        assert write["image_path"] == "wiki/img/chloris-chloris.jpg"
+        assert write["image_license"] == "CC BY 4.0"
+        assert write["image_author"] == "A. Photographer"
+        assert write["image_source"] == (
+            "https://commons.wikimedia.org/wiki/File:Chloris_chloris_(profile).jpg"
+        )
+        assert (tmp_path / "wiki/img/chloris-chloris.jpg").read_bytes() == wikimedia.PICTURE
+        downloads = [url for url in wikimedia.requests if url.host.endswith("wikimedia.org")]
+        assert [str(url) for url in downloads if "commons." not in url.host] == [GREENFINCH_960]
+
+    async def test_original_narrower_than_960_px_takes_the_articles_thumbnail(
+        self, tmp_path: Path
+    ) -> None:
+        """Wikimedia renders no thumbnail wider than the original: 400, then the article's own."""
+        wikimedia = PlayedWikimedia(original_width=600)
+
+        db = await self._enrich(tmp_path, wikimedia)
+
+        (write,) = db.writes
+        assert write["image_path"] == "wiki/img/chloris-chloris.jpg"
+        assert (tmp_path / "wiki/img/chloris-chloris.jpg").read_bytes() == wikimedia.SMALL_PICTURE
+        assert str(wikimedia.requests[-1]) == GREENFINCH_THUMB.split("?", 1)[0]
