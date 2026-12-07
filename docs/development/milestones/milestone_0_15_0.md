@@ -85,8 +85,9 @@ In this order, because each point changes what the next one measures:
 
 The bird model's tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open. They share ADR-0046 and the measurement beside running Recorders with the bat worker. What is built is recorded in [v0.9.0, Phase 5](milestone_0_9_0.md#phase-5-analysis-models-adr-0046).
 
-- [ ] The BirdNET image installs from `uv.lock` and fetches the BirdNET+ V3.0 files against the pins in `silvasonic.birdnet.models`; the default model moves to V3.0
-- [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU), both V3.0 builds, also for the station with 4 GB RAM; the result sets the default model and the worker's limits (ADR-0020). The 12K FP32 build peaked at 700 MB on x86_64, above the worker's 512 MB
+- [x] The BirdNET image installs from `uv.lock` and fetches the BirdNET+ V3.0 files (12K FP32 and FP16, BNL) against the pins in `silvasonic.birdnet.models` (stage 1, 2026-12-07). The `model` setting takes every model or `auto`; the Controller chooses the model and the worker's memory limit together, from estimated limits, and the worker steps down a chain 12K, 12K FP16, BNL, V2.4 (ADR-0046 §5, ADR-0020 §2.1)
+- [ ] The default model moves to V3.0 (stage 2), once the measurement below has replaced the estimated limits
+- [ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU), 12K FP32, 12K FP16 and BNL, also for the station with 4 GB RAM; the result sets the default model and the worker's limits (ADR-0020). Script and evaluation: `scripts/measure_birdnet_models.py`. On x86_64 the 12K build peaked at 647 MiB in FP32 and 663 in FP16 (2026-12-07)
 - [ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09); moot for a model that states the group per class, as V3.0 does
 
 ---
