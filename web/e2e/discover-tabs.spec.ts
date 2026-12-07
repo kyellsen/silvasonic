@@ -52,7 +52,7 @@ test("the species heard in the range are cards, animal species only", async ({ p
   );
   if (sound) await expect(page.getByTestId("species-grid")).not.toContainText(sound.common_name);
   // The recording holds no pictures: every card shows its group's sign.
-  await expect(page.getByTestId("species-card-placeholder")).toHaveCount(animals.length);
+  await expect(page.getByTestId("species-picture-placeholder")).toHaveCount(animals.length);
   await expect(page.getByTestId("list-shown")).toContainText(`${animals.length}`);
   await cards.first().getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(`/discover/species/${animals[0]?.id}\\?range=season$`));
@@ -109,7 +109,7 @@ test("a picture the station cannot serve gives way to its group's sign", async (
   await page.goto("/discover/species?range=season");
   const card = page.getByTestId("species-card");
   await expect(card).toHaveCount(1);
-  await expect(card.getByTestId("species-card-placeholder")).toBeVisible();
+  await expect(card.getByTestId("species-picture-placeholder")).toBeVisible();
   await expect(card.locator("img")).toHaveCount(0);
 });
 

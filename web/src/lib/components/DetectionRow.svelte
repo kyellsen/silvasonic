@@ -1,8 +1,12 @@
 <script lang="ts">
-// A detection as a row of a list: what was heard, when, at which microphone,
-// and how sure the analyzer is. A row is a thing: it opens in the inspector
-// (web_interface_shell.md §4) by click, Enter or Space.
+// A detection as a row of a list: the species' picture, what was heard, when,
+// at which microphone, and how sure the analyzer is. A row is a thing: it
+// opens in the inspector (web_interface_shell.md §4) by click, Enter or Space.
+// The picture comes from the station's route of the species (a detection
+// names no picture); its author and licence are on the species' page, two
+// steps away: the row opens the inspector, its *Species* button the page.
 import type { Schemas } from "#lib/api/client.ts";
+import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatConfidence } from "#lib/format/number.ts";
 import { formatDateTime, formatTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -10,10 +14,12 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { speciesPictureUrl } from "#lib/species/picture.svelte.ts";
 
 let {
   detection,
   scientific = false,
+  picture = true,
 }: {
   detection: Schemas["Detection"];
   /**
@@ -21,6 +27,8 @@ let {
    * sound class that is no species (an engine, speech) has one name for both.
    */
   scientific?: boolean;
+  /** Shows the species' picture; off where every row is of one species. */
+  picture?: boolean;
 } = $props();
 
 /** Within a day the time is enough; a longer range needs the date. */
@@ -42,6 +50,17 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
   data-detection={detection.id}
   onclick={() => selection.select({ kind: "detection", detection })}
 >
+  {#if picture}
+    <SpeciesPicture
+      url={speciesPictureUrl(detection.species_id)}
+      source="guessed"
+      name={detection.common_name}
+      width={44}
+      height={44}
+      class="size-11 rounded-md"
+      sign="size-5"
+    />
+  {/if}
   <span class="min-w-0 flex-1">
     <span class="block truncate text-base font-medium">
       {detection.common_name}{#if scientific && detection.scientific_name !== detection.common_name}
@@ -54,7 +73,8 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
       {when}{#if microphone}{" · "}{microphone}{/if}
     </span>
   </span>
-  <span class="flex w-24 shrink-0 items-center gap-2" aria-hidden="true">
+  <!-- On a phone the name needs the room beside the picture; the number says it. -->
+  <span class="flex w-24 shrink-0 items-center gap-2 max-sm:hidden" aria-hidden="true">
     <span class="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
       <span
         class="block h-full rounded-full bg-primary"

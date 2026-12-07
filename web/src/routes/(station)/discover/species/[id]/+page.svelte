@@ -217,7 +217,7 @@ function when(time: string | null | undefined): string | null {
                 data-testid="species-detections"
               >
                 {#each shown.items as detection (detection.id)}
-                  <li><DetectionRow {detection} /></li>
+                  <li><DetectionRow {detection} picture={false} /></li>
                 {/each}
               </ul>
               <ListFooter {listing} {shown} failed={m.discover_more_failed()} />

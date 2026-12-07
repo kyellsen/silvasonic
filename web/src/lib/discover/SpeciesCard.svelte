@@ -3,28 +3,22 @@
 // last heard in the range. The whole card leads to the species' page (a
 // species is a place, web_interface_shell.md §4). A species without a
 // picture, or one the station cannot serve, shows the sign of its group
-// instead of a broken image. The picture's author and licence stay one tap
-// away, as everywhere a picture is shown.
-import Bird from "@lucide/svelte/icons/bird";
+// instead of a broken image (SpeciesPicture). The picture's author and
+// licence stay one tap away, as everywhere a picture is shown large.
 import Copyright from "@lucide/svelte/icons/copyright";
-import MoonStar from "@lucide/svelte/icons/moon-star";
-import PawPrint from "@lucide/svelte/icons/paw-print";
 import type { Schemas } from "#lib/api/client.ts";
+import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { pictureToShow } from "#lib/species/picture.svelte.ts";
 
 let { species, href }: { species: Schemas["Species"]; href: string } = $props();
 
-/** The picture failed to load: the placeholder takes its place. */
-let failed = $state(false);
-
-let picture = $derived(failed ? null : (species.image_url ?? null));
-let Sign = $derived(
-  species.category === "bird" ? Bird : species.category === "bat" ? MoonStar : PawPrint,
-);
+/** The credit shows only while the picture does. */
+let picture = $derived(pictureToShow(species.image_url));
 let last = $derived(species.stats?.last_detected_at ?? null);
 </script>
 
@@ -32,26 +26,14 @@ let last = $derived(species.stats?.last_detected_at ?? null);
   class="relative flex h-full flex-col overflow-hidden rounded-xl bg-card text-card-foreground ring-1 ring-foreground/10 hover:ring-foreground/25 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring"
   data-testid="species-card"
 >
-  <div class="aspect-[4/3] w-full bg-muted">
-    {#if picture}
-      <!-- The name under the picture says what it shows; `lazy` reads it only
-           near the screen, so a long grid does not ask for every picture at once. -->
-      <img
-        src={picture}
-        alt=""
-        width="400"
-        height="300"
-        loading="lazy"
-        decoding="async"
-        class="size-full object-cover"
-        onerror={() => (failed = true)}
-      />
-    {:else}
-      <div class="flex size-full items-center justify-center text-muted-foreground" data-testid="species-card-placeholder">
-        <Sign class="size-10" aria-hidden="true" />
-      </div>
-    {/if}
-  </div>
+  <SpeciesPicture
+    url={species.image_url}
+    name={species.common_name}
+    category={species.category}
+    width={400}
+    height={300}
+    class="aspect-[4/3] w-full"
+  />
 
   <div class="flex flex-1 flex-col gap-0.5 p-3">
     <h3 class="line-clamp-2 text-base leading-snug font-medium">
