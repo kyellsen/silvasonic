@@ -56,6 +56,16 @@ from silvasonic.core.schemas.analysis import (
     REASON_SAMPLE_RATE_UNSUPPORTED,
     AnalysisState,
 )
+from silvasonic.core.schemas.birdnet_models import (
+    AUTO,
+    MIB,
+    MODEL_VARIABLE,
+    RunnableModelKey,
+    best_fitting,
+    fallback_chain,
+    memory_of,
+    runnable,
+)
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings, valid_section
 from silvasonic.core.service import SilvaService
@@ -79,6 +89,22 @@ SEAM_SAMPLES = WINDOW_SAMPLES // 2
 CONTIGUITY_TOLERANCE_S = 1.0
 
 MODEL_DIR = Path(os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/app/models"))
+
+#: The worker's memory limit, as its cgroup holds it.
+CGROUP_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")
+
+
+class NoModelLoadedError(RuntimeError):
+    """No model of the chain fits or loads."""
+
+
+def memory_max_mib() -> int | None:
+    """The container's memory limit in MiB; None where it has none or it cannot be read."""
+    try:
+        value = CGROUP_MEMORY_MAX.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    return int(value) // MIB if value.isdigit() else None
 
 
 def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
@@ -249,6 +275,12 @@ class BirdNETService(SilvaService):
         # A ``model`` value that could not be loaded: not tried again until
         # the setting changes, since every try reads and hashes the files.
         self.failed_model: str | None = None
+        # The value the model in use was loaded for: a model, or ``auto``.
+        self.model_setting: str | None = None
+        # The model the Controller chose with the worker's limit (ADR-0020):
+        # it holds for the container's life, and another choice is another
+        # container.  Unset (a worker started by hand), the setting decides.
+        self.controller_model = self._controller_model(env_settings.BIRDNET_MODEL)
         self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / "clips"
@@ -265,6 +297,27 @@ class BirdNETService(SilvaService):
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
         self._backlog_pending: int = 0
+
+    @staticmethod
+    def _controller_model(value: str | None) -> RunnableModelKey | None:
+        """The model the Controller named, or None; a value no model has is logged and dropped."""
+        if value is None or value == "":
+            return None
+        if runnable(value):
+            return value
+        log.error(
+            "birdnet.model_variable_invalid",
+            variable=MODEL_VARIABLE,
+            value=value,
+            consequence="the model setting decides",
+        )
+        return None
+
+    def _wanted(self) -> str:
+        """The model to run: the Controller's choice, else the ``model`` setting."""
+        if self.controller_model is not None:
+            return self.controller_model
+        return self.birdnet_config.model if self.birdnet_config else self.model.key
 
     def get_extra_meta(self) -> dict[str, Any]:
         """Inject backlog and operational metrics into the Redis heartbeat (Phase 5)."""
@@ -739,28 +792,71 @@ class BirdNETService(SilvaService):
             self.health.touch()
             await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
 
-    async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
-        """Load ``key``; V2.4 when it cannot be loaded, so the analysis never stands.
+    def _candidates(self, wanted: str) -> list[RunnableModelKey]:
+        """``wanted``'s chain without the models whose peak is above the worker's limit.
 
-        A value the settings accept can still fail to load: its files are
-        not in the image, or its row in ``analysis_models`` differs.  Ending
-        the worker would only make the Controller start it into the same
-        failure.  The fallback is logged once, as an error, with the reason.
+        ``auto`` starts at the best model whose limit fits the worker's.
+
+        The Controller sets the limit with the model; a limit set by hand
+        (``SILVASONIC_BIRDNET_MEMORY_LIMIT``) may still be too small, and a
+        model above it would run into the OOM killer on its first long
+        recording.  Skipping the model asked for is an error, logged here.
+        """
+        limit = memory_max_mib()
+        if limit is None:
+            return list(fallback_chain(wanted))
+        # ``auto`` without the Controller: what the Controller would choose
+        # for this limit, its margin included.
+        chain = fallback_chain(best_fitting(limit) if wanted == AUTO else wanted)
+        fitting = [key for key in chain if memory_of(key).peak_mib <= limit]
+        if runnable(wanted) and wanted not in fitting:
+            log.error(
+                "birdnet.model_too_large",
+                model=wanted,
+                peak_mib=memory_of(wanted).peak_mib,
+                memory_max_mib=limit,
+                running_on=fitting[0] if fitting else None,
+            )
+        return fitting
+
+    async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
+        """Load ``key``, else the next smaller model of its chain, so the analysis never stands.
+
+        The chain runs from ``key`` down to V2.4 (``fallback_chain``), past
+        every model whose peak is above the worker's limit.  A value the
+        settings accept can still fail to load: its files are not in the
+        image, or its row in ``analysis_models`` differs.  Ending the worker
+        would only make the Controller start it into the same failure.  A
+        fallback is logged once, as an error, with the first reason.
 
         Raises:
-            Exception: Only when V2.4 itself cannot be loaded.
+            NoModelLoadedError: When no model of the chain fits or loads.
         """
-        try:
-            return await self._activate_model(key)
-        except Exception as exc:
-            if key == BIRDNET_V2_4.key:
-                raise
-            reason = str(exc)
-        # Outside the except block, like in ``_switch_model``: a model half
-        # loaded must be gone before V2.4 loads.
-        gc.collect()
-        log.error("birdnet.model_fallback", model=key, running_on=BIRDNET_V2_4.key, error=reason)
-        return await self._activate_model(BIRDNET_V2_4.key)
+        self.model_setting = key
+        first_error: str | None = None
+        error: str | None = None
+        for candidate in self._candidates(key):
+            try:
+                loaded = await self._activate_model(candidate)
+            except Exception as exc:
+                error = str(exc)
+                first_error = first_error or error
+            else:
+                if first_error is not None:
+                    self.failed_model = key
+                    log.error(
+                        "birdnet.model_fallback",
+                        model=key,
+                        running_on=candidate,
+                        error=first_error,
+                    )
+                return loaded
+            # Outside the except block, like in ``_switch_model``: a model
+            # half loaded must be gone before the next one loads.
+            gc.collect()
+        raise NoModelLoadedError(
+            error or f"no model of {key!r} fits in {memory_max_mib()} MiB (memory.max)"
+        )
 
     def _release_model(self) -> None:
         """Drop this object's references to the model in use before another one loads.
@@ -775,27 +871,21 @@ class BirdNETService(SilvaService):
     async def _switch_model(
         self, wanted: str, previous: str
     ) -> tuple[AcousticEngine, list[str]] | None:
-        """Load ``wanted`` after the model in use was released; ``previous`` if that fails.
+        """Load ``wanted`` after the model in use was released, else the next smaller one.
 
-        A failed value is kept in ``failed_model`` until the setting changes.
+        A failed value is kept in ``failed_model`` until the setting changes;
+        ``birdnet.model_fallback`` names it and the model that runs instead.
 
         Returns:
-            The engine and its labels, or None when not even V2.4 loads.
+            The engine and its labels, or None when no model of the chain loads.
         """
-        error: str | None = None
         try:
-            return await self._activate_model(wanted)
+            return await self._activate_or_fall_back(wanted)
         except Exception as exc:
-            error = str(exc)
-        # Outside the except block: its traceback would keep a half-loaded
-        # model alive while the previous one loads again.
-        gc.collect()
-        self.failed_model = wanted
-        log.error("birdnet.model_change_failed", model=wanted, running_on=previous, error=error)
-        try:
-            return await self._activate_or_fall_back(previous)
-        except Exception as exc:
-            log.error("birdnet.init_failed", error=str(exc))
+            log.error(
+                "birdnet.model_change_failed", model=wanted, previous=previous, error=str(exc)
+            )
+            self.failed_model = wanted
             return None
 
     async def _enrich_species(self, labels: set[str]) -> None:
@@ -839,14 +929,12 @@ class BirdNETService(SilvaService):
         self.health.update_status("birdnet", True, "initializing native engine")
 
         try:
-            engine, labels = await self._activate_or_fall_back(self.birdnet_config.model)
+            engine, labels = await self._activate_or_fall_back(self._wanted())
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
             await self.hold_unhealthy("birdnet", str(e))
             return
 
-        if self.model.key != self.birdnet_config.model:
-            self.failed_model = self.birdnet_config.model
         await self._release_exhausted()
         self.health.update_status("birdnet", True, "idle")
         self.enrichment.start()
@@ -862,13 +950,14 @@ class BirdNETService(SilvaService):
             prev_lat = self.station_config.latitude if self.station_config else None
             prev_lon = self.station_config.longitude if self.station_config else None
             await self._refresh_config()
-            # Another model: free the one in use, load the new one, and go back
-            # to the old one if that fails.  A failed value waits for the next
-            # change of the setting.
-            wanted = self.birdnet_config.model if self.birdnet_config else self.model.key
+            # Another model: free the one in use, load the new one, and step
+            # down its chain if that fails.  A failed value waits for the next
+            # change of the setting.  The Controller's choice does not change
+            # here: another choice is another container.
+            wanted = self._wanted()
             if wanted != self.failed_model:
                 self.failed_model = None
-            if wanted not in (self.model.key, self.failed_model):
+            if wanted not in (self.model_setting, self.failed_model):
                 previous = self.model.key
                 species_masks.clear()
                 del engine, labels
@@ -878,8 +967,8 @@ class BirdNETService(SilvaService):
                     # The previous model ran minutes ago: its failure now is
                     # most likely this process (memory the released model's
                     # runtime kept), not the image.  End; the Controller
-                    # starts a fresh process, whose start falls back to V2.4
-                    # or holds.
+                    # starts a fresh process, whose start steps down the
+                    # chain or holds.
                     self.health.update_status("birdnet", False, "no model could be loaded")
                     return
                 engine, labels = switched
