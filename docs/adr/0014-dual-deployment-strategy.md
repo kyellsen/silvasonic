@@ -2,6 +2,8 @@
 
 > **Status:** Accepted (Implementation planned for v1.0.0) • **Date:** 2026-02-17
 
+> **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
+
 ## 1. Context & Problem
 
 Silvasonic is designed to run autonomously for years on unattended edge devices (Raspberry Pi 5). The current development workflow uses `podman-compose` with `compose.yml` for Tier 1 service orchestration. While this works well for local development (`just start/stop/build`), `podman-compose` is a Python-based translation layer over Podman CLI commands — it is **not** a production-grade process manager.

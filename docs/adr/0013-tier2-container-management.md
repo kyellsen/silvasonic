@@ -2,6 +2,8 @@
 
 > **Status:** Accepted • **Date:** 2026-02-17
 
+> **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
+
 ## 1. Context & Problem
 
 The Controller (Tier 1) must dynamically manage **Tier 2 services** (Recorder, BirdNET, BatDetect, Weather) at runtime — starting, stopping, and configuring them based on hardware detection and scheduling. Key constraints:

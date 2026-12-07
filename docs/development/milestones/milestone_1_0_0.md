@@ -22,7 +22,7 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 | **v0.10.0** | Station API with authentication and roles          |
 | **v0.11.0** | Web-Interface (Svelte)                             |
 | **v0.12.0** | Secure Access (HTTPS, Tailscale)                   |
-| **v0.13.0** | Supervisor & Quadlets                              |
+| **v0.13.0** | Supervisor                                         |
 | **v0.14.0** | Rollout & Updates                                  |
 
 ---
@@ -34,13 +34,13 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 ### Tasks
 
 - [ ] Watchdog for all Tier 1 services (not just the Recorder)
-- [ ] Log rotation for every container
+- [ ] Log rotation and size bounds for every station service (journald)
 - [ ] Storage health monitoring per storage class (ADR-0040): SMART for SSD, wear and error counters for SD cards where available
 - [ ] Power-loss recovery: unclean shutdown → clean restart, no corrupt database or segment
 - [ ] 72-hour soak test for memory leaks
 - [ ] Every service recovers from a database lock timeout (ADR-0030), and from a Redis outage if ADR-0041 keeps Redis
 - [ ] Dead-letter queue for failed uploads
-- [ ] Measure the OOM order on the Pi: the Recorder is the last container killed (ADR-0020 §2.3)
+- [ ] Measure the OOM order on the Pi: the Recorder is the last service killed (ADR-0020 §2.3)
 
 ---
 
@@ -51,7 +51,7 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 ### Tasks
 
 - [ ] Review all environment variables for secrets exposure
-- [ ] Scan container images for known vulnerabilities (Trivy or Grype) in CI
+- [ ] Scan shipped images and packages for known vulnerabilities (Trivy or Grype) in CI
 - [ ] Review the Recorder's device access (ADR-0007) against fewer rights; no change that risks recording. The Controller is no longer privileged after v0.13.0
 - [ ] Review Redis access, if ADR-0041 keeps Redis
 - [x] Decide on the BirdNET model licence (CC BY-NC-SA 4.0) for stations that are sold: licence, alternative model, or user-installed model. Decided on 2026-12-02 in ADR-0046: BirdNET+ V3.0 (Apache-2.0) and BSG-BAT (CC BY 4.0) by default, non-commercial models only as an operator's download
@@ -98,4 +98,4 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 | Metered uplinks (ADR-0038)             | v1.5.0         |
 | Fleet server, multi-station dashboard  | post-v1.0.0    |
 
-> **Note:** The former Phase 2, "Configuration Architecture Review", is resolved: `config/` sits at the repository root. Per-station configuration moved to v0.13.0 and settings schema evolution to v0.9.0. Quadlets and supervision moved to v0.13.0, installation and updates to v0.14.0; forced password change and roles to v0.10.0; HTTPS to v0.12.0.
+> **Note:** The former Phase 2, "Configuration Architecture Review", is resolved: `config/` sits at the repository root. Per-station configuration moved to v0.13.0 and settings schema evolution to v0.9.0. Supervision moved to v0.13.0, installation and updates to v0.14.0; forced password change and roles to v0.10.0; HTTPS to v0.12.0.

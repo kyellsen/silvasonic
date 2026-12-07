@@ -35,9 +35,9 @@
 
 ## Services Architecture
 
-**TO-BE:** The system is composed of containerized services organized into two tiers.
+**TO-BE:** Decided on 2026-12-07 (to be recorded in ADR-0042 after a trial on the measuring station): a station runs its services as native systemd units without containers, replacing the Quadlets planned earlier. The recording path moves first before 2027-01-01 — the Recorder as a native host template unit started by udev, decoupled from Controller, database and Podman with real `OOMScoreAdjust=-999`, and station state on a data partition of its own. The remaining station services follow after 2027-01-01 as native units in one virtual environment, retiring compose, the Podman half of the Controller and Redis. Until that switch-over, the two-tier container layout below remains the system as built; the fleet server stays a container (Podman Quadlet on its host, [ADR-0047](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md)).
 
-### Tier 1: Infrastructure (Dev: Podman Compose · Prod: Quadlets)
+### Tier 1: Infrastructure (AS-IS: Podman Compose · TO-BE: Native systemd Units)
 
 | Service      | Role                                                                            | Criticality       | Status    |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ------------ |
@@ -55,9 +55,9 @@
 
 > **Beside the stations:** the **fleet server** (`services/fleet`) is a service of this repository but not of a station. It runs on a machine of the operator's and receives the stations' reports; see Deployment & Fleet Management below.
 
-### Tier 2: Application (Managed by Controller)
+### Tier 2: Application (AS-IS: Managed by Controller · TO-BE: Native systemd Units)
 
-> **ALL TIER 2 CONTAINERS ARE IMMUTABLE!** The Processor (Tier 1) is also immutable — see [ADR-0019](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0019-unified-service-infrastructure.md).
+> **AS-IS:** All Tier 2 containers are immutable; the Processor (Tier 1) is also immutable — see [ADR-0019](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0019-unified-service-infrastructure.md). **TO-BE:** under native systemd units (ADR-0042, to be written), each Recorder runs as a host template unit started by udev from a per-microphone configuration file rather than a Controller-managed container.
 
 | Service    | Role                                                                                                                          | Criticality   | Status    |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------- |
