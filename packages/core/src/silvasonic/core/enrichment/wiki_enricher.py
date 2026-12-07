@@ -132,6 +132,9 @@ _TAG = re.compile(r"<[^>]+>")
 # A "<" that would open a tag, comment or declaration: before a letter, "/", "!" or "?"
 _TAG_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SPACE = re.compile(r"\s+")
+# Hash directories of a Commons file: ``a/a9/Name.jpg``
+_HASH_DIR_1 = re.compile(r"[0-9a-f]")
+_HASH_DIR_2 = re.compile(r"[0-9a-f]{2}")
 
 
 class WikiUnreachableError(Exception):
@@ -257,11 +260,17 @@ def _commons_segments(url: object) -> tuple[str, str, str, str | None] | None:
     if path is None:
         return None
     parts = path.split("/")
-    if parts[0] == "thumb" and len(parts) == 5 and all(parts):
-        return parts[1], parts[2], parts[3], parts[4]
-    if len(parts) == 3 and all(parts):
-        return parts[0], parts[1], parts[2], None
-    return None
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if parts[0] == "thumb" and len(parts) == 5:
+        first, second, name, thumb = parts[1:]
+    elif len(parts) == 3:
+        (first, second, name), thumb = parts, None
+    else:
+        return None
+    if not (_HASH_DIR_1.fullmatch(first) and _HASH_DIR_2.fullmatch(second)):
+        return None
+    return first, second, name, thumb
 
 
 def _is_commons(url: object) -> bool:
@@ -321,7 +330,8 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
 
     Returns:
         Dict with keys: extract (plain text), thumbnail_url, original_image_url,
-        wiki_page_url, short_description. Or None on failure.
+        original_image_width, wiki_page_url, short_description. Or None on
+        failure.
 
     Raises:
         WikiUnreachableError: No answer at all (no route, DNS failure,
@@ -372,6 +382,7 @@ async def fetch_wiki_summary(scientific_name: str, lang: str) -> dict[str, Any] 
                     "extract": plain_text(data.get("extract", "")),
                     "thumbnail_url": (data.get("thumbnail") or {}).get("source"),
                     "original_image_url": (data.get("originalimage") or {}).get("source"),
+                    "original_image_width": (data.get("originalimage") or {}).get("width"),
                     "wiki_page_url": _http_url(
                         (data.get("content_urls", {}).get("desktop") or {}).get("page")
                     ),
@@ -568,14 +579,22 @@ def _cached(species: Species, workspace_dir: Path, scientific_name: str) -> Wiki
 def _download_candidates(source_data: dict[str, Any]) -> list[str]:
     """Thumbnail URLs to try, best first, without query.
 
-    The ``_THUMB_WIDTH`` thumbnail of the original first, then the one the
-    article names.  A URL whose picture the Station API would not serve is
-    left out.
+    The ``_THUMB_WIDTH`` thumbnail of the original first, unless the summary
+    says the original is narrower (Wikimedia renders no thumbnail wider than
+    its original); then the one the article names, if it is a rendering of
+    the same file, whose attribution was read.  A URL whose picture the
+    Station API would not serve is left out.
     """
-    candidates = [
-        _make_thumb_url(str(source_data.get("original_image_url") or ""), _THUMB_WIDTH),
-        _commons_url(source_data.get("thumbnail_url")),
-    ]
+    original = source_data.get("original_image_url")
+    original_segments = _commons_segments(original)
+    width = source_data.get("original_image_width")
+    candidates: list[str | None] = []
+    if not (isinstance(width, int) and width < _THUMB_WIDTH):
+        candidates.append(_make_thumb_url(str(original or ""), _THUMB_WIDTH))
+    thumb = source_data.get("thumbnail_url")
+    thumb_segments = _commons_segments(thumb)
+    if original_segments and thumb_segments and thumb_segments[:3] == original_segments[:3]:
+        candidates.append(_commons_url(thumb))
     return list(dict.fromkeys(url for url in candidates if url and _stored_suffix(url)))
 
 
@@ -586,7 +605,12 @@ async def _fetch_picture(
 
     The ``_THUMB_WIDTH`` thumbnail of the original is tried first.  If
     Wikimedia does not serve it (an original narrower than that, a file type
-    named otherwise), the thumbnail the article names is taken instead.
+    named otherwise, a rate limit or a server error for that rendering), the
+    thumbnail the article names is taken instead.
+
+    Raises:
+        WikiUnreachableError: No candidate came through and at least one
+            failed for now (no answer, a server error, a rate limit).
     """
     original_url = source_data.get("original_image_url")
     if not _is_commons(original_url):
@@ -597,11 +621,21 @@ async def _fetch_picture(
     if attribution is None:
         return None
 
+    unavailable: WikiUnreachableError | None = None
     for download_url in _download_candidates(source_data):
         image_path = str(_WIKI_IMG_DIR / f"{species_id}{_stored_suffix(download_url)}")
         dest = workspace_dir / image_path
-        if (dest.exists() and not force) or await _download_image(download_url, dest):
+        if dest.exists() and not force:
             return image_path, attribution
+        try:
+            if await _download_image(download_url, dest):
+                return image_path, attribution
+        except WikiUnreachableError as exc:
+            # Not now for this rendering: the next candidate may be cached
+            log.info("wiki_image_unavailable", url=download_url, error=str(exc))
+            unavailable = exc
+    if unavailable is not None:
+        raise unavailable
     log.warning("wiki_image_failed", species=species_id)
     return None
 

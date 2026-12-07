@@ -61,9 +61,11 @@ def enrichment_io() -> Iterator[SimpleNamespace]:
 
     ``seed`` (the read of the ``species`` table) finds nothing, ``lookup``
     (``enrich_if_needed``) settles every label at once.  A test changes
-    ``side_effect`` / ``return_value`` to script them.
+    ``side_effect`` / ``return_value`` to script them.  The pause between two
+    lookups is zero here; ``TestPauseBetweenLookups`` sets its own.
     """
     with (
+        patch.object(enrichment_task, "LOOKUP_PAUSE_S", 0.0),
         patch(
             "silvasonic.core.enrichment.enrichment_task.labels_to_enrich",
             new=AsyncMock(return_value=[]),
@@ -305,8 +307,9 @@ class TestOffline:
             await _settle(60)
 
         # A failed label goes to the end of the queue: Robin, Blackbird and
-        # Robin fail, Blackbird gets through, and the pause starts over for Robin
-        assert pauses.seconds == [60.0, 120.0, 240.0, 60.0]
+        # Robin fail, Blackbird gets through (followed by the pause between two
+        # lookups, Robin still queued), and the backoff starts over for Robin
+        assert pauses.seconds == [60.0, 120.0, 240.0, enrichment_task.LOOKUP_PAUSE_S, 60.0]
         assert [call.args[0] for call in enrichment_io.lookup.await_args_list] == [
             ROBIN,
             BLACKBIRD,
@@ -395,3 +398,40 @@ class TestShutdown:
         await asyncio.wait({background}, timeout=5)
 
         assert background.cancelled()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestPauseBetweenLookups:
+    """A full queue does not reach Wikimedia as one burst."""
+
+    async def test_task_pauses_between_two_lookups_while_more_are_queued(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        pauses = _Pauses()
+        with (
+            patch.object(enrichment_task, "LOOKUP_PAUSE_S", 1.5),
+            patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses),
+        ):
+            task.start()
+            task.enqueue({BLACKBIRD, ROBIN})
+            await _settle()
+
+        assert enrichment_io.lookup.await_count == 2
+        assert pauses.seconds == [1.5]  # between the two, none after the last
+        assert task.pending == ()
+
+    async def test_single_lookup_is_not_followed_by_a_pause(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        pauses = _Pauses()
+        with (
+            patch.object(enrichment_task, "LOOKUP_PAUSE_S", 1.5),
+            patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses),
+        ):
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await _settle()
+
+        assert enrichment_io.lookup.await_count == 1
+        assert pauses.seconds == []
