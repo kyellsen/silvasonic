@@ -87,14 +87,6 @@ class TestServiceHealth:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    def test_web_mock_healthy(self, web_mock_container: DockerContainer) -> None:
-        """Web-Mock /healthy returns 200 with status ok."""
-        host = web_mock_container.get_container_host_ip()
-        port = int(web_mock_container.get_exposed_port(8001))
-        resp = httpx.get(f"http://{host}:{port}/healthy", timeout=5.0)
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
-
     def test_db_viewer_healthy(self, db_viewer_container: DockerContainer) -> None:
         """DB-Viewer root (index) returns 200 HTML response."""
         host = db_viewer_container.get_container_host_ip()
@@ -108,7 +100,7 @@ class TestServiceHealth:
         host = gateway_container.get_container_host_ip()
         port = int(gateway_container.get_exposed_port(80))
         resp = httpx.get(
-            f"http://{host}:{port}/web-mock/healthy",
+            f"http://{host}:{port}/",
             timeout=5.0,
             headers={"Host": "localhost"},
         )
@@ -123,28 +115,13 @@ class TestServiceHealth:
         host = gateway_container.get_container_host_ip()
         port = int(gateway_container.get_exposed_port(80))
         resp = httpx.get(
-            f"http://{host}:{port}/web-mock/healthy",
+            f"http://{host}:{port}/",
             timeout=5.0,
             headers={"Host": "localhost"},
             auth=gateway_credentials,
         )
         assert resp.status_code != 401, "Valid credentials must pass basic_auth"
         assert resp.status_code < 500
-
-    def test_gateway_proxies_to_web_mock(
-        self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
-    ) -> None:
-        """Gateway proxies authenticated requests through to web-mock."""
-        host = gateway_container.get_container_host_ip()
-        port = int(gateway_container.get_exposed_port(80))
-        resp = httpx.get(
-            f"http://{host}:{port}/web-mock/healthy",
-            timeout=5.0,
-            headers={"Host": "localhost"},
-            auth=gateway_credentials,
-        )
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
 
     def test_gateway_answers_every_host(
         self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
@@ -156,14 +133,14 @@ class TestServiceHealth:
         """
         host = gateway_container.get_container_host_ip()
         port = int(gateway_container.get_exposed_port(80))
-        url = f"http://{host}:{port}/web-mock/healthy"
+        url = f"http://{host}:{port}/"
         for name in ("localhost", "127.0.0.1", "192.0.2.10", "station.example"):
             anonymous = httpx.get(url, timeout=5.0, headers={"Host": name})
             assert anonymous.status_code == 401, f"Host {name}: {anonymous.status_code}"
             assert anonymous.headers.get("www-authenticate", "").lower().startswith("basic")
             resp = httpx.get(url, timeout=5.0, headers={"Host": name}, auth=gateway_credentials)
             assert resp.status_code == 200, f"Host {name}: {resp.status_code}"
-            assert resp.json()["status"] == "ok"
+            assert "<title>Silvasonic</title>" in resp.text
 
     def test_gateway_redirects_only_after_login(
         self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]
@@ -171,14 +148,14 @@ class TestServiceHealth:
         """The redirect to a trailing slash needs the login like every other answer."""
         host = gateway_container.get_container_host_ip()
         port = int(gateway_container.get_exposed_port(80))
-        url = f"http://{host}:{port}/web-mock"
+        url = f"http://{host}:{port}/db-viewer"
         anonymous = httpx.get(url, timeout=5.0, headers={"Host": "station.example"})
         assert anonymous.status_code == 401
         resp = httpx.get(
             url, timeout=5.0, headers={"Host": "station.example"}, auth=gateway_credentials
         )
         assert resp.is_redirect
-        assert resp.headers["location"].endswith("/web-mock/")
+        assert resp.headers["location"].endswith("/db-viewer/")
 
     def test_gateway_serves_the_station_app(
         self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]

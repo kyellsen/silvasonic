@@ -23,7 +23,6 @@ _COMPOSE_FILE = Path(__file__).resolve().parents[2] / "compose.yml"
 _PORT_VARIABLES = {
     "controller": "SILVASONIC_CONTROLLER_PORT",
     "processor": "SILVASONIC_PROCESSOR_PORT",
-    "web-mock": "SILVASONIC_WEB_MOCK_PORT",
     "api": "SILVASONIC_API_PORT",
 }
 

@@ -173,15 +173,3 @@ docs:
 # 📦 Baut die statische Dokumentation (Output: site/)
 docs-build:
     @uv run mkdocs build
-
-# ==============================================================================
-# FRONTEND (Tailwind CSS)
-# ==============================================================================
-
-# 🎨 Build the Tailwind CSS for web-mock (one-shot, minified)
-css-build:
-    @cd services/web-mock && npm run css:build
-
-# 👁️  Tailwind CSS Watch-Mode (auto-rebuild bei Template-/CSS-Änderungen)
-css-watch:
-    @cd services/web-mock && npm run css:watch

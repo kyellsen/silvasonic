@@ -16,14 +16,6 @@
     # runs before `basic_auth` in Caddy's directive order and would answer
     # without a login.
 
-    # Proxy to Web-Mock (dev tool; stays until the Station app covers its views)
-    handle /web-mock {
-        redir * /web-mock/
-    }
-    handle_path /web-mock/* {
-        reverse_proxy web-mock:8001
-    }
-
     # Proxy to the Station API (ADR-0032). `handle`, not `handle_path`: the
     # API serves its routes under /api/v1 itself, so the prefix stays.
     handle /api/* {
