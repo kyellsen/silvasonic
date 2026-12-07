@@ -1,10 +1,17 @@
-"""BirdNET registers detected labels as species against a real database (ADR-0033)."""
+"""BirdNET registers detected labels as species against a real database (ADR-0033).
 
+A row is inserted once and then left as it is, except for common names in
+languages it lacks: those are added when the model is loaded, so a station's
+rows from before V2.4 had its names in 37 languages get them on the next
+start of the worker.
+"""
+
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from silvasonic.birdnet.species import ensure_species, v24_label
+from silvasonic.birdnet.species import add_missing_common_names, ensure_species, v24_label
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.profiles import MicrophoneProfile
@@ -17,6 +24,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 BLACKBIRD = "Turdus merula_Eurasian Blackbird"
+ROBIN = "Erithacus rubecula_European Robin"
+NAMES = {"en": "Eurasian Blackbird", "de": "Amsel", "fr": "Merle noir"}
 LABEL_SET = "birdnet-2-4"
 
 
@@ -159,3 +168,115 @@ class TestEnsureSpecies:
         assert species is not None
         assert species.label == det.label
         assert det.review_state == "unreviewed"
+
+
+@pytest.mark.integration
+class TestMissingCommonNames:
+    """A row gains the languages it lacks; nothing else of it changes."""
+
+    async def _add(self, session_rows: list[Species]) -> None:
+        await check_database_connection()
+        async with get_session() as session:
+            session.add_all(session_rows)
+            await session.commit()
+
+    async def _run(self) -> int:
+        blackbird = replace(v24_label(BLACKBIRD), common_names=NAMES)
+        robin = replace(
+            v24_label(ROBIN),
+            common_names={"en": "European Robin", "de": "Rotkehlchen"},
+        )
+        async with get_session() as session:
+            added = await add_missing_common_names(session, [blackbird, robin], LABEL_SET)
+            await session.commit()
+        return added
+
+    async def test_a_station_row_from_before_gains_its_names(self, station_db: Path) -> None:
+        await check_database_connection()
+        async with get_session() as session:
+            await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+            await session.commit()
+
+        assert await self._run() == 1
+
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+        assert row is not None
+        assert row.common_names == NAMES
+
+    async def test_curated_names_and_the_rest_stay(self, station_db: Path) -> None:
+        await self._add(
+            [
+                Species(
+                    id="turdus-merula",
+                    analyzer="birdnet",
+                    label_set=LABEL_SET,
+                    label=BLACKBIRD,
+                    scientific_name="Turdus merula",
+                    common_names={"en": "Blackbird", "de": "Schwarzdrossel"},
+                    descriptions={"de": "Häufiger Singvogel"},
+                    description_sources={"de": {"url": "https://de.wikipedia.org/wiki/Amsel"}},
+                    category="bird",
+                    watched=True,
+                    image_path="wiki/img/turdus-merula.jpg",
+                    image_author="Someone",
+                    conservation_status="LC",
+                )
+            ]
+        )
+
+        assert await self._run() == 1
+
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+        assert row is not None
+        assert row.common_names == {"en": "Blackbird", "de": "Schwarzdrossel", "fr": "Merle noir"}
+        assert row.descriptions == {"de": "Häufiger Singvogel"}
+        assert row.description_sources == {"de": {"url": "https://de.wikipedia.org/wiki/Amsel"}}
+        assert row.watched is True
+        assert row.image_path == "wiki/img/turdus-merula.jpg"
+        assert row.image_author == "Someone"
+        assert row.conservation_status == "LC"
+
+    async def test_a_second_load_writes_nothing(self, station_db: Path) -> None:
+        await check_database_connection()
+        async with get_session() as session:
+            await ensure_species(session, [v24_label(BLACKBIRD), v24_label(ROBIN)], LABEL_SET)
+            await session.commit()
+
+        assert await self._run() == 2
+        assert await self._run() == 0
+
+    async def test_rows_of_another_label_set_and_unknown_labels_stay(
+        self, station_db: Path
+    ) -> None:
+        await self._add(
+            [
+                Species(
+                    id="turdus-merula",
+                    analyzer="birdnet",
+                    label_set="birdnet-plus-3-0-global-10k",
+                    label="Turdus merula_Common Blackbird",
+                    scientific_name="Turdus merula",
+                    common_names={"en": "Common Blackbird"},
+                    descriptions={},
+                ),
+                Species(
+                    id="gun",
+                    analyzer="birdnet",
+                    label_set=LABEL_SET,
+                    label="Gun_Gun",
+                    scientific_name="Gun",
+                    common_names={"en": "Gun"},
+                    descriptions={},
+                ),
+            ]
+        )
+
+        assert await self._run() == 0
+
+        async with get_session() as session:
+            rows = {
+                s.id: s.common_names for s in (await session.execute(select(Species))).scalars()
+            }
+        assert rows == {"turdus-merula": {"en": "Common Blackbird"}, "gun": {"en": "Gun"}}

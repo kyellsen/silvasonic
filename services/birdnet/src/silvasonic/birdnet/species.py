@@ -2,7 +2,9 @@
 
 A class of a label set becomes a ``species`` row the first time it is
 detected; existing rows (curated names, descriptions, the ``watched`` flag)
-are never touched.  The row names the label set it was made from.
+are never changed, except that a common name in a language the row lacks is
+added when the model is loaded (:func:`add_missing_common_names`).  The row
+names the label set it was made from.
 
 Its ``category`` is the taxon group of the class and comes from the label
 set's taxonomy, never from the shape of the label.  BirdNET V2.4 publishes no
@@ -28,6 +30,7 @@ from silvasonic.core.schemas.species import (
     record_type_of,
     species_id,
 )
+from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -117,6 +120,39 @@ async def ensure_species(
     rows = [species_row(by_id[key], label_set) for key in sorted(by_id)]
     if rows:
         await session.execute(insert(Species).values(rows).on_conflict_do_nothing())
+
+
+async def add_missing_common_names(
+    session: AsyncSession, labels: Iterable[ModelLabel], label_set: str
+) -> int:
+    """Add to each row of ``label_set`` the common names of languages it lacks.
+
+    A name the row has stays as it is, curated or not; nothing else of the
+    row is written.  Only rows that gain a name are updated, so a second run
+    writes nothing.
+
+    Returns:
+        The number of rows that gained a name.
+    """
+    by_label = {model_label.label: model_label for model_label in labels}
+    stored = await session.execute(
+        select(Species.id, Species.label, Species.common_names).where(
+            Species.label_set == label_set
+        )
+    )
+    added = 0
+    for row_id, label, names in stored.all():
+        model_label = by_label.get(label)
+        if model_label is None:
+            continue
+        current = dict(names or {})
+        merged = {**model_label.common_names, **current}
+        if merged != current:
+            await session.execute(
+                update(Species).where(Species.id == row_id).values(common_names=merged)
+            )
+            added += 1
+    return added
 
 
 async def register_species(labels: Iterable[ModelLabel], label_set: str) -> None:

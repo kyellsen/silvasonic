@@ -26,10 +26,11 @@ from unittest.mock import patch
 import pytest
 from silvasonic.birdnet.engine import load_engine
 from silvasonic.birdnet.labels import read_label_table
-from silvasonic.birdnet.models import PINNED, BirdnetModel, verify_files
+from silvasonic.birdnet.models import BIRDNET_V2_4, PINNED, BirdnetModel, verify_files
 from silvasonic.birdnet.service import BirdNETService, birdnet_week
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+from structlog.testing import capture_logs
 
 # Default image name as built by podman-compose / just build
 _BIRDNET_IMAGE = "localhost/silvasonic_birdnet:latest"
@@ -38,6 +39,9 @@ FIXTURES = Path(__file__).parent.parent / "fixtures" / "audio"
 ROBIN = "XC521936 - European Robin - Erithacus rubecula.wav"
 BLACKBIRD = "XC589788 - Common Blackbird - Turdus merula.wav"
 SPARROW = "XC808026 - House Sparrow - Passer domesticus.wav"
+
+#: V2.4's German label file, one of the 37 the image fetches beside the model.
+GERMAN_NAMES = "BirdNET_GLOBAL_6K_V2.4_Labels_de.txt"
 
 #: How far a score may lie from the golden one.
 SCORE_TOLERANCE = 0.05
@@ -74,9 +78,13 @@ def birdnet_model_dir() -> Path:
     model_dir = Path(
         os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/tmp/birdnet_models"),
     )
-    sentinel = model_dir / PINNED["birdnet-2.4"].acoustic.weights.name
+    sentinels = [
+        model_dir / PINNED["birdnet-2.4"].acoustic.weights.name,
+        # An extract of an image from before V2.4 had its common names
+        model_dir / GERMAN_NAMES,
+    ]
 
-    if sentinel.exists():
+    if all(sentinel.exists() for sentinel in sentinels):
         return model_dir
 
     # Models missing on host — extract from the built container image.
@@ -205,3 +213,36 @@ async def test_golden_recording(
 def test_every_pinned_model_has_golden_recordings() -> None:
     """A pinned model cannot ship without its golden results, selectable or not."""
     assert set(GOLDEN) == set(PINNED)
+
+
+@pytest.mark.system
+def test_v24_names_in_every_language_of_the_image(birdnet_model_dir: Path) -> None:
+    """The image's label files give V2.4 its common names: every file fits the model.
+
+    A sample of German names, and one of the other languages, as the
+    published files give them.
+    """
+    with capture_logs() as logs:
+        table = read_label_table(BIRDNET_V2_4, birdnet_model_dir)
+
+    problems = [
+        e
+        for e in logs
+        if e["event"] in ("birdnet.common_names_missing", "birdnet.common_names_skipped")
+    ]
+    assert problems == []
+    names = {label.scientific_name: label.common_names for label in table.labels}
+    assert {species: names[species]["de"] for species in GERMAN} == GERMAN
+    assert names["Turdus merula"]["en"] == "Eurasian Blackbird"
+    assert names["Turdus merula"]["pt-PT"] == "Melro"
+    assert names["Erithacus rubecula"]["fr"] == "Rougegorge familier"
+    assert sum("de" in by_tag for by_tag in names.values()) > 6000
+
+
+#: Scientific name and German name, as BirdNET-Analyzer v2.4.0 publishes them.
+GERMAN = {
+    "Turdus merula": "Amsel",
+    "Erithacus rubecula": "Rotkehlchen",
+    "Strix aluco": "Waldkauz",
+    "Corvus monedula": "Dohle",
+}

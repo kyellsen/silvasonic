@@ -5,7 +5,11 @@ position of the model's output, and for each one the position of its value
 in the range model's output.
 
 *   **BirdNET V2.4** writes one ``<scientific>_<common>`` label per line.  Its
-    range model reports the same classes in the same order.
+    range model reports the same classes in the same order.  The English
+    file is the model's; 37 more, one per language, give the common names in
+    the same order (``v24_common_names.sha256``).  A file that is missing or
+    does not fit the model's classes is left out, loudly: names never stop
+    the worker.
 *   **BirdNET+ V3.0** writes a table: scientific and English name, taxon
     group, and common names in 36 languages.  The BNL build adds
     ``record_type`` and ``geo_ix``, the position in its range model's output;
@@ -17,12 +21,16 @@ in the range model's output.
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib import resources
 from pathlib import Path
 
 import numpy as np
+import structlog
 from silvasonic.birdnet.models import BirdnetModel
-from silvasonic.birdnet.species import ModelLabel, v24_label
+from silvasonic.birdnet.species import ModelLabel, split_label, v24_label
 from silvasonic.core.schemas.species import (
     SpeciesCategory,
     SpeciesRecordType,
@@ -41,6 +49,12 @@ _COMMON_NAME = "common_name_"
 
 #: The position of a class that has none in the range model's output.
 NO_GEO_INDEX = -1
+
+_V24_NAMES_PREFIX = "BirdNET_GLOBAL_6K_V2.4_Labels_"
+#: Suffixes of V2.4's label files that are no BCP 47 language tag.
+_V24_TAGS = {"en_uk": "en-GB", "in": "id"}
+
+log = structlog.get_logger()
 
 
 class LabelTableError(ValueError):
@@ -124,6 +138,92 @@ def _read_rows(path: Path) -> list[dict[str, str]]:
     return rows
 
 
+def v24_language_tag(file_name: str) -> str:
+    """The language tag of a V2.4 label file: ``..._Labels_pt_PT.txt`` is ``pt-PT``."""
+    suffix = file_name.removeprefix(_V24_NAMES_PREFIX).removesuffix(".txt")
+    return _V24_TAGS.get(suffix, suffix.replace("_", "-"))
+
+
+def name_pins(resource: str) -> dict[str, str]:
+    """The SHA-256 of each label file a package resource in ``sha256sum`` format pins."""
+    text = (resources.files("silvasonic.birdnet") / resource).read_text(encoding="utf-8")
+    pins: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.strip():
+            digest, name = line.split(maxsplit=1)
+            pins[name.strip()] = digest
+    return pins
+
+
+def _names_of(path: Path, digest: str, scientific_names: Sequence[str]) -> list[str]:
+    """The common names of one label file, one per class, checked against the model."""
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        msg = "SHA-256 differs from its pin"
+        raise LabelTableError(msg)
+    lines = [line.strip() for line in data.decode("utf-8").splitlines() if line.strip()]
+    if len(lines) != len(scientific_names):
+        msg = f"{len(lines)} lines, the model has {len(scientific_names)} classes"
+        raise LabelTableError(msg)
+    names: list[str] = []
+    for position, (line, expected) in enumerate(zip(lines, scientific_names, strict=True)):
+        scientific, common = split_label(line)
+        if scientific != expected:
+            msg = f"line {position + 1} names {scientific!r}, the model {expected!r}"
+            raise LabelTableError(msg)
+        names.append(common)
+    return names
+
+
+def read_common_names(
+    pins: Mapping[str, str], model_dir: Path, scientific_names: Sequence[str]
+) -> dict[str, list[str]]:
+    """The common names by language tag, one per class in the order of the output.
+
+    A file that is missing is left out with a warning (all of them in one
+    line); one that differs from its pin or does not fit the model's classes
+    (line count, a scientific name out of place) with an error.
+    """
+    names: dict[str, list[str]] = {}
+    missing: list[str] = []
+    for file_name, digest in sorted(pins.items()):
+        tag = v24_language_tag(file_name)
+        path = model_dir / file_name
+        if not path.is_file():
+            missing.append(tag)
+            continue
+        try:
+            names[tag] = _names_of(path, digest, scientific_names)
+        except (LabelTableError, OSError, UnicodeDecodeError) as exc:
+            log.error(
+                "birdnet.common_names_skipped", language=tag, file=file_name, reason=str(exc)[:200]
+            )
+    if missing:
+        log.warning("birdnet.common_names_missing", languages=missing, model_dir=str(model_dir))
+    return names
+
+
+def with_common_names(
+    labels: Sequence[ModelLabel], names: Mapping[str, Sequence[str]]
+) -> tuple[ModelLabel, ...]:
+    """Each class with its names in more languages; its own (English) name stays.
+
+    A language file repeats the English name where it has no translation;
+    that is no name in the language, so it is left out, and a reader of the
+    language gets the English name as for any language without one.
+    """
+    result: list[ModelLabel] = []
+    for i, label in enumerate(labels):
+        english = label.common_names.get("en")
+        translated = {
+            tag: by_class[i]
+            for tag, by_class in names.items()
+            if by_class[i] and by_class[i] != english
+        }
+        result.append(replace(label, common_names={**translated, **label.common_names}))
+    return tuple(result)
+
+
 def _geo_ix(row: dict[str, str]) -> int:
     value = row.get("geo_ix", "")
     return int(value) if value else NO_GEO_INDEX
@@ -139,6 +239,10 @@ def read_label_table(model: BirdnetModel, model_dir: Path) -> LabelTable:
     if model.labels_format == "lines":
         names = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
         labels = tuple(v24_label(name) for name in names if name)
+        if model.common_name_pins is not None:
+            scientific = [label.scientific_name for label in labels]
+            translated = read_common_names(name_pins(model.common_name_pins), model_dir, scientific)
+            labels = with_common_names(labels, translated)
         rows: list[dict[str, str]] = []
     else:
         rows = _read_rows(path)

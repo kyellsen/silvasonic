@@ -127,6 +127,10 @@ class BirdnetModel:
     sample_rate_hz: int
     #: ... in windows of this length.
     window_s: float
+    #: The package resource that pins the label files with the common names
+    #: in other languages (``sha256sum`` format), where the label table has
+    #: English only (V2.4); ``None`` where the table holds them (V3.0).
+    common_name_pins: str | None = None
 
     @property
     def models(self) -> tuple[PinnedModel, PinnedModel]:
@@ -150,6 +154,17 @@ def verify_files(model: BirdnetModel, model_dir: Path) -> None:
 
 # --- BirdNET V2.4 (CC BY-NC-SA 4.0) -----------------------------------------
 # The files as the wheel birdnetlib 0.18.1 on PyPI carries them.
+
+#: The commit of BirdNET-Analyzer (tag v2.4.0) whose label files give V2.4's
+#: common names in 37 languages, each line in the order of the model's
+#: output.  They come with the models, under the models' licence
+#: (CC BY-NC-SA 4.0); the Containerfile fetches them from this commit and
+#: checks them against ``v24_common_names.sha256``.
+V24_COMMON_NAMES_COMMIT = "63871af6de567e1f12b86d2b7dec9f2d31aad90f"
+V24_COMMON_NAMES_SOURCE = (
+    "https://github.com/birdnet-team/BirdNET-Analyzer/tree/"
+    f"{V24_COMMON_NAMES_COMMIT}/birdnet_analyzer/labels/V2.4"
+)
 
 _V24_LABELS = PinnedFile(
     role="labels",
@@ -195,6 +210,7 @@ BIRDNET_V2_4 = BirdnetModel(
     sigmoid_in_graph=False,
     sample_rate_hz=48_000,
     window_s=3.0,
+    common_name_pins="v24_common_names.sha256",
 )
 
 # --- BirdNET+ V3.0 (Apache-2.0) ---------------------------------------------
