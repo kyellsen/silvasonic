@@ -93,11 +93,11 @@ function confidenceOf(text: string | null): number | null {
 }
 
 /**
- * Where the slider starts: the least confidence the station's analyzers keep
- * (settings `birdnet` and `bats`, `min_confidence`), as nothing below it is
- * stored and a range that is always empty only confuses. For all groups the
- * lower of the two; without settings, 0. Rounded down to a step, so the
- * slider's steps stay whole.
+ * The station's floor: the least confidence its analyzers keep today
+ * (settings `birdnet` and `bats`, `min_confidence`), where the slider starts.
+ * Nothing new is stored below it, but a threshold can be raised, so older
+ * detections may lie beneath it. For all groups the lower of the two; without
+ * settings, 0. Rounded down to a step, so the slider's steps stay whole.
  */
 export function confidenceFloor(settings: Schemas["Settings"] | null, group: Group): number {
   const birds = settings?.birdnet?.min_confidence;
@@ -111,11 +111,13 @@ export function confidenceFloor(settings: Schemas["Settings"] | null, group: Gro
 }
 
 /**
- * The least confidence in force: none at or below the floor, where the slider
- * stands at *All*, since the station keeps nothing below it.
+ * The slider's left end, which stands for all detections: the floor, or one
+ * step below a chosen value at or under it, so that value stays in force and
+ * can be shown.
  */
-export function confidenceInForce(chosen: number | null, floor: number): number | null {
-  return chosen !== null && chosen > floor + 1e-9 ? chosen : null;
+export function confidenceStart(floor: number, chosen: number | null): number {
+  if (chosen === null || chosen > floor + 1e-9) return floor;
+  return roundConfidence(chosen - CONFIDENCE_STEP);
 }
 
 export const SORTS = ["newest", "oldest", "confidence"] as const;

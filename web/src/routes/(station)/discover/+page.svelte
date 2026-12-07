@@ -22,7 +22,6 @@ import ExportMenu from "#lib/discover/ExportMenu.svelte";
 import {
   categoryOf,
   confidenceFloor,
-  confidenceInForce,
   type Filters,
   filtersKey,
   NO_FILTERS,
@@ -64,13 +63,11 @@ const listing = new Listing<Schemas["Detection"]>();
 let speciesFor = "";
 
 let filters = $derived(parseFilters(page.url.searchParams));
-/** Nothing below the analyzers' least confidence is stored: the slider starts there. */
+/** Where the confidence slider starts: the analyzers' least confidence today. */
 let floor = $derived(confidenceFloor(settings.data ?? null, filters.group));
-/** The least confidence asked for: none where the slider stands at *All*. */
-let least = $derived(confidenceInForce(filters.confidence, floor));
-/** The filters as the list is read with them. */
-let inForce = $derived<Filters>({ ...filters, confidence: least });
-let key = $derived(filtersKey(inForce));
+/** The least confidence asked for, also one below the floor (an older link). */
+let least = $derived(filters.confidence);
+let key = $derived(filtersKey(filters));
 
 /** The species of the group detected in the range, for the species filter; read once per range and group. */
 function loadSpecies(from: string, to: string, chosen: Filters): void {
@@ -136,8 +133,11 @@ $effect(() => {
   untrack(load);
 });
 
-// Leaving the page calls off the list's request still under way.
-$effect(() => () => listing.abort());
+// Leaving the page calls off the requests still under way.
+$effect(() => () => {
+  listing.abort();
+  settings.abort();
+});
 
 function hrefOf(change: Partial<Filters>): string {
   const search = withFilters(page.url.searchParams, { ...filters, ...change }).toString();
@@ -212,19 +212,19 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
 
 <Panel title={m.discover_detections()} follows="range">
   {#snippet action()}
-    {#if narrows(inForce)}
+    {#if narrows(filters)}
       <Button variant="outline" size="sm" href={hrefOf({ ...NO_FILTERS, sort: filters.sort })}>
         {m.discover_reset()}
       </Button>
     {/if}
     <!-- The export asks for what the list shows. -->
-    <ExportMenu filters={inForce} />
+    <ExportMenu {filters} />
   {/snippet}
   <QueryView state={listing.state} lines={8}>
     {#snippet children(shown)}
       {#if shown.items.length === 0}
         <p class="text-sm text-muted-foreground" data-testid="discover-none">
-          {narrows(inForce) ? m.discover_none_filtered() : m.overview_latest_none()}
+          {narrows(filters) ? m.discover_none_filtered() : m.overview_latest_none()}
         </p>
       {:else}
         <ul

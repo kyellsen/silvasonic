@@ -146,6 +146,34 @@ test("the next detections are read on demand and added to the list", async ({ pa
   await expect(page.getByRole("button", { name: "Show more" })).toHaveCount(0);
 });
 
+test("a drag of the confidence slider reads the list once, when it lets go", async ({ page }) => {
+  await playBack(page);
+  const lists: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/detections") lists.push(url.search);
+  });
+  await page.goto("/discover?range=season");
+  await expect(rows(page)).toHaveCount(season.length);
+  const slider = page.getByTestId("filter-confidence");
+  await slider.scrollIntoViewIfNeeded();
+  const box = await slider.boundingBox();
+  if (!box) throw new Error("the slider has no box");
+  const before = lists.length;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(box.x + 4, y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.75, y, { steps: 12 });
+  await page.mouse.up();
+  await expect(page).toHaveURL(/[?&]confidence=0\.\d+/);
+  const chosen = new URL(page.url()).searchParams.get("confidence");
+  await expect(slider).toHaveValue(String(chosen));
+  await expect(page.getByTestId("filter-confidence-value")).not.toHaveText("All");
+  // Some time for a late second request, which must not come.
+  await page.waitForTimeout(600);
+  expect(lists.slice(before)).toEqual([expect.stringContaining(`min_confidence=${chosen}`)]);
+});
+
 test("a range without detections says so", async ({ page }) => {
   await playBack(page);
   await page.goto("/discover?range=7d");
@@ -168,13 +196,14 @@ test("the least confidence is a slider from the station's floor, read once it re
   await expect(rows(page)).toHaveCount(season.length);
   const slider = page.getByTestId("filter-confidence");
   const value = page.getByTestId("filter-confidence-value");
-  // It starts at the analyzers' least confidence: below it nothing is stored.
+  // It starts at the analyzers' least confidence today.
   await expect(slider).toHaveAttribute("min", String(floor));
   await expect(slider).toHaveAttribute("step", "0.05");
   await expect(value).toHaveText("All");
   await expect(slider).toHaveAttribute("aria-valuetext", "All");
 
-  // Six steps by keyboard: the words follow each key, the list the last one.
+  // Six steps by keyboard: the words follow each key, the list the last one
+  // (that it is read once is the unit test's: slider.test.ts).
   const before = lists.length;
   const request = asked(page, "/detections", { min_confidence: "0.8" });
   await slider.focus();
@@ -183,7 +212,8 @@ test("the least confidence is a slider from the station's floor, read once it re
   await request;
   await expect(page).toHaveURL(/[?&]confidence=0\.8\b/);
   await expect(rows(page)).toHaveCount(season.filter((item) => item.confidence >= 0.8).length);
-  expect(lists.slice(before).filter((search) => search.includes("min_confidence"))).toHaveLength(1);
+  await expect(slider).toHaveValue("0.8");
+  expect(lists.slice(before).at(-1)).toContain("min_confidence=0.8");
 
   // Home is All again: the filter leaves the address and the request.
   const all = page.waitForRequest(
@@ -197,10 +227,15 @@ test("the least confidence is a slider from the station's floor, read once it re
   await expect(page).not.toHaveURL(/confidence=/);
   await expect(rows(page)).toHaveCount(season.length);
 
-  // Birds start at BirdNET's least confidence; a former step below it is All.
-  await page.goto("/discover?range=season&group=birds&confidence=0.5");
+  // Birds start at BirdNET's least confidence, a link below it keeps its value:
+  // older detections may lie there, from before the threshold was raised.
+  await page.goto("/discover?range=season&group=birds");
   await expect(slider).toHaveAttribute("min", String(birdsFloor));
-  await expect(value).toHaveText("All");
+  const older = asked(page, "/detections", { min_confidence: "0.5" });
+  await page.goto("/discover?range=season&group=birds&confidence=0.5");
+  await older;
+  await expect(slider).toHaveAttribute("min", "0.45");
+  await expect(value).toHaveText("50% and above");
   // A former step above it still works.
   await page.goto("/discover?range=season&confidence=0.9");
   await expect(slider).toHaveValue("0.9");

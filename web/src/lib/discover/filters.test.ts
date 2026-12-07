@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import {
   CONFIDENCE_MAX,
+  CONFIDENCE_STEP,
   categoryOf,
   confidenceFloor,
-  confidenceInForce,
+  confidenceStart,
   type Filters,
   filtersKey,
   groupOf,
@@ -177,11 +178,33 @@ describe("the least confidence", () => {
     expect(confidenceFloor(birds, "all")).toBe(0.65);
   });
 
-  it("asks for nothing at or below the floor, where the slider says All", () => {
-    expect(confidenceInForce(null, 0.65)).toBeNull();
-    expect(confidenceInForce(0.5, 0.65)).toBeNull();
-    expect(confidenceInForce(0.65, 0.65)).toBeNull();
-    expect(confidenceInForce(0.7, 0.65)).toBe(0.7);
-    expect(confidenceInForce(0.05, 0)).toBe(0.05);
+  it("rounds a floor near 0 down to 0 and one above the highest step to it", () => {
+    const low = { birdnet: { min_confidence: 0.03 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(low, "birds")).toBe(0);
+    const high = { birdnet: { min_confidence: 0.99 } } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(high, "birds")).toBe(CONFIDENCE_MAX);
+  });
+
+  it("starts at the floor, or one step below a chosen value at or under it", () => {
+    expect(confidenceStart(0.65, null)).toBe(0.65);
+    expect(confidenceStart(0.65, 0.8)).toBe(0.65);
+    // A link from before the threshold was raised keeps its value.
+    expect(confidenceStart(0.65, 0.5)).toBe(0.45);
+    expect(confidenceStart(0.65, 0.65)).toBe(0.6);
+    expect(confidenceStart(0, 0.05)).toBe(0);
+  });
+
+  it("reads a value with a trailing zero", () => {
+    expect(parse("confidence=0.50").confidence).toBe(0.5);
+  });
+
+  it("writes and reads every step unchanged", () => {
+    const steps = Math.round(CONFIDENCE_MAX / CONFIDENCE_STEP);
+    for (let step = 1; step <= steps; step += 1) {
+      const value = roundConfidence(step * CONFIDENCE_STEP);
+      const search = withFilters(new URLSearchParams(), { ...NO_FILTERS, confidence: value });
+      expect(search.get("confidence")).toMatch(/^0\.\d{1,2}$/);
+      expect(parse(search.toString()).confidence).toBe(value);
+    }
   });
 });
