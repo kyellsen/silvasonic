@@ -2,7 +2,7 @@
 
 > **Service:** Web-Interface · **Tier:** 1 (Infrastructure)
 >
-> **Prototype:** The [web-mock](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md) service (v0.2.0 until its retirement on 2026-12-06, code at tag `v0.9.0`) implemented the complete UI shell with mock data and served as a **living UX specification**. All page layouts, navigation patterns, and interaction flows are prototypically implemented there — they are more illustrative than prose descriptions.
+> **Prototype:** The [web-mock](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md) service (v0.2.0 until its retirement on 2026-12-07, code at tag `v0.9.0`) implemented the complete UI shell with mock data and served as a **living UX specification**. All page layouts, navigation patterns, and interaction flows are prototypically implemented there — they are more illustrative than prose descriptions.
 >
 > **UX Concept:** [docs/services/web_interface.md](../services/web_interface.md) — Layout, Routing Rulebook, Action Risk Classification, Page Blueprints, Migration Path.
 

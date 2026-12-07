@@ -25,7 +25,7 @@ To satisfy **Data Capture Integrity**, the system employs a **Hybrid Architectur
 
 **Philosophy:** Responsiveness for the User Interface. Best-effort, but reliable in practice (Redis is as stable as the database on this hardware).
 
-*   **Service Heartbeats → UI Service:** Every service publishes periodic heartbeats to Redis. The development mock `web-mock` read them with the **Read + Subscribe Pattern** until it was retired on 2026-12-06; AS-IS the API reads each service's latest status (ADR-0041), and TO-BE it is the subscriber and clients get the status from it (see §4).
+*   **Service Heartbeats → UI Service:** Every service publishes periodic heartbeats to Redis. The development mock `web-mock` read them with the **Read + Subscribe Pattern** until it was retired on 2026-12-07; AS-IS the API reads each service's latest status (ADR-0041), and TO-BE it is the subscriber and clients get the status from it (see §4).
 *   **Service Control → DB + Nudge:** The UI Service writes desired state changes to the database (e.g., `enabled=false`). A simple `PUBLISH silvasonic:nudge "reconcile"` wakes the Controller to act immediately. See [ADR-0017](../adr/0017-service-state-management.md).
 
 > [!IMPORTANT]
@@ -82,7 +82,7 @@ Services are identified by a combination of `service` (type) and `instance_id` (
 
 ## 4. Read + Subscribe Pattern
 
-The subscriber uses a two-step pattern to ensure no heartbeats are missed. **AS-IS**, nothing subscribes: the subscriber was `web-mock`, retired on 2026-12-06. **TO-BE**, it is the API ([ADR-0032](../adr/0032-api-first-station-contract.md)): it reads and subscribes on the station and passes status on to its clients as Server-Sent Events; no client reads Redis itself.
+The subscriber uses a two-step pattern to ensure no heartbeats are missed. **AS-IS**, nothing subscribes: the subscriber was `web-mock`, retired on 2026-12-07. **TO-BE**, it is the API ([ADR-0032](../adr/0032-api-first-station-contract.md)): it reads and subscribes on the station and passes status on to its clients as Server-Sent Events; no client reads Redis itself.
 
 ```
 1. On page load:   KEYS silvasonic:status:*  →  read all current statuses

@@ -688,15 +688,20 @@
       changed_when: true
       failed_when: false
 
-    # R11 retired the development mock web-mock (2026-12-06); no ref after
+    # R11 retired the development mock web-mock (2026-12-07); no ref after
     # v0.9.1 has it in compose.yml. The old ref's `just stop` takes its
     # container down with the rest, but a stop that failed, or a station that
     # was at such a ref once, can leave it behind, and `compose down` of a ref
     # without it never touches it again. Removed by name: whatever is left of
-    # it, running or not, goes before the new stack starts.
+    # it, running or not, goes before the new stack starts. The old Gateway
+    # was created with `--requires` on it (podman-compose turns depends_on
+    # into that), and Podman refuses to remove a container others require,
+    # `--force` or not: `--depend` removes such a Gateway with it, which the
+    # new `just start` creates again. Tried with Podman 6.2 and
+    # podman-compose 1.6 on 2026-12-07: without `--depend` exit 125.
     - name: Remove the container of the retired web-mock
       ansible.builtin.command:
-        argv: [podman, rm, --force, --ignore, silvasonic-web-mock]
+        argv: [podman, rm, --force, --ignore, --depend, silvasonic-web-mock]
       register: silvasonic_web_mock_removed
       changed_when: silvasonic_web_mock_removed.stdout | length > 0
 

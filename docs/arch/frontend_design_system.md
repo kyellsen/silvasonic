@@ -1,6 +1,6 @@
 # UI, UX & Design System
 
-> **Status:** Application TO-BE per [ADR-0036](../adr/0036-svelte-spa-frontend.md) · `web-mock` retired 2026-12-06 · **Last Updated:** 2026-12-02
+> **Status:** Application TO-BE per [ADR-0036](../adr/0036-svelte-spa-frontend.md) · `web-mock` retired 2026-12-07 · **Last Updated:** 2026-12-07
 
 This document defines the Silvasonic UI design system and usage guidelines.
 It is referenced by [ADR-0021](../adr/0021-frontend-design-system.md), which

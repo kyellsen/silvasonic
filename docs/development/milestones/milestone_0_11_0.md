@@ -98,7 +98,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [x] Remove `web-mock` from compose and the Gateway (ADR-0036): retired on 2026-12-06 (R11), the package, its image and its route included; the Gateway no longer waits for it. The Live and Environment pages are placeholders yet; a placeholder in the app is more honest than mock data beside it
+- [x] Remove `web-mock` from compose and the Gateway (ADR-0036): retired on 2026-12-07 (R11), the package, its image and its route included; the Gateway no longer waits for it. The Live and Environment pages are placeholders yet; a placeholder in the app is more honest than mock data beside it
 
 ---
 

@@ -1,7 +1,7 @@
 # Web Interface
 
 > **Status:** partial — v0.11.0 ([Milestone](../development/milestones/milestone_0_11_0.md)); what is built: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md) · **Served by:** the Gateway, as static files; no container and no port of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md))
-> **Prototype:** The `web-mock` service (v0.2.0 until its retirement on 2026-12-06) implemented the full UI shell with mock data; its code is kept at tag `v0.9.0`. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md).
+> **Prototype:** The `web-mock` service (v0.2.0 until its retirement on 2026-12-07) implemented the full UI shell with mock data; its code is kept at tag `v0.9.0`. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md).
 
 The Web-Interface is the local management console for the Silvasonic recording station. It provides a real-time system dashboard, device management, service configuration, and live audio monitoring — all from a browser, without SSH.
 
@@ -136,7 +136,7 @@ Updates require REC = IDLE.
 
 ## 5. Migration Path: Web-Mock → Web-Interface
 
-The former path — clone `web-mock` and replace its mock data route by route — is void under [ADR-0036](../adr/0036-svelte-spa-frontend.md); the application is built anew, and `web-mock` was retired on 2026-12-06 ([Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 7).
+The former path — clone `web-mock` and replace its mock data route by route — is void under [ADR-0036](../adr/0036-svelte-spa-frontend.md); the application is built anew, and `web-mock` was retired on 2026-12-07 ([Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 7).
 
 ---
 

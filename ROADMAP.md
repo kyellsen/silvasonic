@@ -78,7 +78,7 @@ A review of the whole system on 2026-12-06 named where interfaces and data struc
 | The resource limits of the Tier 2 services in one place, sized for a station with 4 GB RAM | Eleven differences between the Controller and `compose.yml`; four services without a memory limit (ADR-0020) | **TO-BE,** next |
 | The rules of a recording's state in one module of core, and a reconciliation at start that makes a booked but empty file honest | A recording listed as complete whose file is empty after a power cut | **TO-BE,** with the Recorder's durable segments |
 | Segment name and workspace layout as one module of core | The name is built and parsed in several services; a microphone's workspace name holds its profile | **TO-BE,** before 2027-01-01 |
-| The development tools: `db-viewer` read-only, `web-mock` retired | Free SQL on a writing session, started by default | **AS-IS:** `web-mock` is retired (2026-12-06): no station starts it, and the Gateway no longer waits for it. **TO-BE:** `db-viewer` read-only |
+| The development tools: `db-viewer` read-only, `web-mock` retired | Free SQL on a writing session, started by default | **AS-IS:** `web-mock` is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. **TO-BE:** `db-viewer` read-only |
 | One base package for the analysis workers, `silvasonic.analysis` | BirdNET and bats repeat loop, claim and result writing | **TO-BE,** with the bats trigger |
 | A typed schema for the heartbeat's status | Each reader parses the status by hand | **TO-BE,** with status without Redis (ADR-0041, v0.10.0) |
 | A register of the modules, a slimmer core, the Janitor split by task | — | **TO-BE,** after 2027-01-01 |
