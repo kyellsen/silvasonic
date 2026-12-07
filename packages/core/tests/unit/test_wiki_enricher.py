@@ -1275,11 +1275,32 @@ class PlayedWikimedia:
     PICTURE = b"\xff\xd8greenfinch-960"
     SMALL_PICTURE = b"\xff\xd8greenfinch-330"
 
-    def __init__(self, *, original_width: int = 3508) -> None:
-        """Serve the greenfinch; thumbnails wider than ``original_width`` get 400."""
+    def __init__(
+        self,
+        *,
+        original_width: int = 3508,
+        report_width: bool = True,
+        status: dict[int, int] | None = None,
+    ) -> None:
+        """Serve the greenfinch; thumbnails wider than ``original_width`` get 400.
+
+        ``report_width`` puts the original's width into the summary;
+        ``status`` answers a thumbnail width with that HTTP status instead.
+        """
         self.original_width = original_width
+        self.report_width = report_width
+        self.status = status or {}
         self.requests: list[httpx.URL] = []
         self.real_client = httpx.AsyncClient
+
+    @property
+    def picture_requests(self) -> list[str]:
+        """Requests to the picture hosts, in order."""
+        return [
+            str(url)
+            for url in self.requests
+            if url.host.endswith("wikimedia.org") and url.host != "commons.wikimedia.org"
+        ]
 
     def client(self, **kwargs: Any) -> httpx.AsyncClient:
         return self.real_client(transport=httpx.MockTransport(self.answer), **kwargs)
@@ -1294,7 +1315,10 @@ class PlayedWikimedia:
                     "extract": "The European greenfinch is a small passerine bird.",
                     "description": "Species of bird",
                     "thumbnail": {"source": GREENFINCH_THUMB, "width": 330},
-                    "originalimage": {"source": GREENFINCH_ORIGINAL, "width": 3508},
+                    "originalimage": {
+                        "source": GREENFINCH_ORIGINAL,
+                        **({"width": self.original_width} if self.report_width else {}),
+                    },
                     "content_urls": {
                         "desktop": {"page": f"https://{url.host}/wiki/European_greenfinch"}
                     },
@@ -1332,6 +1356,8 @@ class PlayedWikimedia:
             )
         if url.host in ("upload.wikimedia.org", "thumb.wikimedia.org"):
             width = int(url.path.rsplit("/", 1)[-1].split("px-", 1)[0])
+            if width in self.status:
+                return httpx.Response(self.status[width], text="<html>Busy</html>")
             if width not in (330, 500, 960, 1280) or width > self.original_width:
                 return httpx.Response(400, text="<html>Bad request</html>")
             picture = self.PICTURE if width == 960 else self.SMALL_PICTURE
@@ -1374,7 +1400,7 @@ class TestPictureFromRestApiAnswers:
     async def test_original_narrower_than_960_px_takes_the_articles_thumbnail(
         self, tmp_path: Path
     ) -> None:
-        """Wikimedia renders no thumbnail wider than the original: 400, then the article's own."""
+        """The summary says the original is 600 px wide: no 960 px rendering is asked for."""
         wikimedia = PlayedWikimedia(original_width=600)
 
         db = await self._enrich(tmp_path, wikimedia)
@@ -1382,4 +1408,102 @@ class TestPictureFromRestApiAnswers:
         (write,) = db.writes
         assert write["image_path"] == "wiki/img/chloris-chloris.jpg"
         assert (tmp_path / "wiki/img/chloris-chloris.jpg").read_bytes() == wikimedia.SMALL_PICTURE
-        assert str(wikimedia.requests[-1]) == GREENFINCH_THUMB.split("?", 1)[0]
+        assert wikimedia.picture_requests == [GREENFINCH_THUMB.split("?", 1)[0]]
+
+    async def test_refused_960_px_rendering_takes_the_articles_thumbnail(
+        self, tmp_path: Path
+    ) -> None:
+        """No width in the summary: Wikimedia's 400 for the upscale, then the article's own."""
+        wikimedia = PlayedWikimedia(original_width=600, report_width=False)
+
+        await self._enrich(tmp_path, wikimedia)
+
+        assert (tmp_path / "wiki/img/chloris-chloris.jpg").read_bytes() == wikimedia.SMALL_PICTURE
+        assert wikimedia.picture_requests == [GREENFINCH_960, GREENFINCH_THUMB.split("?", 1)[0]]
+
+    @pytest.mark.parametrize("status_code", [429, 503])
+    async def test_960_px_rendering_not_now_takes_the_articles_thumbnail(
+        self, tmp_path: Path, status_code: int
+    ) -> None:
+        """A rate limit or server error on one rendering does not hold up the picture."""
+        wikimedia = PlayedWikimedia(status={960: status_code})
+
+        db = await self._enrich(tmp_path, wikimedia)
+
+        (write,) = db.writes
+        assert write["image_license"] == "CC BY 4.0"
+        assert (tmp_path / "wiki/img/chloris-chloris.jpg").read_bytes() == wikimedia.SMALL_PICTURE
+        assert wikimedia.picture_requests == [GREENFINCH_960, GREENFINCH_THUMB.split("?", 1)[0]]
+
+    async def test_every_rendering_not_now_is_unreachable_and_keeps_the_text(
+        self, tmp_path: Path
+    ) -> None:
+        """Nothing came through for now: the texts are written, the lookup does not count."""
+        wikimedia = PlayedWikimedia(status={960: 503, 330: 429})
+        db = FakeDatabase(_species_row("chloris-chloris", scientific_name="Chloris chloris"))
+
+        with (
+            patch("silvasonic.core.enrichment.wiki_enricher.get_session", side_effect=db.session),
+            patch.object(wiki_enricher.httpx, "AsyncClient", new=wikimedia.client),
+            pytest.raises(WikiUnreachableError, match="429"),
+        ):
+            await _lookup(GREENFINCH, tmp_path)
+
+        (write,) = db.writes
+        assert "image_path" not in write
+        assert write["descriptions"]["en"].startswith("The European greenfinch")
+        assert not (tmp_path / "wiki/img").exists() or not any((tmp_path / "wiki/img").iterdir())
+        assert "chloris-chloris" not in wiki_enricher._next_attempt
+
+
+@pytest.mark.unit
+class TestCandidatesAndHosts:
+    """Which URLs count as Commons files, and which renderings are tried."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            # Userinfo naming the Commons host, the real host elsewhere
+            "https://upload.wikimedia.org@evil.example/wikipedia/commons/a/a9/X.jpg",
+            # Look-alike hosts
+            "https://upload.wikimedia.org.evil.example/wikipedia/commons/a/a9/X.jpg",
+            "https://upload.wikimedia.org./wikipedia/commons/a/a9/X.jpg",
+            "https://commons.wikimedia.org/wikipedia/commons/a/a9/X.jpg",
+            # Dot segments and hash directories that are none
+            "https://upload.wikimedia.org/wikipedia/commons/../a/a9/X.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/../../en/X.jpg/960px-X.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/X.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/g/gg/X.jpg",
+        ],
+    )
+    def test_no_commons_file(self, url: str) -> None:
+        assert not wiki_enricher._is_commons(url)
+        assert _commons_file_name(url) is None
+
+    def test_userinfo_and_port_are_dropped_from_what_is_requested(self) -> None:
+        url = "http://someone@UPLOAD.wikimedia.org:8443/wikipedia/commons/a/a9/X.jpg?x=1"
+        assert _commons_file_name(url) == "File:X.jpg"
+        assert _make_thumb_url(url) == (
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/X.jpg/960px-X.jpg"
+        )
+
+    def test_thumbnail_of_another_file_is_never_a_candidate(self) -> None:
+        """The attribution read is that of the original; another file's picture would wear it."""
+        source = {
+            "original_image_url": f"{COMMONS_IMAGE}{UTM}thumbnail_unscaled",
+            "original_image_width": 400,
+            "thumbnail_url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b1/"
+            f"Other.jpg/330px-Other.jpg{UTM}thumbnail",
+        }
+        assert wiki_enricher._download_candidates(source) == []
+
+    def test_wide_original_tries_960_px_then_the_articles_thumbnail(self) -> None:
+        source = {
+            "original_image_url": GREENFINCH_ORIGINAL,
+            "original_image_width": 3508,
+            "thumbnail_url": GREENFINCH_THUMB,
+        }
+        assert wiki_enricher._download_candidates(source) == [
+            GREENFINCH_960,
+            GREENFINCH_THUMB.split("?", 1)[0],
+        ]
