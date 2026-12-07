@@ -728,19 +728,16 @@ class TestCommonNamesOnLoad:
 
     async def test_the_rows_of_the_model_label_set(self, service: BirdNETService) -> None:
         with (
-            patch("silvasonic.birdnet.service.get_session") as session,
             patch(
                 "silvasonic.birdnet.service.add_missing_common_names",
                 new=AsyncMock(return_value=3),
             ) as add,
             capture_logs() as logs,
         ):
-            session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
-            session.return_value.__aexit__ = AsyncMock(return_value=False)
             await service._add_missing_common_names(BIRDNET_V2_4, self._table())
 
         assert add.await_args is not None
-        assert add.await_args.args[2] == BIRDNET_V2_4.acoustic.label_set
+        assert add.await_args.args[1] == BIRDNET_V2_4.acoustic.label_set
         (event,) = [e for e in logs if e["event"] == "birdnet.common_names_added"]
         assert event["species"] == 3
 
@@ -749,7 +746,7 @@ class TestCommonNamesOnLoad:
     ) -> None:
         with (
             patch(
-                "silvasonic.birdnet.service.get_session",
+                "silvasonic.birdnet.service.add_missing_common_names",
                 side_effect=OperationalError("UPDATE", {}, Exception("database is locked")),
             ),
             capture_logs() as logs,

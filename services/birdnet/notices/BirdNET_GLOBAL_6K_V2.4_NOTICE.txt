@@ -1,0 +1,34 @@
+BirdNET Global 6K V2.4: model and label files in this directory
+================================================================
+
+Files
+  BirdNET_GLOBAL_6K_V2.4_*                 the classifier, the meta-model (range
+                                           model) and the English label file,
+                                           from the birdnetlib wheel on PyPI
+  BirdNET_GLOBAL_6K_V2.4_Labels_<lang>.txt the common names in 37 languages,
+                                           BirdNET-Analyzer v2.4.0, commit
+                                           63871af6de567e1f12b86d2b7dec9f2d31aad90f,
+                                           birdnet_analyzer/labels/V2.4/
+
+Authors
+  BirdNET, by the K. Lisa Yang Center for Conservation Bioacoustics at the
+  Cornell Lab of Ornithology and Chemnitz University of Technology
+  (Stefan Kahl, Connor M. Wood, Maximilian Eibl, Holger Klinck),
+  https://github.com/birdnet-team/BirdNET-Analyzer
+
+Cite
+  Kahl, S., Wood, C. M., Eibl, M., & Klinck, H. (2021). BirdNET: A deep
+  learning solution for avian diversity monitoring. Ecological Informatics,
+  61, 101236. https://doi.org/10.1016/j.ecoinf.2021.101236
+
+Licence
+  The models and their label files are licensed under the Creative Commons
+  Attribution-NonCommercial-ShareAlike 4.0 International License
+  (CC BY-NC-SA 4.0), https://creativecommons.org/licenses/by-nc-sa/4.0/
+  The code of BirdNET-Analyzer is under the MIT License; none of it is in
+  this image.
+
+Changes
+  None: the files are shipped as published, each checked against its
+  SHA-256.  Silvasonic reads a common name that only repeats the English one
+  as no name in that language.

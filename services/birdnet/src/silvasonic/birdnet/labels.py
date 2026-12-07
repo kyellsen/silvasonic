@@ -145,13 +145,21 @@ def v24_language_tag(file_name: str) -> str:
 
 
 def name_pins(resource: str) -> dict[str, str]:
-    """The SHA-256 of each label file a package resource in ``sha256sum`` format pins."""
-    text = (resources.files("silvasonic.birdnet") / resource).read_text(encoding="utf-8")
-    pins: dict[str, str] = {}
-    for line in text.splitlines():
-        if line.strip():
-            digest, name = line.split(maxsplit=1)
-            pins[name.strip()] = digest
+    """The SHA-256 of each label file a package resource in ``sha256sum`` format pins.
+
+    A resource that is missing or malformed (a packaging mistake) costs the
+    names, never the model: it is logged, and no file is pinned.
+    """
+    try:
+        text = (resources.files("silvasonic.birdnet") / resource).read_text(encoding="utf-8")
+        pins: dict[str, str] = {}
+        for line in text.splitlines():
+            if line.strip():
+                digest, name = line.split(maxsplit=1)
+                pins[name.strip()] = digest
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log.error("birdnet.common_names_skipped", pins=resource, reason=str(exc)[:200])
+        return {}
     return pins
 
 
