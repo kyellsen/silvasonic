@@ -3,6 +3,8 @@
 ## Status
 Accepted
 
+> **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
+
 ## Context
 As the Silvasonic system expands with Tier 2 analysis containers (e.g., BirdNET, BatDetect, Weather), the Controller must orchestrate their lifecycle (starting and stopping). Originally, container orchestration was tightly coupled to hardware devices (`MicrophoneStateEvaluator`), which yields a `Tier2ServiceSpec` for each enrolled microphone. 
 
