@@ -26,7 +26,13 @@ from silvasonic.birdnet.engine import (
 )
 from silvasonic.birdnet.labels import LabelTable, read_label_table
 from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
-from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species, v24_label
+from silvasonic.birdnet.species import (
+    ModelLabel,
+    add_missing_common_names,
+    label_species_id,
+    register_species,
+    v24_label,
+)
 from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
@@ -680,7 +686,30 @@ class BirdNETService(SilvaService):
         self.label_table = table
         self.range_model = None  # loaded with the first species mask
         log.info("birdnet.model_loaded", model=key, classes=len(table.labels))
+        await self._add_missing_common_names(model, table)
         return engine, table.names
+
+    async def _add_missing_common_names(self, model: BirdnetModel, table: LabelTable) -> None:
+        """Give the species rows of the model's label set the languages they lack.
+
+        Once per load: a read without the write lock, then short write
+        transactions for the rows that gain a name only.  A failure costs
+        the names only, never the model: it is logged, and the next load
+        tries again.
+        """
+        label_set = model.acoustic.label_set
+        try:
+            added = await add_missing_common_names(table.labels, label_set)
+        except Exception as exc:
+            log.warning(
+                "birdnet.common_names_not_added",
+                label_set=label_set,
+                error=str(exc)[:200],
+                error_type=type(exc).__name__,
+            )
+            return
+        if added:
+            log.info("birdnet.common_names_added", label_set=label_set, species=added)
 
     async def _register_models(self, model: BirdnetModel) -> None:
         """Register the model's rows, waiting out a database that is not available.

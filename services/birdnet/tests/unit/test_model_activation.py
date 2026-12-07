@@ -28,6 +28,7 @@ from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScores
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from silvasonic.test_utils.loops import budgeted
 from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 LABEL_FIXTURES = Path(__file__).parent.parent / "fixtures" / "labels"
 
@@ -714,3 +715,44 @@ class TestLockedDatabaseAtRegistration:
 
         model_registration.assert_awaited_once()
         assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestCommonNamesOnLoad:
+    """A load adds missing languages to the species rows; a failure costs only the names."""
+
+    @staticmethod
+    def _table() -> Any:
+        return SimpleNamespace(labels=())
+
+    async def test_the_rows_of_the_model_label_set(self, service: BirdNETService) -> None:
+        with (
+            patch(
+                "silvasonic.birdnet.service.add_missing_common_names",
+                new=AsyncMock(return_value=3),
+            ) as add,
+            capture_logs() as logs,
+        ):
+            await service._add_missing_common_names(BIRDNET_V2_4, self._table())
+
+        assert add.await_args is not None
+        assert add.await_args.args[1] == BIRDNET_V2_4.acoustic.label_set
+        (event,) = [e for e in logs if e["event"] == "birdnet.common_names_added"]
+        assert event["species"] == 3
+
+    async def test_a_database_error_is_logged_and_the_load_goes_on(
+        self, service: BirdNETService
+    ) -> None:
+        with (
+            patch(
+                "silvasonic.birdnet.service.add_missing_common_names",
+                side_effect=OperationalError("UPDATE", {}, Exception("database is locked")),
+            ),
+            capture_logs() as logs,
+        ):
+            await service._add_missing_common_names(BIRDNET_V2_4, self._table())
+
+        (event,) = [e for e in logs if e["event"] == "birdnet.common_names_not_added"]
+        assert event["log_level"] == "warning"
+        assert event["error_type"] == "OperationalError"
