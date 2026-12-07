@@ -134,7 +134,6 @@ jobs:
           SILVASONIC_REDIS_URL=redis://localhost:6379/0
           SILVASONIC_CONTROLLER_PORT=9100
           SILVASONIC_PROCESSOR_PORT=9200
-          SILVASONIC_WEB_MOCK_PORT=8001
           SILVASONIC_HW_PRIMARY_PROFILE=ultramic_384_evo
           ENVEOF
           # Strip leading whitespace from each line (YAML indentation artifact)

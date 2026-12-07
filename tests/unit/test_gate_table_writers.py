@@ -103,9 +103,6 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
 #: gone fails test_every_listed_writer_still_writes: the work that removes
 #: a writer strikes its line here, and nothing else.
 DEVIATIONS: dict[tuple[str, str], str] = {
-    ("settings", "web_mock.__main__"): (
-        "the development mock saves settings of its own. Falls when web-mock is retired (R11)."
-    ),
     (ANY_TABLE, "db_viewer.__main__"): (
         "the development viewer passes SQL typed into a form to its session; R11 "
         "opens that session read-only, so SQLite refuses a write, but the scan "

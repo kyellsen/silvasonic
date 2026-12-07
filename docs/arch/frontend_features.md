@@ -2,7 +2,7 @@
 
 > **Status:** TO-BE — Feature list of all planned user actions and views.
 >
-> **References:** [Web-Interface Service Spec](../services/web_interface.md), [Web-Mock README](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md), [User Stories](../user_stories/../services/web_interface.md)
+> **References:** [Web-Interface Service Spec](../services/web_interface.md), [Web-Mock README](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md), [User Stories](../user_stories/../services/web_interface.md)
 
 ---
 
