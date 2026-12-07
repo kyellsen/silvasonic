@@ -290,10 +290,16 @@ def _with_runtime_status(
 # OOM score is a fixed architectural constant (ADR-0020), not configurable.
 _RECORDER_OOM_SCORE_ADJ = -999  # Protected: OOM Killer kills this LAST
 
-# What SILVASONIC_RECORDER_MEMORY_LIMIT accepts: whole MiB or GiB, as in the
-# way back "512m", and not below the floor (ADR-0020 §2.1).
-_MEMORY_LIMIT_RE = re.compile(r"^\d+[mMgG]$")
+# What SILVASONIC_RECORDER_MEMORY_LIMIT accepts: whole MiB or GiB in ASCII
+# digits, as in the way back "512m", between the floor and the ceiling
+# (ADR-0020 §2.1).  The ceiling keeps the byte count far inside Podman's int64.
+_MEMORY_LIMIT_RE = re.compile(r"[0-9]+[mMgG]")
 _RECORDER_MEMORY_FLOOR_MIB = 128
+_RECORDER_MEMORY_CEILING_MIB = 4096
+
+# Invalid values already logged by this process: the spec is built for every
+# microphone in every reconcile cycle, once a second.
+_REPORTED_INVALID: set[str] = set()
 
 
 def _mib(limit: str) -> int:
@@ -337,17 +343,29 @@ class RecorderEnvConfig(BaseSettings):
         hand.  ``512`` (bytes, below Podman's minimum), ``512 m`` or ``0.5``
         would fail every Recorder's create, after the drift check has removed
         the running ones.  A start never fails for this variable: the value is
-        logged as an error and the default runs.
+        logged as an error, once per value and process, and the default runs.
         """
         default = cls.model_fields["RECORDER_MEMORY_LIMIT"].default
-        if _MEMORY_LIMIT_RE.match(value) and _mib(value) >= _RECORDER_MEMORY_FLOOR_MIB:
+        if (
+            _MEMORY_LIMIT_RE.fullmatch(value)
+            and _RECORDER_MEMORY_FLOOR_MIB <= _mib(value) <= _RECORDER_MEMORY_CEILING_MIB
+        ):
             return value
-        log.error(
-            "recorder.memory_limit_invalid",
-            value=value,
-            used=default,
-            expected=f"whole MiB or GiB such as 512m, at least {_RECORDER_MEMORY_FLOOR_MIB}m",
-        )
+        if value not in _REPORTED_INVALID:
+            _REPORTED_INVALID.add(value)
+            log.error(
+                "recorder.memory_limit_invalid",
+                value=value,
+                used=default,
+                expected=(
+                    f"whole MiB or GiB such as 512m, from {_RECORDER_MEMORY_FLOOR_MIB}m"
+                    f" to {_RECORDER_MEMORY_CEILING_MIB // 1024}g"
+                ),
+                consequence=(
+                    f"every Recorder runs with {default}; one that ran with another"
+                    " limit is recreated with it"
+                ),
+            )
         return default
 
 

@@ -32,6 +32,7 @@ _ADR = _ROOT / "docs" / "adr" / "0020-resource-limits-qos.md"
 #: profile and every one whose profile is here (``station.yml``,
 #: ``silvasonic_profiles``; ``fleet`` with a fleet server's address).  The
 #: developer database viewer's profile is not among them.
+#: ``TestTheStationsProfiles`` binds the set to the play.
 _STATION_PROFILES = {"managed", "fleet"}
 #: A one-shot.  On a fresh start it ends before the services it precedes; on
 #: an update or a rollout it runs beside the old stack (``just update``, the
@@ -162,14 +163,37 @@ class TestDefaultStationFitsFourGigabytes:
         )
 
 
+def _station_tasks() -> list[dict[str, Any]]:
+    (play,) = yaml.safe_load(_STATION_PLAY.read_text(encoding="utf-8"))
+    return play["tasks"]
+
+
+@pytest.mark.unit
+class TestTheStationsProfiles:
+    """The budget counts the services of the profiles the play turns on, no more, no fewer."""
+
+    def test_the_budget_knows_every_profile_of_the_play(self) -> None:
+        (expression,) = [
+            task["vars"]["silvasonic_profiles"]
+            for task in _station_tasks()
+            if "silvasonic_profiles" in task.get("vars", {})
+        ]
+        # A Jinja list expression: ['managed'] + (['fleet'] if ... else []).
+        named = set(re.findall(r"\[\s*'([^']+)'\s*\]", expression))
+
+        assert named, f"no profile found in {expression!r}"
+        assert named == _STATION_PROFILES
+
+
 @pytest.mark.unit
 class TestTheStationPlaysMigrateStep:
     """The play runs the migrate step itself, beside the old stack, with compose.yml's limits."""
 
     def test_its_limits_are_the_migrate_services(self) -> None:
-        (play,) = yaml.safe_load(_STATION_PLAY.read_text(encoding="utf-8"))
         tasks = [
-            task for task in play["tasks"] if "podman" in str(task.get("ansible.builtin.command"))
+            task
+            for task in _station_tasks()
+            if "podman" in str(task.get("ansible.builtin.command"))
         ]
         (step,) = [task for task in tasks if "silvasonic-database-migrate-preflight" in str(task)]
         argv = step["ansible.builtin.command"]["argv"]
