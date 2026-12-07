@@ -111,7 +111,7 @@
   "diagnostics_time": "Uhr der Station",
   "diagnostics_uptime": "Laufzeit",
   "discover_confidence": "Mindestkonfidenz",
-  "discover_confidence_any": "Jede",
+  "discover_confidence_all": "Alle",
   "discover_confidence_label": "Balkendiagramm der Erkennungen je Zehntel Konfidenz",
   "discover_confidence_mark": "{lower} bis {upper}: {count} Erkennungen",
   "discover_confidence_min": "ab {value}",

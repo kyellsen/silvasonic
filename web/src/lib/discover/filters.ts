@@ -3,6 +3,7 @@
 // them beside the time range, so a link reproduces the list and both shells
 // show the same one.
 import { oneOf, put, uuidOf } from "#lib/api/address.ts";
+import type { Schemas } from "#lib/api/client.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { type Params, rangeSearch } from "#lib/range/range.ts";
@@ -64,8 +65,58 @@ export function tabSearch(params: Params): string {
   return text === "" ? "" : `?${text}`;
 }
 
-/** The least confidences on offer; none means every detection. */
-export const CONFIDENCE_STEPS = [0.5, 0.7, 0.9] as const;
+/**
+ * The least confidence moves in steps of 5 %: an analyzer's confidence is no
+ * calibrated measure, and on a phone nobody hits 83 % on purpose. The address
+ * holds it as a fraction (`confidence=0.85`), as it held the former steps 0.5,
+ * 0.7 and 0.9, whose links still work.
+ */
+export const CONFIDENCE_STEP = 0.05;
+/** The highest least confidence on offer: above it hardly anything is left. */
+export const CONFIDENCE_MAX = 0.95;
+
+const STEPS_PER_ONE = Math.round(1 / CONFIDENCE_STEP);
+
+/** A confidence on the slider's steps, between 0 and the highest on offer. */
+export function roundConfidence(value: number): number {
+  const steps = Math.round(value * STEPS_PER_ONE);
+  return Math.min(Math.max(steps, 0), Math.round(CONFIDENCE_MAX * STEPS_PER_ONE)) / STEPS_PER_ONE;
+}
+
+/** A least confidence an address names: a step above 0 and up to the highest, else none. */
+function confidenceOf(text: string | null): number | null {
+  if (text === null || text.trim() === "") return null;
+  const value = Number(text);
+  if (!Number.isFinite(value) || value <= 0 || value > CONFIDENCE_MAX + 1e-9) return null;
+  const rounded = roundConfidence(value);
+  return Math.abs(rounded - value) < 1e-9 ? rounded : null;
+}
+
+/**
+ * Where the slider starts: the least confidence the station's analyzers keep
+ * (settings `birdnet` and `bats`, `min_confidence`), as nothing below it is
+ * stored and a range that is always empty only confuses. For all groups the
+ * lower of the two; without settings, 0. Rounded down to a step, so the
+ * slider's steps stay whole.
+ */
+export function confidenceFloor(settings: Schemas["Settings"] | null, group: Group): number {
+  const birds = settings?.birdnet?.min_confidence;
+  const bats = settings?.bats?.min_confidence;
+  const kept = group === "birds" ? [birds] : group === "bats" ? [bats] : [birds, bats];
+  const known = kept.filter((value): value is number => typeof value === "number");
+  if (known.length === 0) return 0;
+  const lowest = Math.min(...known);
+  const steps = Math.floor(lowest * STEPS_PER_ONE + 1e-9);
+  return Math.min(Math.max(steps, 0) / STEPS_PER_ONE, CONFIDENCE_MAX);
+}
+
+/**
+ * The least confidence in force: none at or below the floor, where the slider
+ * stands at *All*, since the station keeps nothing below it.
+ */
+export function confidenceInForce(chosen: number | null, floor: number): number | null {
+  return chosen !== null && chosen > floor + 1e-9 ? chosen : null;
+}
 
 export const SORTS = ["newest", "oldest", "confidence"] as const;
 export type Sort = (typeof SORTS)[number];
@@ -100,12 +151,11 @@ const SLUG = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
 /** The filters an address names; anything unreadable is no filter. */
 export function parseFilters(params: Params): Filters {
   const species = params.get("species");
-  const confidence = Number(params.get("confidence"));
   return {
     group: groupOf(params),
     species: species !== null && species.length <= 100 && SLUG.test(species) ? species : null,
     microphone: uuidOf(params.get("microphone")),
-    confidence: (CONFIDENCE_STEPS as readonly number[]).includes(confidence) ? confidence : null,
+    confidence: confidenceOf(params.get("confidence")),
     sort: oneOf(SORTS, params.get("sort"), NO_FILTERS.sort),
   };
 }
