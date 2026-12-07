@@ -690,7 +690,10 @@ class BirdNETService(SilvaService):
         return engine, table.names
 
     async def _add_missing_common_names(self, model: BirdnetModel, table: LabelTable) -> None:
-        """Give the species rows of the model's label set the languages they lack.
+        """Give the species rows of the model's classes the languages they lack.
+
+        Matched by species, not by label set: a row V2.4 made gains V3.0's
+        languages (``species.add_missing_common_names``).
 
         Once per load: a read without the write lock, then short write
         transactions for the rows that gain a name only.  A failure costs
@@ -699,7 +702,7 @@ class BirdNETService(SilvaService):
         """
         label_set = model.acoustic.label_set
         try:
-            added = await add_missing_common_names(table.labels, label_set)
+            added = await add_missing_common_names(table.labels)
         except Exception as exc:
             log.warning(
                 "birdnet.common_names_not_added",

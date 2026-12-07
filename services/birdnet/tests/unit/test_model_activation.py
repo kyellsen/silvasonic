@@ -726,7 +726,7 @@ class TestCommonNamesOnLoad:
     def _table() -> Any:
         return SimpleNamespace(labels=())
 
-    async def test_the_rows_of_the_model_label_set(self, service: BirdNETService) -> None:
+    async def test_the_rows_of_the_models_classes(self, service: BirdNETService) -> None:
         with (
             patch(
                 "silvasonic.birdnet.service.add_missing_common_names",
@@ -737,9 +737,10 @@ class TestCommonNamesOnLoad:
             await service._add_missing_common_names(BIRDNET_V2_4, self._table())
 
         assert add.await_args is not None
-        assert add.await_args.args[1] == BIRDNET_V2_4.acoustic.label_set
+        assert add.await_args.args == ((),)
         (event,) = [e for e in logs if e["event"] == "birdnet.common_names_added"]
         assert event["species"] == 3
+        assert event["label_set"] == BIRDNET_V2_4.acoustic.label_set
 
     async def test_a_database_error_is_logged_and_the_load_goes_on(
         self, service: BirdNETService

@@ -193,7 +193,7 @@ class TestMissingCommonNames:
             v24_label(ROBIN),
             common_names={"en": "European Robin", "de": "Rotkehlchen"},
         )
-        return await add_missing_common_names([blackbird, robin], LABEL_SET)
+        return await add_missing_common_names([blackbird, robin])
 
     async def test_a_station_row_from_before_gains_its_names(self, station_db: Path) -> None:
         await check_database_connection()
@@ -268,7 +268,7 @@ class TestMissingCommonNames:
             await session.commit()
 
         with patch("silvasonic.birdnet.species.get_session", wraps=get_session) as write:
-            assert await add_missing_common_names(labels, LABEL_SET) == 300
+            assert await add_missing_common_names(labels) == 300
 
         assert write.call_count == 2
         async with get_session() as session:
@@ -285,7 +285,7 @@ class TestMissingCommonNames:
         blackbird = replace(v24_label(BLACKBIRD), common_names=NAMES)
 
         async with get_read_session() as session:
-            missing = await common_names_to_add(session, [blackbird], LABEL_SET)
+            missing = await common_names_to_add(session, [blackbird])
         assert missing == {"turdus-merula": {"de": "Amsel", "fr": "Merle noir"}}
         async with get_session() as session:
             row = await session.get(Species, "turdus-merula")
@@ -305,9 +305,8 @@ class TestMissingCommonNames:
             "fr": "Merle noir",
         }
 
-    async def test_rows_of_another_label_set_and_unknown_labels_stay(
-        self, station_db: Path
-    ) -> None:
+    async def test_a_row_of_another_label_set_gains_the_names(self, station_db: Path) -> None:
+        """Matched by species: a V3.0 row gains V2.4's languages, and the other way round."""
         await self._add(
             [
                 Species(
@@ -318,7 +317,22 @@ class TestMissingCommonNames:
                     scientific_name="Turdus merula",
                     common_names={"en": "Common Blackbird"},
                     descriptions={},
-                ),
+                )
+            ]
+        )
+
+        assert await self._run() == 1
+
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+        assert row is not None
+        assert row.common_names == {"en": "Common Blackbird", "de": "Amsel", "fr": "Merle noir"}
+        assert row.label_set == "birdnet-plus-3-0-global-10k", "the row keeps its origin"
+        assert row.label == "Turdus merula_Common Blackbird"
+
+    async def test_unknown_species_and_other_analyzers_stay(self, station_db: Path) -> None:
+        await self._add(
+            [
                 Species(
                     id="gun",
                     analyzer="birdnet",
@@ -326,6 +340,15 @@ class TestMissingCommonNames:
                     label="Gun_Gun",
                     scientific_name="Gun",
                     common_names={"en": "Gun"},
+                    descriptions={},
+                ),
+                Species(
+                    id="erithacus-rubecula",
+                    analyzer="bats",
+                    label_set="bats-test",
+                    label="Erithacus rubecula",
+                    scientific_name="Erithacus rubecula",
+                    common_names={"en": "Robin"},
                     descriptions={},
                 ),
             ]
@@ -337,4 +360,19 @@ class TestMissingCommonNames:
             rows = {
                 s.id: s.common_names for s in (await session.execute(select(Species))).scalars()
             }
-        assert rows == {"turdus-merula": {"en": "Common Blackbird"}, "gun": {"en": "Gun"}}
+        assert rows == {"gun": {"en": "Gun"}, "erithacus-rubecula": {"en": "Robin"}}
+
+    async def test_two_classes_of_one_species_the_first_names_count(self, station_db: Path) -> None:
+        await check_database_connection()
+        async with get_session() as session:
+            await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+            await session.commit()
+        first = replace(v24_label(BLACKBIRD), common_names={"de": "Amsel"})
+        second = replace(v24_label(BLACKBIRD), common_names={"de": "Schwarzdrossel", "fr": "Merle"})
+
+        assert await add_missing_common_names([first, second]) == 1
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+
+        assert row is not None
+        assert row.common_names == {"en": "Eurasian Blackbird", "de": "Amsel"}
