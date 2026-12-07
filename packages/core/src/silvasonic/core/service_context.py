@@ -5,7 +5,7 @@ This module solves the fundamental split between two service archetypes:
 - **Background workers** (Recorder, Controller, BirdNET, …): use :class:`SilvaService`.
   ``SilvaService`` owns the ``asyncio`` event loop and calls ``_main()`` directly.
 
-- **HTTP servers** (Web-Interface, Web-Mock, …): use FastAPI + Uvicorn.
+- **HTTP servers** (the API, …): use FastAPI + Uvicorn.
   Uvicorn owns the event loop; service infrastructure hooks in via ``lifespan``.
 
 Both archetypes share the **same infrastructure** (logging, health monitor,

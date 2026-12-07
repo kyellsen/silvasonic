@@ -77,7 +77,7 @@
 ### Acceptance Criteria
 
 - [x] Thresholds (Cleanup / Precaution / Emergency) and scan intervals can be changed in the settings.
-- [x] (via Web-Mock) After a change, the service is automatically restarted and applies the new values.
+- [ ] After a change, the service is automatically restarted and applies the new values. (met by web-mock until its retirement on 2026-12-07; not yet checked against the Station app)
 - [x] Sensible default values are pre-assigned out-of-the-box (thresholds and intervals see [Processor Service §5](../services/processor.md)).
 
 ### References
@@ -97,8 +97,8 @@
 
 ### Acceptance Criteria
 
-- [x] (via Web-Mock) The web interface displays the current data pipeline status (e.g., last capture, open backlog, storage utilization, current cleanup level).
-- [x] (via Web-Mock) The status updates in real-time as long as the station is reachable.
+- [ ] The web interface displays the current data pipeline status (e.g., last capture, open backlog, storage utilization, current cleanup level). (met by web-mock until its retirement on 2026-12-07; not yet checked against the Station app)
+- [ ] The status updates in real-time as long as the station is reachable. (met by web-mock until its retirement on 2026-12-07; not yet checked against the Station app)
 - [x] If the status transmission fails, the data pipeline still continues without disruption.
 
 ### References

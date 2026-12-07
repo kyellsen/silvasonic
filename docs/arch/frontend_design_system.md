@@ -1,6 +1,6 @@
 # UI, UX & Design System
 
-> **Status:** Application TO-BE per [ADR-0036](../adr/0036-svelte-spa-frontend.md) · `web-mock` AS-IS · **Last Updated:** 2026-12-02
+> **Status:** Application TO-BE per [ADR-0036](../adr/0036-svelte-spa-frontend.md) · `web-mock` retired 2026-12-07 · **Last Updated:** 2026-12-07
 
 This document defines the Silvasonic UI design system and usage guidelines.
 It is referenced by [ADR-0021](../adr/0021-frontend-design-system.md), which
@@ -17,10 +17,11 @@ Lucide, ECharts and Wavesurfer.js stay. The colour budget, the area colours and
 the chart rules are [ADR-0036](../adr/0036-svelte-spa-frontend.md)'s; the frame
 every page sits in is the [Shell and Interaction Model](web_interface_shell.md)'s.
 
-## `web-mock` (AS-IS)
+## `web-mock` (retired)
 
-Everything below describes `web-mock` as it is today. It is no longer the
-reference for the application's look and ends with `web-mock`
+Everything below describes `web-mock` as it was when R11 retired it on
+2026-12-06; its code is in the history (tag `v0.9.0`). It is no longer the
+reference for the application's look
 ([ADR-0036](../adr/0036-svelte-spa-frontend.md)).
 **Palette:** Oktett v3 · last updated 2026-03-10.
 

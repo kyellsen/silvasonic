@@ -60,7 +60,6 @@ SERVICES = frozenset(
         "fleet_agent",
         "processor",
         "recorder",
-        "web_mock",
     }
 )
 

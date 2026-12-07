@@ -43,4 +43,4 @@ The photos are not under the repository's licence.
 | --- | --- |
 | `webmock-designs/assets/hero_light.jpg`, `hero_dark.jpg`, `eiche.jpg`; `art/img/nordlicht-light.jpg`, `nordlicht-dark.jpg` | aurora photos by Jonatan Pie on Unsplash, under the [Unsplash License](https://unsplash.com/license). `eiche.jpg` is the same file as `hero_light.jpg` |
 | `webmock-designs/assets/habitat_buntspecht.jpg`; `art/img/arten-voegel.jpg` (same file) | Kyell Jensen Baumpflege |
-| `webmock-designs/assets/erithacus_rubecula.jpg`, `parus_major.jpg`, `turdus_merula.jpg` | the same files as in `services/web-mock/src/silvasonic/web_mock/static/img/birds/` |
+| `webmock-designs/assets/erithacus_rubecula.jpg`, `parus_major.jpg`, `turdus_merula.jpg` | the same files as in `services/web-mock/src/silvasonic/web_mock/static/img/birds/` at tag `v0.9.0` (web-mock was retired on 2026-12-06) |

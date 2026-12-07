@@ -36,7 +36,7 @@ OVERRIDE_FILE = "compose.override.yml"
 # and a tmpfs is empty after every boot. The Controller mounts the whole
 # directory and makes its own and the Tier 2 subdirectories itself.
 RUNTIME_VAR = "SILVASONIC_RUNTIME_PATH"
-RUNTIME_SUBDIRS = ("processor", "web-mock", "api", "fleet-agent")
+RUNTIME_SUBDIRS = ("processor", "api", "fleet-agent")
 
 
 def fleet_agent_runs() -> bool:

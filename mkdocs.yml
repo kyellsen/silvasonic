@@ -28,7 +28,6 @@ nav:
       - Database Service: services/database.md
       - Recorder Service: services/recorder.md
       - Redis Service: services/redis.md
-      - Web-Mock Service: services/web_mock.md
       - Processor Service: services/processor.md
       - Gateway Service: services/gateway.md
       - API Service: services/api.md
