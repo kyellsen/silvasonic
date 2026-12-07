@@ -48,7 +48,7 @@ A ref from before ADR-0039 has no migration step; the playbook skips step 2 for 
 
 There is no downgrade. To go back to a ref from before a migration, such as one from before `0002`, stop the stack and put the step's backup `silvasonic.db.pre-migration` in place of the database, delete its `-wal` and `-shm` files, then run the playbook with that ref ([`services/database/README.md`](../../services/database/README.md)).
 
-The play stops the stack only when the station's checkout is not at the ref, or a running container runs an image other than the ref's image for its service. A run that was stopped part-way is therefore finished by running the same command again, and a run against a station that already runs the ref completely leaves the Recorders alone.
+The play stops the stack only when the station's checkout is not at the ref, or a running container runs an image other than the ref's image for its service. A run that was stopped part-way is therefore finished by running the same command again, and a run against a station that already runs the ref completely leaves the Recorders alone. A container of the development mock `web-mock`, retired on 2026-12-06, is removed by name before the new stack starts, whatever stopped or failed to stop it.
 
 If the play fails after it has stopped the old stack, the station records nothing until the play has run again: fix the cause and run the same command. What can fail without the stack is checked before the stop (images present, database migrated, commit fetched); `just setup` of the new ref, which needs the network and free space, is not.
 

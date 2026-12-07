@@ -688,6 +688,18 @@
       changed_when: true
       failed_when: false
 
+    # R11 retired the development mock web-mock (2026-12-06); no ref after
+    # v0.9.1 has it in compose.yml. The old ref's `just stop` takes its
+    # container down with the rest, but a stop that failed, or a station that
+    # was at such a ref once, can leave it behind, and `compose down` of a ref
+    # without it never touches it again. Removed by name: whatever is left of
+    # it, running or not, goes before the new stack starts.
+    - name: Remove the container of the retired web-mock
+      ansible.builtin.command:
+        argv: [podman, rm, --force, --ignore, silvasonic-web-mock]
+      register: silvasonic_web_mock_removed
+      changed_when: silvasonic_web_mock_removed.stdout | length > 0
+
     # Only on the explicit switch, never by itself: the database and its
     # write-ahead files get a dated name in the same directory, and the stack
     # creates an empty database when it starts. Recordings are not touched;
