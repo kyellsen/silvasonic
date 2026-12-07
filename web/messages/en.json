@@ -111,7 +111,7 @@
   "diagnostics_time": "Station clock",
   "diagnostics_uptime": "Uptime",
   "discover_confidence": "Least confidence",
-  "discover_confidence_any": "Any",
+  "discover_confidence_all": "All",
   "discover_confidence_label": "Bar chart of detections per tenth of confidence",
   "discover_confidence_mark": "{lower} to {upper}: {count} detections",
   "discover_confidence_min": "{value} and above",
