@@ -28,6 +28,7 @@ from silvasonic.birdnet.labels import (
     v24_language_tag,
 )
 from silvasonic.birdnet.models import BIRDNET_V2_4, V24_COMMON_NAMES_COMMIT
+from silvasonic.birdnet.species import v24_non_birds
 from structlog.testing import capture_logs
 
 SERVICE = Path(__file__).resolve().parents[2]
@@ -97,6 +98,47 @@ class TestThePins:
         assert commit == V24_COMMON_NAMES_COMMIT
         assert "v24_common_names.sha256" in containerfile
         assert "sha256sum --check --strict" in containerfile
+
+    def test_a_stalled_download_fails_the_build_instead_of_hanging_it(self) -> None:
+        containerfile = (SERVICE / "Containerfile").read_text(encoding="utf-8")
+
+        (curl,) = re.findall(r"curl -[^\n]*", containerfile)
+        for flag in ("--connect-timeout", "--max-time", "--retry-all-errors"):
+            assert flag in curl
+
+    def test_the_image_carries_their_licence_and_attribution(self) -> None:
+        containerfile = (SERVICE / "Containerfile").read_text(encoding="utf-8")
+        notice = (SERVICE / "notices" / "BirdNET_GLOBAL_6K_V2.4_NOTICE.txt").read_text(
+            encoding="utf-8"
+        )
+
+        assert "notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt /app/models/" in containerfile
+        assert "https://creativecommons.org/licenses/by-nc-sa/4.0/" in notice
+        assert V24_COMMON_NAMES_COMMIT in notice
+
+    @pytest.mark.parametrize("content", [None, "0123abcd\n", b"\xff\xfe"])
+    def test_a_broken_pin_list_costs_the_names_never_the_model(
+        self, tmp_path: Path, content: str | bytes | None
+    ) -> None:
+        """A packaging mistake: the list missing, a line without a name, not UTF-8."""
+        if isinstance(content, str):
+            (tmp_path / "v24_common_names.sha256").write_text(content, encoding="utf-8")
+        elif content is not None:
+            (tmp_path / "v24_common_names.sha256").write_bytes(content)
+        (tmp_path / BIRDNET_V2_4.acoustic.labels.name).write_text(
+            "\n".join(ENGLISH) + "\n", encoding="utf-8"
+        )
+
+        v24_non_birds()  # cached before the package's resources are patched away
+        with (
+            patch("silvasonic.birdnet.labels.resources.files", return_value=tmp_path),
+            capture_logs() as logs,
+        ):
+            assert name_pins("v24_common_names.sha256") == {}
+            table = read_label_table(BIRDNET_V2_4, tmp_path)
+
+        assert table.labels[0].common_names == {"en": "Eurasian Blackbird"}
+        assert _events(logs, "birdnet.common_names_skipped")
 
     def test_only_v24_reads_them(self) -> None:
         assert BIRDNET_V2_4.common_name_pins == "v24_common_names.sha256"

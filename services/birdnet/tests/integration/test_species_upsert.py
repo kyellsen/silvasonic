@@ -9,16 +9,23 @@ start of the worker.
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from silvasonic.birdnet.species import add_missing_common_names, ensure_species, v24_label
+from silvasonic.birdnet.species import (
+    add_missing_common_names,
+    common_names_to_add,
+    ensure_species,
+    v24_label,
+    write_common_names,
+)
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.profiles import MicrophoneProfile
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.models.system import Microphone
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.test_utils.analysis_models import add_test_model
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -186,10 +193,7 @@ class TestMissingCommonNames:
             v24_label(ROBIN),
             common_names={"en": "European Robin", "de": "Rotkehlchen"},
         )
-        async with get_session() as session:
-            added = await add_missing_common_names(session, [blackbird, robin], LABEL_SET)
-            await session.commit()
-        return added
+        return await add_missing_common_names([blackbird, robin], LABEL_SET)
 
     async def test_a_station_row_from_before_gains_its_names(self, station_db: Path) -> None:
         await check_database_connection()
@@ -245,7 +249,61 @@ class TestMissingCommonNames:
             await session.commit()
 
         assert await self._run() == 2
-        assert await self._run() == 0
+        with patch("silvasonic.birdnet.species.get_session") as write:
+            assert await self._run() == 0
+        write.assert_not_called()  # no write transaction, so no write lock
+
+    async def test_many_rows_in_short_write_transactions(self, station_db: Path) -> None:
+        """Three hundred rows: two write transactions, none for the whole label set."""
+        labels = [
+            replace(
+                v24_label(f"Genus species{i}_Bird {i}"),
+                common_names={"en": f"Bird {i}", "de": f"Vogel {i}"},
+            )
+            for i in range(300)
+        ]
+        await check_database_connection()
+        async with get_session() as session:
+            await ensure_species(session, [v24_label(m.label) for m in labels], LABEL_SET)
+            await session.commit()
+
+        with patch("silvasonic.birdnet.species.get_session", wraps=get_session) as write:
+            assert await add_missing_common_names(labels, LABEL_SET) == 300
+
+        assert write.call_count == 2
+        async with get_session() as session:
+            names = (await session.execute(select(Species.common_names))).scalars().all()
+        assert len(names) == 300
+        assert all(set(n) == {"en", "de"} for n in names)
+
+    async def test_a_name_written_after_the_read_wins(self, station_db: Path) -> None:
+        """The write merges in SQL: a name stored since the read is never overwritten."""
+        await check_database_connection()
+        async with get_session() as session:
+            await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+            await session.commit()
+        blackbird = replace(v24_label(BLACKBIRD), common_names=NAMES)
+
+        async with get_read_session() as session:
+            missing = await common_names_to_add(session, [blackbird], LABEL_SET)
+        assert missing == {"turdus-merula": {"de": "Amsel", "fr": "Merle noir"}}
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+            assert row is not None
+            row.common_names = {**row.common_names, "de": "Schwarzdrossel"}
+            await session.commit()
+        async with get_session() as session:
+            await write_common_names(session, missing)
+            await session.commit()
+
+        async with get_session() as session:
+            row = await session.get(Species, "turdus-merula")
+        assert row is not None
+        assert row.common_names == {
+            "en": "Eurasian Blackbird",
+            "de": "Schwarzdrossel",
+            "fr": "Merle noir",
+        }
 
     async def test_rows_of_another_label_set_and_unknown_labels_stay(
         self, station_db: Path

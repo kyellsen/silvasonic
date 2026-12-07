@@ -25,17 +25,21 @@ RUN mkdir -p /app/models \
 # V2.4's common names in 37 languages: the label files of BirdNET-Analyzer
 # v2.4.0, fetched from that commit and checked against their pins
 # (silvasonic.birdnet.models.V24_COMMON_NAMES_COMMIT, a unit test keeps the
-# two equal).  A file that differs fails the build.
+# two equal).  A file that differs fails the build, and so does a download
+# that stalls: each file has two minutes, and a failed try is retried.
 ARG BIRDNET_ANALYZER_COMMIT=63871af6de567e1f12b86d2b7dec9f2d31aad90f
 COPY services/birdnet/src/silvasonic/birdnet/v24_common_names.sha256 /tmp/v24_common_names.sha256
 RUN cd /app/models \
     && while read -r _ name; do \
-        curl -fsSL --retry 3 -o "$name" \
+        curl -fsSL --connect-timeout 20 --max-time 120 --retry 5 --retry-all-errors -o "$name" \
             "https://raw.githubusercontent.com/birdnet-team/BirdNET-Analyzer/${BIRDNET_ANALYZER_COMMIT}/birdnet_analyzer/labels/V2.4/$name" \
         || exit 1; \
     done < /tmp/v24_common_names.sha256 \
     && sha256sum --check --strict --quiet /tmp/v24_common_names.sha256 \
     && rm /tmp/v24_common_names.sha256
+
+# Attribution and licence (CC BY-NC-SA 4.0) of the V2.4 files beside them
+COPY services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt /app/models/
 
 # We copy the entire packages directory because core/pyproject.toml
 # might have sibling dependencies (if any).
