@@ -44,7 +44,7 @@
 
 | Aspect           | Value / Rule                                              |
 | ---------------- | --------------------------------------------------------- |
-| **Immutable**    | No (managed by Compose/Quadlet, standard Redis config)    |
+| **Immutable**    | No (managed by Compose AS-IS; retired with native units in v0.13.0, ADR-0041) |
 | **DB Access**    | No — Redis is independent of the station database                   |
 | **Concurrency**  | Single-threaded event loop (Redis default)                |
 | **State**        | Ephemeral — all data is volatile, no persistence required |

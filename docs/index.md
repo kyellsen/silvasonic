@@ -105,7 +105,7 @@
 - [Milestone v0.10.0](development/milestones/milestone_0_10_0.md) — Station API: contract, authentication, roles
 - [Milestone v0.11.0](development/milestones/milestone_0_11_0.md) — Web-Interface: Svelte single-page app
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: HTTPS, Tailscale
-- [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor & Quadlets: systemd units
+- [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor: native systemd units
 - [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
