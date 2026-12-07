@@ -26,7 +26,7 @@
 | **Singleton Worker**<br>**(Background Worker)** | A Tier 2 service restricted to exactly one running instance across the entire system. Responsible for cluster-wide asynchronous processing like ML inference. Implements the Worker Pull pattern. Lifecycle is managed by the Controller via the `modules` table. |
 | **Weather**       | (Planned) Tier 2 service (single instance). First downloads environmental data from external APIs (e.g. OpenMeteo) and stores it in the database, then correlates it with acoustic recordings.                                                                                                                                                                    |
 | **Web-Interface** | (Planned) The station's local management console: a single-page application (SvelteKit, static build) that the Gateway serves; no container of its own. Reads and changes the station only through the API (ADR-0032, ADR-0036). |
-| **Web-Mock**      | Former Tier 1 development prototype and UI shell: FastAPI + Jinja2 + HTMX serving hardcoded mock data, the reference for the Web-Interface's views and flows (ADR-0036). Retired on 2026-12-06 (R11); its code is in the history (tag `v0.9.0`). |
+| **Web-Mock**      | Former Tier 1 development prototype and UI shell: FastAPI + Jinja2 + HTMX serving hardcoded mock data, the reference for the Web-Interface's views and flows (ADR-0036). Retired on 2026-12-07 (R11); its code is in the history (tag `v0.9.0`). |
 
 ---
 
