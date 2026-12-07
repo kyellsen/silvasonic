@@ -39,9 +39,6 @@ _STATION_PROFILES = {"managed", "fleet"}
 #: play's migrate step), so for that moment the sum of the limits is higher
 #: by its limit (ADR-0020 §2.1).
 _ONE_SHOTS = {"database-migrate"}
-#: The one exception to the budget, with its limit: web-mock runs on every
-#: station until R11 retires it (the Gateway depends on it).
-_UNTIL_R11 = ("web-mock", 128)
 #: Microphones of a default station: one at 48 kHz, one ultrasonic.
 _RECORDERS_ON_A_DEFAULT_STATION = 2
 #: What the limits of a default station may add up to on a 4 GB board.  The
@@ -78,7 +75,7 @@ def _on_a_station(service: dict[str, Any]) -> bool:
 
 
 def _as_shipped_today_mib() -> int:
-    """The sum the ADR names for the station as shipped, web-mock included."""
+    """The sum the ADR names for the station as shipped."""
     found = re.search(r"(\d+) MiB as shipped today", _ADR.read_text(encoding="utf-8"))
     assert found, f"{_ADR.name} names no sum 'as shipped today'"
     return int(found[1])
@@ -143,20 +140,15 @@ class TestDefaultStationFitsFourGigabytes:
             _recorder_default("RECORDER_MEMORY_LIMIT")
         )
         workers = sum(_mib(worker.memory_limit) for worker in SYSTEM_WORKERS)
-        name, limit = _UNTIL_R11
-        assert tier1.get(name) == limit, (
-            f"{name}: {tier1.get(name)} MiB, the exception says {limit}"
-        )
 
         shipped = sum(tier1.values()) + recorders + workers
-        after_r11 = shipped - limit
         parts = (
             f"Tier 1 {tier1}, {_RECORDERS_ON_A_DEFAULT_STATION} Recorders {recorders}, "
             f"workers {workers}"
         )
 
-        assert after_r11 <= _DEFAULT_STATION_BUDGET_MIB, (
-            f"{after_r11} MiB of limits on a default station without {name}: {parts}"
+        assert shipped <= _DEFAULT_STATION_BUDGET_MIB, (
+            f"{shipped} MiB of limits on a default station: {parts}"
         )
         assert shipped == _as_shipped_today_mib(), (
             f"{shipped} MiB as shipped today, the ADR names {_as_shipped_today_mib()}: {parts}"

@@ -202,7 +202,7 @@ def recorder_container(
     container.stop()
 
 
-# ── Web-Mock ──────────────────────────────────────────────────────────────────
+# ── Analysis workers ──────────────────────────────────────────────────────────
 
 
 @pytest.fixture()
@@ -264,24 +264,6 @@ def bats_container(
         container.stop()
 
 
-@pytest.fixture()
-def web_mock_container() -> Generator[DockerContainer]:
-    """Start an isolated Web-Mock container.
-
-    Function-scoped: fresh container per test (immutable Tier 2 pattern).
-    No database connection needed — web-mock serves hardcoded mock data.
-    No shared network needed.
-    """
-    _require_image("silvasonic_web-mock")
-    container = _container("silvasonic_web-mock").with_exposed_ports(8001)
-    container.start()
-    host = container.get_container_host_ip()
-    port = int(container.get_exposed_port(8001))
-    wait_for_http(host, port)
-    yield container
-    container.stop()
-
-
 # ── DB-Viewer ─────────────────────────────────────────────────────────────────
 
 
@@ -324,34 +306,16 @@ def gateway_credentials() -> tuple[str, str]:
 def gateway_container(
     smoke_network: Network,
 ) -> Generator[DockerContainer]:
-    """Start the built gateway image with a networked web-mock backend.
+    """Start the built gateway image on the smoke network.
 
     Function-scoped: fresh container per test.
-    Spins up its own web-mock instance on the smoke_network with the alias
-    'web-mock' so that Caddy's reverse_proxy directive can resolve it.
     Runs ``silvasonic_gateway`` as built, with the Caddyfile and the Station
     app inside it: the image a station runs, not Caddy with the file mounted.
+    A test that needs the API behind it asks for ``api_container`` too, which
+    joins the same network under the alias Caddy proxies to.
     """
-    _require_image("silvasonic_gateway")
-    _require_image("silvasonic_web-mock")
-
-    # Start a web-mock backend that Caddy can proxy to
-    backend = (
-        _container("silvasonic_web-mock")
-        .with_exposed_ports(8001)
-        .with_network(smoke_network)
-        .with_network_aliases("web-mock")
-    )
-
-    # Stop both containers whatever fails: a Caddy that never comes up used
-    # to leave its web-mock backend running after the test.
-    backend.start()
-    try:
-        wait_for_http(backend.get_container_host_ip(), int(backend.get_exposed_port(8001)))
-        with gateway_on(smoke_network, "test-gateway") as container:
-            yield container
-    finally:
-        backend.stop()
+    with gateway_on(smoke_network, "test-gateway") as container:
+        yield container
 
 
 # ── API ──────────────────────────────────────────────────────────────────────

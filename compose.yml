@@ -8,7 +8,7 @@
 # file (SQLite, ADR-0037) and has no port.
 #
 # The SILVASONIC_*_PORT variables in .env choose only the host port. The
-# Controller, the Processor, the Web-Mock and the API also read theirs as
+# Controller, the Processor and the API also read theirs as
 # their own listen port, so `environment:` pins it to the container port that
 # the mapping, the healthcheck and the Gateway use (`environment:` wins over
 # `env_file:`).
@@ -65,9 +65,6 @@ services:
       - ${SILVASONIC_WORKSPACE_PATH}/gateway/logs:/var/log/caddy:z
     networks:
       - silvasonic-net
-    depends_on:
-      web-mock:
-        condition: service_healthy
 
   # --- Database migration (one-shot, ADR-0039) ---
   # Brings the station database to the schema version of these images, then
@@ -322,48 +319,6 @@ services:
     mem_limit: 128m
     cpus: 0.5
 
-  # --- Web-Mock (Tier 1 Dev UI — v0.2.0) ---
-  # Full UI shell with mock data for most views. Uses real DB for Settings
-  # persistence and Redis for heartbeat. Clone → web-interface at v0.9.0.
-  web-mock:
-    container_name: silvasonic-web-mock
-    build:
-      context: .
-      dockerfile: services/web-mock/Containerfile
-      labels: *build-labels
-    restart: unless-stopped
-    # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired (R11),
-    # measured at most 95 MiB private on the Pi 5 (2026-12-05).
-    # scripts/compose.py passes oom_score_adj 300.
-    mem_limit: 128m
-    cpus: 0.5
-    env_file: .env
-    environment:
-      SILVASONIC_REDIS_URL: redis://redis:6379/0
-      SILVASONIC_API_ROOT_PATH: /web-mock
-      SILVASONIC_WEB_MOCK_PORT: "8001"  # Container port; .env picks the host port
-      SILVASONIC_RUNTIME_PATH: /run/silvasonic
-    ports:
-      - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_WEB_MOCK_PORT:-8001}:8001"
-    depends_on:
-      database-migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    volumes:
-      # Station database (SQLite, ADR-0037): the directory, because SQLite
-      # keeps its WAL and lock index beside the file.
-      - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
-      - ${SILVASONIC_RUNTIME_PATH}/web-mock:/run/silvasonic/web-mock:z
-    networks:
-      - silvasonic-net
-    healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8001/healthy" ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-
   # --- API (Station API, /api/v1 — v0.10.0, ADR-0032) ---
   # Tier 1. Reads the contract's core; writes only with
   # SILVASONIC_API_WRITES_ENABLED. No authentication of its own yet (ADR-0034):
@@ -477,8 +432,8 @@ services:
     environment:
       SILVASONIC_API_ROOT_PATH: /db-viewer
     # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired
-    # (R11), off on a station; not measured, sized like web-mock, a FastAPI
-    # tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).
+    # (R11), off on a station; not measured, sized like the retired web-mock,
+    # a FastAPI tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).
     # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 128m
     cpus: 0.25

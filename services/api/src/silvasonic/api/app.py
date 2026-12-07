@@ -3,7 +3,7 @@
 An HTTP service runs under Uvicorn, which owns the event loop, so the API
 does not subclass ``SilvaService``: it gets the same infrastructure
 (logging, heartbeat, resource metrics) from ``ServiceContext`` in its
-``lifespan`` (ADR-0019, as the Web-Mock does).
+``lifespan`` (ADR-0019).
 
 The database is opened read-only (``create_station_engine(read_only=True)``),
 so reads never take the station's single write lock.  A second, writable

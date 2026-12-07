@@ -26,7 +26,7 @@ from compose import compose, fleet_agent_runs
 # Default services. database-migrate is the Controller's image under a second
 # name (ADR-0039): built from the cache, right after it. gateway is Caddy with
 # the Station app built inside (ADR-0036).
-SERVICES = ["controller", "database-migrate", "processor", "web-mock", "api", "gateway"]
+SERVICES = ["controller", "database-migrate", "processor", "api", "gateway"]
 
 # Managed-profile services (require --profile managed to be visible)
 MANAGED_SERVICES = ["recorder", "birdnet", "bats"]
