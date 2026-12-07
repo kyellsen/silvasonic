@@ -96,8 +96,7 @@ silvasonic/
 │   ├── controller/      # Hardware/Container manager
 │   ├── gateway/         # Caddy reverse proxy, HTTPS termination & routing
 │   ├── processor/       # Data ingestion, indexing & retention (Janitor)
-│   ├── recorder/        # Audio capture (FFmpeg, Dual Stream)
-│   └── web-mock/        # Dev UI shell (FastAPI + Jinja2 + HTMX)
+│   └── recorder/        # Audio capture (FFmpeg, Dual Stream)
 ├── scripts/             # Build & lifecycle scripts (Python)
 └── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 ```
@@ -115,7 +114,6 @@ silvasonic/
 | **controller** | 1    | Hardware/Container manager — health monitoring, placeholder orchestration                | ✅ Running  |
 | **gateway**    | 1    | Caddy reverse proxy — HTTPS termination and internal routing                             | ✅ Running  |
 | **processor**  | 1    | Data ingestion, metadata indexing, and retention management (Janitor)                    | ✅ Running  |
-| **web-mock**   | 1    | Dev UI shell — FastAPI + Jinja2, hardcoded mock data (precursor to Web-Interface) | ✅ Running  |
 | **api**        | 1    | Station API — read-only slice of the `/api/v1` contract (ADR-0032), behind the Gateway's basic auth | 🚧 Partial  |
 | **db-viewer**  | 1    | Dev Data UI — Database inspector, custom SQL execution & analytical data export tool (toggle via `COMPOSE_PROFILES=db-viewer`) | ✅ Running  |
 | **recorder**   | 2    | Audio Capture — FFmpeg engine, dual-stream WAV output (ADR-0024)                          | ✅ Running  |

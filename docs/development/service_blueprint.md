@@ -211,7 +211,7 @@ Silvasonic uses two distinct Compose patterns depending on the service tier:
 
 ### Tier 1 (Infrastructure) — Auto-Started
 
-Tier 1 services (Database, Controller, Processor, Redis, Web-Mock, Gateway) are
+Tier 1 services (Database, Controller, Processor, Redis, API, Gateway) are
 started automatically by `podman-compose up`. Add a new Tier 1 service block
 following this pattern:
 

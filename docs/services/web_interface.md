@@ -1,7 +1,7 @@
 # Web Interface
 
 > **Status:** partial — v0.11.0 ([Milestone](../development/milestones/milestone_0_11_0.md)); what is built: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md) · **Served by:** the Gateway, as static files; no container and no port of its own ([ADR-0036](../adr/0036-svelte-spa-frontend.md))
-> **Prototype:** The `web-mock` service (since v0.2.0, Port 8001) implements the full UI shell with mock data. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md).
+> **Prototype:** The `web-mock` service (v0.2.0 until its retirement on 2026-12-06) implemented the full UI shell with mock data; its code is kept at tag `v0.9.0`. See [web-mock README](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md).
 
 The Web-Interface is the local management console for the Silvasonic recording station. It provides a real-time system dashboard, device management, service configuration, and live audio monitoring — all from a browser, without SSH.
 
@@ -57,7 +57,7 @@ The stack is [ADR-0036](../adr/0036-svelte-spa-frontend.md)'s; the look is in [U
 Five fixed zones: Header, Sidebar Nav, Main Content, Inspector (right), Footer. Sidebar has two groups: **System** (Dashboard, Recorders, Processor, Cloud Sync) and **Modules** (Livesound, Birds, Bats, Weather). Settings + About pinned to bottom.
 
 > [!IMPORTANT]
-> **Conditional Module Rendering:** Module sidebar entries are only visible when the corresponding module is enabled in Settings → Modules. This is DB-driven and not yet implemented in the web-mock (which shows all modules always).
+> **Conditional Module Rendering:** Module sidebar entries are only visible when the corresponding module is enabled in Settings → Modules. This is DB-driven; the retired web-mock showed all modules always.
 
 ### 3.2 Navigation Routing Rulebook
 
@@ -79,7 +79,7 @@ Five fixed zones: Header, Sidebar Nav, Main Content, Inspector (right), Footer. 
 
 ## 4. Page Blueprints
 
-> **Implementation reference:** All pages below are prototyped in `web-mock/templates/` with `mock_data.py`. The real interface draws the same data from the Station API ([ADR-0032](../adr/0032-api-first-station-contract.md)).
+> **Implementation reference:** All pages below were prototyped in `web-mock/templates/` with `mock_data.py` (tag `v0.9.0`). The real interface draws the same data from the Station API ([ADR-0032](../adr/0032-api-first-station-contract.md)).
 
 ### 4.1 Dashboard
 
@@ -136,7 +136,7 @@ Updates require REC = IDLE.
 
 ## 5. Migration Path: Web-Mock → Web-Interface
 
-The former path — clone `web-mock` and replace its mock data route by route — is void under [ADR-0036](../adr/0036-svelte-spa-frontend.md); the application is built anew and `web-mock` is retired once it covers its views ([Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 7).
+The former path — clone `web-mock` and replace its mock data route by route — is void under [ADR-0036](../adr/0036-svelte-spa-frontend.md); the application is built anew, and `web-mock` was retired on 2026-12-06 ([Milestone v0.11.0](../development/milestones/milestone_0_11_0.md), Phase 7).
 
 ---
 
@@ -157,4 +157,4 @@ The former path — clone `web-mock` and replace its mock data route by route �
 - [ADR-0017: Service State Management](../adr/0017-service-state-management.md)
 - [ADR-0021: Frontend Design System](../adr/0021-frontend-design-system.md)
 - [ADR-0022: Live Log Streaming](../adr/0022-live-log-streaming.md)
-- [Web-Mock README](https://github.com/kyellsen/silvasonic/blob/main/services/web-mock/README.md) — living prototype
+- [Web-Mock README](https://github.com/kyellsen/silvasonic/blob/v0.9.0/services/web-mock/README.md) — the retired prototype, at tag `v0.9.0`
