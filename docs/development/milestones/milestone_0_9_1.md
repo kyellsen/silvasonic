@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.1 — Patch release: what the first station runs of v0.9.0 showed, fixed or bounded
 >
-> **Status:** ✅ Released as v0.9.1 (release commit of 2026-12-06, candidate `v0.9.1-rc.1`; the final tag follows the candidate's station run, [Release Checklist](../release_checklist.md) §4). See the [release notes](#release-notes)
+> **Status:** ✅ Released as v0.9.1 (release commit of 2026-12-06, candidate `v0.9.1-rc.1`, which passed its [station run](#station-run) and carries the final tag). See the [release notes](#release-notes)
 >
 > **References:** [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0040](../../adr/0040-storage-classes.md), [Milestone v0.9.0](milestone_0_9_0.md), [Release Checklist](../release_checklist.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -42,7 +42,7 @@ v0.9.0 ran on the measurement device for a day: a Raspberry Pi 5 on an SD card w
 - [x] Every heartbeat also goes to a status file per service instance in a runtime directory, beside the Redis key, with a typed schema in `silvasonic.core`
 - [x] `compose.yml` and the Controller's container specifications mount the directory; the Station API reads the status of the station, the modules and each microphone from the files
 - [x] No status file and no runtime directory can stop, delay or recreate a running Recorder: a mount that cannot be made is left out and the container labelled
-- [ ] The whole path on a station, from the Controller in its container to a Recorder with a real microphone: shown by this release's station run ([deploy/prototype](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md))
+- [x] The whole path on a station, from the Controller in its container to a Recorder with a real microphone: in the [station run](#station-run) the Controller, the Processor, BirdNET, the Station API and the Recorder each wrote their file into the runtime directory of the station's user, the Recorder's container had the mount, and the API reported the microphone as recording from it
 
 ---
 
@@ -80,12 +80,32 @@ v0.9.0 ran on the measurement device for a day: a Raspberry Pi 5 on an SD card w
 - An unreadable recording, as a power cut leaves it, is reported again at every start of the Processor.
 - The gaps of [v0.9.0](milestone_0_9_0.md#known-gaps) stand, but for the CPU limit named above.
 
+### Station run
+
+`v0.9.1-rc.1` ran on the measurement device from 2026-12-06 21:08:31 to 2026-12-07 09:13 UTC, 12.1 h: a Raspberry Pi 5 on an SD card of 125 GB with one ultrasonic microphone at 384 kHz, outdoors for the night, rolled out by the candidate's tag with a stop gap of 24.5 s. It met the four criteria of the [Release Checklist](../release_checklist.md) §4; the message of the tag `v0.9.1` carries the same figures.
+
+- **Migration:** schema version 2 as expected, nothing pending.
+- **Services:** nine containers on the candidate's images, none restarted. Four health checks failed within one second while the card stalled at 08:30 UTC, and passed at the next check.
+- **Recorder:** one run, 4,351 segments with no gap in their indices, 43,517 s of audio over 43,510 s, no overrun, no FFmpeg error and no watchdog restart. Writes to the card waited up to 4.4 s, and the input queue carried them.
+- **Analysis:** the backlog was 0, and no service logged a locked database.
+- **Limits:** every Tier 1 limit was in force and no container had an OOM event.
+
+What the run showed beside the criteria:
+
+- **The Recorder ran at its memory limit on page cache alone.** The device kept 512 MiB; the Recorder's own memory was 64 MiB and the rest was the cache of the files it writes, reclaimed several thousand times an hour without a loss. The proof of the 256 MiB default has to hold under the same reclaim.
+- **The Janitor held the card at its threshold:** 144 passes, 7,200 recordings and 37.8 GB deleted, each analysed before, no error.
+- **The Controller logs about one line a second** while nothing changes, and the journal grew by about 125 MB in the run. Open.
+- **No species picture was stored.** Wikipedia names its pictures by other addresses than the enrichment read, so every picture was refused. Fixed in v0.9.2.
+- **Common names are English only** with BirdNET V2.4, whose label file the worker reads in English; the app shows them in a German interface too. Fixed in v0.9.2.
+- **The station's Wi-Fi link dropped at 06:07 UTC and did not come back;** the wired link carried on. The cause is the network profile of the measurement device, not the release.
+- **The location filter took effect during the run.** With the station's location entered at 22:59 UTC, BirdNET reported 258 detections of 24 species until the end of the run. What it reported before that is unfiltered and holds species that do not occur at the site.
+
 ### Gates of the Release Checklist
 
 The gates of a patch release ([Release Checklist](../release_checklist.md) §0).
 
 | Gate | Result |
 | --- | --- |
-| `just ci` | Passed in the local gate on the tree of this commit, together with the web gate and the Playwright suite in its container. The final tag names the CI run of the release commit |
+| `just ci` | Passed in the local gate on the tree of this commit (gate run 44 of 2026-12-06), together with the web gate and the Playwright suite in its container. On GitHub the release commit passed run 47698041751 of "Silvasonic CI" and the arm64 image build 47698041748 |
 | Regression tests | Each fix of Phase 1 has its tests; the limits are held by `tests/unit/test_compose_limits.py`, the memory override by the Controller's unit tests |
-| Station run | The final tag records the run of the candidate it is set on |
+| Station run | `v0.9.1-rc.1` passed it ([Station run](#station-run)) |
