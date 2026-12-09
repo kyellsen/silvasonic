@@ -33,10 +33,11 @@ repos:
         verbose: true
         stages: [pre-commit]
 
-      # 4. VERIFY: Full local verification incl. integration tests - Runs on Push
+      # 4. CHECK ON PUSH: Fast static checks + all unit tests (no Podman) - Runs on Push
       # Skips pure tag pushes (refs/tags/...) via scripts/pre_push.py.
+      # Full integration/system/E2E suites are enforced by GitHub Actions on every PR.
       - id: verify-local
-        name: Verify (Lint, Types, Unit, Int)
+        name: Check (Lint, Types, Unit)
         entry: python3 scripts/pre_push.py
         language: system
         pass_filenames: false

@@ -9,7 +9,7 @@ workspaces with their directory.
 
 import asyncio
 import shutil
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 
 import pytest
@@ -21,12 +21,30 @@ from silvasonic.test_utils.stack import (
     gateway_on,
     redis_on,
 )
+from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 
 from ._seed import SeededStation, seed
 
 #: The gateway's name on the stack's network, the browser's base URL host.
 GATEWAY_ALIAS = "test-gateway"
+
+
+def _container_tail(name: str, container: DockerContainer, *, lines: int = 40) -> str:
+    """Return container status plus the tail of its stdout/stderr logs."""
+    try:
+        wrapped = container.get_wrapped_container()
+        wrapped.reload()
+        status = wrapped.status
+    except Exception as exc:
+        status = f"status-error({exc})"
+    try:
+        stdout, stderr = container.get_logs()
+        combined = (stdout + stderr).decode(errors="replace").splitlines()
+        tail = "\n".join(combined[-lines:]) if combined else "(no logs)"
+    except Exception as exc:
+        tail = f"(log-error: {exc})"
+    return f"[{name} status={status}]\n{tail}"
 
 
 @dataclass(frozen=True)
@@ -39,6 +57,8 @@ class Stack:
     #: The gateway's address from the host, for a test that asks it directly.
     host_url: str
     station: SeededStation
+    #: Snapshot of API and gateway container status + tail logs on failure.
+    diagnostics: Callable[[], str] = lambda: ""
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -65,7 +85,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Generator[Stack]:
         with (
             Network() as network,
             redis_on(network),
-            api_on(network, database, workspace),
+            api_on(network, database, workspace) as api,
             gateway_on(network, GATEWAY_ALIAS) as gateway,
         ):
             host = gateway.get_container_host_ip()
@@ -74,6 +94,12 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Generator[Stack]:
                 base_url=f"http://{GATEWAY_ALIAS}",
                 host_url=f"http://{host}:{gateway.get_exposed_port(80)}",
                 station=station,
+                diagnostics=lambda: "\n\n".join(
+                    (
+                        _container_tail("api", api),
+                        _container_tail("gateway", gateway),
+                    )
+                ),
             )
     finally:
         # Database with its WAL, the recordings and the clip.
