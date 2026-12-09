@@ -1,9 +1,9 @@
-"""The arm64 build workflow builds images and nothing else, and blocks nothing.
+"""The arm64 build workflow builds and publishes native arm64 station images to GHCR.
 
 ``.github/workflows/arm64-build.yml`` builds every image natively on arm64,
-the stations' architecture. Its runs are reports on ``main`` and release tags:
-it does not run on pull requests, pushes no image and reads no secret. These
-tests read the workflow files.
+the stations' architecture, and pushes the station services to GHCR on ``main``,
+release tags, and manual dispatch. It never runs on pull requests and runs no
+tests. These tests read the workflow files.
 """
 
 from __future__ import annotations
@@ -46,16 +46,25 @@ class TestArm64BuildWorkflow:
         assert build["runs-on"] == "ubuntu-24.04-arm"
         assert any(step.get("run") == "just build" for step in build["steps"])
 
-    def test_builds_only(self) -> None:
+    def test_runs_no_tests_and_publishes_station_images_to_ghcr(self) -> None:
         steps = _load(_WORKFLOW)["jobs"]["build"]["steps"]
         commands = "\n".join(step.get("run", "") for step in steps)
 
-        for forbidden in ("just ci", "just test", "pytest", "podman push", "podman login"):
+        for forbidden in ("just ci", "just test", "pytest"):
             assert forbidden not in commands, forbidden
-        assert "secrets." not in _WORKFLOW.read_text(encoding="utf-8")
+        assert "podman login ghcr.io" in commands
+        assert "podman push" in commands
+        assert "sha-${GITHUB_SHA}-arm64" in commands
+        assert "main-arm64" in commands
+        assert "${GITHUB_REF_NAME}-arm64" in commands
 
-    def test_may_read_the_repository_only(self) -> None:
-        assert _load(_WORKFLOW)["permissions"] == {"contents": "read"}
+    def test_grants_packages_write_at_job_level_only(self) -> None:
+        workflow = _load(_WORKFLOW)
+        assert workflow["permissions"] == {}
+        assert workflow["jobs"]["build"]["permissions"] == {
+            "contents": "read",
+            "packages": "write",
+        }
 
     def test_a_newer_push_cancels_the_older_build(self) -> None:
         assert _load(_WORKFLOW)["concurrency"]["cancel-in-progress"] is True
