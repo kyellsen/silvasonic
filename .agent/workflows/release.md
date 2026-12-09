@@ -21,19 +21,20 @@ description: Auto-generate the release sequence and update version files
 # 1. Run all checks locally
 just ci
 
-# 2. Stage the release files by path
+# 2. Stage the release files by path on a release branch (e.g. release/v<Version>)
 git status
-git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/
+git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/ tests/system/test_database_migration_image.py
 git diff --cached --stat
 
 # 3. Commit
 git commit -m "release: v<Version> — <Milestone-Name>"
 
-# 4. Push dev; the auto-merge workflow moves main after the green CI run
-git push origin dev
+# 4. Open PR against main with GitHub auto-merge enabled
+just pr
 
-# 5. Candidate tag, on the release commit
-git tag -a v<Version>-rc.1 -m "v<Version>-rc.1 — <Milestone-Name>, release candidate"
+# 5. Once merged into main and green, fetch main and create the candidate tag
+git fetch origin main
+git tag -a v<Version>-rc.1 -m "v<Version>-rc.1 — <Milestone-Name>, release candidate" origin/main
 git push origin v<Version>-rc.1
 
 # 6. After the station run (Release Checklist §4): final tag on the same commit

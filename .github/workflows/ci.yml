@@ -2,9 +2,9 @@ name: Silvasonic CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
-    branches: [main, dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 40
     env:
       # The job `web` below runs the same web gate in parallel, and the
-      # auto-merge waits for the whole workflow, both jobs, to succeed.
+      # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
 

@@ -2,12 +2,10 @@ name: Deploy Custom Docs
 
 # Publishes the MkDocs site to GitHub Pages (gh-pages -> https://docs.silvasonic.de/).
 #
-# Auto-Merge to Main fast-forwards dev -> main using the default GITHUB_TOKEN,
-# which does not trigger `on: push` workflows on GitHub Actions. Listening to
-# `workflow_run` on "Auto-Merge to Main" bridges that gap; because `workflow_run`
-# has no `paths:` filter, the job checks `git diff` against the last commit
-# deployed to `gh-pages` and skips the build when no documentation file changed.
-# Manual runs (`workflow_dispatch`) always build and deploy.
+# Pull requests merge into `main` via GitHub's native merge/auto-merge, which
+# fires `on: push` directly so the native `paths:` filter skips deploys when no
+# documentation file changed. Manual runs (`workflow_dispatch`) always build
+# and deploy.
 
 on:
   push:
@@ -21,12 +19,6 @@ on:
       - ROADMAP.md
       - AGENTS.md
       - .github/workflows/docs-deploy.yml
-  workflow_run:
-    workflows: ["Auto-Merge to Main"]
-    types:
-      - completed
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -40,74 +32,22 @@ concurrency:
 jobs:
   deploy:
     name: Build and Deploy Docs
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout main
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # Always check out the current tip of main: for workflow_run on
-          # "Auto-Merge to Main", github.sha is main's commit BEFORE the
-          # fast-forward, not the newly pushed tip.
-          ref: main
           fetch-depth: 0
 
-      - name: Check for documentation changes
-        id: changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" != "workflow_run" ]; then
-            echo "Event is $EVENT_NAME; deploying."
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git fetch --no-tags origin gh-pages 2>/dev/null || true
-          DEPLOYED_SHA=""
-          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
-            SUBJECT=$(git log -1 --format=%s origin/gh-pages)
-            CANDIDATE=$(printf '%s\n' "$SUBJECT" | sed -nE 's/^Deployed ([0-9a-f]{7,40}) with MkDocs.*/\1/p')
-            if [ -n "$CANDIDATE" ] && git rev-parse --verify "${CANDIDATE}^{commit}" >/dev/null 2>&1; then
-              DEPLOYED_SHA=$(git rev-parse "${CANDIDATE}^{commit}")
-            fi
-          fi
-
-          if [ -z "$DEPLOYED_SHA" ]; then
-            echo "No previously deployed commit found on origin/gh-pages; deploying."
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          HEAD_SHA=$(git rev-parse HEAD)
-          echo "Comparing documentation paths between ${DEPLOYED_SHA} and ${HEAD_SHA}..."
-          if git diff --quiet "${DEPLOYED_SHA}..HEAD" -- \
-            docs/ \
-            mkdocs.yml \
-            README.md \
-            VISION.md \
-            ROADMAP.md \
-            AGENTS.md \
-            .github/workflows/docs-deploy.yml; then
-            echo "No documentation changes since ${DEPLOYED_SHA}; skipping deploy."
-            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Documentation changes detected since ${DEPLOYED_SHA}; deploying."
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup uv
-        if: ${{ steps.changes.outputs.should_deploy == 'true' }}
         uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "latest"
           enable-cache: true
 
       - name: Sync dependencies
-        if: ${{ steps.changes.outputs.should_deploy == 'true' }}
         run: uv sync --frozen
 
       - name: Deploy MkDocs to GitHub Pages
-        if: ${{ steps.changes.outputs.should_deploy == 'true' }}
         run: uv run mkdocs gh-deploy --force

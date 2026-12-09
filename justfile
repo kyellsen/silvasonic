@@ -97,6 +97,10 @@ verify *targets:
 ci:
     @{{ BOOTSTRAP_PYTHON }} scripts/ci.py
 
+# 🔀 Push feature branch, open (or reuse) PR against main, and enable auto-merge
+pr *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/pr.py {{args}}
+
 # ==============================================================================
 # TESTING
 # ==============================================================================
