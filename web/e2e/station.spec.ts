@@ -823,3 +823,118 @@ test("the modules page says when the station does not list its modules", async (
   await page.goto("/station/modules");
   await expect(page.locator("main")).toContainText("The station does not list its modules yet");
 });
+
+test("a microphone can be renamed, switched and enrolled when writes are enabled", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [first] = recorded.microphones.items;
+  if (!first) throw new Error("the recording holds no microphone");
+
+  let current: Schemas["Microphone"] = {
+    ...first,
+    name: "Meadow",
+    enabled: false,
+    enrollment_state: "pending",
+    profile_slug: "ultramic-384k",
+  };
+  let etag = '"m1"';
+  const sent: Array<{
+    body: unknown;
+    ifMatch: string | null;
+    csrf: string | null;
+    contentType: string | null;
+  }> = [];
+
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/microphones": { ...recorded.microphones, items: [current] },
+    "/microphone-profiles": {
+      items: [
+        {
+          slug: "ultramic-384k",
+          name: "UltraMic 384K",
+          audio: { sample_rate_hz: 384000, channels: 1, sample_format: "S16LE" },
+        },
+        {
+          slug: "audiomoth-48k",
+          name: "AudioMoth 48K",
+          audio: { sample_rate_hz: 48000, channels: 1, sample_format: "S16LE" },
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+
+  await page.route(`**/api/v1/microphones/${first.id}`, async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      const body = req.postDataJSON() as Record<string, unknown>;
+      sent.push({
+        body,
+        ifMatch: req.headers()["if-match"] ?? null,
+        csrf: req.headers()["x-silvasonic-csrf"] ?? null,
+        contentType: req.headers()["content-type"] ?? null,
+      });
+      if (body.profile_slug === "audiomoth-48k") {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/problem+json",
+          body: JSON.stringify({
+            title: "Conflict",
+            status: 409,
+            code: "profile_assigned",
+          }),
+        });
+        return;
+      }
+      current = { ...current, ...body } as Schemas["Microphone"];
+      etag = '"m2"';
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: etag },
+      body: JSON.stringify(current),
+    });
+  });
+
+  await page.goto("/station");
+  await page.getByTestId("microphone-card").first().click();
+  const shown = details(page, phone).getByTestId("microphone-details");
+  const form = shown.getByTestId("microphone-form");
+  await expect(form).toBeVisible();
+  await expect(form.getByTestId("microphone-save")).toBeDisabled();
+
+  await form.getByTestId("microphone-name").fill("Pond East");
+  await form.getByTestId("microphone-enabled").check();
+  await form.getByTestId("microphone-enrollment").selectOption("enrolled");
+  await form.getByTestId("microphone-save").click();
+
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  await expect(shown).toContainText("Pond East");
+
+  // Profile change refused with 409 profile_assigned is shown calmly
+  await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
+  await form.getByTestId("microphone-save").click();
+  await expect(form.getByTestId("microphone-notice")).toContainText("first recording");
+
+  expect(sent[0]).toEqual({
+    body: { name: "Pond East", enabled: true, enrollment_state: "enrolled" },
+    ifMatch: '"m1"',
+    csrf: "1",
+    contentType: "application/merge-patch+json",
+  });
+});
+
+test("microphone edit controls stay hidden while writes are disabled", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page, { "/info": { ...recorded.info, writes_enabled: false } });
+  await page.goto("/station");
+  await page.getByTestId("microphone-card").first().click();
+  const shown = details(page, phone).getByTestId("microphone-details");
+  await expect(shown).toBeVisible();
+  await expect(shown.getByTestId("microphone-form")).toHaveCount(0);
+});
