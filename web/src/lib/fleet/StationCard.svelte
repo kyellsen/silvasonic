@@ -10,7 +10,7 @@
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
-import { formatPercent } from "#lib/format/number.ts";
+import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
@@ -21,7 +21,7 @@ import {
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { cleanupForecast } from "#lib/station/forecast.ts";
-import { stateTone, zoneOf } from "./stations.ts";
+import { detectionsToday, formatClockSummary, stateTone, zoneOf } from "./stations.ts";
 
 let {
   station,
@@ -47,6 +47,8 @@ let forecast = $derived.by(() => {
 });
 let pending = $derived(report.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
+let clockText = $derived(formatClockSummary(station, i18n.locale));
+let today = $derived(detectionsToday(station, now));
 
 /** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
@@ -67,7 +69,11 @@ function silentSince(since: string): string {
   <header class="flex items-start gap-3">
     <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2" />
     <div class="min-w-0 flex-1">
-      <h2 class="truncate text-base font-semibold">{station.name}</h2>
+      <h2 class="truncate text-base font-semibold">
+        <a href="/stations/{station.id}" class="hover:underline focus-visible:underline">
+          {station.name}
+        </a>
+      </h2>
       <p class="text-sm text-muted-foreground">
         {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}: {formatRelative(
           new Date(station.last_report_at),
@@ -153,6 +159,16 @@ function silentSince(since: string): string {
       {
         term: m.status_upload(),
         value: pending === null ? null : m.status_upload_pending({ count: pending }),
+      },
+      { term: m.fleet_clock(), value: clockText },
+      {
+        term: m.fleet_detections_today(),
+        value: today
+          ? m.fleet_detections_today_count({
+              detections: formatNumber(today.detections, i18n.locale),
+              species: formatNumber(today.species, i18n.locale),
+            })
+          : null,
       },
       { term: m.identity_software(), value: report.station.software.version },
     ]}
