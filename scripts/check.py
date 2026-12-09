@@ -9,9 +9,10 @@ Runs (in order):
     3. Type-ignore Syntax  - no ``# type: ignore`` where ty checks
     4. Test Tiers          - one tier marker per test, in its tier's directory
     5. Release Consistency - version, ROADMAP.md, README.md, milestone documents
-    6. ty check            - static type checking ([tool.ty] in pyproject.toml)
-    7. pytest -m unit      - fast isolated tests (skipped with ``--static``)
-    8. pytest -m integration - integration tests (added with ``--verify``)
+    6. Workflow Audit      - zizmor offline audit of ``.github/``
+    7. ty check            - static type checking ([tool.ty] in pyproject.toml)
+    8. pytest -m unit      - fast isolated tests (skipped with ``--static``)
+    9. pytest -m integration - integration tests (added with ``--verify``)
 
 Paths narrow ruff and ty to those files or folders; without them both
 check the whole workspace (``.``).
@@ -47,6 +48,7 @@ ALWAYS_RUN_STAGES: set[str] = {
     "Type-ignore Syntax",
     "Test Tiers",
     "Release Consistency",
+    "Workflow Audit",
     "ty",
 }
 
@@ -278,7 +280,7 @@ def main() -> None:
     """Run lock-check, ruff, the type-ignore scan, ty, and optionally test suites.
 
     Flags:
-        --static  Run only the fast static stages (stages 1-6; skips pytest).
+        --static  Run only the fast static stages (stages 1-7; skips pytest).
                   Used by the pre-commit hook so commits finish in ~2-5 s.
         --verify  Also run integration tests after unit tests (``just v``).
 
@@ -303,6 +305,10 @@ def main() -> None:
         ("Type-ignore Syntax", check_type_ignores),
         ("Test Tiers", check_test_tiers),
         ("Release Consistency", check_release_consistency),
+        (
+            "Workflow Audit",
+            make_cmd_runner(["uv", "run", "zizmor", "--offline", "--quiet", ".github/"]),
+        ),
         # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
         ("ty", make_cmd_runner(["uv", "run", "ty", "check", *targets])),
     ]

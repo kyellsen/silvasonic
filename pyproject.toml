@@ -65,6 +65,10 @@ dev = [
     # findings between releases, so an upgrade is a commit of its own.
     "ty==1.2.0",
     "yamlfix>=1.19.1",
+    # Audits .github/ (workflows, Dependabot) in the gate, offline. Pinned to a
+    # minor range: a minor release adds audits, and a new finding on an
+    # unchanged workflow is no reason the commit caused.
+    "zizmor>=1.32,<1.33",
 
     # -- Testing Core --
     "httpx>=0.27.0",            # Modern async HTTP client (replaces requests)
