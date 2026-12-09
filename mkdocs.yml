@@ -23,6 +23,7 @@ nav:
       - "Messaging Patterns & Protocols": arch/messaging_patterns.md
       - Port Allocation: arch/port_allocation.md
       - Microphone Profiles: arch/microphone_profiles.md
+      - "Lite Station (Pi Zero 2 W)": arch/lite_station.md
       - "Lifecycle & Configuration": arch/lifecycle-configuration.md
       - Station API: api/index.md
   - Services:
