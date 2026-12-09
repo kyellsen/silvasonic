@@ -28,9 +28,12 @@ class TestParts:
         assert parts["microphones"] == example["microphones"]
         assert parts["storage"] == example["storage"]
         assert parts["detection_timeline"] == example["detection_timeline"]
+        assert parts["alerts"] == example["alerts"]
         assert parts["station"]["id"] == example["station"]["id"]
 
-    @pytest.mark.parametrize("part", ["status", "microphones", "storage", "detection_timeline"])
+    @pytest.mark.parametrize(
+        "part", ["status", "microphones", "storage", "detection_timeline", "alerts"]
+    )
     @pytest.mark.parametrize("failure", [500, 404, 0])
     async def test_a_part_that_cannot_be_read_is_null(
         self, station_api: StationApi, part: str, failure: int
@@ -94,6 +97,14 @@ class TestParts:
 
         assert parts is not None and parts["microphones"] == [first, second]
         assert station_api.asked("microphones")[1].url.params["cursor"] == "c2"
+
+    async def test_malformed_alerts_fall_back_to_null(self, station_api: StationApi) -> None:
+        station_api.documents["alerts"] = [{"code": "storage.critical"}]
+
+        parts = await _collect(station_api)
+
+        assert parts is not None and parts["alerts"] is None
+        assert parts["storage"] is not None
 
 
 @pytest.mark.unit

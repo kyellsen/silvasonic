@@ -53,7 +53,7 @@ def _adapter(part: str) -> TypeAdapter[Any]:
 
 _SHAPES: dict[str, TypeAdapter[Any]] = {
     name: _adapter(name)
-    for name in ("station", "status", "microphones", "storage", "detection_timeline")
+    for name in ("station", "status", "microphones", "storage", "detection_timeline", "alerts")
 }
 
 
@@ -126,11 +126,11 @@ class Collector:
             self._failing.discard(path)
         return document
 
-    async def _microphones(self) -> list[Any] | None:
+    async def _paged(self, path: str) -> list[Any] | None:
         items: list[Any] = []
         params: dict[str, str] | None = None
         for _ in range(MAX_PAGES):
-            page = await self._get("/microphones", params)
+            page = await self._get(path, params)
             if not isinstance(page, dict) or not isinstance(page.get("items"), list):
                 return None
             items.extend(page["items"])
@@ -138,6 +138,12 @@ class Collector:
                 return items
             params = {"cursor": str(page["next_cursor"])}
         return items
+
+    async def _microphones(self) -> list[Any] | None:
+        return await self._paged("/microphones")
+
+    async def _alerts(self) -> list[Any] | None:
+        return await self._paged("/alerts")
 
     async def _detection_timeline(self, timezone: str, now: datetime) -> Any:
         due = self._timeline_read_at is None or now - self._timeline_read_at >= TIMELINE_EVERY
@@ -171,4 +177,5 @@ class Collector:
             "detection_timeline": await self._detection_timeline(
                 str(self._station.get("timezone") or "UTC"), now
             ),
+            "alerts": _shaped("alerts", await self._alerts()),
         }

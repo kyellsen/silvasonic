@@ -107,6 +107,9 @@ class Alert(Base):
     #: What the alert is about; ``None`` for the station itself.
     subject_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     subject_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The station's own ``Alert.id`` (UUIDv5) for a station-reported alert;
+    #: ``None`` for alerts the fleet server judges itself.
+    source_alert_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     #: Values for the message.
     params: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     raised_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

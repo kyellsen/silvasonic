@@ -53,6 +53,9 @@ class StationReport(BaseModel):
     microphones: Annotated[list[v1.Microphone], Field(fail_fast=True)] | None
     storage: v1.Storage | None
     detection_timeline: v1.DetectionTimeline | None
+    #: Stops at the first invalid alert, like ``microphones``.  Optional so
+    #: stations predating Phase 6b stay valid (``None``).
+    alerts: Annotated[list[v1.Alert], Field(fail_fast=True)] | None = None
     dropped_count: int = Field(ge=0)
 
 

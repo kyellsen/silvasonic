@@ -25,6 +25,7 @@ PATHS = {
     "microphones": "/microphones",
     "storage": "/storage",
     "detection_timeline": "/stats/detections/timeline",
+    "alerts": "/alerts",
 }
 
 
@@ -56,7 +57,7 @@ class StationApi:
                 raise httpx.ConnectError("no connection", request=request)
             return httpx.Response(status, json={"code": "failed"})
         document = copy.deepcopy(self.documents[part])
-        if part == "microphones":
+        if part in ("microphones", "alerts"):
             document = {"items": document, "next_cursor": None}
         return httpx.Response(200, content=json.dumps(document).encode())
 
