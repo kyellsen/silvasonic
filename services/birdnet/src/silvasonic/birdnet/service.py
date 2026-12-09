@@ -93,7 +93,17 @@ def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
     """
     tmp = dest.with_name(f".{dest.stem}.part{dest.suffix}")
     try:
-        sf.write(str(tmp), samples, sample_rate)
+        if dest.suffix.lower() == ".flac":
+            sf.write(
+                str(tmp),
+                samples,
+                sample_rate,
+                format="FLAC",
+                subtype="PCM_16",
+                compression_level=0.625,
+            )
+        else:
+            sf.write(str(tmp), samples, sample_rate)
         os.replace(tmp, dest)
         return True
     except Exception as e:
@@ -472,12 +482,12 @@ class BirdNETService(SilvaService):
                     week=week if loc_filter_active else None,
                 )
 
-                # Extraction: Create a WAV file clip
+                # Extraction: Create a lossless FLAC clip (ADR-0051)
                 start_ms = int(w_start_td.total_seconds() * 1000)
                 end_ms = int(w_end_td.total_seconds() * 1000)
 
                 safe_label = re.sub(r"[^a-zA-Z0-9]", "", label_basename)
-                clip_filename = f"{recording.id}_{start_ms}_{end_ms}_{safe_label}.wav"
+                clip_filename = f"{recording.id}_{start_ms}_{end_ms}_{safe_label}.flac"
 
                 clip_path = self.clips_dir / clip_filename
 

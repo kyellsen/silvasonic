@@ -1,0 +1,66 @@
+# Silvasonic Native Rust Recorder — systemd template unit (ADR-0051, v0.13.0)
+#
+# Instance name (%i) matches the microphone hardware ID / workspace slug, e.g.:
+#   systemctl enable --now silvasonic-recorder@ultramic_384_evo.service
+#
+# Prerequisites on Raspberry Pi OS / Debian Trixie (arm64):
+#   sudo apt-get install -y libasound2t64 libflac14 libsoxr0
+#   sudo install -m 0755 silvasonic-recorder /usr/local/bin/silvasonic-recorder
+#
+# Configuration:
+#   /etc/silvasonic/recorder/%i.env        — static workspace, profile JSON, format
+#   /run/silvasonic/recorder/%i.device.env — optional dynamic ALSA hw:X,0 mapping
+
+[Unit]
+Description=Silvasonic Bioacoustic Recorder (%i)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md
+After=local-fs.target sound.target time-sync.target
+Wants=time-sync.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+# Covers 30s RØDE segments + 25s RAM ring stall + 5s fsync timeout with 2x margin.
+WatchdogSec=120s
+ExecStart=/usr/local/bin/silvasonic-recorder
+RuntimeDirectory=silvasonic
+RuntimeDirectoryPreserve=yes
+
+# Data Capture Integrity (ADR-0020): Recorder is the most protected service.
+OOMScoreAdjust=-999
+CPUWeight=1000
+Nice=-10
+
+# Dedicated non-root user with direct ALSA access (no container/Podman layer).
+User=silvasonic
+Group=silvasonic
+SupplementaryGroups=audio
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+DeviceAllow=/dev/urandom r
+
+# Configuration environment files
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+Environment=SILVASONIC_INSTANCE_ID=%i
+EnvironmentFile=/etc/silvasonic/recorder/%i.env
+EnvironmentFile=-/run/silvasonic/recorder/%i.device.env
+
+# Restart & graceful drain
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=25s
+KillSignal=SIGTERM
+
+# Hardening — ProtectClock is explicitly omitted/no so adjtimex(2) succeeds
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectClock=no
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+ReadWritePaths=/var/lib/silvasonic /run/silvasonic
+
+[Install]
+WantedBy=multi-user.target

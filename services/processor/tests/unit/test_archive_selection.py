@@ -1,4 +1,4 @@
-"""Unit tests for the archive selection: which files of a recording go up (ADR-0040)."""
+"""Unit tests for the archive selection: which files of a recording go up (ADR-0040, ADR-0051)."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ SILENT = {"bat_state": "done", "bat_activity": False, "bat_detection_count": 0}
 def _ultrasonic(**overrides: Any) -> PendingRecording:
     fields: dict[str, Any] = {
         "recording_id": uuid.UUID(int=1),
-        "raw_path": Path("/r/ultra/data/raw/a.wav"),
-        "processed_path": Path("/r/ultra/data/processed/a.wav"),
+        "raw_path": Path("/r/ultra/data/raw/a.flac"),
+        "processed_path": Path("/r/ultra/data/processed/a.flac"),
         "sample_rate_hz": 384_000,
         "started_at": datetime(2027, 1, 5, 22, tzinfo=UTC),
         "hardware_id": ULTRA,
@@ -36,7 +36,7 @@ def _ultrasonic(**overrides: Any) -> PendingRecording:
 
 def _audible(**overrides: Any) -> PendingRecording:
     fields: dict[str, Any] = {
-        "raw_path": Path("/r/rode/data/raw/a.wav"),
+        "raw_path": Path("/r/rode/data/raw/a.flac"),
         "processed_path": None,
         "sample_rate_hz": 48_000,
         "hardware_id": RODE,
@@ -51,14 +51,14 @@ def _picked(rec: PendingRecording, archive: ArchiveSettings = DEFAULT) -> set[st
 
 @pytest.mark.unit
 class TestDefault:
-    """Every stream of every microphone goes up."""
+    """Lossless ``raw`` goes up; derivable ``processed`` is omitted when ``raw`` is archived."""
 
-    def test_ultrasonic_sends_both_streams(self) -> None:
-        assert _picked(_ultrasonic()) == {"raw", "processed"}
+    def test_ultrasonic_sends_raw_only_when_not_released(self) -> None:
+        assert _picked(_ultrasonic()) == {"raw"}
 
-    def test_silent_ultrasonic_still_sends_both(self) -> None:
+    def test_silent_ultrasonic_still_sends_raw_without_opt_in(self) -> None:
         """Without the opt-in, the bat worker's verdict changes nothing."""
-        assert _picked(_ultrasonic(**SILENT)) == {"raw", "processed"}
+        assert _picked(_ultrasonic(**SILENT)) == {"raw"}
 
     def test_audible_sends_its_raw_file(self) -> None:
         assert _picked(_audible()) == {"raw"}
@@ -69,21 +69,21 @@ class TestDefault:
     def test_choice_carries_the_path(self) -> None:
         rec = _ultrasonic()
         paths = {c.stream: c.path for c in select_files(rec, DEFAULT)}
-        assert paths == {"raw": rec.raw_path, "processed": rec.processed_path}
+        assert paths == {"raw": rec.raw_path}
 
 
 @pytest.mark.unit
 class TestReleaseSilent:
-    """An opted-in microphone leaves out raw ultrasonic files judged silent."""
+    """Opted-in mics leave out silent raw ultrasonic files and upload processed instead."""
 
-    def test_silent_raw_file_is_left_out(self) -> None:
+    def test_silent_raw_file_is_left_out_and_processed_uploaded(self) -> None:
         rec = _ultrasonic(**SILENT)
         assert judged_silent(rec, OPTED_IN)
         assert _picked(rec, OPTED_IN) == {"processed"}
 
     def test_another_microphone_is_not_opted_in(self) -> None:
         archive = ArchiveSettings(release_silent=["someone-else"])
-        assert _picked(_ultrasonic(**SILENT), archive) == {"raw", "processed"}
+        assert _picked(_ultrasonic(**SILENT), archive) == {"raw"}
 
     @pytest.mark.parametrize(
         "verdict",
@@ -108,9 +108,9 @@ class TestReleaseSilent:
             "done-without-count-field",
         ],
     )
-    def test_anything_but_a_silent_verdict_goes_up(self, verdict: dict[str, Any]) -> None:
+    def test_anything_but_a_silent_verdict_uploads_raw(self, verdict: dict[str, Any]) -> None:
         """Unknown is not silent: only a finished analysis that found nothing releases."""
-        assert _picked(_ultrasonic(**verdict), OPTED_IN) == {"raw", "processed"}
+        assert _picked(_ultrasonic(**verdict), OPTED_IN) == {"raw"}
 
     def test_audible_microphone_is_never_released(self) -> None:
         """No audible trigger exists yet (ADR-0040 §2.2)."""
@@ -120,5 +120,5 @@ class TestReleaseSilent:
 @pytest.mark.unit
 def test_uploaded_streams_are_left_out() -> None:
     """A retry after a partial upload sends only what is missing."""
-    rec = _ultrasonic(uploaded_streams={"processed"})
-    assert _picked(rec) == {"raw"}
+    assert _picked(_ultrasonic(uploaded_streams={"raw"})) == set()
+    assert _picked(_ultrasonic(**SILENT, uploaded_streams={"processed"}), OPTED_IN) == set()

@@ -1,0 +1,848 @@
+#![allow(clippy::field_reassign_with_default)]
+//! Comprehensive integration and stress tests for `silvasonic-recorder`.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::UnixDatagram;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use silvasonic_recorder::capture::{
+    mock_sine_sample_i16, mock_sine_sample_i24, mock_sine_sample_i32,
+};
+use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
+use silvasonic_recorder::durable::{init_workspace, is_valid_segment_filename};
+use silvasonic_recorder::health::{spawn_health_server_bound, spawn_heartbeat_thread, HealthState};
+use silvasonic_recorder::pipeline::run_pipeline_once;
+use silvasonic_recorder::stats::RecordingStats;
+use silvasonic_recorder::wav::read_wav_file;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_silvasonic-recorder")
+}
+
+fn verify_flac_with_cli(path: &Path) {
+    let out = Command::new("flac")
+        .args(["-t", "-s", "--"])
+        .arg(path)
+        .output()
+        .expect("flac CLI must be available on host for test verification");
+    assert!(
+        out.status.success(),
+        "flac -t failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn decode_flac_to_pcm_i16(path: &Path) -> Vec<i16> {
+    let out = Command::new("flac")
+        .args([
+            "-d",
+            "-s",
+            "-c",
+            "--force-raw-format",
+            "--endian=little",
+            "--sign=signed",
+            "--",
+        ])
+        .arg(path)
+        .output()
+        .expect("flac decode failed");
+    assert!(
+        out.status.success(),
+        "flac -d failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+fn decode_flac_to_pcm_i24(path: &Path) -> Vec<i32> {
+    let out = Command::new("flac")
+        .args([
+            "-d",
+            "-s",
+            "-c",
+            "--force-raw-format",
+            "--endian=little",
+            "--sign=signed",
+            "--",
+        ])
+        .arg(path)
+        .output()
+        .expect("flac 24-bit decode failed");
+    assert!(
+        out.status.success(),
+        "flac -d failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(3)
+        .map(|c| {
+            let sign = if c[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+            i32::from_le_bytes([c[0], c[1], c[2], sign])
+        })
+        .collect()
+}
+
+fn parse_stamp_secs(filename: &str) -> i64 {
+    // Parse YYYY-MM-DDTHH-MM-SSZ prefix into seconds since start of day for delta checks
+    let stamp = filename.split('_').next().unwrap();
+    let time_part = stamp.split('T').nth(1).unwrap().trim_end_matches('Z');
+    let mut parts = time_part.split('-').map(|p| p.parse::<i64>().unwrap());
+    let h = parts.next().unwrap();
+    let m = parts.next().unwrap();
+    let s = parts.next().unwrap();
+    h * 3600 + m * 60 + s
+}
+
+#[test]
+fn gapless_384khz_dual_stream_flac_bit_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 384_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S16LE;
+    cfg.gain_db = 12.0;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = true;
+    cfg.segment_duration_s = 2;
+    cfg.output_format = OutputFormat::Flac;
+    cfg.oneshot_segments = Some(3);
+    cfg.redis_url = None;
+
+    let health = HealthState::new(cfg.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    assert_eq!(stats.total_promoted(), 6, "3 raw + 3 processed promotions");
+
+    let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let mut proc_files: Vec<_> = std::fs::read_dir(dir.path().join("data/processed"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    raw_files.sort();
+    proc_files.sort();
+
+    assert_eq!(raw_files.len(), 3, "expected 3 exact raw segments");
+    assert_eq!(proc_files.len(), 3, "expected 3 exact processed segments");
+    let raw_names: Vec<String> = raw_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let proc_names: Vec<String> = proc_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        raw_names, proc_names,
+        "raw and processed segment names must match 1:1"
+    );
+
+    // Verify filename contract, 8-digit sequence padding, and +2s timestamp progression
+    for (seq, name) in raw_names.iter().enumerate() {
+        assert!(is_valid_segment_filename(name), "invalid name: {name}");
+        assert!(
+            name.contains(&format!("_{seq:08}")),
+            "expected 8-digit seq {seq:08} in {name}"
+        );
+    }
+    for pair in raw_names.windows(2) {
+        let delta = (parse_stamp_secs(&pair[1]) - parse_stamp_secs(&pair[0])).rem_euclid(86_400);
+        assert_eq!(
+            delta, 2,
+            "segment timestamps must advance by 2s: {} -> {}",
+            pair[0], pair[1]
+        );
+    }
+
+    // .buffer must be empty
+    for stream in ["raw", "processed"] {
+        let left: Vec<_> = std::fs::read_dir(dir.path().join(".buffer").join(stream))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), ".buffer/{stream} not empty: {left:?}");
+    }
+
+    // Verify every FLAC with `flac -t` (checks STREAMINFO total_samples + MD5!) and Vorbis tags
+    let mut joined_raw = Vec::new();
+    for p in &raw_files {
+        verify_flac_with_cli(p);
+        let bytes = std::fs::read(p).unwrap();
+        assert!(
+            bytes
+                .windows(b"SILVASONIC_STREAM=raw".len())
+                .any(|w| w == b"SILVASONIC_STREAM=raw"),
+            "missing SILVASONIC_STREAM=raw tag in {}",
+            p.display()
+        );
+        let pcm = decode_flac_to_pcm_i16(p);
+        assert_eq!(pcm.len(), 2 * 384_000);
+        joined_raw.extend_from_slice(&pcm);
+    }
+
+    let mut joined_proc = Vec::new();
+    for p in &proc_files {
+        verify_flac_with_cli(p);
+        let bytes = std::fs::read(p).unwrap();
+        assert!(
+            bytes
+                .windows(b"SILVASONIC_STREAM=processed".len())
+                .any(|w| w == b"SILVASONIC_STREAM=processed"),
+            "missing SILVASONIC_STREAM=processed tag in {}",
+            p.display()
+        );
+        let pcm = decode_flac_to_pcm_i16(p);
+        assert_eq!(pcm.len(), 2 * 48_000);
+        joined_proc.extend_from_slice(&pcm);
+    }
+
+    // Processed stream has +12 dB gain (3.981x) applied to 0.25*32767 = 8192 -> peak ~32612
+    // (0 dB would give ~8192; wrong /10 formula would hard-clip into a square wave)
+    let mid_proc = &joined_proc[48_000..96_000];
+    let proc_peak = mid_proc.iter().map(|&s| i32::from(s).abs()).max().unwrap();
+    assert!(
+        proc_peak > 30_000 && proc_peak <= 32_768,
+        "expected +12 dB processed peak ~32600, got {proc_peak}"
+    );
+    let clipped_count = mid_proc
+        .iter()
+        .filter(|&&s| s == i16::MAX || s == i16::MIN)
+        .count();
+    assert!(
+        clipped_count < 100,
+        "processed +12 dB 0.25-FS sine should not hard-clip (clipped={clipped_count})"
+    );
+
+    // Bit-exact verification of all 6 seconds (2,304,000 samples) against exact sine formula
+    assert_eq!(joined_raw.len(), 3 * 2 * 384_000);
+    for (idx, &sample) in joined_raw.iter().enumerate() {
+        let expected = mock_sine_sample_i16(idx as u64, 384_000);
+        assert_eq!(
+            sample, expected,
+            "sample mismatch at frame {idx}: got {sample}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn s24le_384khz_flac_bit_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 384_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S24LE;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = false;
+    cfg.segment_duration_s = 1;
+    cfg.output_format = OutputFormat::Flac;
+    cfg.oneshot_segments = Some(1);
+    cfg.redis_url = None;
+
+    let health = HealthState::new(cfg.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+
+    let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(raw_files.len(), 1);
+    verify_flac_with_cli(&raw_files[0]);
+
+    let pcm = decode_flac_to_pcm_i24(&raw_files[0]);
+    assert_eq!(pcm.len(), 384_000);
+    for (idx, &s) in pcm.iter().enumerate() {
+        assert_eq!(
+            s,
+            mock_sine_sample_i24(idx as u64, 384_000),
+            "24-bit mismatch at frame {idx}"
+        );
+    }
+}
+
+#[test]
+fn s32le_wav_and_flac_preserve_full_amplitude() {
+    // 1. S32LE -> WAV must keep full 32-bit amplitude (no -48 dB >>8 shift)
+    let dir_wav = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir_wav.path()).expect("init workspace");
+    let mut cfg_wav = RecorderConfig::default();
+    cfg_wav.workspace = dir_wav.path().to_path_buf();
+    cfg_wav.mock_source = true;
+    cfg_wav.fast_mock = true;
+    cfg_wav.sample_rate_hz = 48_000;
+    cfg_wav.sample_format = SampleFormat::S32LE;
+    cfg_wav.raw_enabled = true;
+    cfg_wav.processed_enabled = false;
+    cfg_wav.segment_duration_s = 1;
+    cfg_wav.output_format = OutputFormat::Wav;
+    cfg_wav.oneshot_segments = Some(1);
+    cfg_wav.redis_url = None;
+
+    let health = HealthState::new(cfg_wav.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg_wav, &health, &stats, &stop).expect("s32 wav run");
+
+    let wav_file = std::fs::read_dir(dir_wav.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    let wav = read_wav_file(&wav_file).unwrap();
+    assert_eq!(wav.bits_per_sample, 32);
+    assert_eq!(wav.samples.len(), 48_000);
+    for (idx, &s) in wav.samples.iter().enumerate() {
+        assert_eq!(s, mock_sine_sample_i32(idx as u64, 48_000));
+    }
+
+    // 2. S32LE -> FLAC shifts >>8 into 24-bit FLAC cleanly at full 24-bit amplitude
+    let dir_flac = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir_flac.path()).expect("init workspace");
+    let mut cfg_flac = cfg_wav;
+    cfg_flac.workspace = dir_flac.path().to_path_buf();
+    cfg_flac.output_format = OutputFormat::Flac;
+    run_pipeline_once(&cfg_flac, &health, &stats, &stop).expect("s32 flac run");
+
+    let flac_file = std::fs::read_dir(dir_flac.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    verify_flac_with_cli(&flac_file);
+    let pcm24 = decode_flac_to_pcm_i24(&flac_file);
+    assert_eq!(pcm24.len(), 48_000);
+    for (idx, &s) in pcm24.iter().enumerate() {
+        assert_eq!(s, mock_sine_sample_i32(idx as u64, 48_000) >> 8);
+    }
+}
+
+#[test]
+fn rode_2_to_1_mono_downmix_preserves_channel_zero() {
+    // Stereo mock puts 440 Hz on ch 0 and 1000 Hz inverted on ch 1, so picking
+    // ch 1 or averaging would fail the exact 440 Hz sample comparison below.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 48_000;
+    cfg.capture_channels = 2;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S16LE;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = false;
+    cfg.segment_duration_s = 2;
+    cfg.output_format = OutputFormat::Flac;
+    cfg.oneshot_segments = Some(1);
+    cfg.redis_url = None;
+
+    let health = HealthState::new(cfg.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+
+    let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(raw_files.len(), 1);
+    verify_flac_with_cli(&raw_files[0]);
+    let pcm = decode_flac_to_pcm_i16(&raw_files[0]);
+    // Output must be 1 channel * 2 s * 48_000 = 96_000 samples
+    assert_eq!(pcm.len(), 96_000);
+    for (idx, &s) in pcm.iter().enumerate() {
+        assert_eq!(s, mock_sine_sample_i16(idx as u64, 48_000));
+    }
+}
+
+#[test]
+fn wav_format_fallback_produces_finalized_riff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 48_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S16LE;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = false;
+    cfg.segment_duration_s = 1;
+    cfg.output_format = OutputFormat::Wav;
+    cfg.oneshot_segments = Some(2);
+    cfg.redis_url = None;
+
+    let health = HealthState::new(cfg.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+
+    let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    raw_files.sort();
+    assert_eq!(raw_files.len(), 2);
+    let mut global_idx = 0u64;
+    for p in &raw_files {
+        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("wav"));
+        let wav = read_wav_file(p).expect("valid wav");
+        assert_eq!(wav.sample_rate_hz, 48_000);
+        assert_eq!(wav.channels, 1);
+        assert_eq!(wav.samples.len(), 48_000);
+        for &s in &wav.samples {
+            assert_eq!(
+                s,
+                i32::from(mock_sine_sample_i16(global_idx, 48_000)),
+                "WAV sample mismatch at frame {global_idx}"
+            );
+            global_idx += 1;
+        }
+    }
+}
+
+#[test]
+fn write_stall_absorbed_by_ring_buffer_zero_drops() {
+    // Real-time 384 kHz capture with a 3-second artificial disk stall on segment 0
+    // inside a 10-second ring buffer: must lose ZERO samples and produce gapless FLAC.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = false; // Real-time 384 kHz pacing!
+    cfg.sample_rate_hz = 384_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S16LE;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = false;
+    cfg.segment_duration_s = 1;
+    cfg.ring_buffer_s = 10;
+    cfg.output_format = OutputFormat::Flac;
+    cfg.oneshot_segments = Some(5);
+    cfg.inject_write_delay_ms = 3_000; // 3 s disk stall while 384 kHz keeps streaming!
+    cfg.redis_url = None;
+
+    let health = HealthState::new(cfg.output_format);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline survived write stall");
+
+    let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    raw_files.sort();
+    assert_eq!(raw_files.len(), 5);
+    let stall_names: Vec<String> = raw_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for pair in stall_names.windows(2) {
+        let delta = (parse_stamp_secs(&pair[1]) - parse_stamp_secs(&pair[0])).rem_euclid(86_400);
+        assert_eq!(
+            delta, 1,
+            "write stall carried by ring buffer must keep monotonic +1s timestamps: {} -> {}",
+            pair[0], pair[1]
+        );
+    }
+
+    let mut joined = Vec::new();
+    for p in &raw_files {
+        verify_flac_with_cli(p);
+        joined.extend_from_slice(&decode_flac_to_pcm_i16(p));
+    }
+    assert_eq!(joined.len(), 5 * 384_000);
+    for (idx, &sample) in joined.iter().enumerate() {
+        assert_eq!(
+            sample,
+            mock_sine_sample_i16(idx as u64, 384_000),
+            "sample lost/shifted during write stall at frame {idx}"
+        );
+    }
+}
+
+#[test]
+fn health_endpoint_and_status_json_match_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir(&rt_dir).expect("create runtime mount root");
+    let health = HealthState::new(OutputFormat::Flac);
+    health.set_pipeline_status(true, "recording");
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (port, srv) =
+        spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
+            .expect("bind health server");
+    let hb = spawn_heartbeat_thread(
+        "mic-test-01".to_string(),
+        dir.path().to_path_buf(),
+        Some(rt_dir.clone()),
+        None,
+        1.0,
+        Arc::clone(&health),
+        Arc::clone(&stats),
+        Arc::clone(&stop),
+    );
+
+    thread::sleep(Duration::from_millis(350));
+
+    // Check GET /healthy
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect /healthy");
+    stream
+        .write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+    let body = resp.split("\r\n\r\n").nth(1).unwrap();
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["live"], true);
+    assert_eq!(v["components"]["pipeline"]["healthy"], true);
+
+    // Check status.json
+    let status_path = rt_dir.join("mic-test-01").join("status.json");
+    assert!(status_path.is_file(), "status.json not written");
+    let status_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
+    assert_eq!(status_val["service"], "recorder");
+    assert_eq!(status_val["instance_id"], "mic-test-01");
+    assert!(status_val["timestamp"].is_number());
+    assert_eq!(status_val["health"]["status"], "ok");
+    assert_eq!(status_val["activity"], "recording");
+    assert_eq!(status_val["meta"]["recording"]["engine"], "rust");
+    assert_eq!(status_val["meta"]["recording"]["format"], "flac");
+    assert_eq!(status_val["meta"]["recording"]["active"], true);
+    assert_eq!(status_val["meta"]["recording"]["segments_promoted"], 0);
+    assert_eq!(status_val["meta"]["recording"]["raw_enabled"], true);
+    assert_eq!(status_val["meta"]["recording"]["processed_enabled"], true);
+    assert_eq!(status_val["meta"]["recording"]["watchdog_restarts"], 0);
+    assert_eq!(status_val["meta"]["recording"]["watchdog_max_restarts"], 5);
+    assert_eq!(status_val["meta"]["recording"]["watchdog_giving_up"], false);
+    assert!(status_val["meta"]["recording"]["watchdog_last_failure"].is_null());
+    assert!(status_val["meta"]["recording"]["clock_synchronized"].is_boolean());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = hb.join();
+}
+
+#[test]
+fn binary_watchdog_giving_up_on_invalid_alsa_device() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = Command::new(bin_path())
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "false")
+        .env(
+            "SILVASONIC_RECORDER_DEVICE",
+            "hw:invalid_device_should_fail,99",
+        )
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "2")
+        .env("SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", "0.05")
+        .output()
+        .expect("run binary");
+
+    assert!(
+        !output.status.success(),
+        "must exit non-zero on watchdog exhaustion"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"watchdog.giving_up\""),
+        "expected watchdog.giving_up JSON log, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\"consecutive_failures\":2"),
+        "must respect SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS=2, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn binary_clean_sigterm_drains_notifies_systemd_and_exits_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let notify_sock_path = dir.path().join("systemd-notify.sock");
+    let notify_recv = UnixDatagram::bind(&notify_sock_path).expect("bind notify socket");
+    notify_recv.set_nonblocking(true).unwrap();
+
+    let child = Command::new(bin_path())
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("NOTIFY_SOCKET", &notify_sock_path)
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn recorder");
+
+    // Wait until at least 2 raw FLAC segments exist
+    let raw_dir = dir.path().join("data/raw");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let count = std::fs::read_dir(&raw_dir)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        if count >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Send SIGTERM
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "expected exit 0 on SIGTERM, got {:?}:\n{stdout}",
+        output.status
+    );
+    assert!(
+        stdout.contains("\"recording.final_summary\""),
+        "expected final_summary in stdout:\n{stdout}"
+    );
+
+    // Collect sd_notify datagrams: must see READY=1, WATCHDOG=1, STOPPING=1
+    let mut notifications = Vec::new();
+    let mut buf = [0u8; 128];
+    while let Ok(n) = notify_recv.recv(&mut buf) {
+        notifications.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert!(
+        notifications.iter().any(|m| m == "READY=1"),
+        "missing READY=1 in {notifications:?}"
+    );
+    assert!(
+        notifications.iter().any(|m| m == "WATCHDOG=1"),
+        "missing WATCHDOG=1 in {notifications:?}"
+    );
+    assert!(
+        notifications.iter().any(|m| m == "STOPPING=1"),
+        "missing STOPPING=1 in {notifications:?}"
+    );
+
+    // Every line on stdout must be valid JSON
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("non-JSON stdout line ({e}): {line}"));
+        assert!(parsed.get("event").is_some());
+        assert!(parsed.get("level").is_some());
+        assert!(parsed.get("timestamp").is_some());
+    }
+
+    // Buffer must be empty and all promoted FLAC files must pass `flac -t`
+    for stream in ["raw", "processed"] {
+        let left: Vec<_> = std::fs::read_dir(dir.path().join(".buffer").join(stream))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), ".buffer/{stream} not empty after SIGTERM");
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("data").join(stream))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(files.len() >= 2, "expected >=2 {stream} segments");
+        for p in &files {
+            verify_flac_with_cli(p);
+        }
+    }
+}
+
+#[test]
+fn processed_only_mode_with_mock_file_leaves_raw_empty() {
+    // Migrated from services/recorder/tests/integration/test_pipeline_e2e.py::test_processed_only_mode
+    // and mirrors tests/system/test_birdnet_full_pipeline.py.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let fixture_wav = dir.path().join("loop_input.wav");
+    {
+        let mut w = silvasonic_recorder::wav::WavWriter::create(
+            &fixture_wav,
+            48_000,
+            1,
+            SampleFormat::S16LE,
+        )
+        .expect("create fixture wav");
+        let samples: Vec<i32> = (0..24_000)
+            .map(|i| i32::from(mock_sine_sample_i16(i, 48_000)))
+            .collect();
+        w.write_interleaved(&samples).expect("write fixture");
+        w.finish().expect("finish fixture");
+    }
+
+    let cfg = RecorderConfig {
+        workspace: dir.path().to_path_buf(),
+        mock_source: true,
+        mock_file: Some(fixture_wav),
+        fast_mock: true,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        raw_enabled: false,
+        processed_enabled: true,
+        segment_duration_s: 1,
+        output_format: OutputFormat::Flac,
+        oneshot_segments: Some(2),
+        redis_url: None,
+        ..Default::default()
+    };
+
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("processed-only run");
+
+    let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        raw_files.is_empty(),
+        "data/raw must be empty in processed-only mode"
+    );
+
+    let proc_files: Vec<_> = std::fs::read_dir(dir.path().join("data/processed"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(proc_files.len(), 2);
+    for p in &proc_files {
+        verify_flac_with_cli(p);
+        let pcm = decode_flac_to_pcm_i16(p);
+        assert_eq!(pcm.len(), 48_000);
+    }
+    for stream in ["raw", "processed"] {
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".buffer").join(stream))
+                .unwrap()
+                .flatten()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn mock_sine_and_mock_file_pace_in_real_time() {
+    // Migrated from services/recorder/tests/integration/test_mock_real_time.py (gate run 32):
+    // Without --fast-mock, both synthetic sine and looped mock WAV files must pace at ~1x
+    // real time rather than bursting segments as fast as CPU/disk allows.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_wav = dir.path().join("loop.wav");
+    {
+        let mut w = silvasonic_recorder::wav::WavWriter::create(
+            &fixture_wav,
+            48_000,
+            1,
+            SampleFormat::S16LE,
+        )
+        .expect("create fixture wav");
+        let samples: Vec<i32> = (0..12_000)
+            .map(|i| i32::from(mock_sine_sample_i16(i, 48_000)))
+            .collect();
+        w.write_interleaved(&samples).expect("write");
+        w.finish().expect("finish");
+    }
+
+    for (label, mock_file) in [("sine", None), ("file", Some(fixture_wav))] {
+        let ws = dir.path().join(label);
+        init_workspace(&ws).expect("init workspace");
+        let cfg = RecorderConfig {
+            workspace: ws.clone(),
+            mock_source: true,
+            mock_file,
+            fast_mock: false, // real-time pacing!
+            sample_rate_hz: 48_000,
+            segment_duration_s: 1,
+            raw_enabled: false,
+            processed_enabled: true,
+            oneshot_segments: Some(2),
+            redis_url: None,
+            ..Default::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let t0 = std::time::Instant::now();
+        run_pipeline_once(&cfg, &health, &stats, &stop).expect("real-time mock run");
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        assert!(
+            (1.6..=4.0).contains(&elapsed_s),
+            "mock '{label}' for 2x1s segments must pace near real time (~2.0s), took {elapsed_s:.2}s"
+        );
+        let proc_files: Vec<_> = std::fs::read_dir(ws.join("data/processed"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            proc_files.len(),
+            2,
+            "mock '{label}' produced wrong segment count"
+        );
+    }
+}
