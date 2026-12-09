@@ -83,8 +83,8 @@ logs:
 status:
     @{{ BOOTSTRAP_PYTHON }} scripts/status.py
 
-# 🧨 Factory Reset (Clean, Init, Build, Start)
-reset: clean setup build start
+# 🧨 Factory Reset (stack-reset, setup, build, start)
+reset: stack-reset setup build start
 
 # ==============================================================================
 # CODE QUALITY
@@ -182,11 +182,16 @@ test-e2e:
 clear:
     @{{ BOOTSTRAP_PYTHON }} scripts/clear.py
 
-# 🧼 clear + Container-Volumes löschen (Storage-Reset)
-clean:
+# 🧼 Destructive stack reset: clear + delete container volumes and workspace
+stack-reset:
     @{{ BOOTSTRAP_PYTHON }} scripts/clean.py
 
-# ☢️  clean + .venv + alle Silvasonic Container/Volumes/Networks/Images löschen
+# ⚠️  Deprecated alias for `just stack-reset`
+clean:
+    @echo "⚠️  'just clean' is deprecated for destructive resets — use 'just stack-reset' instead." >&2
+    @just stack-reset
+
+# ☢️  stack-reset + .venv + alle Silvasonic Container/Volumes/Networks/Images löschen
 nuke:
     @{{ BOOTSTRAP_PYTHON }} scripts/nuke.py
 

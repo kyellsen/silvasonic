@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Medium cleanup: clear + empty trash + container volumes + workspace wipe.
+"""Destructive stack reset (``just stack-reset``): clear, trash, volumes, workspace.
 
 The .venv directory is preserved (use 'just nuke' to remove it).
 
