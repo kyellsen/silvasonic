@@ -7,7 +7,7 @@
 // kept. The root layout renders it only in front of a station (mode.svelte.ts).
 import LoaderCircle from "@lucide/svelte/icons/loader-circle";
 import X from "@lucide/svelte/icons/x";
-import { onMount, type Snippet } from "svelte";
+import { onMount, type Snippet, untrack } from "svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { setPageZone } from "#lib/components/zone.ts";
@@ -57,7 +57,9 @@ $effect(() => {
   }
   if (!auth.active) return;
   if (auth.status === "unknown") {
-    void auth.check();
+    untrack(() => {
+      void auth.check();
+    });
     return;
   }
   if (auth.status === "unauthenticated") {
@@ -69,7 +71,7 @@ $effect(() => {
 
 $effect(() => {
   if (!shellReady) return;
-  return station.start();
+  return untrack(() => station.start());
 });
 
 // Leaving the page clears the selection and closes the drawer (§3, §4); a
