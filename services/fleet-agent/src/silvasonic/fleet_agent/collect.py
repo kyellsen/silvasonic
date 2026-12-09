@@ -17,6 +17,7 @@ API gains reaches the fleet without a change here.
 """
 
 from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -101,18 +102,48 @@ def _shaped(part: str, document: Any) -> Any:
 class Collector:
     """Reads the Station API and remembers what a report needs across intervals."""
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(self, client: httpx.AsyncClient, *, token_file: Path | None = None) -> None:
         """Read through ``client``, whose ``base_url`` is the Station API."""
         self._client = client
+        self._token_file = token_file
+        self._token: str | None = None
         self._station: dict[str, Any] | None = None
         self._timeline: dict[str, Any] | None = None
         self._timeline_read_at: datetime | None = None
         self._failing: set[str] = set()
 
+    def _reload_token(self) -> str | None:
+        """Read the station-owned viewer token from ``token_file`` (ADR-0034 §5.2)."""
+        if self._token_file is None:
+            return None
+        try:
+            raw = self._token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            self._token = None
+            return None
+        self._token = raw or None
+        return self._token
+
+    def _auth_headers(self) -> dict[str, str]:
+        if self._token_file is None:
+            return {}
+        token = self._token if self._token is not None else self._reload_token()
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
     async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         """The JSON document at ``path``, or ``None`` if it cannot be had."""
         try:
-            response = await self._client.get(API_PREFIX + path, params=params)
+            response = await self._client.get(
+                API_PREFIX + path, params=params, headers=self._auth_headers()
+            )
+            if response.status_code == 401 and self._token_file is not None:
+                refreshed = self._reload_token()
+                if refreshed:
+                    response = await self._client.get(
+                        API_PREFIX + path,
+                        params=params,
+                        headers={"Authorization": f"Bearer {refreshed}"},
+                    )
             response.raise_for_status()
             document = response.json()
         except httpx.HTTPError, ValueError:

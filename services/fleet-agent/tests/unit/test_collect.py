@@ -1,8 +1,10 @@
 """A report from the Station API: each part, or ``null`` (ADR-0047 §2.1)."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from silvasonic.fleet_agent.collect import Collector, coarse, timeline_start
 
@@ -188,3 +190,51 @@ class TestTimeline:
 
     def test_a_zone_nobody_knows_is_read_as_utc(self) -> None:
         assert timeline_start("Mars/Olympus", NOW) == datetime(2026, 12, 25, tzinfo=UTC)
+
+
+@pytest.mark.unit
+class TestStationTokenAuth:
+    """Bearer token from ``token_file`` and one-shot reload on ``401`` (ADR-0034 §5.2)."""
+
+    async def test_reads_token_file_and_sends_bearer_header(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text("sst_initial_token_value\n", encoding="utf-8")
+
+        async with station_api.client() as client:
+            parts = await Collector(client, token_file=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all(
+            req.headers.get("authorization") == "Bearer sst_initial_token_value"
+            for req in station_api.requests
+        )
+
+    async def test_reloads_token_file_once_after_401_on_api_restart(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text("sst_old_token\n", encoding="utf-8")
+        accepted = {"sst_new_token"}
+        original = station_api.handle
+
+        def authed(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("authorization", "")
+            token = auth.removeprefix("Bearer ")
+            if token not in accepted:
+                # Simulate API restart rotating the token file before retry.
+                token_file.write_text("sst_new_token\n", encoding="utf-8")
+                station_api.requests.append(request)
+                return httpx.Response(401, json={"code": "unauthenticated"})
+            return original(request)
+
+        station_api.handle = authed
+        async with station_api.client() as client:
+            parts = await Collector(client, token_file=token_file).collect(NOW)
+
+        assert parts is not None
+        station_reqs = station_api.asked("station")
+        assert len(station_reqs) == 2
+        assert station_reqs[0].headers["authorization"] == "Bearer sst_old_token"
+        assert station_reqs[1].headers["authorization"] == "Bearer sst_new_token"

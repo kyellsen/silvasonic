@@ -39,7 +39,12 @@ def test_station_app_on_the_stack(
     run leaves no directory behind.
     """
     seeded = stack.station
-    with httpx.Client(base_url=stack.host_url, auth=gateway_credentials, timeout=10) as http:
+    with httpx.Client(
+        base_url=stack.host_url,
+        auth=gateway_credentials,
+        cookies={"silvasonic_session": seeded.session_token},
+        timeout=10,
+    ) as http:
         assert http.get("/api/v1/station").status_code == 200
         recording = f"/api/v1/recordings/{seeded.recording}"
         for stream in ("raw", "processed"):
@@ -65,6 +70,7 @@ def test_station_app_on_the_stack(
         seeded.as_env(),
         tmp_path,
         BROWSER_TIMEOUT_S,
+        session_token=seeded.session_token,
     )
     assert run.exit_code == 0, (
         f"Playwright failed (traces in {tmp_path}):\n{run.output}\n"

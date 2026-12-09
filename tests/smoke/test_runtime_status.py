@@ -21,7 +21,13 @@ import httpx
 import pytest
 import yaml
 from silvasonic.test_utils.built_images import require_image
-from silvasonic.test_utils.stack import api_on, container, redis_on, wait_for_schema
+from silvasonic.test_utils.stack import (
+    api_on,
+    container,
+    redis_on,
+    seed_auth_credentials,
+    wait_for_schema,
+)
 from testcontainers.core.network import Network
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,10 +78,10 @@ def _runtime_of(service: dict[str, Any]) -> tuple[list[Mount], dict[str, str]]:
     }
 
 
-def _station_components(api: Any) -> dict[str, dict[str, Any]]:
+def _station_components(api: Any, headers: dict[str, str]) -> dict[str, dict[str, Any]]:
     host = api.get_container_host_ip()
     url = f"http://{host}:{api.get_exposed_port(8000)}/api/v1/station/status"
-    response = httpx.get(url, timeout=10)
+    response = httpx.get(url, headers=headers, timeout=10)
     assert response.status_code == 200, response.text
     return {item["id"]: item for item in response.json()["components"]}
 
@@ -124,6 +130,8 @@ def test_api_reads_a_real_service_through_the_compose_mounts(
         api_on(network, database_dir, workspace, volumes=api_mounts, environment=api_env) as api,
     ):
         wait_for_schema(api)
+        creds = seed_auth_credentials(database_dir)
+        auth_headers = {"Authorization": f"Bearer {creds.api_token}"}
         processor = (
             container("silvasonic_processor")
             .with_exposed_ports(9200)
@@ -144,7 +152,7 @@ def test_api_reads_a_real_service_through_the_compose_mounts(
             deadline = time.monotonic() + 90
             components: dict[str, dict[str, Any]] = {}
             while time.monotonic() < deadline:
-                components = _station_components(api)
+                components = _station_components(api, auth_headers)
                 if all(
                     components.get(name, {}).get("state") not in (None, "unknown", "failed")
                     for name in ("indexing", "retention")

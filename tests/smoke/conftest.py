@@ -19,9 +19,11 @@ from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
 from silvasonic.test_utils.stack import (
     GATEWAY_TEST_PASSWORD,
     GATEWAY_TEST_USER,
+    AuthCredentials,
     api_on,
     gateway_on,
     redis_on,
+    seed_auth_credentials,
     seed_station,
     wait_for_schema,
 )
@@ -332,10 +334,21 @@ def api_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="session")
+def api_runtime_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Runtime directory shared between ``api`` and ``fleet-agent`` in smoke tests."""
+    path = tmp_path_factory.mktemp("runtime")
+    path.chmod(0o777)
+    (path / "api").mkdir()
+    (path / "api").chmod(0o777)
+    return path
+
+
+@pytest.fixture(scope="session")
 def api_container(
     smoke_network: Network,
     database_dir: Path,
     api_workspace: Path,
+    api_runtime_dir: Path,
     controller_container: DockerContainer,
 ) -> Generator[DockerContainer]:
     """Start an isolated Station API on the shared database, Redis and workspaces.
@@ -345,8 +358,24 @@ def api_container(
     upstream the Caddyfile names, so a test can reach it through the gateway.
     """
     _ = controller_container
-    with api_on(smoke_network, database_dir, api_workspace) as container:
+    with api_on(
+        smoke_network,
+        database_dir,
+        api_workspace,
+        volumes=[(str(api_runtime_dir), "/run/silvasonic", "z")],
+        environment={"SILVASONIC_RUNTIME_PATH": "/run/silvasonic"},
+    ) as container:
         yield container
+
+
+@pytest.fixture(scope="session")
+def api_auth(
+    database_dir: Path,
+    api_container: DockerContainer,
+) -> AuthCredentials:
+    """Test-only Station API session cookie and Bearer token on the session database."""
+    wait_for_schema(api_container)
+    return seed_auth_credentials(database_dir)
 
 
 # ── Fleet server and Fleet-Agent (ADR-0047) ──────────────────────────────────
@@ -390,6 +419,7 @@ _FLEET_TEST_TOKEN = "sft_smoke-test-token-issued-by-no-server"
 def fleet_agent_container(
     smoke_network: Network,
     database_dir: Path,
+    api_runtime_dir: Path,
     controller_container: DockerContainer,
     redis_container_smoke: DockerContainer,
     api_container: DockerContainer,
@@ -407,18 +437,16 @@ def fleet_agent_container(
     _ = redis_container_smoke
     wait_for_log(controller_container, "controller.database_connected", timeout=20.0)
     seed_station(database_dir)
-    wait_for_http(
-        api_container.get_container_host_ip(),
-        int(api_container.get_exposed_port(8000)),
-        path="/api/v1/station",
-    )
+    wait_for_schema(api_container)
 
     container = (
         _container("silvasonic_fleet-agent")
         .with_exposed_ports(9300)
+        .with_volume_mapping(str(api_runtime_dir / "api"), "/run/silvasonic/api", "ro,z")
         .with_env("SILVASONIC_FLEET_URL", "https://fleet.invalid")
         .with_env("SILVASONIC_FLEET_TOKEN", _FLEET_TEST_TOKEN)
         .with_env("SILVASONIC_FLEET_STATION_API_URL", "http://api:8000")
+        .with_env("SILVASONIC_FLEET_STATION_TOKEN_FILE", "/run/silvasonic/api/fleet-agent.token")
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
         .with_network(smoke_network)
     )
@@ -451,6 +479,7 @@ def writable_gateway(tmp_path_factory: pytest.TempPathFactory) -> Generator[Dock
         ):
             wait_for_schema(api)
             seed_station(database, "ETag Smoke Test")
+            seed_auth_credentials(database)
             with gateway_on(network) as gateway:
                 yield gateway
     finally:

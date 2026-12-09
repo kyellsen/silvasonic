@@ -10,12 +10,14 @@ what needs a service's own functions, a seed for instance, lives in the tier's
 directory under ``tests/``.
 """
 
+import hashlib
 import json
 import sqlite3
 import time
 import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -145,18 +147,93 @@ def gateway_on(network: Network, *aliases: str) -> Generator[DockerContainer]:
         gateway.stop()
 
 
+#: Test-only Station API credentials seeded into smoke databases (ADR-0034).
+SMOKE_SESSION_TOKEN = "silvasonic-smoke-session-token-0123456789abcdef"
+SMOKE_API_TOKEN = "sst_" + "a" * 64
+
+
+@dataclass(frozen=True)
+class AuthCredentials:
+    """Test-only Station API credentials seeded into a stack database."""
+
+    session_token: str
+    api_token: str
+    username: str = "smoke-admin"
+
+
 def wait_for_schema(api: DockerContainer, timeout: float = 30.0) -> None:
     """Wait until the API has built the schema of a new database file.
 
-    The API builds it when it first opens the file; before the ``station``
-    section exists, ``GET /station`` answers ``503 station_not_initialized``.
+    ``GET /info`` is public and reads the database, so ``200`` proves the
+    schema is ready.
     """
-    url = f"http://{api.get_container_host_ip()}:{api.get_exposed_port(8000)}/api/v1/station"
+    url = f"http://{api.get_container_host_ip()}:{api.get_exposed_port(8000)}/api/v1/info"
     deadline = time.monotonic() + timeout
-    while (status := httpx.get(url, timeout=10).status_code) != 503:
+    while (status := httpx.get(url, timeout=10).status_code) != 200:
         if time.monotonic() > deadline:
-            raise AssertionError(f"GET /api/v1/station answered {status}, not 503, unseeded")
+            raise AssertionError(f"GET /api/v1/info answered {status}, not 200")
         time.sleep(0.5)
+
+
+def seed_auth_credentials(
+    database_dir: Path,
+    *,
+    session_token: str = SMOKE_SESSION_TOKEN,
+    api_token: str = SMOKE_API_TOKEN,
+    username: str = "smoke-admin",
+    role: str = "admin",
+) -> AuthCredentials:
+    """Seed an active user, server-side session and Bearer token using stdlib sqlite3.
+
+    Mirrors ``0003_auth.sql`` and ``silvasonic.api.auth_crypto.hash_token`` without
+    importing ``services/api`` (keeps ``test_gate_imports`` clean).
+    """
+    now_us = int(time.time() * 1_000_000)
+    expires_us = now_us + 90 * 24 * 60 * 60 * 1_000_000
+    session_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+    token_hash = hashlib.sha256(api_token.encode("utf-8")).hexdigest()
+    token_prefix = api_token[:8]
+
+    connection = sqlite3.connect(database_dir / "silvasonic.db", timeout=10)
+    try:
+        with connection:
+            existing = connection.execute(
+                "SELECT id FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            if existing is not None:
+                user_id = str(existing[0])
+            else:
+                user_id = uuid.uuid4().hex
+                connection.execute(
+                    "INSERT INTO users "
+                    "(id, username, password_hash, active, role, totp_enabled, "
+                    "created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, ?, 0, ?, ?)",
+                    (user_id, username, "smoke-test-not-a-login-hash", role, now_us, now_us),
+                )
+            connection.execute(
+                "INSERT OR IGNORE INTO sessions "
+                "(id, token_hash, user_id, auth_method, created_at, last_used_at, expires_at) "
+                "VALUES (?, ?, ?, 'password', ?, ?, ?)",
+                (uuid.uuid4().hex, session_hash, user_id, now_us, now_us, expires_us),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO api_tokens "
+                "(id, name, token_hash, token_prefix, owner_type, user_id, role, created_at) "
+                "VALUES (?, ?, ?, ?, 'user', ?, ?, ?)",
+                (
+                    uuid.uuid4().hex,
+                    f"{username}-token",
+                    token_hash,
+                    token_prefix,
+                    user_id,
+                    role,
+                    now_us,
+                ),
+            )
+    finally:
+        connection.close()
+    return AuthCredentials(session_token=session_token, api_token=api_token, username=username)
 
 
 def seed_station(database_dir: Path, name: str = "Fleet Smoke Test") -> None:

@@ -84,6 +84,8 @@ def run_playwright(
     seeded: dict[str, str],
     results: Path,
     timeout_s: float,
+    *,
+    session_token: str | None = None,
 ) -> BrowserRun:
     """Run the stack's specs in the Playwright image on ``network``; wait for its end.
 
@@ -94,6 +96,7 @@ def run_playwright(
         seeded: The ids the seed wrote, handed to the specs as JSON.
         results: Host directory for Playwright's traces and screenshots.
         timeout_s: How long the run may take before it counts as hung.
+        session_token: Optional Station API session cookie secret for the browser.
     """
     user, password = credentials
     results.chmod(0o777)  # container root is the host user under rootless Podman
@@ -118,6 +121,8 @@ def run_playwright(
         .with_network(network)
         .with_command(["node", "node_modules/@playwright/test/cli.js", "test", "--config", CONFIG])
     )
+    if session_token:
+        browser = browser.with_env("SILVASONIC_E2E_SESSION_TOKEN", session_token)
     browser.start()
     try:
         wrapped = browser.get_wrapped_container()

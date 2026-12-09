@@ -395,6 +395,7 @@ services:
       SILVASONIC_FLEET_REPORT_INTERVAL_S: ${SILVASONIC_FLEET_REPORT_INTERVAL_S:-60}
       SILVASONIC_FLEET_ALLOW_HTTP: ${SILVASONIC_FLEET_ALLOW_HTTP:-false}
       SILVASONIC_FLEET_STATION_API_URL: http://api:8000
+      SILVASONIC_FLEET_STATION_TOKEN_FILE: /run/silvasonic/api/fleet-agent.token
       SILVASONIC_FLEET_AGENT_PORT: "9300"  # Container port of the health endpoint
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_HEARTBEAT_INTERVAL_S: ${SILVASONIC_HEARTBEAT_INTERVAL_S:-10}
@@ -402,6 +403,7 @@ services:
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
     volumes:
       - ${SILVASONIC_RUNTIME_PATH}/fleet-agent:/run/silvasonic/fleet-agent:z
+      - ${SILVASONIC_RUNTIME_PATH}/api:/run/silvasonic/api:ro,z
     depends_on:
       api:
         condition: service_healthy

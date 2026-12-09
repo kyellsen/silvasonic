@@ -21,8 +21,10 @@ Only the WAV files themselves have no product function: FFmpeg writes them on
 a station, here ``soundfile`` does.
 """
 
+import hashlib
 import re
-from dataclasses import asdict, dataclass
+import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -37,9 +39,12 @@ from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
 from silvasonic.core.database.analysis_models import register_analysis_model
+from silvasonic.core.database.models.auth import AuthSession
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings
 from silvasonic.processor.indexer import index_recordings
@@ -64,10 +69,15 @@ class SeededStation:
     recording: str
     detection: str
     missing_recording: str
+    session_token: str
 
     def as_env(self) -> dict[str, str]:
-        """The ids as JSON-ready strings."""
-        return {key: str(value) for key, value in asdict(self).items()}
+        """The ids as JSON-ready strings (excluding the session secret)."""
+        return {
+            "recording": self.recording,
+            "detection": self.detection,
+            "missing_recording": self.missing_recording,
+        }
 
 
 def _segment_name(start: datetime, seq: int) -> str:
@@ -175,10 +185,41 @@ async def seed(database_dir: Path, workspace: Path) -> SeededStation:
             for stream in ("raw", "processed"):
                 (recorder / workspace_name / "data" / stream / gone).unlink()
             assert await run_audit(session, recorder) == 1
+
+            now = datetime.now(UTC)
+            session_token = secrets.token_urlsafe(32)
+            operator_id = uuid7()
+            session.add(
+                User(
+                    id=operator_id,
+                    username="e2e-operator",
+                    password_hash="e2e-test-not-a-login-hash",
+                    active=True,
+                    role="operator",
+                    totp_enabled=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                AuthSession(
+                    id=uuid7(),
+                    token_hash=hashlib.sha256(session_token.encode("utf-8")).hexdigest(),
+                    user_id=operator_id,
+                    auth_method="password",
+                    created_at=now,
+                    last_used_at=now,
+                    expires_at=now + timedelta(days=90),
+                )
+            )
+            await session.commit()
+
             return SeededStation(
                 recording=str(recording_id),
                 detection=str(detection_id),
                 missing_recording=str(missing_id),
+                session_token=session_token,
             )
     finally:
         await engine.dispose()

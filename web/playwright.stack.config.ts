@@ -37,6 +37,13 @@ export default defineConfig({
       // At once, not after a 401: `page` and the `request` fixture alike.
       send: "always",
     },
+    ...(process.env.SILVASONIC_E2E_SESSION_TOKEN
+      ? {
+          extraHTTPHeaders: {
+            Cookie: `silvasonic_session=${process.env.SILVASONIC_E2E_SESSION_TOKEN}`,
+          },
+        }
+      : {}),
     locale: "en-US",
     timezoneId: "Europe/Berlin",
     colorScheme: "light",

@@ -1,6 +1,7 @@
 """Where the agent may report to, and with what (ADR-0047 §2.2)."""
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -79,6 +80,29 @@ class TestSettings:
         settings = FleetAgentSettings()  # from the environment
 
         assert settings.TOKEN.get_secret_value() == TOKEN
+
+    def test_station_token_file_defaults_from_runtime_path(
+        self, monkeypatch: pytest.MonkeyPatch, clear_fleet_env: Callable[[], None]
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+
+        settings = FleetAgentSettings()
+
+        assert Path("/run/silvasonic/api/fleet-agent.token") == settings.STATION_TOKEN_FILE
+
+    def test_station_token_file_explicit_env_overrides_runtime_path(
+        self, monkeypatch: pytest.MonkeyPatch, clear_fleet_env: Callable[[], None]
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
+        monkeypatch.setenv("SILVASONIC_FLEET_STATION_TOKEN_FILE", "/custom/token")
+
+        settings = FleetAgentSettings()
+
+        assert Path("/custom/token") == settings.STATION_TOKEN_FILE
 
 
 @pytest.mark.unit

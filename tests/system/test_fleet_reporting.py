@@ -93,20 +93,25 @@ def _seed_station(db_dir: str) -> uuid.UUID:
     return station_id
 
 
-def _start_api(name: str, network: str, workspace: Path) -> None:
+def _start_api(name: str, network: str, workspace: Path, runtime: Path) -> None:
     for part in ("recorder", "birdnet"):
         (workspace / part).mkdir(parents=True, exist_ok=True)
         (workspace / part).chmod(0o777)
+    (runtime / "api").mkdir(parents=True, exist_ok=True)
+    runtime.chmod(0o777)
+    (runtime / "api").chmod(0o777)
     podman_run(
         name,
         API_IMAGE,
         env={
             "SILVASONIC_DB_PATH": DB_PATH_IN_CONTAINER,
             "SILVASONIC_REDIS_URL": "redis://redis:6379/0",
+            "SILVASONIC_RUNTIME_PATH": "/run/silvasonic",
         },
         volumes=[
             f"{workspace / 'recorder'}:/data/recorder:ro,z",
             f"{workspace / 'birdnet'}:/data/birdnet:ro,z",
+            f"{runtime}:/run/silvasonic:z",
         ],
         network=network,
         network_aliases=["api"],
@@ -118,7 +123,7 @@ def _start_api(name: str, network: str, workspace: Path) -> None:
     )
 
 
-def _start_agent(name: str, network: str, fleet_url: str, token: str) -> None:
+def _start_agent(name: str, network: str, fleet_url: str, token: str, runtime: Path) -> None:
     podman_run(
         name,
         AGENT_IMAGE,
@@ -127,9 +132,11 @@ def _start_agent(name: str, network: str, fleet_url: str, token: str) -> None:
             "SILVASONIC_FLEET_TOKEN": token,
             "SILVASONIC_FLEET_ALLOW_HTTP": "true",
             "SILVASONIC_FLEET_STATION_API_URL": "http://api:8000",
+            "SILVASONIC_FLEET_STATION_TOKEN_FILE": "/run/silvasonic/api/fleet-agent.token",
             "SILVASONIC_REDIS_URL": "redis://redis:6379/0",
             "SILVASONIC_HEARTBEAT_INTERVAL_S": "2",
         },
+        volumes=[f"{runtime / 'api'}:/run/silvasonic/api:ro,z"],
         network=network,
     )
 
@@ -201,8 +208,9 @@ class TestFleetReporting:
                 f"{fleet} healthy", lambda: _healthy(fleet, 8000, "/api/v1/health"), timeout=60
             )
             token = _admin(fleet, "/station-tokens", {"name": "system-test"})["token"]
-            _start_api(api, system_network, tmp_path / "workspace")
-            _start_agent(agent, system_network, "http://fleet:8000", token)
+            runtime = tmp_path / "runtime"
+            _start_api(api, system_network, tmp_path / "workspace", runtime)
+            _start_agent(agent, system_network, "http://fleet:8000", token, runtime)
 
             def _reported() -> dict[str, Any]:
                 items = _admin(fleet, "/stations")["items"]
@@ -261,9 +269,12 @@ class TestFleetReporting:
                 volumes=[f"{recordings}:/app/workspace:z"],
                 network=system_network,
             )
-            _start_api(api, system_network, tmp_path / "workspace")
+            runtime = tmp_path / "runtime"
+            _start_api(api, system_network, tmp_path / "workspace", runtime)
             # Nothing answers at this name in the test's network.
-            _start_agent(agent, system_network, "http://fleet-gone:8000", "sft_" + "x" * 43)
+            _start_agent(
+                agent, system_network, "http://fleet-gone:8000", "sft_" + "x" * 43, runtime
+            )
 
             beat = wait_until(
                 "a heartbeat after a failed delivery",

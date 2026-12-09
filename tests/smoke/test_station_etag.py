@@ -10,10 +10,12 @@ image to the built API image: with writes on to a stack of their own
 
 import httpx
 import pytest
+from silvasonic.test_utils.stack import SMOKE_SESSION_TOKEN, AuthCredentials
 from testcontainers.core.container import DockerContainer
 
 STATION = "/api/v1/station"
-MERGE_PATCH = {"Content-Type": "application/merge-patch+json"}
+MERGE_PATCH = {"Content-Type": "application/merge-patch+json", "X-Silvasonic-Csrf": "1"}
+SESSION_COOKIES = {"silvasonic_session": SMOKE_SESSION_TOKEN}
 
 
 def _url(gateway: DockerContainer) -> str:
@@ -28,7 +30,12 @@ class TestStationETagThroughTheGateway:
     def test_read_carries_a_strong_etag(
         self, writable_gateway: DockerContainer, gateway_credentials: tuple[str, str]
     ) -> None:
-        response = httpx.get(_url(writable_gateway), auth=gateway_credentials, timeout=10)
+        response = httpx.get(
+            _url(writable_gateway),
+            auth=gateway_credentials,
+            cookies=SESSION_COOKIES,
+            timeout=10,
+        )
         assert response.status_code == 200, response.text
         etag = response.headers.get("etag")
         assert etag, "GET /station arrived without its ETag"
@@ -38,7 +45,7 @@ class TestStationETagThroughTheGateway:
     def test_write_with_the_tag_and_with_a_stale_one(
         self, writable_gateway: DockerContainer, gateway_credentials: tuple[str, str]
     ) -> None:
-        with httpx.Client(auth=gateway_credentials, timeout=10) as http:
+        with httpx.Client(auth=gateway_credentials, cookies=SESSION_COOKIES, timeout=10) as http:
             read = http.get(_url(writable_gateway))
             assert read.status_code == 200, read.text
             first, name = read.headers["etag"], read.json()["name"]
@@ -79,6 +86,7 @@ class TestStationWriteSwitchOff:
     def test_patch_is_writes_disabled(
         self,
         api_container: DockerContainer,
+        api_auth: AuthCredentials,
         gateway_container: DockerContainer,
         gateway_credentials: tuple[str, str],
     ) -> None:
@@ -89,6 +97,7 @@ class TestStationWriteSwitchOff:
             # Any tag: the switch refuses before the stored one is read.
             headers={**MERGE_PATCH, "If-Match": '"1"'},
             auth=gateway_credentials,
+            cookies={"silvasonic_session": api_auth.session_token},
             timeout=10,
         )
         assert response.status_code == 403, response.text

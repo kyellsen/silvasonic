@@ -8,6 +8,8 @@ again while it runs.
 """
 
 import ipaddress
+import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -81,6 +83,11 @@ class FleetAgentSettings(ServiceSettings):
     #: The Station API as this container reaches it.
     STATION_API_URL: str = "http://api:8000"
 
+    #: Path to the station-owned viewer token file issued by the API (ADR-0034 §5.2).
+    #: Defaults to ``<SILVASONIC_RUNTIME_PATH>/api/fleet-agent.token`` when
+    #: ``SILVASONIC_RUNTIME_PATH`` is set.
+    STATION_TOKEN_FILE: Path | None = None
+
     @field_validator("URL")
     @classmethod
     def _without_trailing_slash(cls, value: str) -> str:
@@ -93,6 +100,14 @@ class FleetAgentSettings(ServiceSettings):
             # The value itself stays out of the message: it may be a secret of something else.
             raise ValueError(f"is no station token: it does not start with {TOKEN_PREFIX}")
         return value
+
+    @model_validator(mode="after")
+    def _default_station_token_file(self) -> FleetAgentSettings:
+        if self.STATION_TOKEN_FILE is None:
+            runtime_path = os.environ.get("SILVASONIC_RUNTIME_PATH", "").strip()
+            if runtime_path:
+                self.STATION_TOKEN_FILE = Path(runtime_path) / "api" / "fleet-agent.token"
+        return self
 
     @model_validator(mode="after")
     def _https_unless_local(self) -> FleetAgentSettings:

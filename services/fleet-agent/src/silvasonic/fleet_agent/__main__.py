@@ -92,7 +92,7 @@ class FleetAgentService(SilvaService):
             httpx.AsyncClient(base_url=settings.URL, timeout=FLEET_TIMEOUT_S) as fleet,
         ):
             self._agent = agent = Agent(
-                Collector(station_api),
+                Collector(station_api, token_file=settings.STATION_TOKEN_FILE),
                 Courier(fleet, settings.TOKEN.get_secret_value()),
                 interval_s=settings.REPORT_INTERVAL_S,
                 new_id=uuid7,
