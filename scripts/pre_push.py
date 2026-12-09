@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Pre-push hook wrapper: skips ``just v`` for tag-only pushes.
+"""Pre-push hook wrapper: runs ``just check`` on branch pushes, skips tag pushes.
 
 Git invokes the ``pre-push`` hook on tag pushes as well, and ``pre-commit``
 forwards the pushed ref in ``PRE_COMMIT_REMOTE_BRANCH`` /
 ``PRE_COMMIT_LOCAL_BRANCH``. Pushing a release tag (``refs/tags/...``) points
-at an already verified commit, so re-running the ~2-minute integration suite is
-skipped here while branch pushes continue to run ``just v``.
+at an already verified commit, so the check is skipped here. Branch pushes run
+``just check`` (~25 s, static analysis + all unit tests, no Podman required);
+full integration, system, smoke, and E2E suites are enforced by GitHub Actions
+before a PR can merge into ``main`` (and remain available locally via
+``just v`` / ``just ci``).
 
 Strictly relies on the Python Standard Library (no .venv required).
 """
@@ -33,13 +36,13 @@ def tag_push_ref(env: Mapping[str, str]) -> str | None:
 
 
 def main() -> None:
-    """Skip verification on tag pushes; otherwise run ``just v``."""
+    """Skip checks on tag pushes; otherwise run ``just check``."""
     tag_ref = tag_push_ref(os.environ)
     if tag_ref is not None:
-        print(f"Skipping verify for tag push ({tag_ref}).")
+        print(f"Skipping check for tag push ({tag_ref}).")
         return
 
-    result = subprocess.run(["just", "v"], cwd=PROJECT_ROOT, check=False)
+    result = subprocess.run(["just", "check"], cwd=PROJECT_ROOT, check=False)
     sys.exit(result.returncode)
 
 

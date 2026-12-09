@@ -147,7 +147,7 @@ class TestTwoSockets:
             public_host, public_port = Listeners.address(listeners.public)
 
             assert admin_host == "127.0.0.1"
-            async with httpx.AsyncClient() as http:
+            async with httpx.AsyncClient(trust_env=False) as http:
                 on_public = await http.get(f"http://{public_host}:{public_port}{PREFIX}/stations")
                 on_admin = await http.get(f"http://{admin_host}:{admin_port}{PREFIX}/stations")
                 health = await http.get(f"http://{public_host}:{public_port}{PREFIX}/health")
@@ -208,7 +208,7 @@ class TestTwoSockets:
                 await writer.drain()
                 held.append(writer)
             await asyncio.sleep(0.1)
-            async with httpx.AsyncClient() as http:
+            async with httpx.AsyncClient(trust_env=False) as http:
                 refused = await http.get(f"http://{host}:{port}{PREFIX}/health")
                 admin = await http.get(f"http://{admin_host}:{admin_port}{PREFIX}/stations")
                 for writer in held:

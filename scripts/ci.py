@@ -44,7 +44,7 @@ from check import (
     check_type_ignores,
     exit_on_pytest_failure,
 )
-from common import Colors, ensure_initialized
+from common import Colors, configure_podman_env, ensure_initialized
 from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
@@ -80,6 +80,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
     """Run a pytest command, parse JUnit XML for skipped tests, return skip count."""
     import xml.etree.ElementTree as ET
 
+    configure_podman_env()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():
@@ -584,6 +585,7 @@ def _stage_e2e_tests() -> None:
 def main() -> None:
     """Run the full CI pipeline with unified summary."""
     ensure_initialized()
+    configure_podman_env()
 
     all_stages: list[tuple[str, Callable[[], StageReturn]]] = [
         ("Lock-File Check", _stage_lock_check),

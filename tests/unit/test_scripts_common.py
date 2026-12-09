@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from common import (
     check_group_membership,
+    configure_podman_env,
     ensure_initialized,
     git_hooks_dir,
     group_exists,
@@ -286,3 +287,72 @@ class TestEnsureInitializedHooks:
         main, worktree = tmp_path / "main", tmp_path / "wt"
         setup = self._run(worktree, _linked_worktree(main, worktree, hooks=False))
         setup.assert_not_called()
+
+
+# ── configure_podman_env ──────────────────────────────────────────────────────
+
+
+@pytest.mark.unit
+class TestConfigurePodmanEnv:
+    """Verify automatic rootless Podman socket detection for worktrees without .env."""
+
+    def test_preserves_existing_docker_host(self, tmp_path: Path) -> None:
+        """Explicit DOCKER_HOST (e.g. Docker Desktop or CI) is left untouched."""
+        env = {"DOCKER_HOST": "unix:///var/run/docker.sock"}
+        with patch("common.load_env_value") as load_env:
+            configure_podman_env(env, runtime_dir=tmp_path)
+
+        assert env == {"DOCKER_HOST": "unix:///var/run/docker.sock"}
+        load_env.assert_not_called()
+
+    def test_reads_docker_host_and_ryuk_from_dotenv(self, tmp_path: Path) -> None:
+        """When .env defines DOCKER_HOST, it takes precedence over socket probing."""
+        env: dict[str, str] = {}
+        values = {
+            "DOCKER_HOST": "unix:///custom/podman.sock",
+            "TESTCONTAINERS_RYUK_DISABLED": "true",
+        }
+        with patch("common.load_env_value", side_effect=values.get):
+            configure_podman_env(env, runtime_dir=tmp_path)
+
+        assert env == values
+
+    def test_detects_rootless_podman_socket_from_runtime_dir(self, tmp_path: Path) -> None:
+        """Without DOCKER_HOST or .env, falls back to <runtime_dir>/podman/podman.sock."""
+        sock = tmp_path / "podman" / "podman.sock"
+        sock.parent.mkdir(parents=True)
+        sock.touch()
+
+        env: dict[str, str] = {}
+        with patch("common.load_env_value", return_value=None):
+            configure_podman_env(env, runtime_dir=tmp_path)
+
+        assert env == {
+            "DOCKER_HOST": f"unix://{sock}",
+            "TESTCONTAINERS_RYUK_DISABLED": "true",
+        }
+
+    def test_preserves_explicit_ryuk_setting_when_autodetecting_podman(
+        self, tmp_path: Path
+    ) -> None:
+        """An explicit TESTCONTAINERS_RYUK_DISABLED value is not overwritten."""
+        sock = tmp_path / "podman" / "podman.sock"
+        sock.parent.mkdir(parents=True)
+        sock.touch()
+
+        env = {"TESTCONTAINERS_RYUK_DISABLED": "false"}
+        with patch("common.load_env_value", return_value=None):
+            configure_podman_env(env, runtime_dir=tmp_path)
+
+        assert env == {
+            "DOCKER_HOST": f"unix://{sock}",
+            "TESTCONTAINERS_RYUK_DISABLED": "false",
+        }
+
+    def test_noop_when_no_socket_and_no_dotenv(self, tmp_path: Path) -> None:
+        """When neither .env nor a rootless Podman socket exists, env stays empty."""
+        env: dict[str, str] = {}
+        with patch("common.load_env_value", return_value=None):
+            configure_podman_env(env, runtime_dir=tmp_path)
+
+        assert env == {}
