@@ -2,7 +2,7 @@
 
 > **Status:** AS-IS — the flash script, the playbook and the measurement script exist and pass their checks. The flash script installed the [measurement device](https://github.com/kyellsen/silvasonic/blob/main/docs/hardware.md#measurement-device) on 2026-12-05; the playbook and the measurement script first ran on it the same day.
 
-Installs one git ref of this repository on a Raspberry Pi and measures what it costs the device. It serves the hardware measurements of [v0.8.1](../../docs/development/milestones/milestone_0_8_1.md) and [v0.9.0](../../docs/development/milestones/milestone_0_9_0.md). It is not the installation procedure of a released station; that is [v0.14.0](../../docs/development/milestones/milestone_0_14_0.md).
+Installs one git ref of this repository on a Raspberry Pi and measures what it costs the device. It serves Stage 1 (desk test Pi) and Stage 2 (station run) of the [4-stage rollout model](../../docs/development/release_checklist.md#rollout-stages-4-stage-model) and the hardware measurements of [v0.8.1](../../docs/development/milestones/milestone_0_8_1.md) and [v0.9.0](../../docs/development/milestones/milestone_0_9_0.md). It is not the installation procedure of a released station; that is [v0.14.0](../../docs/development/milestones/milestone_0_14_0.md).
 
 ## Before You Start
 
@@ -24,7 +24,25 @@ Instead the control machine builds them for `linux/arm64` under emulation and se
 
 The transfer is built around the Recorders, which keep writing while it runs. On 2026-12-05 one `podman load` of all nine images wrote about 9 GB to the measurement device's SD card in three and a half minutes, and the two Recorders lost 16 s and 45 s of audio ([hardware](https://github.com/kyellsen/silvasonic/blob/main/docs/hardware.md#runs-from-an-sd-card)). Now each image is loaded by itself, the copies `podman load` keeps of its input lie in RAM (`/dev/shm/silvasonic-load`; twice the largest image plus 512 MB must be available, about 2 GB for the images of 2026-12), the load is the first process the kernel would kill if memory ran out, and the next image waits until the kernel has written the dirty pages back; the play shows how long each wait took. The load also runs at idle I/O priority, which has little effect on the layers themselves, because they are buffered writes. The unpacking itself is not throttled. Whether that is enough is not measured: the play's last task counts it on every run.
 
-Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything.
+Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything. When a new commit only changes a subset of services (for example the Station app in `gateway` or the Station API in `api`), the play compares each built image's content-addressed Podman image ID (`.Id`) against the digests already stored on the station before running `transfer_image.sh`. Unchanged large images (`processor`, `recorder`, `birdnet`, `bats`, and any other unmodified service) are retagged directly on the station without saving, streaming over SSH, loading to disk, or waiting for dirty pages to settle. When no running Recorder container has a changed image digest and `silvasonic_fresh_database` is false, the play also preserves running Tier 2 containers with `scripts/stop.py --keep-tier2` (ADR-0013 §2.4) so the Recorders keep recording across a Tier 1 update.
+
+## Fast Single-Service Deploy (Stage 1: Desk Test Pi)
+
+For rapid UI or API iteration on a desk test Pi (~1–2 min, **0 s recording gap**, no GitHub push or release tag required):
+
+```bash
+just deploy-dev gateway
+just deploy-dev api
+```
+
+`just deploy-dev <service>` (`scripts/deploy_dev.py`) reads the target Pi from `deploy/prototype/inventory.yml` (or `--host user@host` / `SILVASONIC_DEV_PI_HOST`), builds **only** that service for `linux/arm64` from your current working tree using the shared `/var/tmp/silvasonic-pi4` Podman cache (`services/gateway/Containerfile` builds the Svelte app natively via `$BUILDPLATFORM` without QEMU), transfers **only** that image via `transfer_image.sh` (with content-digest skip and tmpfs RAM load), updates `:latest` for that service alone, and recreates **only** that container via `compose up -d --no-deps --force-recreate --no-build <service>`. Running Recorder containers are never stopped and are verified before and after the recreate.
+
+Safety guards (Data Capture Integrity):
+
+*   **Allowed by default:** `gateway`, `api`, `fleet-agent`, `db-viewer`.
+*   **Refused unless `--allow-disruptive` is passed:** `controller` and `processor`, and any run where `packages/core/src/silvasonic/core/database/migrations/` or `schema.py` changed relative to the station's deployed commit (fast deploy never runs DB migrations).
+*   **Always refused:** `database-migrate`, `recorder`, `birdnet`, `bats`, `redis` — use the full `station.yml` play for schema migrations or Tier 2 changes.
+*   Use `--dry-run` to inspect the exact build, transfer, and remote restart commands without executing them. Note that `services/gateway/Caddyfile` is bind-mounted from `~/silvasonic` on the Pi; `Caddyfile` edits still go through `station.yml`.
 
 A station keeps settings of its own in `~/silvasonic/.env`: the play creates that file only once and sets only its own keys, so a line added there stays across runs. The Recorder's memory limit goes back from 256 MiB to 512 MiB with `SILVASONIC_RECORDER_MEMORY_LIMIT=512m` there, written exactly so: whole MiB or GiB, from 128m to 4g; any other value is logged as an error (`recorder.memory_limit_invalid`) and 256 MiB runs, each Recorder recreated with it ([ADR-0020 §2.1](../../docs/adr/0020-resource-limits-qos.md)). The Controller reads it when its container is created, so it takes effect with the next `just stop` and `just start`, which also start each Recorder anew, or with `just restart`, after which the new Controller recreates each Recorder because its limit changed.
 

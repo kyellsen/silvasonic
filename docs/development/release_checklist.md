@@ -1,10 +1,23 @@
 # Release Checklist
 
-> **Status:** Normative (Mandatory) · **Scope:** Release Tagging & Quality Gates
+> **Status:** Normative (Mandatory) · **Scope:** Release Tagging, Rollout Stages & Quality Gates
 
 Step-by-step guide for tagging a new Silvasonic release.
 
-A release closes the milestone in progress ([ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)). It is cut on `dev`, reaches `main` through the auto-merge workflow, and gets its final tag only after it has run on a station.
+A release closes the milestone in progress ([ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)). The repository uses a **single long-lived branch (`main`)** protected by pull requests and GitHub-native auto-merge. Every release lands on `main` through a pull request with green required checks, gets a release-candidate tag (`vX.Y.Z-rc.1`) on that green `main` commit, and receives its final tag (`vX.Y.Z`) on the **same commit** only after a passing station run.
+
+## Rollout Stages (4-Stage Model)
+
+Changes move through four stages, from local iteration to fleet-wide promotion without rebuilding verified artifacts:
+
+| Stage | Target | Mechanism | Gate |
+| --- | --- | --- | --- |
+| **Stage 0** | Local workstation (feature worktree) | Local development (`just check`, `just v`, `just ci`) | Developer self-checks |
+| **Stage 1** | Desk test Pi | Direct rollout from laptop (`just deploy-dev <service>` or `deploy/prototype/station.yml`) | No GitHub / release gate; 0 s recording gap for single-service deploys |
+| **Stage 2** | Own continuous-operation Pis | Green `main` commit tagged `vX.Y.Z-rc.1` (future: `beta` channel) | PR + green CI (`Full Pipeline (ci)` + `Station app (web gate)`), then station run (§4) |
+| **Stage 3** | All users / fleet | Final tag `vX.Y.Z` on the same commit (future: `stable` channel promotion without rebuild) | Passing Stage 2 station run (§4) |
+
+---
 
 ## 0. Release Type & Quality Gates
 
@@ -91,13 +104,13 @@ If any check fails: **Fix → Commit → Re-run `just ci`**.
 
 ---
 
-## 3. Commit, Push & Candidate Tag
+## 3. Commit, PR & Candidate Tag
 
 > **🚨 AI DIRECTIVE:** AI Agents **MUST NEVER** execute the `git commit`, `git tag` or `git push` of a release on their own. Without a delegation an agent formats these commands as a copy-pasteable block for the human to execute. An agent runs them itself only when Kyell has delegated the release to its session in chat. A delegation covers no force push and no moving or deleting of a tag.
 
 ### Release Commit
 
-The release commit holds the files of §1 and nothing else. In a checkout that other sessions share, stage them by path, never with `git add -A`:
+Cut a dedicated branch from `origin/main` (e.g. `release/vX.Y.Z`). The release commit holds the files of §1 and nothing else. In a checkout that other sessions share, stage them by path, never with `git add -A`:
 
 ```bash
 git status
@@ -106,20 +119,26 @@ git diff --cached --stat
 git commit -m "release: vX.Y.Z — Milestone-Name"
 ```
 
-### Push
+### Pull Request & Auto-Merge to `main`
 
-The release commit is pushed to `dev`. `main` is never pushed by hand: the workflow "Auto-Merge to Main" (`.github/workflows/auto_merge.yml`) fast-forwards it to the commit whose "Silvasonic CI" run passed.
+`main` is never pushed directly for regular releases: open a pull request with GitHub auto-merge enabled via `just pr`. GitHub merges the PR automatically once both required checks (`Full Pipeline (ci)` and `Station app (web gate)`) pass.
 
 ```bash
-git push origin dev
+just pr
 ```
 
-Wait until the CI run of the release commit is green and `origin/main` points to it.
-
-### Candidate Tag
+Wait until the PR is merged into `main` and the post-merge checks on `origin/main` are green, then fetch `main`:
 
 ```bash
-git tag -a vX.Y.Z-rc.1 -m "vX.Y.Z-rc.1 — Milestone-Name, release candidate" <release commit>
+git fetch origin main
+```
+
+### Candidate Tag (Stage 2)
+
+Tag the green release commit on `origin/main`:
+
+```bash
+git tag -a vX.Y.Z-rc.1 -m "vX.Y.Z-rc.1 — Milestone-Name, release candidate" origin/main
 git push origin vX.Y.Z-rc.1
 ```
 
@@ -127,7 +146,7 @@ git push origin vX.Y.Z-rc.1
 
 ---
 
-## 4. Station Run & Final Tag
+## 4. Station Run & Final Tag (Stage 3)
 
 The candidate is rolled out to a station with real microphones, by its tag, and runs there for at least two hours beside running Recorders. It passes when:
 
@@ -136,10 +155,10 @@ The candidate is rolled out to a station with real microphones, by its tag, and 
 - no Recorder restarted, and no audio is lost outside the stop gap of the rollout itself;
 - the analysis backlog falls, and no service logs a locked database.
 
-A candidate that fails is fixed on `dev` with a new commit, and the next candidate is `vX.Y.Z-rc.2`. A candidate that passes gets the final tag, on the same commit; its message names the CI run and the figures of the station run:
+A candidate that fails is fixed via a follow-up PR merged into `main`, and the next candidate is `vX.Y.Z-rc.2` on that new green `main` commit. A candidate that passes gets the final tag on the **same commit**; its message names the CI run and the figures of the station run:
 
 ```bash
-git tag -a vX.Y.Z -m "vX.Y.Z — Milestone-Name" <release commit>
+git tag -a vX.Y.Z -m "vX.Y.Z — Milestone-Name" vX.Y.Z-rc.1^{}
 git push origin vX.Y.Z
 ```
 
@@ -150,5 +169,5 @@ A pushed tag is never moved or deleted.
 ## 5. Post-Release
 
 - [ ] The milestone document records the station run, if the final tag's message does not say enough
-- [ ] Branches merged into `dev` and their worktrees are removed
+- [ ] Feature and release branches merged into `main` and their worktrees are removed
 - [ ] Optionally create a GitHub Release (recommended from v1.0.0 onwards with CHANGELOG)

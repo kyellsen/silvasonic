@@ -2,14 +2,13 @@ name: arm64 image build
 
 # DRAFT: builds every image `just ci` builds, natively on arm64, the
 # architecture of the stations (Raspberry Pi 5). It runs no test, pushes no
-# image and reads no secret. It is no condition for "Auto-Merge to Main",
-# which waits for "Silvasonic CI" only: a red run here blocks nothing and is
-# a report to the roadmap. tests/unit/test_arm64_build_workflow.py keeps it
-# that way.
+# image and reads no secret. It is not a required status check on `main`:
+# a red run here blocks no PR merge and is a report to the roadmap.
+# tests/unit/test_arm64_build_workflow.py keeps it that way.
 
 on:
   push:
-    branches: [dev]
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 

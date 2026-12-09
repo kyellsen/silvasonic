@@ -1,0 +1,67 @@
+name: Python 3.15 Wheel Watch
+
+# Weekly check for Python 3.15 (cp315) glibc Linux wheels (x86_64 and aarch64)
+# for all cp314-specific packages currently locked in uv.lock (ADR-0043).
+#
+# - Exits green immediately once .python-version is already >= 3.15.
+# - While any blocker remains, exits green with a compact Job Summary table.
+# - Once all blockers are clear, opens one tracking issue (with duplicate check).
+
+on:
+  schedule:
+    # Weekly on Monday at 06:17 UTC
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: python-315-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check Python 3.15 Wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check cp315 wheel availability on PyPI
+        id: check
+        run: >-
+          python3 scripts/python315_watch.py
+          --issue-body-file /tmp/python-315-issue.md
+
+      - name: Open upgrade issue once all blockers clear
+        if: ${{ steps.check.outputs.all_ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: Python 3.15 wheels available — supersede ADR-0043
+        run: |
+          set -euo pipefail
+          EXISTING_URL=$(
+            gh issue list \
+              --state all \
+              --limit 100 \
+              --search "\"$ISSUE_TITLE\" in:title" \
+              --json title,url \
+              | python3 -c '
+          import json, os, sys
+          target = os.environ["ISSUE_TITLE"]
+          for item in json.load(sys.stdin):
+              if item.get("title") == target:
+                  print(item["url"])
+                  break
+          '
+          )
+          if [ -n "$EXISTING_URL" ]; then
+            echo "Tracking issue already exists: $EXISTING_URL"
+            exit 0
+          fi
+          gh issue create \
+            --title "$ISSUE_TITLE" \
+            --body-file /tmp/python-315-issue.md
