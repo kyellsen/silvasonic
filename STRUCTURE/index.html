@@ -15,21 +15,25 @@
         <link rel="canonical" href="https://docs.silvasonic.de/STRUCTURE/">
       
       
+        <link rel="prev" href="../ROADMAP/">
+      
+      
+        <link rel="next" href="../arch/filesystem_governance/">
       
       
         
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
-        <title>Documentation Structure & DRY Rules - Silvasonic</title>
+        <title>Documentation Structure - Silvasonic</title>
       
     
     
-      <link rel="stylesheet" href="../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
       
       
 
@@ -102,7 +106,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Documentation Structure &amp; DRY Rules
+              Documentation Structure
             
           </span>
         </div>
@@ -327,6 +331,212 @@
       
   
   
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-central-abstractions-root-level" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Central Abstractions (Root Level)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-mkdocs-integration-wrappers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. MkDocs Integration Wrappers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#milestone-roadmap" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Milestone Roadmap
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#target-continuous-operation-from-2027-01-01-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target: Continuous Operation from 2027-01-01 (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-work-beside-the-milestones" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Architecture Work beside the Milestones
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#detailed-implementation-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Detailed Implementation Plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#see-also" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        See Also
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-templates-_templatemd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Templates (_template.md)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-docs-as-code-service-readmes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Docs-as-Code: Service READMEs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-domain-documentation-docs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Domain Documentation (docs/)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-working-documents-development-docsdevelopment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Working Documents &amp; Development (docs/development/)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-ai-automation-tooling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. AI &amp; Automation Tooling
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
   
   
     
@@ -338,10 +548,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
         
           
-          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
             
   
   
@@ -359,8 +569,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -482,6 +692,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -504,10 +770,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
         
           
-          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
             
   
   
@@ -525,8 +791,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_6">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -579,6 +845,34 @@
     
   
     Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
   
 
     
@@ -655,34 +949,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../services/web_mock/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Web-Mock Service
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../services/processor/" class="md-nav__link">
         
   
@@ -719,6 +985,34 @@
     
   
     Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
   
 
     
@@ -823,6 +1117,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../services/icecast/" class="md-nav__link">
         
   
@@ -907,14 +1229,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../services/batdetect/" class="md-nav__link">
+      <a href="../services/bats/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    BatDetect Service
+    Bats Service
   
 
     
@@ -956,39 +1278,21 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-    
-      
-      
+              
+                
   
   
   
   
-    
-    
-    
-    
-    
-    <li class="md-nav__item md-nav__item--nested">
-      
+    <li class="md-nav__item">
+      <a href="../services/fleet_agent/" class="md-nav__link">
         
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
-        
-          
-          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
-            
   
   
   <span class="md-ellipsis">
     
   
-    Deployment
+    Fleet-Agent Service
   
 
     
@@ -996,19 +1300,11 @@
   
   
 
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_7">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Deployment
+      </a>
+    </li>
   
 
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
+              
             
               
                 
@@ -1017,14 +1313,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../deployment/" class="md-nav__link">
+      <a href="../services/fleet/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Overview
+    Fleet Server
   
 
     
@@ -1070,7 +1366,7 @@
   <span class="md-ellipsis">
     
   
-    ADRs
+    Deployment
   
 
     
@@ -1083,6 +1379,116 @@
         
         <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
           <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1764,6 +2170,650 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0030-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1786,10 +2836,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1807,8 +2857,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1993,6 +3043,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_0_8_0/" class="md-nav__link">
         
   
@@ -2001,6 +3107,34 @@
     
   
     Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
   
 
     
@@ -2049,6 +3183,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
@@ -2057,6 +3247,146 @@
     
   
     Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
   
 
     
@@ -2105,6 +3435,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/_template/" class="md-nav__link">
         
   
@@ -2113,6 +3471,34 @@
     
   
     Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
   
 
     
@@ -2210,6 +3596,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2232,10 +3674,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -2253,8 +3695,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2355,14 +3797,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../user_stories/batdetect/" class="md-nav__link">
+      <a href="../user_stories/bats/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    BatDetect
+    Bats
   
 
     
@@ -2516,6 +3958,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2637,6 +4135,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#target-continuous-operation-from-2027-01-01-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Target: Continuous Operation from 2027-01-01 (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-work-beside-the-milestones" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Architecture Work beside the Milestones
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#detailed-implementation-plans" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2747,7 +4267,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <h2 id="2-mkdocs-integration-wrappers">2. MkDocs Integration Wrappers<a class="headerlink" href="#2-mkdocs-integration-wrappers" title="Permanent link">&para;</a></h2>
 <p>We use MkDocs for our documentation site. Since MkDocs cannot natively render markdown files originating outside the <code>docs/</code> folder, we use Jinja <strong>include wrappers</strong> (e.g., `# Silvasonic — Roadmap</p>
 <blockquote>
-<p><strong>Status:</strong> v0.8.0 — BirdNET ✅</p>
+<p><strong>Status:</strong> v0.9.2 — Pictures and Names ✅ · in progress: v0.10.0 — Station API</p>
 </blockquote>
 <hr />
 <h2 id="milestone-roadmap">Milestone Roadmap<a class="headerlink" href="#milestone-roadmap" title="Permanent link">&para;</a></h2>
@@ -2818,21 +4338,66 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td><strong>v0.8.0</strong></td>
 <td>BirdNET — On-device avian species classification (Worker Pull via DB, ADR-0018)</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.8.1</strong></td>
+<td>Field Hardening — analysis gaps closed, true segment start times, clock-sync marker, flat Indexer cost, heartbeat grace period, OOM order under rootless Podman, internal ports off the network, per-installation Gateway login. Shipped inside v0.9.0, without a tag of its own</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.0</strong></td>
+<td>Station Data Foundation — one name per concept and global identifiers (ADR-0033), SQLite station database (ADR-0037), versioned schema migrations from this release on (ADR-0039), the model of every detection on record (ADR-0046)</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.1</strong></td>
+<td>Station Fixes — what the first station runs of v0.9.0 showed: limits for every service in one place with a budget test (ADR-0020), service status files beside Redis (ADR-0041, first step), Recorder and Controller follow-ups, no schema change</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.2</strong></td>
+<td>Pictures and Names — species pictures from the addresses Wikipedia names today and in every list of the app, BirdNET V2.4's common names in 37 languages, a confidence slider, <code>web-mock</code> retired, no schema change</td>
 <td>✅ Current</td>
 </tr>
 <tr>
-<td>v0.9.0</td>
-<td>Web-Interface — Real-time status dashboard (Read+Subscribe), service control via DB + nudge</td>
+<td>v0.10.0</td>
+<td>Station API — one versioned HTTP API as the only way clients read or change a station (ADR-0032), sessions, tokens and roles (ADR-0034), service status without Redis (ADR-0041, first stage), the network operations (ADR-0048)</td>
 <td>🔨 In Progress</td>
 </tr>
 <tr>
-<td>v0.10.0</td>
-<td>Marketing Landing Page (Astro) — Public-facing website hosted independently via GitHub Pages (Repo: <code>kyellsen/silvasonic.de</code>)</td>
+<td>v0.11.0</td>
+<td>Web-Interface — Svelte single-page app on the Station API (ADR-0036): dashboard, recordings, detections, settings with the station's Wi-Fi (ADR-0048), service control. Replaces <code>web-mock</code></td>
+<td>🧩 Begun</td>
+</tr>
+<tr>
+<td><em>(next free)</em></td>
+<td>Fleet Stage 1 — stations report their status, a fleet server shows them in the Console and raises an alarm when one falls silent (ADR-0047). Takes its number when it is released</td>
+<td>🧩 Begun</td>
+</tr>
+<tr>
+<td>v0.12.0</td>
+<td>Secure Access — HTTPS on every hostname (ADR-0035), remote access via Tailscale</td>
 <td>⏳ Planned</td>
 </tr>
 <tr>
+<td>v0.13.0</td>
+<td>Supervisor — systemd runs every service of a station as a native unit, without containers: a template unit per Recorder, started by udev, so that recording starts without Controller and database (ADR-0042, to be written); the other services follow as units in one virtual environment; live logs without Redis (ADR-0041, second stage); the setup access point of a station without a network (ADR-0048). The Recorder's part is drawn forward, see the target below</td>
+<td>⏳ Planned</td>
+</tr>
+<tr>
+<td>v0.14.0</td>
+<td>Rollout &amp; Updates — versioned images built by CI, a read-only A/B operating system image written to the station's card or NVMe, update pulled by the station with backup, migration and rollback (ADR-0044). Whether an update has one level, the image alone, or two is decided by a measurement: the recording gap of a reboot when udev starts the Recorder</td>
+<td>⏳ Planned</td>
+</tr>
+<tr>
+<td>v0.15.0</td>
+<td>Bats — on-device bat classification with a permissive model, BSG-BAT by default (ADR-0046), and BirdNET+ V3.0 as the bird model's default after its measurement on the station; needs v0.9.0 and v0.10.0</td>
+<td>🧩 Begun</td>
+</tr>
+<tr>
 <td>v1.0.0</td>
-<td>MVP — Production-ready field deployment, stabilization (Podman Quadlets, Ansible)</td>
+<td>MVP — a complete station that runs locally and autonomously, reachable on site and via Tailscale: hardening, security and licensing review, field trial on the reference hardware, operator documentation</td>
 <td>⏳ Planned</td>
 </tr>
 <tr>
@@ -2851,19 +4416,140 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <td>⏳ Planned</td>
 </tr>
 <tr>
-<td>v1.3.0</td>
-<td>BatDetect — On-device bat species classification</td>
-<td>⏳ Planned</td>
-</tr>
-<tr>
 <td>v1.4.0</td>
 <td>Metadata Export — Daily Parquet snapshot of recordings, detections, weather to cloud (Cloud-Sync extension, analytics-optimized)</td>
 <td>⏳ Planned</td>
 </tr>
 <tr>
 <td>v1.5.0</td>
-<td>Tailscale — Secure remote access, VPN mesh networking</td>
+<td>Metered Uplinks — what a station uploads over LTE or satellite, by data tier and connection class (ADR-0038)</td>
 <td>⏳ Planned</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>Status column:</strong> <code>✅ Current</code> is the released version, <code>🔨 In Progress</code> a milestone being built for one of the next releases, <code>🧩 Begun</code> a later milestone with work already in the tree, <code>⏳ Planned</code> one without.</p>
+<p><strong>Pending decisions:</strong> Accepted on 2026-12-02: ADR-0032 (API), ADR-0036 (web interface), ADR-0039 (migrations), ADR-0045 (Rust kernels) and ADR-0046 (analysis models). Accepted on 2026-12-05: ADR-0040 (storage classes); its §2.6 on the SD card and the smallest RAM was answered on 2026-12-06 by ADR-0049. Accepted on 2026-12-06: ADR-0048 (network setup of a station, Wi-Fi), ADR-0047 (fleet stage 1), with the Console reachable from the tailnet only and the server on <code>brain</code> as a Podman Quadlet; its alarm channel, the station's critical alerts and its other open questions stay with Kyell; and ADR-0049 (reference hardware, storage media and platforms: a Raspberry Pi 5 with 4 GB and a 256 GB endurance SD card by default, with 8 GB and an NVMe for testing, the prototype and stations with a high write load; Debian, Ubuntu, Mint, Fedora and comparable distributions on arm64 and x86_64; supersedes ADR-0015). ADR-0041 (service status and logs without Redis) is accepted since 2026-12-06 in two stages, its §5: the status files are built with v0.10.0, the logs follow with v0.13.0. Still <em>Proposed</em>: 0034, 0035 and 0038. ADR-0032 was amended on 2026-12-06: the contract is written by hand and bound to the models by a test. Not yet written: 0042 (supervisor), 0044 (rollout). Decided by Kyell on 2026-12-07, to be recorded in ADR-0042 once a trial on the measuring station has given it numbers: a station runs its services as native systemd units without containers, the Recorder first; the units replace the Quadlets planned so far, and ADR-0042 names every ADR it supersedes or amends (0013, 0014 and 0029 among them). A Recorder program in Rust beside FFmpeg, which stays the audio engine, is a later change on which nothing waits. Decided by Kyell on 2026-12-05, to be recorded in ADR-0044: a station runs a read-only A/B operating system image from its first installation on. Installing over USB without an SD card, decided the same day, holds for the NVMe of the larger configuration; the reference station boots from its card (ADR-0049), so its image goes onto the card. The first task of each milestone is to accept or reject its ADRs; a rejection re-plans the milestone, not the code. Measurements on the Raspberry Pi 5 (8 GB, NVMe; measured since 2026-12-05) feed the decisions of v0.13.0, v0.14.0 and v0.15.0.</p>
+<p><strong>Moved:</strong> Tailscale was planned for v1.5.0 and is now part of v0.12.0, because v1.0.0 is reachable remotely. Bats were planned for v1.3.0 and are now v0.15.0, part of the MVP (ADR-0046). The marketing website (formerly v0.10.0) is its own project, <code>kyellsen/silvasonic.de</code>, and no longer a station version. With the release of v0.9.0 on 2026-12-06: v0.8.1 has no tag of its own, since its fixes reached <code>dev</code> together with the schema of v0.9.0; BirdNET+ V3.0 as the default bird model moved from v0.9.0 to v0.15.0, where it is measured on the station beside the bat worker; the other tasks v0.9.0 left open are named, each with its new milestone, in <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md#moved-to-later-milestones">Milestone v0.9.0</a>.</p>
+</blockquote>
+<hr />
+<h2 id="target-continuous-operation-from-2027-01-01-to-be">Target: Continuous Operation from 2027-01-01 (TO-BE)<a class="headerlink" href="#target-continuous-operation-from-2027-01-01-to-be" title="Permanent link">&para;</a></h2>
+<p>Two stations and the fleet view run without interruption from 2027-01-01 and collect a year of data. Until then the stations run at the desk, or outside for some hours, and losing data is accepted.</p>
+<p>When time is short the order is data before interface before fleet: identifiers, model provenance, migrations and the storage rule cannot be repaired once continuous operation has begun, while the supervisor, the operating system image, roles and HTTPS can follow during operation. One part of the supervisor does not wait: the recording path. Segment names and the layout of the disk stay in a year of data, and a change to how the Recorder is started is safer before that year than within it.</p>
+<table>
+<thead>
+<tr>
+<th>What the target needs</th>
+<th>Milestone</th>
+<th>State on 2026-12-06</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The station's data: schema, migrations, the model of every detection</td>
+<td>v0.9.0</td>
+<td>Released</td>
+</tr>
+<tr>
+<td>The storage rule: every stream of every microphone is archived in full, the budget only raises an alarm (ADR-0040); the archive target is connected before any run of more than two or three days</td>
+<td>beside v0.10.0</td>
+<td>ADR accepted; the Janitor's stages run, the archive target is not connected</td>
+</tr>
+<tr>
+<td>The API a person and the fleet need: login, sessions and the writes</td>
+<td>v0.10.0</td>
+<td>45 of 94 operations served, nine writes among them, no login</td>
+</tr>
+<tr>
+<td>The interface: view and listen first, then settings and review</td>
+<td>v0.11.0</td>
+<td>22 of 34 tasks; plays in the gate and in CI against the built stack, not yet on a deployed station; no login; of the settings only the station's name, location and time zone can be changed</td>
+</tr>
+<tr>
+<td>Fleet stage 1: both stations report, a silence reaches a person</td>
+<td>Fleet Stage 1</td>
+<td>53 of 65 tasks; no server deployed, it goes onto <code>brain</code></td>
+</tr>
+<tr>
+<td>Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips</td>
+<td>v0.15.0</td>
+<td>8 of 14 tasks; the module is off on every station</td>
+</tr>
+<tr>
+<td>The recording path under systemd: the Recorder as a unit of the host, started by udev, with one configuration file per microphone; segment name and workspace layout as one module of core; workspace and database on a data partition of their own, with room for two system slots before it</td>
+<td>v0.13.0, drawn forward</td>
+<td>Decided on 2026-12-07; a trial with today's Recorder on the measuring station comes first. What has not run cleanly by about 2026-12-28 does not start into the year: the Recorder then stays in its container</td>
+</tr>
+<tr>
+<td>The second station (Raspberry Pi 5, 4 GB)</td>
+<td>—</td>
+<td>Expected in mid-December 2026; installed with the data partition</td>
+</tr>
+</tbody>
+</table>
+<p>Secure Access (v0.12.0), the rest of the Supervisor (v0.13.0: every other service as a native unit, the gate starting units, Redis and compose retired) and Rollout &amp; Updates (v0.14.0) follow during operation; the stations of the target are installed with the prototype playbook, which lays out the data partition and installs the Recorder's unit. During the year a station therefore runs its Recorder under systemd and its other services in containers.</p>
+<p><strong>How releases are cut:</strong> a release closes the milestone in progress, is tagged, and runs on a station before its final tag (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/release_checklist.md">Release Checklist</a>). A task that does not block it moves, by name, to a later milestone. Work of later milestones may already be in the tree, switched off or marked incomplete; the release notes in the milestone document say what a station can do with the release. Version numbers follow the order of release: Fleet Stage 1 takes the next free number when it is cut, and a milestone released out of the planned order is renumbered then.</p>
+<hr />
+<h2 id="architecture-work-beside-the-milestones">Architecture Work beside the Milestones<a class="headerlink" href="#architecture-work-beside-the-milestones" title="Permanent link">&para;</a></h2>
+<p>A review of the whole system on 2026-12-06 named where interfaces and data structures are defined twice or reach across a boundary. Kyell decided on that day which changes are made now. They run beside the milestones and change no behaviour, but for the defects they remove.</p>
+<table>
+<thead>
+<tr>
+<th>Change</th>
+<th>What it removes</th>
+<th>State on 2026-12-06</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The contract is written by hand and bound to the models by a test (ADR-0032)</td>
+<td>Nine differences between <code>docs/api/openapi.yaml</code> and <code>core/schemas/api.py</code></td>
+<td><strong>AS-IS:</strong> the test is in the gate, six differences are settled, three are listed by name</td>
+</tr>
+<tr>
+<td>One package for the HTTP pieces two services share, <code>silvasonic.apikit</code></td>
+<td>The fleet server imported the Station API</td>
+<td><strong>AS-IS:</strong> the fleet server and the Station API import it; the Station API keeps no copy of its own</td>
+</tr>
+<tr>
+<td>Gate rules as tests: which package may import which, which module may write which table, the ORM models against the schema the migrations build</td>
+<td>Coupling that nobody decided</td>
+<td><strong>AS-IS:</strong> all three are in the gate, each exception with its reason and the condition under which it falls</td>
+</tr>
+<tr>
+<td>The resource limits of the Tier 2 services in one place, sized for a station with 4 GB RAM</td>
+<td>Eleven differences between the Controller and <code>compose.yml</code>; four services without a memory limit (ADR-0020)</td>
+<td><strong>TO-BE,</strong> next</td>
+</tr>
+<tr>
+<td>The rules of a recording's state in one module of core, and a reconciliation at start that makes a booked but empty file honest</td>
+<td>A recording listed as complete whose file is empty after a power cut</td>
+<td><strong>TO-BE,</strong> with the Recorder's durable segments</td>
+</tr>
+<tr>
+<td>Segment name and workspace layout as one module of core</td>
+<td>The name is built and parsed in several services; a microphone's workspace name holds its profile</td>
+<td><strong>TO-BE,</strong> before 2027-01-01</td>
+</tr>
+<tr>
+<td>The development tools: <code>db-viewer</code> read-only, <code>web-mock</code> retired</td>
+<td>Free SQL on a writing session, started by default</td>
+<td><strong>AS-IS:</strong> <code>web-mock</code> is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. <strong>TO-BE:</strong> <code>db-viewer</code> read-only</td>
+</tr>
+<tr>
+<td>One base package for the analysis workers, <code>silvasonic.analysis</code></td>
+<td>BirdNET and bats repeat loop, claim and result writing</td>
+<td><strong>TO-BE,</strong> with the bats trigger</td>
+</tr>
+<tr>
+<td>A typed schema for the heartbeat's status</td>
+<td>Each reader parses the status by hand</td>
+<td><strong>TO-BE,</strong> with status without Redis (ADR-0041, v0.10.0)</td>
+</tr>
+<tr>
+<td>A register of the modules, a slimmer core, the Janitor split by task</td>
+<td>—</td>
+<td><strong>TO-BE,</strong> after 2027-01-01</td>
 </tr>
 </tbody>
 </table>
@@ -2880,9 +4566,18 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_7_0.md">Milestone v0.7.0</a></strong> — Gateway (Caddy reverse proxy, HTTPS termination, internal routing)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_7_1.md">Milestone v0.7.1</a></strong> — DB-Viewer</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_8_0.md">Milestone v0.8.0</a></strong> — BirdNET (On-device Avian Inference)</li>
-<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md">Milestone v0.9.0</a></strong> — Web-Interface (Dashboard, Service Control, <code>managed_services</code> Seeding)</li>
-<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md">Milestone v0.10.0</a></strong> — Marketing Landing Page (Astro) -&gt; <em><code>silvasonic.de</code> repo</em></li>
-<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_1_0_0.md">Milestone v1.0.0</a></strong> — MVP Production Deployment (Quadlets, Ansible, Hardening)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_8_1.md">Milestone v0.8.1</a></strong> — Field Hardening (shipped inside v0.9.0)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md">Milestone v0.9.0</a></strong> — Station Data Foundation (naming, SQLite, migrations)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_1.md">Milestone v0.9.1</a></strong> — Station Fixes (limits, status files, Recorder and Controller follow-ups)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_2.md">Milestone v0.9.2</a></strong> — Pictures and Names (species pictures, common names, <code>web-mock</code> retired)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md">Milestone v0.10.0</a></strong> — Station API (contract, authentication, roles)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md">Milestone v0.11.0</a></strong> — Web-Interface (Svelte single-page app)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md">Milestone Fleet Stage 1</a></strong> — Status reports, fleet server, Console (ADR-0047)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_12_0.md">Milestone v0.12.0</a></strong> — Secure Access (HTTPS, Tailscale)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_13_0.md">Milestone v0.13.0</a></strong> — Supervisor (native systemd units)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_14_0.md">Milestone v0.14.0</a></strong> — Rollout &amp; Updates</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_15_0.md">Milestone v0.15.0</a></strong> — Bats (on-device bat classification, ADR-0046)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_1_0_0.md">Milestone v1.0.0</a></strong> — MVP (hardening, security and licensing review, field trial, operator docs)</li>
 </ul>
 <hr />
 <h2 id="see-also">See Also<a class="headerlink" href="#see-also" title="Permanent link">&para;</a></h2>
@@ -2914,6 +4609,7 @@ To preserve GitHub root visibility while supporting MkDocs, these specific dupli
 <h2 id="5-domain-documentation-docs">5. Domain Documentation (<code>docs/</code>)<a class="headerlink" href="#5-domain-documentation-docs" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong><code>docs/arch/*.md</code></strong>: System-wide architecture patterns that span multiple services (e.g., filesystem governance, port allocation).</li>
+<li><strong><code>docs/api/</code></strong>: The Station API contract (<code>openapi.yaml</code>) and the page that explains how to read it. The contract owns every endpoint and field; no other document lists them. The proposed Fleet API contract (<code>fleet-openapi.yaml</code>, ADR-0047) sits beside it under the same rule.</li>
 <li><strong><code>docs/user_stories/*.md</code></strong>: The <strong>Who</strong> and <strong>What</strong>. Focus on clear functional descriptions. Technical specifications (e.g., database fields, Redis keys, system paths) may be included in Acceptance Criteria <em>only</em> if necessary for exactness, but always prefer expressing the core requirement without them if possible.</li>
 <li><strong><code>docs/adr/*.md</code></strong>: ADRs are generally historical records of Past Decisions. If a major architectural path changes, prefer creating a new ADR and setting the old one to <code>Superseded by ADR-XXX</code>. However, completely deleting obsolete ADRs or making minor retroactive context updates is permissible in special cases to avoid repository bloat.</li>
 <li><strong><code>docs/hardware.md</code></strong>: Central configuration or technical context that cuts across multiple domains.</li>
@@ -2924,6 +4620,7 @@ To preserve GitHub root visibility while supporting MkDocs, these specific dupli
 <li><strong><code>docs/development/*.md</code></strong>: Global development guidelines (e.g., <code>testing.md</code>, <code>commit.md</code>, <code>service_blueprint.md</code>).</li>
 <li><strong><code>docs/development/milestones/*.md</code></strong>: Granular sprint planning chunks tracking active work. <strong>Rule:</strong> Completed milestones generally serve as historical snapshots. However, they are not rigidly immutable; it is permissible and encouraged to apply minor retroactive updates (e.g., renaming a <code>just</code> command or fixing broken links) to prevent confusing discrepancies.</li>
 <li><strong><code>docs/development/issues/*.md</code></strong>: Tracking specific bugs or temporary architectural investigations.</li>
+<li><strong><code>docs/development/research/*.md</code></strong>: Dated surveys of external projects, tools and standards (prior art) that feed ADRs and milestones. Each survey is a snapshot: facts about other projects are AS-IS at its date, and its recommendations stay proposals until an ADR or a milestone adopts them.</li>
 <li>Scrap ideas or obsolete refactoring notes <strong>MUST</strong> go to the git-ignored <code>.tmp/</code> directory or be deleted. Do not bloat the repository with dead notes.</li>
 </ul>
 <h2 id="7-ai-automation-tooling">7. AI &amp; Automation Tooling<a class="headerlink" href="#7-ai-automation-tooling" title="Permanent link">&para;</a></h2>
@@ -2980,10 +4677,10 @@ To preserve GitHub root visibility while supporting MkDocs, these specific dupli
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": [], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": [], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
