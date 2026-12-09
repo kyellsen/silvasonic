@@ -62,6 +62,34 @@ class TestApp:
         assert response.status_code == 200
         assert response.json() == {"status": "ok", "service": "api"}
 
+    async def test_healthy_reports_database_schema_mismatch(self, tmp_path: Path) -> None:
+        """A refused schema version makes /healthy return 503 with database_schema."""
+        from silvasonic.core.database.session import SCHEMA_HEALTH_COMPONENT
+        from silvasonic.core.health import report_condition
+
+        app = create_app(engine=create_station_engine(tmp_path / "missing" / "x.db"))
+        transport = httpx.ASGITransport(app=app)
+        try:
+            report_condition(SCHEMA_HEALTH_COMPONENT, "schema version 99, expected 3")
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                degraded = await client.get("/healthy")
+                assert degraded.status_code == 503
+                body = degraded.json()
+                assert body["status"] == "error"
+                assert body["service"] == "api"
+                assert body["code"] == "database_schema_mismatch"
+                assert body["components"]["database_schema"] == {
+                    "healthy": False,
+                    "details": "schema version 99, expected 3",
+                    "required": True,
+                }
+                report_condition(SCHEMA_HEALTH_COMPONENT, None)
+                recovered = await client.get("/healthy")
+                assert recovered.status_code == 200
+                assert recovered.json() == {"status": "ok", "service": "api"}
+        finally:
+            report_condition(SCHEMA_HEALTH_COMPONENT, None)
+
     async def test_lifespan_runs_service_context_and_closes_its_engine(self) -> None:
         """Startup enters ServiceContext; shutdown disposes the engine the app created."""
         context = MagicMock()

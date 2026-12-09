@@ -7,6 +7,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from silvasonic.core.database.session import SCHEMA_HEALTH_COMPONENT
+from silvasonic.core.health import report_condition
 
 from ._factories import Station
 
@@ -41,8 +43,8 @@ class TestInfoAndHealth:
         assert (response.status_code, response.json()) == (200, {"status": "ok"})
 
     async def test_unknown_path_under_the_api(self, client: httpx.AsyncClient) -> None:
-        """An operation the contract reserves but this step lacks is a 404 problem."""
-        response = await client.get("/api/v1/events")
+        """A path the contract does not serve is a 404 problem."""
+        response = await client.get("/api/v1/no-such-thing")
         assert response.status_code == 404
         assert response.headers["content-type"] == PROBLEM
 
@@ -120,17 +122,27 @@ class TestStation:
     async def test_database_at_another_schema_version(
         self, client: httpx.AsyncClient, station: Station, tmp_path: Path
     ) -> None:
-        """A file the API's code does not read is 503 with a code; the API stays up."""
+        """A file the API's code does not read is 503 with a code; /healthy reports it too."""
         await station.identity()
         assert (await client.get("/api/v1/station")).status_code == 200
-        with closing(sqlite3.connect(tmp_path / "silvasonic.db")) as connection:
-            connection.execute("PRAGMA user_version = 99")
-        response = await client.get("/api/v1/station")
-        assert response.status_code == 503
-        assert response.headers["content-type"] == PROBLEM
-        assert response.json()["code"] == "database_schema_mismatch"
-        assert "99" in response.json()["detail"]
-        assert (await client.get("/api/v1/health")).status_code == 200
+        try:
+            with closing(sqlite3.connect(tmp_path / "silvasonic.db")) as connection:
+                connection.execute("PRAGMA user_version = 99")
+            response = await client.get("/api/v1/station")
+            assert response.status_code == 503
+            assert response.headers["content-type"] == PROBLEM
+            assert response.json()["code"] == "database_schema_mismatch"
+            assert "99" in response.json()["detail"]
+            assert (await client.get("/api/v1/health")).status_code == 200
+            probe = await client.get("/healthy")
+            assert probe.status_code == 503
+            body = probe.json()
+            assert body["status"] == "error"
+            assert body["code"] == "database_schema_mismatch"
+            assert body["components"]["database_schema"]["healthy"] is False
+            assert "99" in body["components"]["database_schema"]["details"]
+        finally:
+            report_condition(SCHEMA_HEALTH_COMPONENT, None)
 
     async def test_station_before_the_controller_seeded_it(self, client: httpx.AsyncClient) -> None:
         """No identity yet: 503 with a code and Retry-After, not a made-up station."""

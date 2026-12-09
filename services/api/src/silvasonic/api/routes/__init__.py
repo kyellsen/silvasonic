@@ -7,6 +7,7 @@ from silvasonic.api.routes import (
     audit_log,
     auth,
     detections,
+    events,
     logs,
     meta,
     microphone_profiles,
@@ -43,6 +44,7 @@ for _module in (
     settings,
     network,
     alerts,
+    events,
     audit_log,
     logs,
 ):

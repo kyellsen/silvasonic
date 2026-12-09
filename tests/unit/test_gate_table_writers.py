@@ -71,7 +71,7 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
             "processor.janitor",
         }
     ),
-    "microphone_profiles": frozenset({"controller.seeder"}),
+    "microphone_profiles": frozenset({"api.routes.microphone_profiles", "controller.seeder"}),
     # By column: the Station API writes what a client sets — name, enabled,
     # enrollment_state, profile_slug (PATCH /microphones/{microphone_id});
     # the Controller's scan writes what it finds (connection, last seen,
@@ -93,9 +93,16 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "sessions": frozenset({"api.auth", "api.routes.auth", "api.routes.setup", "api.routes.users"}),
     # The seeder writes every section's first state and the infrastructure
     # values from .env; the Station API writes the station section
-    # (POST /setup, PATCH /station) and the sections it serves (PATCH /settings/{section}).
+    # (POST /setup, PATCH /station), the sections it serves
+    # (PATCH /settings/{section}) and the remote sync target (PUT/DELETE /sync/target).
     "settings": frozenset(
-        {"api.routes.settings", "api.routes.setup", "api.routes.station", "controller.seeder"}
+        {
+            "api.routes.settings",
+            "api.routes.setup",
+            "api.routes.station",
+            "api.routes.sync",
+            "controller.seeder",
+        }
     ),
     "species": frozenset({"bats.species", "birdnet.species", "core.enrichment.wiki_enricher"}),
     "station_tokens": frozenset({"fleet.reports", "fleet.tokens"}),

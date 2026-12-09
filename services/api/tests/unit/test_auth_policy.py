@@ -118,6 +118,6 @@ class TestAuthPolicyParity:
                 if is_session_required:
                     seen_session_required.add(op)
 
-        assert len(seen_ops) == 61, f"Expected 61 implemented operations, saw {len(seen_ops)}"
+        assert len(seen_ops) == 71, f"Expected 71 implemented operations, saw {len(seen_ops)}"
         assert mismatches == {}, f"Role mismatches (actual, contract): {mismatches}"
         assert seen_session_required == SESSION_REQUIRED_OPERATIONS

@@ -17,13 +17,16 @@ and stops.
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
 from silvasonic.api.auth import NoStoreAuthMiddleware, issue_fleet_agent_token
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
+from silvasonic.api.events import EventHub
 from silvasonic.api.export import ExportSlot
 from silvasonic.api.heartbeats import FileStatusSource, RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
@@ -34,7 +37,8 @@ from silvasonic.api.settings import ApiSettings
 from silvasonic.api.spectrogram import SpectrogramRenderer
 from silvasonic.apikit.problems import register_problem_handlers
 from silvasonic.apikit.request_id import RequestIdMiddleware
-from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.session import SCHEMA_HEALTH_COMPONENT, create_station_engine
+from silvasonic.core.health import process_conditions
 from silvasonic.core.schemas.api import API_VERSION
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.core.settings import DatabaseSettings
@@ -45,9 +49,29 @@ logger = structlog.get_logger()
 SERVICE_NAME = "api"
 
 
-async def healthy() -> dict[str, str]:
-    """Liveness probe for Podman and the compose healthcheck."""
-    return {"status": "ok", "service": SERVICE_NAME}
+async def healthy() -> JSONResponse:
+    """Liveness probe for Podman and the compose healthcheck.
+
+    Reports ``503`` with the ``database_schema`` component (and code
+    ``database_schema_mismatch``) when a database connection or transaction
+    has refused a schema version (ADR-0039), matching the other services'
+    ``HealthMonitor``.
+    """
+    conditions = process_conditions()
+    if conditions:
+        components = {
+            name: {"healthy": False, "details": details, "required": True}
+            for name, details in conditions.items()
+        }
+        payload: dict[str, Any] = {
+            "status": "error",
+            "service": SERVICE_NAME,
+            "components": components,
+        }
+        if SCHEMA_HEALTH_COMPONENT in conditions:
+            payload["code"] = "database_schema_mismatch"
+        return JSONResponse(status_code=503, content=payload)
+    return JSONResponse(status_code=200, content={"status": "ok", "service": SERVICE_NAME})
 
 
 def _status_source(settings: ApiSettings) -> StatusSource:
@@ -66,6 +90,7 @@ def create_app(
     writer: AsyncEngine | None = None,
     auth_writer: AsyncEngine | None = None,
     log_hub: LogHub | None = None,
+    event_hub: EventHub | None = None,
 ) -> FastAPI:
     """Build the application.
 
@@ -85,6 +110,8 @@ def create_app(
         log_hub: The subscription to the live log lines; one on
             ``SILVASONIC_REDIS_URL`` if omitted.  The lifespan starts and
             stops it either way.
+        event_hub: In-memory station event feed and SSE hub; a fresh
+            :class:`~silvasonic.api.events.EventHub` if omitted.
     """
     settings = settings or ApiSettings()
     owns_engine = engine is None
@@ -106,6 +133,7 @@ def create_app(
         max_streams=settings.API_LOG_STREAMS_MAX,
         heartbeat_s=settings.API_LOG_HEARTBEAT_S,
     )
+    event_hub = event_hub or EventHub()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -133,6 +161,7 @@ def create_app(
             try:
                 yield
             finally:
+                event_hub.end_streams()
                 await log_hub.stop()
                 await status_source.close()
                 if owns_engine:
@@ -155,6 +184,7 @@ def create_app(
     app.state.settings = settings
     app.state.status_source = status_source
     app.state.log_hub = log_hub
+    app.state.event_hub = event_hub
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
     app.state.export_slot = ExportSlot()

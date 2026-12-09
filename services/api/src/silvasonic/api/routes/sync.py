@@ -41,21 +41,36 @@ stored encrypted (``enc:``) and stay so; only an allow-list of plain options
 is passed on.
 """
 
+import asyncio
+import configparser
 import json
+import os
+import shutil
+import tempfile
+import time
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, tzinfo
+from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import ValidationError
-from silvasonic.api.auth import require_role
-from silvasonic.api.deps import LiveStatus, Session
+from silvasonic.api.audit import record_audit
+from silvasonic.api.auth import (
+    RequireAdmin,
+    client_ip_for_log,
+    request_id_of,
+    require_role,
+)
+from silvasonic.api.deps import EventFeed, LiveStatus, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.api.station_settings import station_timezone
+from silvasonic.api.writes import Writers, audit, write
 from silvasonic.apikit.pagination import SortOrder, fetch_page
 from silvasonic.apikit.params import DEFAULT_LIMIT, Cursor, From, Limit, To, check_range
+from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.archive import (
     archived_bytes,
     budget_state,
@@ -63,6 +78,7 @@ from silvasonic.core.archive import (
     station_zone,
     within_window,
 )
+from silvasonic.core.crypto import decrypt_value, encrypt_value, load_encryption_key
 from silvasonic.core.database.models import Module, Recording, SettingsSection, Upload
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -185,7 +201,7 @@ def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
     return v1.SyncTarget(
         type=settings.remote_type,
         url=url,
-        path=None,
+        path=_plain(config.get("path")),
         username=_plain(config.get("user")),
         has_secret=any(value for key, value in config.items() if is_secret_key(str(key))),
         options=options,
@@ -480,3 +496,364 @@ async def list_uploads(
         item_of=lambda row: upload_of(row.Upload),
     )
     return v1.Page[v1.Upload](items=items, next_cursor=next_cursor)
+
+
+# --- Remote target management (/sync/target) ---------------------------------
+
+#: Primary URL key in ``remote_config`` for each backend type.
+_URL_KEY_FOR_TYPE: Mapping[str, str] = {
+    "s3": "endpoint",
+    "sftp": "host",
+    "webdav": "url",
+}
+
+#: Primary secret key in ``remote_config`` for each backend type.
+_SECRET_KEY_FOR_TYPE: Mapping[str, str] = {
+    "s3": "secret_access_key",
+    "drive": "token",
+    "webdav": "pass",
+    "sftp": "pass",
+}
+
+#: Maximum seconds a ``POST /sync/target/test`` probe may run.
+SYNC_TEST_TIMEOUT_S = 15.0
+
+
+def _validate_target_input(body: v1.SyncTargetInput) -> str:
+    """Validate ``SyncTargetInput`` and return the normalized backend type."""
+    target_type = body.type.strip().lower()
+    if not target_type:
+        raise invalid_parameter("/type", "missing", "Sync target type must not be empty.")
+    for key, value in body.options.items():
+        if is_secret_key(key):
+            raise invalid_parameter(
+                f"/options/{key}",
+                "secret_in_options",
+                "Credentials must be supplied in 'secret', not in 'options'.",
+            )
+        if is_encrypted(value):
+            raise invalid_parameter(
+                f"/options/{key}",
+                "invalid_value",
+                "Option values must not use the internal encryption prefix.",
+            )
+    return target_type
+
+
+def _build_remote_config(
+    target_type: str,
+    body: v1.SyncTargetInput,
+    existing_config: Mapping[str, Any],
+    *,
+    encrypt_secret: bool,
+) -> dict[str, Any]:
+    """Build ``remote_config`` from *body*, preserving or encrypting the secret."""
+    config: dict[str, Any] = {}
+    url_key = _URL_KEY_FOR_TYPE.get(target_type, "url")
+    secret_key = _SECRET_KEY_FOR_TYPE.get(target_type, "pass")
+
+    if body.url is not None and body.url.strip():
+        config[url_key] = body.url.strip()
+    if body.path is not None and body.path.strip():
+        config["path"] = body.path.strip()
+    if body.username is not None and body.username.strip():
+        username = body.username.strip()
+        config["user"] = username
+        if target_type == "s3":
+            config["access_key_id"] = username
+    for key, value in body.options.items():
+        config[key] = value
+
+    if body.secret is not None and body.secret != "":
+        if encrypt_secret:
+            try:
+                key = load_encryption_key()
+            except RuntimeError as exc:
+                raise ApiError(
+                    503,
+                    "encryption_key_missing",
+                    "SILVASONIC_ENCRYPTION_KEY is not configured; cannot store sync credentials.",
+                ) from exc
+            config[secret_key] = encrypt_value(body.secret, key)
+        else:
+            config[secret_key] = body.secret
+    else:
+        for existing_key, existing_value in existing_config.items():
+            if is_secret_key(str(existing_key)) and existing_value:
+                config[secret_key] = existing_value
+                break
+
+    return config
+
+
+async def probe_sync_target(
+    remote_type: str,
+    remote_config: Mapping[str, Any],
+    *,
+    timeout_s: float = SYNC_TEST_TIMEOUT_S,
+) -> v1.SyncTestResult:
+    """Verify that *remote_type* / *remote_config* is reachable via ``rclone``.
+
+    Writes a temporary ``rclone.conf`` (mode ``0600``) that is deleted on return.
+    Never echoes credentials in ``message``.
+    """
+    started = time.monotonic()
+    rclone_bin = shutil.which("rclone")
+    if rclone_bin is None:
+        return v1.SyncTestResult(
+            ok=False,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            message="rclone is not installed in the API container.",
+        )
+
+    decrypted: dict[str, str] = {"type": remote_type}
+    remote_path = ""
+    key: bytes | None = None
+    for cfg_key, cfg_val in remote_config.items():
+        if cfg_val is None:
+            continue
+        text = str(cfg_val)
+        if cfg_key == "path":
+            remote_path = text.lstrip("/")
+            continue
+        if is_encrypted(text):
+            if key is None:
+                try:
+                    key = load_encryption_key()
+                except RuntimeError:
+                    return v1.SyncTestResult(
+                        ok=False,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        message="SILVASONIC_ENCRYPTION_KEY is not configured.",
+                    )
+            try:
+                text = decrypt_value(text, key)
+            except Exception:
+                return v1.SyncTestResult(
+                    ok=False,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    message="Stored sync credentials could not be decrypted.",
+                )
+        decrypted[str(cfg_key)] = text
+
+    with tempfile.TemporaryDirectory(prefix="silvasonic-sync-test-") as tmpdir:
+        conf_path = Path(tmpdir) / "rclone.conf"
+        parser = configparser.RawConfigParser()
+        parser["silvasonic-test"] = decrypted
+        fd = os.open(conf_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            parser.write(handle)
+
+        target_spec = f"silvasonic-test:{remote_path}"
+        proc = await asyncio.create_subprocess_exec(
+            rclone_bin,
+            "lsd",
+            target_spec,
+            "--config",
+            str(conf_path),
+            "--contimeout",
+            "5s",
+            "--timeout",
+            "10s",
+            "--retries",
+            "1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return v1.SyncTestResult(
+                ok=False,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                message="Sync target connection timed out.",
+            )
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if proc.returncode == 0:
+        return v1.SyncTestResult(ok=True, duration_ms=duration_ms, message="Target is reachable.")
+    first_line = (
+        stderr_bytes.decode("utf-8", errors="replace").strip().splitlines()[:1]
+        or ["Target check failed."]
+    )[0]
+    return v1.SyncTestResult(
+        ok=False,
+        duration_ms=duration_ms,
+        message=without_userinfo(first_line)[:200],
+    )
+
+
+@router.get("/sync/target", response_model=v1.SyncTarget)
+async def get_sync_target(
+    _principal: RequireAdmin,
+    session: Session,
+) -> v1.SyncTarget:
+    """Return the configured remote sync target without its secret."""
+    target = target_of(await sync_settings(session))
+    if target is None:
+        raise not_found("sync_target", "target")
+    return target
+
+
+@router.put("/sync/target", response_model=v1.SyncTarget)
+async def replace_sync_target(
+    body: v1.SyncTargetInput,
+    principal: RequireAdmin,
+    request: Request,
+    writers: Writers,
+    settings: Settings,
+    event_hub: EventFeed,
+) -> v1.SyncTarget:
+    """Configure or replace the remote sync target; omit ``secret`` to keep the stored one."""
+    target_type = _validate_target_input(body)
+    now = datetime.now(UTC)
+
+    async with write(writers) as db:
+        row = await db.get(SettingsSection, "sync")
+        existing_value: dict[str, Any] = (
+            dict(row.value) if row is not None and isinstance(row.value, Mapping) else {}
+        )
+        existing_remote = existing_value.get("remote_config")
+        existing_config: Mapping[str, Any] = (
+            existing_remote if isinstance(existing_remote, Mapping) else {}
+        )
+        old_type = existing_value.get("remote_type")
+
+        new_config = _build_remote_config(target_type, body, existing_config, encrypt_secret=True)
+        existing_value["remote_type"] = target_type
+        existing_value.setdefault("remote_name", "silvasonic-remote")
+        existing_value["remote_config"] = new_config
+
+        if row is None:
+            db.add(SettingsSection(section="sync", value=existing_value, updated_at=now))
+        else:
+            row.value = existing_value
+            row.updated_at = now
+
+        result = target_of(target_only(existing_value))
+        assert result is not None  # target_type is guaranteed non-empty
+
+        record_audit(
+            db,
+            actor_type=principal.actor_type,
+            actor_id=principal.actor_id,
+            actor_name=principal.actor_name,
+            action="sync.target.updated",
+            target_type="sync_target",
+            target_id="sync",
+            outcome="success",
+            client_ip=client_ip_for_log(request, settings),
+            request_id=request_id_of(request),
+            changes={
+                "type": target_type,
+                "url": result.url,
+                "path": result.path,
+                "has_secret": result.has_secret,
+                "credentials_updated": bool(body.secret),
+            },
+            occurred_at=now,
+        )
+
+    audit("sync_target", "sync", "remote_type", old_type, target_type, now)
+    event_hub.publish(
+        "sync.target_updated",
+        subject=v1.ResourceRef(type="sync_target", id="sync"),
+        data={"type": target_type, "has_secret": result.has_secret},
+        time=now,
+    )
+    return result
+
+
+@router.delete("/sync/target", status_code=204)
+async def delete_sync_target(
+    principal: RequireAdmin,
+    request: Request,
+    writers: Writers,
+    settings: Settings,
+    event_hub: EventFeed,
+) -> None:
+    """Remove the configured remote sync target and its encrypted secret."""
+    now = datetime.now(UTC)
+
+    async with write(writers) as db:
+        row = await db.get(SettingsSection, "sync")
+        old_type: object = None
+        if row is not None and isinstance(row.value, Mapping):
+            updated = dict(row.value)
+            old_type = updated.get("remote_type")
+            updated["remote_type"] = None
+            updated["remote_config"] = {}
+            row.value = updated
+            row.updated_at = now
+
+        record_audit(
+            db,
+            actor_type=principal.actor_type,
+            actor_id=principal.actor_id,
+            actor_name=principal.actor_name,
+            action="sync.target.deleted",
+            target_type="sync_target",
+            target_id="sync",
+            outcome="success",
+            client_ip=client_ip_for_log(request, settings),
+            request_id=request_id_of(request),
+            changes={"previous_type": old_type},
+            occurred_at=now,
+        )
+
+    audit("sync_target", "sync", "remote_type", old_type, None, now)
+    event_hub.publish(
+        "sync.target_deleted",
+        subject=v1.ResourceRef(type="sync_target", id="sync"),
+        data={"previous_type": old_type},
+        time=now,
+    )
+
+
+@router.post("/sync/target/test", response_model=v1.SyncTestResult)
+async def test_sync_target(
+    principal: RequireAdmin,
+    request: Request,
+    session: Session,
+    settings: Settings,
+    body: Annotated[v1.SyncTargetInput | None, Body()] = None,
+) -> v1.SyncTestResult:
+    """Test reachability of the supplied or stored remote target without changing state."""
+    stored = await sync_settings(session)
+    if body is None:
+        if not stored.remote_type:
+            return v1.SyncTestResult(
+                ok=False,
+                duration_ms=0,
+                message="No sync target is configured.",
+            )
+        remote_type = stored.remote_type
+        remote_config: Mapping[str, Any] = stored.remote_config
+    else:
+        remote_type = _validate_target_input(body)
+        remote_config = _build_remote_config(
+            remote_type, body, stored.remote_config, encrypt_secret=False
+        )
+
+    result = await probe_sync_target(remote_type, remote_config)
+
+    auth_writers = request.app.state.auth_writers
+    if auth_writers is not None:
+        async with write(auth_writers) as db:
+            record_audit(
+                db,
+                actor_type=principal.actor_type,
+                actor_id=principal.actor_id,
+                actor_name=principal.actor_name,
+                action="sync.target.tested",
+                target_type="sync_target",
+                target_id="sync",
+                outcome="success" if result.ok else "failure",
+                client_ip=client_ip_for_log(request, settings),
+                request_id=request_id_of(request),
+                changes={"type": remote_type, "ok": result.ok},
+            )
+
+    return result

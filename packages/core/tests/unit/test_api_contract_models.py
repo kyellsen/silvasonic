@@ -348,7 +348,8 @@ def _compare_model(
         _, _, prop_nullable = _non_null(prop, prop_doc)
         dropped = side.drop_none or field.exclude_if is not None
         if side.request:
-            if field.is_required() != (name in required):
+            expected_required = name in required and not prop.get("readOnly", False)
+            if field.is_required() != expected_required:
                 owner = "model" if field.is_required() else "contract"
                 yield f"{here.where}: required only in the {owner}"
         else:

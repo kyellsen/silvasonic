@@ -696,6 +696,27 @@ class SyncTarget(BaseModel):
     options: dict[str, str]
 
 
+class SyncTargetInput(BaseModel):
+    """Input payload for configuring or testing a remote sync target (``SyncTargetInput``)."""
+
+    #: Open enum: ``webdav``, ``s3``, ``sftp``, ``drive``, and whatever rclone backend is set.
+    type: str
+    url: str | None = None
+    path: str | None = None
+    username: str | None = None
+    has_secret: bool = False
+    options: dict[str, str] = Field(default_factory=dict)
+    secret: str | None = None
+
+
+class SyncTestResult(BaseModel):
+    """Result of testing a remote sync target (``SyncTestResult``)."""
+
+    ok: bool
+    duration_ms: int | None = None
+    message: str | None = None
+
+
 class SyncError(BaseModel):
     """The last failed upload (``SyncStatus.last_error``)."""
 
@@ -807,6 +828,18 @@ class Alert(BaseModel):
     acknowledged_at: AwareDatetime | None
     acknowledged_by: uuid.UUID | None
     resolved_at: AwareDatetime | None
+
+
+class Event(BaseModel):
+    """One station event (``Event``)."""
+
+    id: uuid.UUID
+    #: ``<resource>.<what happened>``; open enum.
+    type: str
+    time: AwareDatetime
+    severity: Severity
+    subject: ResourceRef | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
 
 
 # --- Logs ----------------------------------------------------------------------

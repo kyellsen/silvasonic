@@ -367,7 +367,7 @@ class TestContract:
             ("GET", "/station/metrics/extra"),
             ("GET", "/no-such-thing"),
             ("POST", "/station/metrics"),
-            ("GET", "/events"),
+            ("DELETE", f"/recordings/{UNKNOWN}"),
         ):
             response = await client.request(method, PREFIX + path)
             assert response.status_code in (404, 405), (method, path)

@@ -52,6 +52,10 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/microphones/{microphone_id}"),
         ("PATCH", "/microphones/{microphone_id}"),
         ("GET", "/microphone-profiles"),
+        ("POST", "/microphone-profiles"),
+        ("GET", "/microphone-profiles/{profile_slug}"),
+        ("PUT", "/microphone-profiles/{profile_slug}"),
+        ("DELETE", "/microphone-profiles/{profile_slug}"),
         ("GET", "/recordings"),
         ("GET", "/recordings/{recording_id}"),
         ("GET", "/recordings/{recording_id}/audio"),
@@ -70,8 +74,14 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/stats/recordings/coverage"),
         ("GET", "/storage"),
         ("GET", "/sync"),
+        ("GET", "/sync/target"),
+        ("PUT", "/sync/target"),
+        ("DELETE", "/sync/target"),
+        ("POST", "/sync/target/test"),
         ("GET", "/sync/uploads"),
         ("GET", "/alerts"),
+        ("GET", "/events"),
+        ("GET", "/events/stream"),
         ("GET", "/audit-log"),
         ("GET", "/logs"),
         ("GET", "/logs/stream"),
@@ -92,18 +102,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
 #: ``x-maturity: core`` operations the service does not implement yet.
 CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
     {
-        ("GET", "/events"),
-        ("GET", "/events/stream"),
-        ("POST", "/microphone-profiles"),
-        ("GET", "/microphone-profiles/{profile_slug}"),
-        ("PUT", "/microphone-profiles/{profile_slug}"),
-        ("DELETE", "/microphone-profiles/{profile_slug}"),
         ("DELETE", "/recordings/{recording_id}"),
         ("PATCH", "/detections/{detection_id}"),
-        ("GET", "/sync/target"),
-        ("PUT", "/sync/target"),
-        ("DELETE", "/sync/target"),
-        ("POST", "/sync/target/test"),
     }
 )
 

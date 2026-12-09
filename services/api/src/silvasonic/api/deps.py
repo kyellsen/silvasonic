@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request, Response
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
+from silvasonic.api.events import EventHub
 from silvasonic.api.heartbeats import Heartbeats, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
@@ -70,6 +71,12 @@ def get_log_hub(request: Request) -> LogHub:
     return hub
 
 
+def get_event_hub(request: Request) -> EventHub:
+    """The API's in-memory station event feed and SSE hub."""
+    hub: EventHub = request.app.state.event_hub
+    return hub
+
+
 def get_network_helper(request: Request) -> NetworkHelper:
     """The client of the network helper's socket."""
     helper: NetworkHelper = request.app.state.network_helper
@@ -98,6 +105,7 @@ Renderer = Annotated[SpectrogramRenderer, Depends(get_renderer)]
 AlertsSeen = Annotated[FirstSeen, Depends(get_first_seen)]
 Outcomes = Annotated[OutcomeCache, Depends(get_outcome_cache)]
 LogLines = Annotated[LogHub, Depends(get_log_hub)]
+EventFeed = Annotated[EventHub, Depends(get_event_hub)]
 Helper = Annotated[NetworkHelper, Depends(get_network_helper)]
 
 
