@@ -235,3 +235,50 @@ test("a recording with ultrasonic activity is marked and found by its filter", a
   await expect(shown).toContainText("BatDetect trigger");
   await expect(shown).toContainText("Fired");
 });
+
+test("duration and recording state filters are URL-synced and narrow recordings", async ({
+  page,
+}) => {
+  const shortCount = today.filter((item) => item.duration_s < 10).length;
+  const standardCount = today.filter(
+    (item) => item.duration_s >= 10 && item.duration_s <= 30,
+  ).length;
+  expect(shortCount).toBeGreaterThan(0);
+  expect(standardCount).toBeGreaterThan(0);
+
+  await playBack(page);
+  await page.goto("/timeline");
+  await expect(rows(page)).toHaveCount(today.length);
+
+  // Duration filter narrows client-side and stays in the URL
+  await page.getByTestId("filter-duration").selectOption("short");
+  await expect(page).toHaveURL(/[?&]duration=short\b/);
+  await expect(rows(page)).toHaveCount(shortCount);
+
+  await page.reload();
+  await expect(page.getByTestId("filter-duration")).toHaveValue("short");
+  await expect(rows(page)).toHaveCount(shortCount);
+
+  // Recording state filter sends the matching query parameter to GET /recordings
+  let request = asked(page, "/recordings", { uploaded: "true" });
+  await page.getByTestId("filter-state").selectOption("uploaded");
+  await request;
+  await expect(page).toHaveURL(/[?&]state=uploaded\b/);
+
+  request = asked(page, "/recordings", { deleted: "only" });
+  await page.getByTestId("filter-state").selectOption("deleted");
+  await request;
+  await expect(page).toHaveURL(/[?&]state=deleted\b/);
+
+  request = asked(page, "/recordings", { clock_synced: "false" });
+  await page.getByTestId("filter-state").selectOption("unsynced");
+  await request;
+  await expect(page).toHaveURL(/[?&]state=unsynced\b/);
+
+  // Reset filters clears duration and state
+  await page.getByRole("link", { name: "Reset filters" }).click();
+  await expect(page).toHaveURL(/\/timeline$/);
+  await expect(page.getByTestId("filter-duration")).toHaveValue("");
+  await expect(page.getByTestId("filter-state")).toHaveValue("all");
+  await expect(rows(page)).toHaveCount(today.length);
+});
