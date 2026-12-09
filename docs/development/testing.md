@@ -75,14 +75,18 @@ just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
 ### Quality Gates
 
 ```bash
-just c               # Fast dev check (< 10s):
-                     #   Lock + Ruff + ty + Unit Tests
-just v               # Verify for push (~ 35s):
-                     #   Fast Check + DB-Integration Tests
+just c               # Fast dev check:
+                     #   Lock + Ruff + Type-ignore + Tiers + Release + ty + Unit Tests
+just c --static      # Static checks only (~2–5s, run by the pre-commit hook)
+just v               # Verify for push:
+                     #   Fast Check + DB-Integration Tests (run by pre-push on branch pushes)
 just ci              # Full CI pipeline (> 4m):
-                     #   Lock → Audit → Lint → Type → Unit → Int
-                     #   → Containerfile → Build → System → Smoke → E2E
+                     #   Lock → Audit → Lint → Type → Web → Unit → Int
+                     #   → Containerfile → Build → Recorder Image → System → Smoke → E2E
 ```
+
+> [!NOTE]
+> The Git `pre-commit` hook runs `just fix`, `just check --static` (fast static analysis, ~2–5 s), and — only when files under `web/` are staged — Biome lint + `svelte-check` (`scripts/web_check.py`). The `pre-push` hook (`scripts/pre_push.py`) runs `just v` on branch pushes and skips pure tag pushes (`refs/tags/...`). `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
 
 ### When to Run What
 

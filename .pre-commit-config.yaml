@@ -2,7 +2,7 @@
 repos:
   - repo: local
     hooks:
-      # 1. FIX: formatting & autofix (runs on the git index only)
+      # 1. FIX: formatting & autofix (runs on staged Python files only)
       - id: fix-local
         name: Fix (Format & Lint)
         entry: just fix
@@ -12,20 +12,32 @@ repos:
         verbose: true
         stages: [pre-commit]
 
-      # 2. CHECK: Fast Check (Lint, Types, Unit Tests) - Runs on Commit
+      # 2. CHECK: Fast static checks (~2-5s: lock, ruff, type-ignore, tiers, release, ty)
+      # Full unit tests stay in `just check` (`just c`) and `just v`.
       - id: check-local
-        name: Check (Lint, Types, Unit)
-        entry: just check
+        name: Check (Static Analysis)
+        entry: just check --static
         language: system
         pass_filenames: false
         always_run: true
         verbose: true
         stages: [pre-commit]
 
-      # 3. VERIFY: Full Lokal-Check inkl. DB-Integration - Runs on Push
+      # 3. WEB: Fast static web check (Biome + svelte-check) when web/ files are staged
+      - id: web-check-local
+        name: Web Check (Biome & Typecheck)
+        entry: python3 scripts/web_check.py
+        language: system
+        files: ^web/
+        pass_filenames: false
+        verbose: true
+        stages: [pre-commit]
+
+      # 4. VERIFY: Full local verification incl. integration tests - Runs on Push
+      # Skips pure tag pushes (refs/tags/...) via scripts/pre_push.py.
       - id: verify-local
         name: Verify (Lint, Types, Unit, Int)
-        entry: just v
+        entry: python3 scripts/pre_push.py
         language: system
         pass_filenames: false
         always_run: true
