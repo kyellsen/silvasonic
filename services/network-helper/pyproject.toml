@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "silvasonic-network-helper"
+description = "Silvasonic Network Helper — host daemon managing Wi-Fi via NetworkManager (ADR-0048)."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "silvasonic-core",
+]
+dynamic = ["version"]
+
+[tool.hatch.version]
+path = "../../packages/core/src/silvasonic/core/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/silvasonic"]
