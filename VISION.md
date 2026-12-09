@@ -18,9 +18,10 @@
 ## Architecture Vision
 
 ### Hardware Platform
-- **Raspberry Pi 5** as the compute node
+- **Raspberry Pi 5** as the compute node for full autonomous stations
 - **Local disk (SD card or SSD)**: an endurance SD card on the reference station, an NVMe SSD where many Recorders or an ultrasonic microphone write ([ADR-0049](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0049-reference-hardware-media-and-platforms.md))
 - Professional-grade audio interface for full-spectrum capture
+- **TO-BE (post-v1.0):** **Raspberry Pi Zero 2 W** as an optional low-cost, capture-only **Lite Station** for 48 kHz avian monitoring (local SD ring buffer + Store & Forward upload to a local LAN hub, no on-device inference — see [Lite Station](https://github.com/kyellsen/silvasonic/blob/main/docs/arch/lite_station.md))
 
 ### Soundscape Scope
 **TO-BE:** Silvasonic captures the **entire soundscape** — from low-frequency avian vocalizations to ultrasonic bat echolocation calls. The system is not limited to a single species or frequency band.
@@ -88,6 +89,7 @@
 
 1. **Single Node:** Manual provisioning via local installer scripts.
 2. **Fleet Mode:** "Zero-Touch" provisioning using a bootstrap image. The device connects to a VPN management network upon boot and pulls its configuration via **Ansible**.
+3. **Lite / Satellite Mode (TO-BE):** Low-power 48 kHz avian capture-only nodes (Raspberry Pi Zero 2 W) that run the native station recorder and Store & Forward uploader without local analysis workers, forwarding segments to a central LAN hub — see [Lite Station](https://github.com/kyellsen/silvasonic/blob/main/docs/arch/lite_station.md).
 
 ---
 
