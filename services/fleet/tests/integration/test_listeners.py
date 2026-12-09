@@ -70,12 +70,48 @@ class TestThePublicListener:
         assert (await public.get("/healthy")).status_code == 404
 
     async def test_info_and_health_answer_there(
-        self, public: httpx.AsyncClient, contract: Contract
+        self, public: httpx.AsyncClient, client: httpx.AsyncClient, contract: Contract
     ) -> None:
         for path in ("/info", "/health"):
             response = await public.get(PREFIX + path)
             assert response.status_code == 200
             contract.assert_conforms(response)
+
+        pub_info = (await public.get(PREFIX + "/info")).json()
+        adm_info = (await client.get(PREFIX + "/info")).json()
+        assert pub_info["software_version"] == ""
+        assert pub_info["writes_enabled"] is False
+        assert adm_info["software_version"] != ""
+        assert adm_info["writes_enabled"] is True
+
+    async def test_public_health_strips_internal_failure_details(
+        self,
+        public: httpx.AsyncClient,
+        client: httpx.AsyncClient,
+        watch: Watch,
+        contract: Contract,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(watch, "stalled", lambda: True)
+        pub = await public.get(PREFIX + "/health")
+        adm = await client.get(PREFIX + "/health")
+        assert pub.status_code == 503
+        assert adm.status_code == 503
+        contract.assert_conforms(pub)
+        contract.assert_conforms(adm)
+        assert pub.json()["code"] == "service_unavailable"
+        assert adm.json()["code"] == "watch_stalled"
+
+        monkeypatch.setattr(watch, "stalled", lambda: False)
+        monkeypatch.setattr(watch, "undelivered", lambda: True)
+        pub_u = await public.get(PREFIX + "/health")
+        adm_u = await client.get(PREFIX + "/health")
+        assert pub_u.status_code == 503
+        assert adm_u.status_code == 503
+        contract.assert_conforms(pub_u)
+        contract.assert_conforms(adm_u)
+        assert pub_u.json()["code"] == "service_unavailable"
+        assert adm_u.json()["code"] == "messages_undelivered"
 
     async def test_a_report_delivered_there_is_read_on_the_admin_listener(
         self,

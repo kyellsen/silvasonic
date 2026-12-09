@@ -216,6 +216,43 @@ class TestFleetSchemas:
         assert report.status is None
         assert report.microphones is None
 
+    def test_alerts_is_optional_and_defaults_to_none(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """A station predating Phase 6b omits ``alerts``; both sides accept it."""
+        example = {k: v for k, v in _example_report(documents).items() if k != "alerts"}
+        assert list(_validator(registry, "StationReport").iter_errors(example)) == []
+        report = fleet.StationReport.model_validate(example)
+        assert report.alerts is None
+
+    def test_station_alerts_are_validated_against_the_station_contract(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """A report carrying station alerts validates on both sides; invalid ones are refused."""
+        alert = {
+            "id": "0193a000-0000-7000-8000-0000000000ff",
+            "code": "storage.critical",
+            "severity": "critical",
+            "state": "active",
+            "subject": None,
+            "params": {"used_percent": 92.5},
+            "raised_at": "2027-01-01T06:25:00Z",
+            "acknowledged_at": None,
+            "acknowledged_by": None,
+            "resolved_at": None,
+        }
+        example = _example_report(documents) | {"alerts": [alert]}
+        assert list(_validator(registry, "StationReport").iter_errors(example)) == []
+        report = fleet.StationReport.model_validate(example)
+        assert report.alerts is not None
+        assert len(report.alerts) == 1
+        assert report.alerts[0].code == "storage.critical"
+
+        broken = _example_report(documents) | {"alerts": [alert | {"severity": "urgent"}]}
+        assert list(_validator(registry, "StationReport").iter_errors(broken)) != []
+        with pytest.raises(ValidationError):
+            fleet.StationReport.model_validate(broken)
+
     def test_storage_from_a_station_before_held_bytes_is_read(
         self, documents: dict[str, dict[str, Any]]
     ) -> None:

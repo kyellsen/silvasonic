@@ -188,6 +188,7 @@ def _application(
     lifespan: Lifespan | None = None,
     *,
     guarded: bool = False,
+    public: bool = False,
 ) -> FastAPI:
     app = FastAPI(
         title="Silvasonic Fleet API",
@@ -209,6 +210,7 @@ def _application(
     app.state.uploads = server.uploads
     app.state.report_attempts = server.report_attempts
     app.state.monotonic = server.monotonic
+    app.state.public = public
     if guarded:
         # Added before RequestIdMiddleware, so they run inside it and their
         # refusals carry the request id; the host check runs first.
@@ -224,7 +226,7 @@ def _application(
 
 def public_app(server: FleetServer) -> FastAPI:
     """The application of the public listener: a station's report, info and health."""
-    return _application(server, [public_router])
+    return _application(server, [public_router], public=True)
 
 
 def admin_app(server: FleetServer, *, lifespan: Lifespan | None = None) -> FastAPI:

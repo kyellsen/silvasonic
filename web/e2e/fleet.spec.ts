@@ -55,6 +55,10 @@ test("the stations open with the silent one first and the alerts of all of them"
   }
   await expect(ok.getByTestId("fleet-station-alerts")).toHaveCount(0);
   await expect(ok).not.toContainText("Last reported");
+  await expect(ok).toContainText("Clock");
+  await expect(ok).toContainText("Synchronised");
+  await expect(ok).toContainText("Detections today");
+  await expect(ok).toContainText("47 (6 species)");
 
   const alerts = page.getByTestId("alerts").getByRole("listitem");
   await expect(alerts).toHaveCount(1);
@@ -221,4 +225,79 @@ test.describe("in German", () => {
     await expect(silent).toContainText("Zuletzt gemeldet: Nimmt auf");
     await expect(page.getByTestId("alerts")).toContainText("Eine Station meldet sich nicht mehr");
   });
+});
+
+test("the station detail page shows status, microphones, storage, timeline, alerts and manages tokens", async ({
+  page,
+}) => {
+  await playBack(page, fleet);
+  let tokens = [...fleet["/station-tokens"].items];
+  await page.route(
+    (url) => url.pathname === "/api/v1/station-tokens",
+    async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: tokens, next_cursor: null }),
+        });
+        return;
+      }
+      if (route.request().method() === "POST") {
+        const body = route.request().postDataJSON() as { name: string; station_id: string };
+        const created = {
+          id: "01a24794-5071-7293-aedf-4a5b6c7d8e9f",
+          name: body.name,
+          token_prefix: "sft_abcd",
+          station_id: body.station_id,
+          created_at: clock.now,
+          last_used_at: null,
+          token: "sft_abcd_secret_shown_once_123456",
+        };
+        tokens = [...tokens, created];
+        await route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify(created),
+        });
+        return;
+      }
+      await route.fallback();
+    },
+  );
+  await page.route(
+    (url) => url.pathname.startsWith("/api/v1/station-tokens/"),
+    async (route) => {
+      if (route.request().method() === "DELETE") {
+        const id = route.request().url().split("/").pop();
+        tokens = tokens.filter((t) => t.id !== id);
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await route.fallback();
+    },
+  );
+
+  await page.goto("/stations");
+  await page.getByTestId("fleet-station").last().getByRole("link", { name: healthy.name }).click();
+  await expect(page).toHaveURL(new RegExp(`/stations/${healthy.id}$`));
+  await expect(page.getByTestId("fleet-station-detail")).toHaveAttribute("data-state", "ok");
+  await expect(page.getByTestId("fleet-detail-status")).toContainText("Synchronised");
+  await expect(page.getByTestId("fleet-detail-microphones")).toContainText(
+    recorded.microphones.items[0]?.name ?? "",
+  );
+  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Storage usage");
+  await expect(page.getByTestId("fleet-timeline-days")).toContainText("47 detections");
+  await expect(page.getByTestId("fleet-detail-alerts")).toBeVisible();
+
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
+  await page.getByTestId("fleet-token-name-input").fill("Rotation token");
+  await page.getByTestId("fleet-token-create").click();
+  await expect(page.getByTestId("fleet-token-secret")).toHaveText(
+    "sft_abcd_secret_shown_once_123456",
+  );
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(2);
+
+  await page.getByTestId("fleet-token-revoke").first().click();
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
 });

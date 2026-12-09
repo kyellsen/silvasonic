@@ -18,8 +18,10 @@ let { children }: { children: Snippet } = $props();
   <div class="min-h-dvh bg-background text-foreground">
     <header class="border-b">
       <div class="mx-auto flex h-14 max-w-6xl items-center gap-2 px-4">
-        <span class="text-base font-semibold">Silvasonic</span>
-        <span class="text-base text-muted-foreground">{m.console_name()}</span>
+        <a href="/stations" class="flex items-center gap-2 hover:opacity-80">
+          <span class="text-base font-semibold">Silvasonic</span>
+          <span class="text-base text-muted-foreground">{m.console_name()}</span>
+        </a>
       </div>
     </header>
     <main class="mx-auto max-w-6xl px-4 py-6">

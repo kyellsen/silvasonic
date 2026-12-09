@@ -301,6 +301,8 @@ export interface components {
             storage: components["schemas"]["Storage"] | null;
             /** @description `GET /stats/detections/timeline` with `bucket=day`: today and the seven days before, in the station's time zone */
             detection_timeline: components["schemas"]["DetectionTimeline"] | null;
+            /** @description `GET /alerts`, the active conditions the station itself found. Optional; stations predating it omit the field or send `null`. */
+            alerts?: components["schemas"]["Alert"][] | null;
             /** @description Reports the station could not deliver since the last one that arrived. A count that fits the gap means the station kept running. */
             dropped_count: number;
         };
@@ -751,12 +753,10 @@ export interface components {
                 species_count: number;
             }[];
         };
-        /** @description Pass back as `cursor` for the next page; `null` at the end */
-        Cursor: string | null;
-        /** @enum {string} */
-        AlertState: "active" | "acknowledged" | "resolved";
         /** @enum {string} */
         Severity: "info" | "warning" | "critical";
+        /** @enum {string} */
+        AlertState: "active" | "acknowledged" | "resolved";
         ResourceRef: {
             /**
              * @example microphone
@@ -810,6 +810,8 @@ export interface components {
             acknowledged_by?: components["schemas"]["Uuid"] | null;
             resolved_at?: components["schemas"]["NullableTimestamp"];
         };
+        /** @description Pass back as `cursor` for the next page; `null` at the end */
+        Cursor: string | null;
     };
     responses: {
         /** @description `X-Silvasonic-Csrf: 1` is missing, or the request comes from another origin (`csrf_rejected`) */

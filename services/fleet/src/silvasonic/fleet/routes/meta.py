@@ -15,21 +15,21 @@ FLEET_CAPABILITY = "fleet"
 
 
 @router.get("/info", response_model=v1.Info)
-async def get_info() -> v1.Info:
+async def get_info(request: Request) -> v1.Info:
     """What this server speaks.
 
-    People are authenticated by the reverse proxy in front of the server
-    until ADR-0034 is implemented, so ``auth_methods`` is empty.  Deleting
-    a station and the station tokens are always open on the listener for
-    reading and administration, so ``writes_enabled`` is ``true``.
+    On the public listener, internal software version and write capability are
+    withheld to keep the public surface minimal.  On the admin listener, full
+    metadata is returned.
     """
+    is_public = bool(getattr(request.app.state, "public", False))
     return v1.Info(
         api_version=FLEET_API_VERSION,
-        software_version=__version__,
+        software_version="" if is_public else __version__,
         setup_required=False,
         auth_methods=[],
         capabilities=[FLEET_CAPABILITY],
-        writes_enabled=True,
+        writes_enabled=not is_public,
     )
 
 
@@ -37,14 +37,18 @@ async def get_info() -> v1.Info:
 async def get_health(request: Request, session: Session) -> v1.Health:
     """``200`` while the server can accept reports, judge silence and tell it.
 
-    A database that cannot be read answers ``503`` through the problem
-    handler, and so does a watch that has stopped passing: either way no
-    alarm would be raised, which is what an outside monitor waits for.  A
-    message that no channel has taken for a quarter of an hour answers
-    ``503`` too: the alarm is raised, but it does not reach anyone.
+    On the admin listener, ``503`` carries the specific problem code
+    (``watch_stalled`` or ``messages_undelivered``).  On the public listener,
+    internal failure details are stripped and ``503`` answers with a generic
+    ``service_unavailable`` problem document.
     """
     await session.execute(text("SELECT 1"))
     watch = request.app.state.watch
+    is_public = bool(getattr(request.app.state, "public", False))
+    if is_public:
+        if watch.stalled() or watch.undelivered():
+            raise ApiError(503, "service_unavailable", "The fleet server is unhealthy.")
+        return v1.Health()
     if watch.stalled():
         raise ApiError(503, "watch_stalled", "The server no longer judges its stations.")
     if watch.undelivered():
