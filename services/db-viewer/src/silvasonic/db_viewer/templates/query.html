@@ -5,8 +5,8 @@
     
     <div class="flex justify-between items-center shrink-0">
         <div>
-            <h1 class="text-xl font-bold">Custom SQL Query</h1>
-            <p class="text-sm opacity-70 mt-1">Execute raw SQL directly against the Silvasonic database. Use with caution.</p>
+            <h1 class="text-xl font-bold">Custom SQL Query (Read-Only)</h1>
+            <p class="text-sm opacity-70 mt-1">Execute read-only SQL queries (SELECT, EXPLAIN, read-only PRAGMA) against the Silvasonic database.</p>
         </div>
     </div>
 
@@ -16,7 +16,7 @@
             <textarea 
                 name="query" 
                 class="textarea textarea-bordered font-mono w-full h-32 md:h-48 text-sm md:text-base leading-relaxed bg-base-200 focus:bg-base-100 transition-colors" 
-                placeholder="SELECT * FROM settings;&#10;UPDATE microphones SET enabled = false WHERE name = 'Teich';"
+                placeholder="SELECT * FROM settings;&#10;SELECT count(*) FROM recordings;"
                 required></textarea>
             
             <div class="card-actions justify-end">
