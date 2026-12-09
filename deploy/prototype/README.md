@@ -16,6 +16,16 @@ Installs one git ref of this repository on a Raspberry Pi and measures what it c
 ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=884a607
 ```
 
+To skip local QEMU builds and SSH transfers and instead pull pre-built native arm64 images published by `.github/workflows/arm64-build.yml` directly on the station from GHCR:
+
+```bash
+ansible-playbook -i inventory.yml station.yml \
+  -e silvasonic_ref=main \
+  -e silvasonic_image_source=ghcr
+```
+
+By default, `silvasonic_image_source=ghcr` pulls `ghcr.io/<silvasonic_ghcr_owner>/silvasonic-<service>:sha-<commit>-arm64` (default owner: `kyellsen`; override with `-e silvasonic_ghcr_tag=main-arm64` or `-e silvasonic_ghcr_tag=v0.9.3-arm64` as needed) one image at a time under `ionice -c 3 nice -n 19` and tags each with the local commit tag so DB preflight migrations and 0-gap rollout checks run unchanged.
+
 The ref is resolved to a commit and pushed from this checkout straight to the station, so it need not exist on GitHub. The playbook then follows the README's quick start, `just setup` and `just start`, with one difference: the images are not built on the device.
 
 The playbook also installs the user unit `silvasonic.service`, which runs `just start` when the station boots and `just stop` when it shuts down; a start that fails is tried again every 30 s, ten times at most. Rootless Podman starts no container at boot by itself, so without the unit a station that lost power would record nothing until someone started it. The unit waits for no network. The Raspberry Pi 5's clock has no backup battery: a station that boots without a network continues from the time it last saved, so its timestamps fall behind by as long as it had no power, and the Recorder marks those segments `_unsynced` until the clock is synchronised. Note when a station was unplugged and plugged in again, and the offset can be named afterwards. The unit is a bridge until systemd runs every service itself ([milestone v0.13.0](../../docs/development/milestones/milestone_0_13_0.md), ADR-0042).
