@@ -315,6 +315,9 @@ class TestLogRoutesRedisDown:
                 engine=create_station_engine(tmp_path / "unused.db", read_only=True),
                 log_hub=hub,
             )
+            app.dependency_overrides[authenticate] = lambda: Principal(
+                kind="token", role="operator", owner_type="user"
+            )
             for path in ("/api/v1/logs", "/api/v1/logs/stream"):
                 async with asyncio.timeout(DEADLINE_S):
                     response = await get(app, path)
