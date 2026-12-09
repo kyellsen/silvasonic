@@ -74,7 +74,7 @@
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](adr/0031-runtime-tuning-snapshot-refresh.md)
 - [ADR-0032: API-First Station Contract](adr/0032-api-first-station-contract.md)
 - [ADR-0033: Unified Naming and Global Identifiers](adr/0033-unified-naming-and-global-identifiers.md)
-- [ADR-0034: Authentication and Authorization](adr/0034-authentication-and-authorization.md) *(proposed)*
+- [ADR-0034: Authentication and Authorization](adr/0034-authentication-and-authorization.md)
 - [ADR-0035: HTTPS and Certificates](adr/0035-https-and-certificates.md) *(proposed)*
 - [ADR-0036: Svelte Single-Page Application on the Station API](adr/0036-svelte-spa-frontend.md)
 - [ADR-0037: SQLite as the Station Database](adr/0037-sqlite-station-database.md)
@@ -83,11 +83,13 @@
 - [ADR-0040: Storage — What a Station Keeps, Archives and Runs On](adr/0040-storage-classes.md)
 - [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(accepted for the status; logs with v0.13.0)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
+- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(accepted)*
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 - [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(accepted)*
 - [ADR-0048: Network Setup of a Station — Wi-Fi](adr/0048-network-setup-wifi.md)
 - [ADR-0049: Reference Hardware, Storage Media and Platforms](adr/0049-reference-hardware-media-and-platforms.md)
+- [ADR-0050: Fleet Platform Identity, Tenancy and Remote Access (Stage 2)](adr/0050-fleet-platform-identity-and-tenancy.md) *(proposed)*
 
 ## Development
 
@@ -105,14 +107,14 @@
 - [Milestone v0.9.0](development/milestones/milestone_0_9_0.md) — Station Data Foundation: naming, SQLite, migrations
 - [Milestone v0.9.1](development/milestones/milestone_0_9_1.md) — Station Fixes
 - [Milestone v0.9.2](development/milestones/milestone_0_9_2.md) — Pictures and Names
-- [Milestone v0.10.0](development/milestones/milestone_0_10_0.md) — Station API: contract, authentication, roles
+- [Milestone v0.10.0](development/milestones/milestone_0_10_0.md) — Station API: contract, authentication, three extensible roles
 - [Milestone v0.11.0](development/milestones/milestone_0_11_0.md) — Web-Interface: Svelte single-page app
-- [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: HTTPS, Tailscale
-- [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor: native systemd units
-- [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates
+- [Milestone: Fleet Stage 1](development/milestones/milestone_fleet_stage_1.md) — Overview and alarm for several stations on `brain` *(begun; the roadmap assigns the version)*
+- [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor: native systemd units *(executed ahead of v0.12.0)*
+- [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates: RAUC A/B OS image *(ADR-0044, executed ahead of v0.12.0)*
+- [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: native HTTPS, optional Tailscale
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
-- [Milestone: Fleet Stage 1](development/milestones/milestone_fleet_stage_1.md) — Overview and alarm for several stations *(planned; the roadmap assigns the version)*
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
 - [Testing Guide](development/testing.md)
