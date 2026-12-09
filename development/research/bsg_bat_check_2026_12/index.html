@@ -1,0 +1,5089 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/development/research/bsg_bat_check_2026_12/">
+      
+      
+        <link rel="prev" href="../prior_art_2026_11/">
+      
+      
+        <link rel="next" href="../../../user_stories/controller/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>BSG-BAT Model Check 2026-12 - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#bsg-bat-model-check-2026-12" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              BSG-BAT Model Check 2026-12
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0030-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#summary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Summary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-model-and-its-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The model and its files
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-input-numpy-against-the-original" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The input: NumPy against the original
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#onnx-against-pytorch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ONNX against PyTorch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#one-checkpoint-or-the-ensemble" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One checkpoint or the ensemble
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cost
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-activity-trigger" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The activity trigger
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The activity trigger">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-rests-on-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What rests on it
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#checked-on-synthetic-audio" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checked on synthetic audio
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-activity-trigger-on-real-recordings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The activity trigger on real recordings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#golden-fixtures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Golden fixtures
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#which-microphones-the-worker-analyses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which microphones the worker analyses
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rust-kernel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rust kernel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-service-is-called-bats" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The service is called bats
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proposal-saying-what-the-model-does-not-know" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proposal: saying what the model does not know
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reference-recordings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reference recordings
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#found-on-the-way" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Found on the way
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#not-checked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not checked
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#summary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Summary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-model-and-its-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The model and its files
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-input-numpy-against-the-original" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The input: NumPy against the original
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#onnx-against-pytorch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ONNX against PyTorch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#one-checkpoint-or-the-ensemble" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One checkpoint or the ensemble
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cost
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-activity-trigger" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The activity trigger
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The activity trigger">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-rests-on-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What rests on it
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#checked-on-synthetic-audio" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checked on synthetic audio
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-activity-trigger-on-real-recordings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The activity trigger on real recordings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#golden-fixtures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Golden fixtures
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#which-microphones-the-worker-analyses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which microphones the worker analyses
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rust-kernel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rust kernel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-service-is-called-bats" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The service is called bats
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proposal-saying-what-the-model-does-not-know" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proposal: saying what the model does not know
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reference-recordings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reference recordings
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#found-on-the-way" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Found on the way
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#not-checked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not checked
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="bsg-bat-model-check-2026-12">BSG-BAT Model Check 2026-12<a class="headerlink" href="#bsg-bat-model-check-2026-12" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Checked on the workstation, 2026-12-05. The results are AS-IS; what still needs the Raspberry Pi is marked <strong>Open</strong>. Every proposal for Silvasonic is TO-BE until an ADR or a milestone document takes it up.</p>
+</blockquote>
+<p><em>Milestone <a href="../../milestones/milestone_0_15_0/">v0.15.0</a>, Phase 1. Scripts and raw results: <a href="https://github.com/kyellsen/silvasonic/blob/main/prototypes/bat-model-check/README.md"><code>prototypes/bat-model-check/</code></a>. Worker: <a href="https://github.com/kyellsen/silvasonic/blob/main/services/bats/README.md"><code>services/bats/</code></a>.</em></p>
+<h2 id="summary">Summary<a class="headerlink" href="#summary" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Answer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Files, SHA-256, licence</td>
+<td>The downloaded bytes are the ones the publishers list; CC BY 4.0. <a href="#the-model-and-its-files">The model and its files</a></td>
+</tr>
+<tr>
+<td>ONNX against PyTorch</td>
+<td><strong>Equal.</strong> Largest logit difference 5.0 · 10⁻⁶ over 223 segments and six checkpoints; no decision differs</td>
+</tr>
+<tr>
+<td>NumPy front end against the original</td>
+<td><strong>Equal.</strong> Largest difference 3.6 · 10⁻⁶ on a value range of 0 to 6, over 16 recordings and 3 synthetic signals</td>
+</tr>
+<tr>
+<td>The worker against the authors' own output</td>
+<td>Equal to the two decimals the authors published; no decision differs</td>
+</tr>
+<tr>
+<td>One checkpoint or the ensemble</td>
+<td><strong>One, <code>r1</code>.</strong> Both name 8 of 11 known species; the ensemble reports fewer extra species, at six times the time and 2.3 times the memory</td>
+</tr>
+<tr>
+<td>Cost, workstation, one thread</td>
+<td>24 ms per window; a 10 s recording with every window active takes 0.46 s (real-time factor 0.05); the worker's whole path peaks at about 370 MB</td>
+</tr>
+<tr>
+<td>Cost on the Raspberry Pi</td>
+<td><strong>Open</strong></td>
+</tr>
+<tr>
+<td>Activity trigger on real recordings</td>
+<td>Every bat recording triggers at the defaults (16 dB, 9 kHz) but one, which most likely holds no bat. A grasshopper triggers every window and gets no detection; the defaults stay</td>
+</tr>
+<tr>
+<td>Golden fixtures</td>
+<td>Front end and trigger in every test run; the model when its file is present</td>
+</tr>
+<tr>
+<td>Which profiles record at 384 kHz</td>
+<td><code>ultramic_384_evo</code>, <code>pettersson_m500</code>, <code>audiomoth_usb</code>; <code>ultramic_192k</code> does not</td>
+</tr>
+<tr>
+<td>Rust kernel (ADR-0045)</td>
+<td>None: NumPy runs the loop natively</td>
+</tr>
+<tr>
+<td>Service name</td>
+<td><code>bats</code>, decided 2026-12-05</td>
+</tr>
+<tr>
+<td>Species the model does not know</td>
+<td>It names one of its own: <em>Myotis nattereri</em> became <em>M. daubentonii</em> (0.91). Proposal: the interface says which species the model knows</td>
+</tr>
+</tbody>
+</table>
+<h2 id="the-model-and-its-files">The model and its files<a class="headerlink" href="#the-model-and-its-files" title="Permanent link">&para;</a></h2>
+<p>BSG-BAT v0.21 classifies 21 European bat species and a <code>Background</code> class from 384 kHz recordings. Its authors are the bsg-bat team of the Bird Sounds Global group at the University of Helsinki; code and weights are on Zenodo (<a href="https://doi.org/10.5281/zenodo.15495676">doi:10.5281/zenodo.15495676</a>, CC BY 4.0), the method in Meramo et al. (2025, <em>Methods in Ecology and Evolution</em>, <a href="https://doi.org/10.1111/2041-210x.70220">doi:10.1111/2041-210x.70220</a>).</p>
+<p>The network has six convolutional and three fully connected layers. Its input is a log-mel spectrogram of 512 frames by 128 mel bins (1.024 s), its output one logit per class; the classes are scored independently (sigmoid), and the authors report a class at a logit above 0, a probability above 0.5. They trained six checkpoints (<code>r1</code> to <code>r6</code>) independently and combine their logits for an ensemble.</p>
+<p>Both sources are entries of the dataset catalogue (<code>~/code/infra/datasets</code>), fetched on 2026-12-05 and verified against their recorded SHA-256 lists:</p>
+<ul>
+<li><strong>The original</strong>, <code>ZENODO/BSGBAT</code> (record 15495676): <code>bsgbat.zip</code>, 469,183,094 bytes, MD5 <code>2c61c47394941d6429600fd7089058b7</code> as the record states, SHA-256 <code>a7d7acf26dcefd6a32d44f7b261dfc3b460ac4e1ab3b1a58294c9440f5a7ec7d</code>. It holds the PyTorch checkpoints, the code (<code>data384.py</code>, <code>supervised.py</code>, <code>classify.py</code>) and three example recordings with the logits <code>classify.py</code> wrote for them.</li>
+<li><strong>The ONNX conversion</strong>, <code>HUGGINGFACE/BSGBAT_ONNX</code> (<a href="https://huggingface.co/tphakala/BSG-BAT"><code>tphakala/BSG-BAT</code></a>, CC BY 4.0, revision <code>1be47684af77f1d3e65d14e70bfb3377a93641bd</code>): six files of 83,101,506 bytes, input <code>spectrogram</code> <code>[batch, 1, 512, 128]</code>, output <code>logits</code> <code>[batch, 22]</code>. Each file's SHA-256 is the one in the repository's <code>SHA256SUMS</code> and its LFS pointer.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Checkpoint</th>
+<th>PyTorch <code>.pt</code> (Zenodo), SHA-256</th>
+<th>ONNX (Hugging Face), SHA-256</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>r1</td>
+<td><code>c8d1813631d88a74f96a5e892de5891c01bcc3622e75b395413abe4e135bb91b</code></td>
+<td><code>42f209d0e023785df31c12a4af3ff9fb4470fde5e25d42cd8d2ecc0f2505e0e6</code></td>
+</tr>
+<tr>
+<td>r2</td>
+<td><code>1d40ffcfb5bd3a70a1aa4f336d6225461eafe0fd8053bef91de122cce4ba9d9b</code></td>
+<td><code>fd7f49af80a4f8cc929afb9fa03e791f730d1dc9912a008a17805b592124450c</code></td>
+</tr>
+<tr>
+<td>r3</td>
+<td><code>5deab8d7a980f062611f698e6f3ffffb54d3a7c1a2cff44749f6aacf365f7a14</code></td>
+<td><code>6f03a2a52f8ada8b01e5232ca8b8550d71fd85441955a7183f5a0fec2cd90249</code></td>
+</tr>
+<tr>
+<td>r4</td>
+<td><code>cd810f20accb92cc5657a179b8e186f362bdc2e905c056f246310a7a0b7ac305</code></td>
+<td><code>01d1ab49a85ae3e727fae2a0b0df55597648efeb0cce6cebb39c3b04483f22b6</code></td>
+</tr>
+<tr>
+<td>r5</td>
+<td><code>662f5dcd733b1faaf0fa310a8d11f4999fca3a19e6ddba050cb1b20c7899cbb0</code></td>
+<td><code>9c551100e64d1a5c6d0458a1f5b12ad3f2bc8cf4c2c9ed497dab71f411ad12af</code></td>
+</tr>
+<tr>
+<td>r6</td>
+<td><code>cfba700160921243acb6c8bfc8da52fdf94344b047e6d2152d6fe604e6042b68</code></td>
+<td><code>4b7972c181311ecbd7e4f34646d6a0f3e3361009ecc5476c4603b436eaf1120b</code></td>
+</tr>
+</tbody>
+</table>
+<p>The Hugging Face repository also carries the authors' code unchanged; the check loads <code>data384.py</code> (SHA-256 <code>a1c810dd3990cbf79d167c1a805cea0e6ff9aeabf4adb715f7ad4f39168462e5</code>) and <code>supervised.py</code> (<code>2a3c21abb8f1303ac2813c584ebc631d70bd4a9c14e69b81ffbfe575be3cad27</code>) only when their hashes are these. The checkpoints are loaded with <code>weights_only=True</code>.</p>
+<h2 id="the-input-numpy-against-the-original">The input: NumPy against the original<a class="headerlink" href="#the-input-numpy-against-the-original" title="Permanent link">&para;</a></h2>
+<p>The original computes the spectrogram with librosa:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">S</span> <span class="o">=</span> <span class="n">librosa</span><span class="o">.</span><span class="n">feature</span><span class="o">.</span><span class="n">melspectrogram</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="n">sr</span><span class="o">=</span><span class="mi">384000</span><span class="p">,</span> <span class="n">n_fft</span><span class="o">=</span><span class="mi">1024</span><span class="p">,</span> <span class="n">hop_length</span><span class="o">=</span><span class="mi">768</span><span class="p">,</span> <span class="n">n_mels</span><span class="o">=</span><span class="mi">128</span><span class="p">,</span> <span class="n">fmin</span><span class="o">=</span><span class="mi">9000</span><span class="p">,</span> <span class="n">fmax</span><span class="o">=</span><span class="mi">150000</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span><span class="o">.</span><span class="n">T</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">segment</span> <span class="o">=</span> <span class="n">normalize</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">log10</span><span class="p">(</span><span class="n">S</span><span class="p">[</span><span class="n">start</span> <span class="p">:</span> <span class="n">start</span> <span class="o">+</span> <span class="mi">512</span><span class="p">]</span> <span class="o">+</span> <span class="mf">1e-6</span><span class="p">))</span>
+</code></pre></div>
+<p><code>normalize</code> standardises the segment (mean and standard deviation over all of it), subtracts each mel bin's median over time and clips to 0…6.</p>
+<p>The worker computes the same without librosa and so without numba and scipy (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/spectrogram.py"><code>spectrogram.py</code></a>): a centred STFT with zero padding and a periodic Hann window, the FFT in double precision as librosa runs it, power, a Slaney mel filter bank with Slaney normalisation.</p>
+<p><strong>Checked</strong> (<code>check_frontend.py</code>, librosa 1.0.1, NumPy 2.5.5; the three examples of the authors, the 13 reference recordings and three synthetic signals; the two recordings at 256 kHz resampled by librosa for both sides, as the original does):</p>
+<table>
+<thead>
+<tr>
+<th>Quantity</th>
+<th>Largest difference</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mel filter bank</td>
+<td>4.7 · 10⁻¹⁰</td>
+</tr>
+<tr>
+<td>Mel frequencies against the authors' table <code>mel128_freq9k_150k.txt</code></td>
+<td>0.05 Hz (the table is rounded to 0.1 Hz)</td>
+</tr>
+<tr>
+<td>Mel power, relative to its peak</td>
+<td>1.5 · 10⁻⁷</td>
+</tr>
+<tr>
+<td>Normalised segment (values 0 to 6), 227 segments</td>
+<td>3.6 · 10⁻⁶</td>
+</tr>
+</tbody>
+</table>
+<p><strong>The worker against the authors' own output</strong> (<code>check_examples.py</code>): the worker's own path, from reading the file to the model's probability, gives the logits <code>classify.py</code> wrote for the three examples to within 0.005, which is the rounding of the published two decimals. No decision differs.</p>
+<p>Three things the comparison brought up:</p>
+<ul>
+<li><strong>The original does not analyse the end of a recording.</strong> It takes <code>max(ceil((frames - 512) / 250), 1)</code> windows, which leaves up to 250 frames (0.5 s) at the end unseen; the branch that would add the last window cannot be reached. The worker adds one window aligned to the recording's end, so a 10 s segment has 19 windows instead of 18, and each example 9 instead of 8.</li>
+<li><strong>Digital silence is NaN in the original</strong> (a standard deviation of 0). The worker yields zeros.</li>
+<li><strong>The level of a recording matters near the floor of the logarithm.</strong> The original adds 10⁻⁶ to the mel power. Background noise below that loses its texture, so a scene recorded 40 dB quieter is a different input. The worker keeps this as it is and does not rescale; how the station's microphones sit relative to that floor is <strong>open</strong> until recordings from them are analysed.</li>
+</ul>
+<h2 id="onnx-against-pytorch">ONNX against PyTorch<a class="headerlink" href="#onnx-against-pytorch" title="Permanent link">&para;</a></h2>
+<p><strong>Checked</strong> (<code>check_onnx.py</code>, PyTorch 2.15.0, ONNX Runtime 1.32.0): each checkpoint in the authors' network and its ONNX file on the same 223 segments (the authors' examples, the reference recordings, random input).</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Largest logit difference, any checkpoint</td>
+<td>5.0 · 10⁻⁶ (logits range from −7.9 to 8.0)</td>
+</tr>
+<tr>
+<td>Mean logit difference</td>
+<td>4.9 · 10⁻⁷</td>
+</tr>
+<tr>
+<td>Decisions (logit &gt; 0) that differ</td>
+<td>0 of 29,436</td>
+</tr>
+<tr>
+<td>Top class that differs</td>
+<td>0</td>
+</tr>
+<tr>
+<td>Smallest logit magnitude seen</td>
+<td>0.002: no decision lay closer to the threshold than 400 times the largest difference</td>
+</tr>
+</tbody>
+</table>
+<p>The conversion is faithful. The worker runs the ONNX file.</p>
+<h2 id="one-checkpoint-or-the-ensemble">One checkpoint or the ensemble<a class="headerlink" href="#one-checkpoint-or-the-ensemble" title="Permanent link">&para;</a></h2>
+<p><strong>Checked</strong> (<code>evaluate.py</code>): each checkpoint and the ensemble (mean logit) on the 13 reference recordings, threshold 0.5. The species are the recordists' identifications; 13 recordings show what the worker does and are no measure of the model's accuracy, which Meramo et al. report.</p>
+<table>
+<thead>
+<tr>
+<th>Recording</th>
+<th>r1</th>
+<th>Ensemble</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><em>P. pipistrellus</em> XC1195920</td>
+<td>✓ 0.99</td>
+<td>✓ 0.99</td>
+</tr>
+<tr>
+<td><em>Barbastella barbastellus</em> XC1197924</td>
+<td>✓ 0.94</td>
+<td>✓ 0.95</td>
+</tr>
+<tr>
+<td><em>Rhinolophus ferrumequinum</em> XC1195934</td>
+<td>✓ 0.98</td>
+<td>✓ 0.98</td>
+</tr>
+<tr>
+<td><em>P. pygmaeus</em> 1635355</td>
+<td>✓ 1.00</td>
+<td>✓ 1.00</td>
+</tr>
+<tr>
+<td><em>P. nathusii</em> 536286</td>
+<td>✗ <em>P. pygmaeus</em>, <em>P. kuhlii</em></td>
+<td>✗ the same</td>
+</tr>
+<tr>
+<td><em>Nyctalus noctula</em> 1457964</td>
+<td>✓ 0.95, + <em>Tadarida teniotis</em></td>
+<td>✓ 0.99, + <em>T. teniotis</em></td>
+</tr>
+<tr>
+<td><em>Eptesicus serotinus</em> 1804852</td>
+<td>✓ 0.99, + <em>T. teniotis</em></td>
+<td>✓ 0.99</td>
+</tr>
+<tr>
+<td><em>E. serotinus</em> 1804853</td>
+<td>✗ <em>T. teniotis</em> 0.99 (see <a href="#the-activity-trigger-on-real-recordings">below</a>)</td>
+<td>✗ the same</td>
+</tr>
+<tr>
+<td><em>Plecotus auritus</em> 1457952</td>
+<td>✗ <em>T. teniotis</em> 0.58</td>
+<td>✗ nothing</td>
+</tr>
+<tr>
+<td><em>N. leisleri</em> 1181344, 256 kHz</td>
+<td>✓ 1.00, + <em>Vespertilio murinus</em></td>
+<td>✓ 0.98</td>
+</tr>
+<tr>
+<td><em>Myotis daubentonii</em> 1210428, 256 kHz</td>
+<td>✓ 1.00, + three more species</td>
+<td>✓ 1.00, + <em>R. ferrumequinum</em></td>
+</tr>
+<tr>
+<td><em>M. nattereri</em> 511173, not in the model</td>
+<td><em>M. daubentonii</em> 0.91</td>
+<td>nothing (top 0.43)</td>
+</tr>
+<tr>
+<td>A grasshopper by day XC1156336</td>
+<td>nothing</td>
+<td>nothing</td>
+</tr>
+</tbody>
+</table>
+<p>The two 256 kHz recordings were resampled for the evaluation; the worker skips them.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>r1</th>
+<th>r2 to r6</th>
+<th>Ensemble</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Known species named (of 11)</td>
+<td>8</td>
+<td>8 or 9</td>
+<td>8</td>
+</tr>
+<tr>
+<td>Recordings with an extra species (of 11)</td>
+<td>7</td>
+<td>5 to 9</td>
+<td>4</td>
+</tr>
+<tr>
+<td>The species it does not know named as another</td>
+<td>yes</td>
+<td>yes</td>
+<td>no</td>
+</tr>
+<tr>
+<td>Time per window</td>
+<td>24 ms</td>
+<td>—</td>
+<td>145 ms</td>
+</tr>
+<tr>
+<td>Peak memory, batch of 1</td>
+<td>293 MB</td>
+<td>—</td>
+<td>768 MB</td>
+</tr>
+</tbody>
+</table>
+<p>Every checkpoint finds the same species; the ensemble reports fewer that are not there. It pays for that with six inferences per window and 2.3 times the memory, on the Raspberry Pi that runs the Recorder, BirdNET and, later, BirdNET+ V3.0. <strong>Decision: the worker runs <code>r1</code>.</strong> The extra species are the price: a detection is a candidate a person confirms, and the recording is kept either way. Running the ensemble later is a change to the model wrapper and a higher memory limit; the provenance of a detection then names six files.</p>
+<h2 id="cost">Cost<a class="headerlink" href="#cost" title="Permanent link">&para;</a></h2>
+<p><strong>Checked</strong> on the workstation (Intel Core Ultra 9 285H), one thread, <code>measure.py</code> for a 10 s recording with all 19 windows active:</p>
+<table>
+<thead>
+<tr>
+<th>Configuration</th>
+<th>Time per window</th>
+<th>Per 10 s recording</th>
+<th>Real-time factor</th>
+<th>Peak memory</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Front end alone</td>
+<td>—</td>
+<td>42 ms</td>
+<td>—</td>
+<td>108 MB</td>
+</tr>
+<tr>
+<td>r1, one window at a time</td>
+<td>24 ms</td>
+<td>0.46 s</td>
+<td>0.05</td>
+<td>293 MB</td>
+</tr>
+<tr>
+<td>r1, four windows at a time</td>
+<td>22 ms</td>
+<td>0.42 s</td>
+<td>0.046</td>
+<td>332 MB</td>
+</tr>
+<tr>
+<td>r1, nineteen windows at a time</td>
+<td>23 ms</td>
+<td>—</td>
+<td>—</td>
+<td>572 MB</td>
+</tr>
+<tr>
+<td>Ensemble, one window at a time</td>
+<td>145 ms</td>
+<td>2.76 s</td>
+<td>0.28</td>
+<td>768 MB</td>
+</tr>
+<tr>
+<td>Ensemble, four windows at a time</td>
+<td>143 ms</td>
+<td>2.71 s</td>
+<td>0.28</td>
+<td>1272 MB</td>
+</tr>
+</tbody>
+</table>
+<p>Batching hardly speeds the model up and costs memory, so the worker sends <strong>four windows at a time</strong> (<code>CHUNK_WINDOWS</code>); 32, as it first had, would have exceeded the 512 MB limit. The worker's whole path (reading the file, front end, trigger, model, the service's imports) peaks at about 370 MB for a 20.9 s recording with 41 active windows, which it analyses in 1.10 s. A recording without activity costs the front end and the trigger, about 25 ms per 10 s.</p>
+<p><strong>Open:</strong> everything on the Raspberry Pi 5 beside a running Recorder: real-time factor, peak memory, CPU. The worker's limits follow from that measurement (ADR-0020); 512 MB and one CPU are estimates until then.</p>
+<h2 id="the-activity-trigger">The activity trigger<a class="headerlink" href="#the-activity-trigger" title="Permanent link">&para;</a></h2>
+<p>The first stage of the worker, never of the Recorder (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/trigger.py"><code>trigger.py</code></a>). It reads the mel power the model would get anyway:</p>
+<ul>
+<li>The noise floor of a mel bin is the lower quartile of its power over the recording. Calls are short, so a low quantile is the background, a steady carrier included. The lower quartile rather than the median, because a horseshoe bat calls more than half of the time.</li>
+<li>The level of a frame is the excess over the floor, in decibels, that at least two of its cells reach; the level of a window is the level that at least two of its frames reach.</li>
+<li>A window is active when its level reaches the threshold. The threshold is a comparison at the end: the level does not depend on it.</li>
+</ul>
+<h3 id="what-rests-on-it">What rests on it<a class="headerlink" href="#what-rests-on-it" title="Permanent link">&para;</a></h3>
+<p>The trigger started as a cost saver. Since 2026-12-05 it also decides what a station keeps (ADR-0040, proposed): the archive on the NAS holds 2 to 3 TB for three months and two stations, continuous ultrasound is 64 GB a day and microphone, so a 384 kHz recording is kept when the trigger fired, whether or not the model names a species in it. A later model can then analyse what today's misses. What the trigger drops is gone, so it errs towards letting through, and its result is recorded apart from the model's.</p>
+<ul>
+<li><strong>Per recording</strong>, in the worker's <code>analysis_state</code> entry (<code>silvasonic.core.schemas.bats.BatsAnalysisState</code>): <code>ultrasonic_activity</code> (the trigger fired), <code>activity_db</code> (the level of the strongest window, which is the highest threshold at which the trigger would still have fired), <code>windows</code>, <code>windows_active</code> and <code>trigger_min_frequency_hz</code> (the band edge the recording was analysed with). The storage rule reads <code>ultrasonic_activity</code>. No column is needed; the keys sit in the JSON the entry already is.</li>
+<li><strong>Two settings</strong>, section <code>bats</code>: <code>trigger_threshold_db</code> (default 16) and <code>trigger_min_frequency_hz</code> (default 9000, the lower edge of the model's band).</li>
+<li><strong>Countable per night.</strong> A recording keeps its row after its audio is deleted. The trigger rate of a night is a <code>GROUP BY</code> over those rows, and <code>activity_db</code> tells how many recordings another threshold would have kept, without the audio. That is the number a cap on bush-cricket nights has to be argued from; the service README has the query.</li>
+</ul>
+<h3 id="checked-on-synthetic-audio">Checked on synthetic audio<a class="headerlink" href="#checked-on-synthetic-audio" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>White noise, 2000 recordings of 10 s</td>
+<td>Level of the strongest window: median 14.7 dB, 99th percentile 15.7 dB, maximum 16.5 dB. 5 recordings (0.25 %) reach 16 dB, none 17 dB</td>
+</tr>
+<tr>
+<td>1/f noise, 50 recordings of 10 s</td>
+<td>Median 14.7 dB, maximum 15.4 dB</td>
+</tr>
+<tr>
+<td>A steady 60 kHz carrier in noise</td>
+<td>Not active: it is its own floor</td>
+</tr>
+<tr>
+<td>Sweeps of 5 ms at 5 and at 2 times the noise amplitude</td>
+<td>Active</td>
+</tr>
+<tr>
+<td>Tone bursts at 12 kHz with the band starting at 20 kHz</td>
+<td>Not active; active with the band at 9 kHz</td>
+</tr>
+</tbody>
+</table>
+<p>At 16 dB, pure noise alone triggers about 22 of the 8640 recordings of a day: 0.17 GB a day and microphone before compression. At 17 dB none of the 2000 recordings triggered.</p>
+<h3 id="the-activity-trigger-on-real-recordings">The activity trigger on real recordings<a class="headerlink" href="#the-activity-trigger-on-real-recordings" title="Permanent link">&para;</a></h3>
+<p><strong>Checked</strong> (<code>evaluate.py</code>, 204 windows of the 13 reference recordings). A window counts as positive when any checkpoint or the ensemble names a species in it; a positive window the trigger drops is one the model would never have seen.</p>
+<table>
+<thead>
+<tr>
+<th>Threshold</th>
+<th>Windows triggered</th>
+<th>Positive windows dropped (of 146)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10 dB</td>
+<td>204</td>
+<td>0</td>
+</tr>
+<tr>
+<td>12 dB</td>
+<td>204</td>
+<td>0</td>
+</tr>
+<tr>
+<td>14 dB</td>
+<td>200</td>
+<td>4</td>
+</tr>
+<tr>
+<td><strong>16 dB</strong></td>
+<td><strong>177</strong></td>
+<td><strong>24</strong></td>
+</tr>
+<tr>
+<td>18 dB</td>
+<td>174</td>
+<td>25</td>
+</tr>
+<tr>
+<td>20 dB</td>
+<td>172</td>
+<td>25</td>
+</tr>
+<tr>
+<td>25 dB</td>
+<td>162</td>
+<td>32</td>
+</tr>
+<tr>
+<td>30 dB</td>
+<td>139</td>
+<td>46</td>
+</tr>
+</tbody>
+</table>
+<p>All with the band from 9 kHz. Every recording triggers at 16 dB except sound 1804853; in the others the weakest positive window lies between 15 and 49 dB.</p>
+<ul>
+<li><strong>23 of the 24 dropped windows are one recording</strong>, iNaturalist sound 1804853, the second sound of a serotine observation. The model names <em>Tadarida teniotis</em> in it with 0.99 and the serotine not at all. Its spectrum holds no call: a steady band between 13 and 18 kHz and no energy at 25 to 30 kHz, where a serotine calls. The trigger, which looks for energy above the recording's own floor, finds nothing (strongest window 15.9 dB). This is most likely no bat; it is not verified by ear. If so, the trigger kept the model from a false detection.</li>
+<li><strong>The 24th</strong> is one window of the greater horseshoe bat XC1195934 at 15.4 dB; the recording itself triggers and is detected.</li>
+<li><strong>The grasshopper</strong> XC1156336 triggers all 41 windows (strongest 46.9 dB) and no checkpoint names a species. The trigger alone will keep bush-cricket nights; the model rejects them.</li>
+<li><strong>The band edge.</strong> From 17 kHz the trigger loses positive windows even at 10 dB, from 20 kHz it loses 24 at any threshold. An edge at 17 kHz, as WURB-2026 has it, would shut out the low-frequency end of the model's band (<em>Tadarida teniotis</em> calls at 10 to 14 kHz) and buy little against bush-crickets, which sing up to 40 kHz.</li>
+</ul>
+<p><strong>The defaults stay: 16 dB from 9 kHz.</strong> 12 dB would drop nothing here and would let most recordings of pure noise through (their median is 14.7 dB); 16 dB loses one horseshoe-bat window of a recording that is kept anyway. One season of station recordings decides more than 13 reference recordings can.</p>
+<p>Two points of comparison, neither a rule for Silvasonic: WURB-2026 triggers on an FFT peak above 17 kHz and −50 dBFS and writes files of 5 s with 1 s of lead; AudioMoth applies an amplitude threshold or a Goertzel frequency trigger behind a band filter. Both thresholds are absolute levels; this trigger is relative to the recording's own noise floor, so it needs no calibration per microphone and gain, and a loud, steady background raises the floor with it.</p>
+<ul>
+<li><strong>A cap.</strong> If bush-cricket nights exceed the archive's budget, the recorded levels and window counts of those nights say what a higher threshold or a share of active windows would have kept. That decision needs a season of numbers and is not taken here.</li>
+<li><strong>Level and band.</strong> <code>activity_db</code> answers for another threshold only. A recording analysed with another band edge has a level for that band; the entry names the edge it was analysed with, so levels are compared within one band only.</li>
+</ul>
+<h2 id="golden-fixtures">Golden fixtures<a class="headerlink" href="#golden-fixtures" title="Permanent link">&para;</a></h2>
+<p>The worker's tests hold a piece of a real recording and what the original code makes of it (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/bats/src/silvasonic/bats/golden/README.md"><code>services/bats/src/silvasonic/bats/golden/</code></a>, written by <code>make_golden.py</code>; the worker's self-test reads them at every start): the first 1.1 s of XC1195920 (<em>P. pipistrellus</em>, CC0), the segment of <code>data384.py</code>, the logits of checkpoint r1 in PyTorch. The expected values never come from the code under test, except the trigger levels, which the original does not have.</p>
+<ul>
+<li><strong>Every test run</strong> compares the worker's front end with the original's segment (to 10⁻⁵) and the trigger levels with their recorded values.</li>
+<li><strong>With the model file</strong> (<code>SILVASONIC_BATS_TEST_MODEL_DIR</code>) an integration test compares the worker's logits with PyTorch's (to 10⁻³) and runs the whole analysis of the excerpt: both windows active, one species, <em>P. pipistrellus</em>. Without the file it is skipped; the 83 MB file is not in the repository, so CI does not run it.</li>
+</ul>
+<h2 id="which-microphones-the-worker-analyses">Which microphones the worker analyses<a class="headerlink" href="#which-microphones-the-worker-analyses" title="Permanent link">&para;</a></h2>
+<p>The spectrogram is defined for 384 kHz; the worker does not resample. Of the profiles in <code>config/profiles/</code>, <code>ultramic_384_evo</code>, <code>pettersson_m500</code> and <code>audiomoth_usb</code> record at 384 kHz. <code>ultramic_192k</code> records at 192 kHz, which holds frequencies up to 96 kHz and not the model's band up to 150 kHz: its recordings are skipped with the reason <code>sample_rate_unsupported</code>, like those of every bird microphone.</p>
+<h2 id="rust-kernel">Rust kernel<a class="headerlink" href="#rust-kernel" title="Permanent link">&para;</a></h2>
+<p>None (ADR-0045). The spectrogram and the trigger are array operations NumPy runs natively; there is no loop in Python over samples or frames, and the model takes 90 % of a recording with activity. The second condition of the rule, a budget missed on the reference station, can only come from the Raspberry Pi measurement.</p>
+<h2 id="the-service-is-called-bats">The service is called <code>bats</code><a class="headerlink" href="#the-service-is-called-bats" title="Permanent link">&para;</a></h2>
+<p><code>batdetect</code> named BatDetect2, which ADR-0046 made an option the operator fetches. The service is <code>bats</code>: service and module id <code>bats</code>, package <code>silvasonic-bats</code>, import <code>silvasonic.bats</code>, container <code>silvasonic-bats</code>, settings section <code>bats</code>, analyzer key <code>bats</code> in <code>analysis_state</code> and <code>detections.analyzer</code>, workspace <code>bats/</code>. The name says what the service is about and survives a change of model, as <code>birdnet</code> does not; the model is named where it belongs, in the provenance of each detection. Proposed here and decided on 2026-12-05; the documents follow it.</p>
+<p>Where the old name still stands:</p>
+<table>
+<thead>
+<tr>
+<th>Where</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Accepted ADRs</td>
+<td>Records of their date. The glossary says that "BatDetect" there is this service</td>
+</tr>
+<tr>
+<td><code>docs/services/batdetect.md</code></td>
+<td>A forwarding page to <code>bats.md</code>: ADR-0046 links to it</td>
+</tr>
+<tr>
+<td><code>docs/development/milestones/</code>, <code>ROADMAP.md</code></td>
+<td>Rewritten with the roadmap</td>
+</tr>
+<tr>
+<td><code>docs/api/openapi.yaml</code>, <code>services/api/tests</code></td>
+<td>Renamed with the Station API contract, on its branch</td>
+</tr>
+<tr>
+<td><code>services/web-mock</code>, <code>prototypes/</code></td>
+<td>Development tools on their way out</td>
+</tr>
+<tr>
+<td><code>docs/development/research/prior_art_2026_11.md</code></td>
+<td>A dated survey</td>
+</tr>
+</tbody>
+</table>
+<p>The worker's settings (<code>silvasonic.core.schemas.bats.BatsSettings</code>) are <code>min_confidence</code>, <code>clip_padding_s</code>, <code>thread_count</code>, <code>processing_order</code>, <code>trigger_threshold_db</code> and <code>trigger_min_frequency_hz</code>; the contract's section follows them. The analysis time window the contract once had is not built: the trigger makes a recording without bats cheap, and the BirdNET worker implements none either.</p>
+<h2 id="proposal-saying-what-the-model-does-not-know">Proposal: saying what the model does not know<a class="headerlink" href="#proposal-saying-what-the-model-does-not-know" title="Permanent link">&para;</a></h2>
+<p>The model reports 21 species. A bat of another species is either missed or reported as one of the 21. Among the species that occur in Germany it does not know <em>Myotis myotis</em>, <em>M. nattereri</em>, <em>M. mystacinus</em>, <em>M. brandtii</em>, <em>M. bechsteinii</em>, <em>M. emarginatus</em> and <em>M. dasycneme</em>.</p>
+<p>The check shows the second case: r1 names the Natterer's bat of iNaturalist sound 511173 a Daubenton's bat with 0.91. The ensemble names nothing (its best guess 0.43), which is one more argument for it once the Raspberry Pi can carry it.</p>
+<ul>
+<li><strong>The API serves each analyzer's model card:</strong> name, version, SHA-256, licence, the label set, and the known gaps as a list of species. The worker already publishes the first four in its heartbeat.</li>
+<li><strong>The Bats page states it once, where the results are:</strong> which species the model can report, and that no detection of a species is no finding of its absence. A species list or a statistic without that sentence invites the wrong conclusion.</li>
+<li><strong>Per detection:</strong> the species name with the model's name beside it, not a bare species name.</li>
+</ul>
+<h2 id="reference-recordings">Reference recordings<a class="headerlink" href="#reference-recordings" title="Permanent link">&para;</a></h2>
+<p>Thirteen recordings with a free licence, chosen on 2026-12-05 and fetched through two catalogue entries, <code>XENOCANTO/BAT_REFERENCES</code> and <code>INATURALIST/BAT_REFERENCES</code>; <code>refs.json</code> lists them for <code>evaluate.py</code>. The species are the recordists' identifications, not verified by a second method.</p>
+<table>
+<thead>
+<tr>
+<th>Species</th>
+<th>Source</th>
+<th>Licence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><em>Pipistrellus pipistrellus</em></td>
+<td>xeno-canto XC1195920 (Philippe Grange)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>P. pygmaeus</em></td>
+<td>iNaturalist sound 1635355 (Tom August)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>P. nathusii</em></td>
+<td>iNaturalist sound 536286 (Tom August)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>Nyctalus noctula</em></td>
+<td>iNaturalist sound 1457964 (Tom August)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>Eptesicus serotinus</em></td>
+<td>iNaturalist sounds 1804852 and 1804853, one observation (Gilles San Martin)</td>
+<td>CC BY 4.0</td>
+</tr>
+<tr>
+<td><em>Plecotus auritus</em></td>
+<td>iNaturalist sound 1457952 (Tom August)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>Barbastella barbastellus</em></td>
+<td>xeno-canto XC1197924 (Philippe Grange)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>Rhinolophus ferrumequinum</em></td>
+<td>xeno-canto XC1195934 (Philippe Grange)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td><em>Myotis nattereri</em> (not in the model)</td>
+<td>iNaturalist sound 511173 (Tom August)</td>
+<td>CC0</td>
+</tr>
+<tr>
+<td>No bat: a grasshopper by day</td>
+<td>xeno-canto XC1156336 (Gilles San Martin)</td>
+<td>CC BY 4.0</td>
+</tr>
+<tr>
+<td><em>Nyctalus leisleri</em>, 256 kHz</td>
+<td>iNaturalist sound 1181344 (Somerset Bat Group)</td>
+<td>CC BY 4.0</td>
+</tr>
+<tr>
+<td><em>Myotis daubentonii</em>, 256 kHz</td>
+<td>iNaturalist sound 1210428 (Somerset Bat Group)</td>
+<td>CC BY 4.0</td>
+</tr>
+</tbody>
+</table>
+<p><em>Vespertilio murinus</em> has no candidate.</p>
+<h2 id="found-on-the-way">Found on the way<a class="headerlink" href="#found-on-the-way" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Janitor and <code>skipped</code>.</strong> The Janitor's Housekeeping mode deletes a recording when every entry in <code>analysis_state</code> is <code>done</code>. An entry <code>skipped</code> (every bird recording gets one from the bat worker) keeps a recording out of that mode until Defensive mode. And a recording BirdNET has finished counts as fully analysed before the bat worker has seen it. The condition should be: every enabled analyzer has an entry that is <code>done</code> or <code>skipped</code>.</li>
+<li><strong>Worker Pull reads the whole table.</strong> No index covers "no entry of this analyzer", so the claim and the backlog count of each worker walk every recording when nothing is waiting. The bat worker runs its two extra statements every 30 s instead of every poll; a partial index per analyzer would make all of them cheap.</li>
+<li><strong>The API contract named the analyzer <code>batdetect</code></strong>; it is renamed on the Station API's branch (see above).</li>
+<li><strong>The Station API does not show the trigger's result.</strong> Its <code>AnalysisState</code> has <code>state</code>, <code>reason</code> and the detection count. A recordings list that says "ultrasonic activity, no species named" needs <code>ultrasonic_activity</code> there.</li>
+</ul>
+<h2 id="not-checked">Not checked<a class="headerlink" href="#not-checked" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Nothing is measured on the Raspberry Pi; the worker's limits are estimates.</li>
+<li>No recording from a station microphone: how their noise floor sits against the model's logarithm floor is open.</li>
+<li>The species of the reference recordings are the recordists' identifications; sound 1804853 was not listened to.</li>
+<li>Thirteen recordings measure no accuracy.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../../..", "features": [], "search": "../../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

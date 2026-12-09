@@ -1,0 +1,4490 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/adr/0039-schema-migrations/">
+      
+      
+        <link rel="prev" href="../0038-connection-classes-and-upload-path/">
+      
+      
+        <link rel="next" href="../0040-storage-classes/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>ADR-0039: Schema Migrations - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#adr-0039-schema-migrations-as-numbered-sql-files" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              ADR-0039: Schema Migrations
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-questions-for-the-owner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Questions for the Owner
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-questions-for-the-owner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Questions for the Owner
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="adr-0039-schema-migrations-as-numbered-sql-files">ADR-0039: Schema Migrations as Numbered SQL Files<a class="headerlink" href="#adr-0039-schema-migrations-as-numbered-sql-files" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-11-25 (accepted by Kyell on 2026-12-02) • <strong>Amends:</strong> <a href="../0023-configuration-management/">ADR-0023</a>, <a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>, <a href="../0037-sqlite-station-database/">ADR-0037</a></p>
+<p><strong>Built</strong> in v0.9.0 Phase 4 (2026-12-05). How the schema is changed and migrated today is in <a href="https://github.com/kyellsen/silvasonic/blob/main/services/database/README.md#schema-management"><code>services/database/README.md</code></a>; §1 below describes the state before.</p>
+</blockquote>
+<h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
+<p><a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a> made its rename the last change done by editing the init schema: from the first release on, a schema change ships as a versioned migration, because a station in the field cannot be recreated. It left the tool to this ADR. <a href="../../development/milestones/milestone_0_9_0/">Milestone v0.9.0</a> integrates the tool (Phase 4) and asks the same ADR how a new or renamed field in <code>settings</code> reaches an existing station (Phase 2). <a href="../../development/milestones/milestone_0_14_0/">Milestone v0.14.0</a> builds the update on it: backup, migrate, restart, health check, and a rollback from the backup.</p>
+<p><strong>Today (AS-IS):</strong> half of the mechanism exists. The first connection to a new database file applies <code>schema.sql</code> in one <code>BEGIN IMMEDIATE</code> transaction and sets <code>PRAGMA user_version = 1</code>. A file with any other version is refused: the connection fails with <code>SchemaVersionError</code> (<code>silvasonic.core.database.schema</code>). No service stops on that. Each one treats the refused connection like any other database error, logs it and keeps running without its database, in the soft-fail loops of <a href="../0030-database-resilience/">ADR-0030</a>. What is missing is the step from one version to the next, and a service that tells a wrong schema version from a locked database.</p>
+<p>That step has to fit this engine, this schema and this device:</p>
+<ul>
+<li><strong><code>ALTER TABLE</code> does little.</strong> SQLite renames a table or a column, adds a column and drops a column. A change of type, constraint or default needs the table rebuilt (<a href="../0037-sqlite-station-database/">ADR-0037</a>). Adding a column is limited too: it never accepts <code>UNIQUE</code>, and on a table with rows no expression default, no <code>NOT NULL</code> without a default and, with foreign keys on, no <code>REFERENCES</code> column with a default other than <code>NULL</code>. Dropping a column fails in the cases SQLite's <code>ALTER TABLE</code> documentation lists; this schema meets three of them: a <code>UNIQUE</code> column, a column in the <code>WHERE</code> of a partial index (<code>deleted_at</code>, <code>uploaded_at</code>) and a column a trigger names (<code>settings.section</code>, <code>settings.revision</code>), besides any column an index names. The schema's generated identifiers and its <code>created_at</code> and <code>updated_at</code> columns all have expression defaults.</li>
+<li><strong>The schema is written in SQL, not derived from the models.</strong> It uses <code>STRICT</code> tables, unnamed column <code>CHECK</code>s, expression defaults, partial indexes, triggers and views. The ORM models mirror it with Python-side types (<code>Uuid</code>, <code>Boolean</code>, <code>JSON</code>) whose SQLite names a <code>STRICT</code> table rejects.</li>
+<li><strong>A rebuild collides with foreign keys.</strong> With foreign keys on, dropping a table that rows of another table reference fails, and <code>PRAGMA foreign_keys</code> has no effect inside a transaction. A migration therefore needs a connection set up differently from the one every service gets.</li>
+<li><strong>Several processes open the file:</strong> every container that mounts <code>database/</code>. Today these are the Controller, the Processor, BirdNET, web-mock (until the API service replaces it) and, with its profile on, db-viewer; later the API service, Weather and BatDetect. The Recorder does not, and nothing here may touch it.</li>
+<li><strong>A Tier 2 database client outlives the Controller.</strong> BirdNET is started by the Controller, keeps running when the Controller stops and is adopted without a restart (<a href="../0013-tier2-container-management/">ADR-0013</a> §2.4). Stopping the compose services therefore does not stop every database client.</li>
+<li><strong>Nobody is at the device,</strong> and it may have no network.</li>
+<li><strong>Settings are JSON, one row per section,</strong> validated by Pydantic models; the seeder inserts a section only when its row is missing (<a href="../0023-configuration-management/">ADR-0023</a>), and then writes it complete. A field added later is read with its default, but no existing row holds it. A renamed field is worse: the model ignores the old key and fills the new one with its default, so the user's value is lost without an error.</li>
+<li><strong>Development and station run different SQLite versions.</strong> The interpreter uv installs brings 3.53; the images brought 3.40 when this was written and bring 3.46 since the move to Debian trixie (<a href="../0043-python-3-14/">ADR-0043</a> §5). SQLite 3.53 accepts <code>ALTER TABLE</code> forms that the images' version does not have, so a migration can pass every local test and fail on a station.</li>
+</ul>
+<h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
+<p><strong>We chose:</strong> numbered SQL files, applied in order by a small runner in <code>silvasonic.core.database</code>, with the version in <code>PRAGMA user_version</code>. No migration framework and no new dependency.</p>
+<p><strong>Reasoning:</strong></p>
+<ul>
+<li><strong>It extends what exists.</strong> The version counter, the creation of a new file under the write lock and the refusal of an unknown version are in place and tested. The runner adds the loop over the files that are still pending. The statement splitter of today does not carry over as it is: it cuts every line at its first <code>--</code>, which breaks a data migration with <code>--</code> inside a string literal. The runner splits on <code>sqlite3.complete_statement</code> alone and leaves comments to SQLite.</li>
+<li>
+<p><strong>A migration is written in the language of the schema.</strong> A rebuild states the table as it shall be, copies the rows, drops the old table, renames the new one and creates its indexes and triggers again, as SQLite documents it. A view, or a trigger of another table, that names the table is dropped first and created again last: the rename fails otherwise. In the baseline these are the triggers of <code>microphones</code> and <code>modules</code> and the views <code>switch_intervals</code> and <code>switched_on</code>, which all name <code>switches</code> (<code>silvasonic.test_utils.schema.rebuild</code> derives such a rebuild from the baseline). What the file says is what the table gets; nothing depends on what a tool reflects or renders (§3).</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1">-- 00NN_&lt;what_changes&gt;.sql — shape of a rebuild</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="c1">-- DROP VIEW / DROP TRIGGER: every view and every trigger of another table that names settings</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">new_settings</span><span class="w"> </span><span class="p">(</span><span class="w"> </span><span class="cm">/* the table as it shall be */</span><span class="w"> </span><span class="p">)</span><span class="w"> </span><span class="k">STRICT</span><span class="p">;</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">new_settings</span><span class="w"> </span><span class="p">(</span><span class="n">section</span><span class="p">,</span><span class="w"> </span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="n">revision</span><span class="p">,</span><span class="w"> </span><span class="n">updated_at</span><span class="p">)</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">    </span><span class="k">SELECT</span><span class="w"> </span><span class="n">section</span><span class="p">,</span><span class="w"> </span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="n">revision</span><span class="p">,</span><span class="w"> </span><span class="n">updated_at</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">settings</span><span class="p">;</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">DROP</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">settings</span><span class="p">;</span><span class="w">                      </span><span class="c1">-- takes its indexes and triggers with it</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">new_settings</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">settings</span><span class="p">;</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="w"> </span><span class="n">settings_revision</span><span class="w"> </span><span class="cm">/* as before */</span><span class="p">;</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="c1">-- CREATE VIEW / CREATE TRIGGER: what the first line dropped</span>
+</code></pre></div>
+</li>
+<li>
+<p><strong>Files.</strong> <code>migrations/NNNN_&lt;name&gt;.sql</code> inside <code>silvasonic.core.database</code>, shipped as package data, so every image that can open the database carries them. The number is the version: a database at <code>user_version = N</code> has had files 1 to N applied. Numbers are contiguous and there are no branches. A file that was released is never edited.</p>
+</li>
+<li><strong>Baseline.</strong> <code>0001_baseline.sql</code> is <code>schema.sql</code> as v0.9.0 releases it, and nothing is stamped or converted. Until the v0.9.0 tag the baseline still changes (the rollups of Phase 3) while its number stays 1, so the version cannot tell a database created before the tag from the baseline. Every such database is deleted at the release (Phase 6 of the milestone: recreate the database once, for the last time). From the tag on <code>user_version = 1</code> means the baseline, and the file is frozen. <strong>Amended on 2026-12-06: the baseline is frozen since then, with <code>0002</code>, before the v0.9.0 tag.</strong> The sentences before this one were the plan until then. The prototype station in the continuous test carries a database at the baseline, and the first field run of a migration is to be practised on a real station before continuous operation, not first at the release. So from 2026-12-06 on, <code>user_version = 1</code> means the baseline as frozen that day, a schema change is a new file, and no station database is deleted at the release. This was the chief session's decision; Kyell can reverse it. <strong>Identity of the baseline</strong> (added 2026-12-06 after the review of the v0.9.0 branch): building version 1 sets <code>PRAGMA application_id = 0x5356534E</code> ("SVSN") in the same transaction, and the step and every service refuse a file that holds a schema without it (<code>ForeignDatabaseError</code>, step exit 6). The version alone cannot tell the baseline from the first SQLite schema of November, also at version 1, or from a database built by an earlier state of the baseline; accepted as the baseline, either would let a service write rows its schema lacks the columns for. A runner for another database (the fleet server's) brings its own <code>application_id</code>. <code>schema.sql</code> stays as a generated snapshot of the newest version, as SQLite stores it; a test keeps it current. Nothing applies it: it is where the schema is read, and where a rebuild that forgot an index or a trigger shows up in review.</li>
+<li><strong>One transaction per run, under the one write lock.</strong> The runner opens a connection of its own with foreign keys off, then: <code>BEGIN IMMEDIATE</code>, read the version again, and for each pending file run its statements, require an empty <code>PRAGMA foreign_key_check</code> and set <code>PRAGMA user_version</code>; one <code>COMMIT</code> after the last file. Every pending file is applied or none is, so a database never rests at a version between the one the old images expect and the one the new images expect. The lock is the database's single write lock (ADR-0037): readers keep reading the old schema until the commit, writers wait for their busy timeout and then soft-fail (ADR-0030).</li>
+<li><strong>A new database</strong> is built the same way by the first connection, as today: every file from 0001 in one transaction, with the version read again once the lock is held. Services that start together wait for each other, and none reads a version in between. Today the connect hook switches foreign keys on before it builds the schema; under this decision it builds first and switches them on afterwards, so a new and an upgraded database come from the same statements under the same settings.</li>
+<li><strong>An existing database is migrated by one step, never by a service.</strong> One entry point (<code>python -m silvasonic.core.database.migrate</code>) applies the pending files and reports the result in its exit code.<ul>
+<li><strong>The step waits for the lock.</strong> Its busy timeout is its own and far above the 5 s of a service, because another step may be in the middle of a rebuild; when the lock comes, it finds nothing pending. If the wait still runs out, it exits with a code of its own, "locked, another step is running", which a caller must not read as a failed migration.</li>
+<li><strong>Services refuse another version at every <code>BEGIN</code>.</strong> A service compares <code>user_version</code> with the newest file it ships and refuses on any difference. Today it does so when it connects. A service that kept running through the step holds an open connection, and SQLite lets it go on writing against a schema its code does not know; after a data migration it would write rows in the old form, which no later file visits. The session's <code>BEGIN IMMEDIATE</code> hook therefore reads the version under the lock and fails the transaction on a difference.</li>
+<li><strong>A refused version must not look like a locked database.</strong> Today it ends in the soft-fail loops (§1), although ADR-0030 keeps fail-fast for a malformed schema. A service that meets a wrong version has to end, or to show a health state of its own (question 4).</li>
+<li><strong>Changed on 2026-12-06 (review of the v0.9.0 branch): the step runs while the old stack runs, and the caller restarts only on exit 0</strong> (<code>just update</code>, <code>services/database/README.md</code>). Stopping the clients first stopped the Recorders too, and after a failed step the Controller started none. Now the old services refuse the database from the commit of the migration on, the old Controller leaves every container as it is, and a failed step leaves the running stack as it was. The bullet below is the original design.</li>
+<li><strong>The caller stops every database client first:</strong> every container that mounts <code>database/</code>. Tier 2 clients, today BirdNET, do not stop with the Controller (ADR-0013 §2.4). Until v0.13.0 the caller stops them by their <code>io.silvasonic.service</code> label, never by <code>io.silvasonic.owner=controller</code>, which the Recorders carry as well; afterwards through their units; ordering a unit before another one starts it first and stops nothing. A Recorder is never stopped.</li>
+<li>The update procedure of v0.14.0 calls the step between its backup and the start of the database clients: stop the clients, back up, migrate, start, health check. Until then, and under the systemd units of v0.13.0, something has to run it before the database clients start (§5).</li>
+</ul>
+</li>
+<li><strong>The Recorder is not involved.</strong> It has no database access; the step neither stops nor restarts it. Until v0.13.0 that covers a Recorder that runs, not one that has to start (§4). The step checks the free space first. The backup is a second copy of the database. A rebuild needs up to about twice the rebuilt table with its indexes on top: about once in the write-ahead log, and up to once more as growth of the database file, both at the same time until the log is checkpointed (§3, measured). The file does not shrink again without <code>VACUUM</code>. None of it may take room the recordings need.</li>
+<li><strong>Forward only.</strong> There are no down scripts.<ul>
+<li>A run that fails rolls back whole. The database is at its previous version and the previous images still fit, so the price is starting them again.</li>
+<li>A run that succeeded on an update that then fails its health check is undone by restoring the backup taken before the step (v0.14.0); the previous images refuse the newer version until then.</li>
+<li>Restoring means: stop every database client, replace the database file and delete its <code>-wal</code> and <code>-shm</code> files. Where the log of the newer database is left in place, SQLite replays it over the restored file.</li>
+</ul>
+</li>
+<li><strong>Settings rows are migrated in the same files.</strong><ul>
+<li>Every field of a settings model has a default, and every reader builds the model from the row. Three readers take a key straight from the row today (the Controller's <code>auto_enrollment</code>, the station name in the upload worker and in web-mock) and move to the model.</li>
+<li>
+<p><strong>A row holds every field of its model.</strong> The seeder writes a section complete. To keep that true, the file of the release that adds a field writes the default of that release into the rows that lack it; a <strong>new section</strong> arrives through the seeder.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">UPDATE</span><span class="w"> </span><span class="n">settings</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json_set</span><span class="p">(</span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="s1">'$.&lt;field&gt;'</span><span class="p">,</span><span class="w"> </span><span class="o">&lt;</span><span class="k">default</span><span class="o">&gt;</span><span class="p">)</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">section</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'&lt;section&gt;'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">json_type</span><span class="p">(</span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="s1">'$.&lt;field&gt;'</span><span class="p">)</span><span class="w"> </span><span class="k">IS</span><span class="w"> </span><span class="k">NULL</span><span class="p">;</span>
+</code></pre></div>
+<p>Without that line the model's default fills the gap only when the row is read. A later change of that default would then reach exactly the stations whose row is older than the field, and two stations on the same release would run with different values, depending on the day they were installed. That is what the code does today: nothing backfills. A writer that stores a partial row (web-mock creates <code>station</code> with its name only) follows the same rule.
+    *   A <strong>renamed, removed, moved or re-scaled field</strong> is a data migration with SQLite's JSON functions, in the file of the release that changes the model. The trigger raises <code>revision</code>, so a client holding the old value in <code>If-Match</code> is refused. As an illustration, the rename ADR-0033 once made by hand:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">UPDATE</span><span class="w"> </span><span class="n">settings</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">SET</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json_remove</span><span class="p">(</span><span class="n">json_set</span><span class="p">(</span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="s1">'$.overlap_s'</span><span class="p">,</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s1">'$.overlap'</span><span class="p">),</span><span class="w"> </span><span class="s1">'$.overlap'</span><span class="p">)</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">section</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'birdnet'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">json_type</span><span class="p">(</span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="s1">'$.overlap'</span><span class="p">)</span><span class="w"> </span><span class="k">IS</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">;</span>
+</code></pre></div>
+<p><code>-&gt;</code> hands the value over as JSON. <code>json_extract</code> would store <code>true</code> as <code>1</code> and a long integer as a float, and the models, which are not strict, would read both back without an error.
+    *   A <strong>changed default</strong> then reaches new stations only: every existing row holds the old value, and a value the user chose cannot be told from one the seeder or a migration wrote. If existing stations shall follow, a migration says so, for rows that still hold the old default.
+    *   The same holds for every JSON column whose shape <code>silvasonic.core.schemas</code> defines (<code>microphone_profiles.config</code>, <code>recordings.analysis_state</code>).
+*   <strong>Tests.</strong>
+    *   Unit: the numbers are contiguous, every file splits into complete statements (a string literal with <code>--</code> included) and uses no <code>ALTER TABLE</code> form the station's SQLite lacks, and the checksum of every released file is pinned.
+    *   Integration, the upgrade test of Phase 4, walks the released versions. For each one it migrates to that version and inserts that version's frozen fixture: a row in every table, and every settings field at a value that is not its default. At the newest version <code>foreign_key_check</code> and <code>integrity_check</code> are clean, every table is still <code>STRICT</code>, the ORM reads every row, the fixture's values are still there (compared, not counted), and every settings row equals what its model dumps (<code>model_dump(mode="json")</code>), with unknown keys forbidden. That equality catches a rename without a migration, a new field without its default and a boolean stored as <code>1</code>. A fixture of v0.9.0 alone would miss every field and column added after it.
+    *   The first view, or the first trigger that names another table, adds a rebuild of the table it names to this test: the upgrade test rebuilds <code>switches</code> and <code>microphones</code> and checks that every switch, trigger and view is still there.
+    *   Integration: a run whose second file fails leaves version and schema untouched; a connection opened before the step fails its next transaction.
+    *   The upgrade test also runs once on the SQLite of an image, in the system tier.</p>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Criterion</th>
+<th>Numbered SQL files (chosen)</th>
+<th>Alembic, batch mode</th>
+<th>Alembic, runner only</th>
+<th>yoyo-migrations</th>
+<th>No tool, recreate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>STRICT</code> and table rebuilds</td>
+<td>Written by hand, as SQLite documents it</td>
+<td>From the reflected table: <code>STRICT</code>, the unnamed <code>CHECK</code>s and the trigger of <code>settings</code> were gone. From a table passed in (<code>copy_from</code>): <code>STRICT</code> and the <code>CHECK</code> kept, triggers still by hand</td>
+<td>By hand, the same SQL through <code>op.execute</code>: <code>STRICT</code>, <code>CHECK</code> and trigger kept</td>
+<td>No rebuild support; by hand, as with plain files</td>
+<td>Not needed</td>
+</tr>
+<tr>
+<td>Foreign keys during a rebuild</td>
+<td>The runner switches them off before the transaction and checks them in it</td>
+<td>Left to the environment; with them on, the rebuild of <code>microphones</code> failed and left <code>_alembic_tmp_microphones</code> behind</td>
+<td>Left to the environment: our <code>env.py</code> switches them off</td>
+<td>Left to the migration; a pragma inside its transaction has no effect</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Several services, one file</td>
+<td>One step under <code>BEGIN IMMEDIATE</code>; services check <code>user_version</code></td>
+<td>The same design is possible; the version lives in a table <code>alembic_version</code></td>
+<td>The same; the services' check and the creation of a new database move from <code>user_version</code> to that table</td>
+<td>Four tables of its own, one of them a lock beside SQLite's</td>
+<td>The first connection creates</td>
+</tr>
+<tr>
+<td>Station without network</td>
+<td>Files in the package</td>
+<td>Files in the package</td>
+<td>Files in the package</td>
+<td>Files in the package</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Rollback after a failed update</td>
+<td>A failed run rolls back whole; afterwards the backup</td>
+<td>Whole only when the environment issues <code>BEGIN</code> itself; <code>downgrade()</code> exists and would go unused</td>
+<td>With <code>BEGIN IMMEDIATE</code> from our <code>env.py</code>, a run whose second revision failed rolled back whole; afterwards the backup</td>
+<td>A transaction per migration and rollback files; on SQLite not verified</td>
+<td>Nothing to return to</td>
+</tr>
+<tr>
+<td>Baseline for v0.9.0</td>
+<td><code>schema.sql</code> becomes <code>0001</code></td>
+<td>A first revision that executes the same SQL</td>
+<td>A first revision that executes the same SQL</td>
+<td>A first SQL file</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Upgrade test</td>
+<td>Migrate version by version, insert fixtures</td>
+<td>The same, through Alembic's API</td>
+<td>The same, through Alembic's API</td>
+<td>The same, through yoyo's API</td>
+<td>None possible</td>
+</tr>
+<tr>
+<td>Settings rows</td>
+<td>JSON functions in the same file; SQL only</td>
+<td>Python and SQL in one revision</td>
+<td>Python and SQL in one revision</td>
+<td>SQL or Python steps</td>
+<td>Settings are lost</td>
+</tr>
+<tr>
+<td>Python 3.14</td>
+<td>Standard library only</td>
+<td>Declares 3.14 and 3.15; ran here on 3.14</td>
+<td>The same</td>
+<td>Last release 9.0.0 of 2024-08; its PyPI metadata names no Python version beyond "3"; not run</td>
+<td>—</td>
+</tr>
+<tr>
+<td>To learn</td>
+<td>SQLite's <code>ALTER TABLE</code> limits and the rebuild</td>
+<td>The same, plus the environment, the revision graph and the precautions below</td>
+<td>The same, plus the environment and the revision graph</td>
+<td>The same, plus its file headers, command line and lock</td>
+<td>Nothing</td>
+</tr>
+<tr>
+<td>New dependencies</td>
+<td>None</td>
+<td><code>alembic</code>, <code>Mako</code></td>
+<td><code>alembic</code>, <code>Mako</code></td>
+<td><code>yoyo-migrations</code>, <code>sqlparse</code>, <code>tabulate</code>, <code>importlib-metadata</code></td>
+<td>None</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Alembic:</strong> Rejected for the station, in each of the forms examined. It has three parts: a revision runner, the batch rebuild and autogenerate.<ul>
+<li><strong>Batch mode from the reflected table</strong> is its default. On <code>settings</code> it dropped <code>STRICT</code> and the trigger silently and the <code>CHECK</code> with a warning; on <code>recordings</code> it dropped <code>STRICT</code> and the <code>CHECK</code>s and kept the expression default, the foreign key and both partial indexes. It can be made safe with five precautions: name every <code>CHECK</code> in the baseline, pass <code>sqlite_strict=True</code> to every batch call (it is not reflected), create triggers again by hand, declare new columns only with types <code>STRICT</code> accepts (<code>Boolean</code> failed with <code>unknown datatype</code>), and have the environment switch foreign keys off and issue <code>BEGIN</code> itself. Each is a rule a migration author has to remember, and three of them fail without an error.</li>
+<li><strong>Batch mode from a table passed in</strong> (<code>copy_from</code>, or single constraints through <code>table_args</code>) is the documented way without reflection. Given a Core <code>Table</code> with <code>sqlite_strict=True</code> and the unnamed <code>CHECK</code>, the rebuilt table kept both, without a warning. Unnamed <code>CHECK</code>s therefore do not rule Alembic out. The price is that every rebuild writes the table out in SQLAlchemy Core with storage types, a third description beside the SQL and the ORM models. Triggers are still created again by hand, and foreign keys and <code>BEGIN</code> stay with the environment.</li>
+<li><strong>As a revision runner only</strong>, with migrations as hand-written SQL through <code>op.execute</code>, it works, and it is the second choice. With an <code>env.py</code> that switches foreign keys off and issues <code>BEGIN IMMEDIATE</code>, a rebuild kept <code>STRICT</code>, the <code>CHECK</code> and the trigger, and a run whose second revision failed rolled back whole. This is the comparison that decides, runner against runner:<ul>
+<li>It costs two dependencies. The version moves from <code>user_version</code> to the table <code>alembic_version</code>, so the services' check and the creation of a new database are rewritten instead of extended. What a migration connection needs (foreign keys off, <code>BEGIN IMMEDIATE</code>, one transaction) is still ours to write, as <code>env.py</code>. Each migration is a Python file around SQL strings.</li>
+<li>It brings a tool many know and the sibling project Arbosphere declares, a revision graph that merges two branches where our numbers collide, Python in a migration, and <code>current</code> and <code>history</code> on the command line.</li>
+<li>It puts batch mode and autogenerate one call away, and both damage this schema silently without the precautions above.</li>
+</ul>
+</li>
+<li><strong>Autogenerate</strong> reported 42 differences between the models and an unchanged database, 39 of them column types: the models describe Python types, the schema storage types. Its documented option <code>compare_type=False</code> silences those 39. The other 3 are real drift: <code>ix_recordings_analysis_pending</code>, <code>ix_recordings_upload_pending</code> and <code>ix_uploads_attempted_at</code> stand in <code>schema.sql</code> but not in the models, so autogenerate proposes dropping them. A new column would still be rendered with an ORM type that <code>STRICT</code> rejects. Autogenerate is therefore no help without reworking the models.</li>
+<li><strong>Async</strong> adds nothing either way: a migration is a one-off step and would run on a synchronous engine. Alembic's async template with <code>aiosqlite</code> was not tried.</li>
+<li>It remains the natural choice where <code>ALTER TABLE</code> does the work, such as a fleet server on PostgreSQL.</li>
+</ul>
+</li>
+<li><strong>yoyo-migrations:</strong> Rejected. It is the chosen option with a dependency in place of the runner: it tracks and applies files, and leaves the rebuild, the foreign keys and the <code>STRICT</code> rules to the author just the same. In exchange it brings four tables, one of them a lock of its own beside SQLite's (its behaviour after a power loss was not examined), a last release in August 2024, and no stated support for Python 3.14.</li>
+<li><strong>No tool, recreate the database:</strong> Rejected, as ADR-0033 already did. A station would lose its detections, reviews, upload history, settings and users with every schema change.</li>
+<li><strong>One transaction per file:</strong> Rejected. With two pending files, from one release or from a skipped one, the first commits and the second fails. The database then rests at a version that neither the old nor the new images accept, and only the backup brings the station back. The price of one transaction per run is that the write-ahead log holds every pending file at once.</li>
+<li><strong>Any service migrates on its first connection</strong> (as creation works today): Rejected. A schema change would be a side effect of a restart, possibly by an analysis worker and without a backup, and a failing migration would show as every service running without its database instead of one failed step.</li>
+<li><strong>Down migrations:</strong> Rejected. A down script runs only in an emergency and never against real data before that. Restoring a file is simpler, and the lifecycle test planned for v0.14.0 exercises it.</li>
+<li><strong>Standalone runners shipped as a binary</strong> (dbmate, goose, Atlas): Not examined.</li>
+</ul>
+<p><strong>How this was checked</strong> (2026-11-25, in scratch databases, those of the first pass built from <code>schema.sql</code>; Python 3.14.10, SQLite 3.53.1, SQLAlchemy 2.0.48, Alembic 1.20.1 taken from the uv cache and not added to the lock):</p>
+<ul>
+<li>Run, engine: <code>user_version</code> and DDL roll back with their transaction; <code>PRAGMA foreign_keys</code> is ignored inside one; dropping a referenced table fails with foreign keys on; the limits of <code>ADD COLUMN</code> and <code>DROP COLUMN</code> named in §1 (<code>UNIQUE</code> refused on an empty table too, a <code>REFERENCES</code> default refused only on a table with rows, <code>DROP COLUMN</code> refused for a column in a partial index's <code>WHERE</code> and for one a trigger names); <code>DROP TABLE</code> removes the table's triggers; during a migration a reader sees the old schema and a writer gets <code>database is locked</code>.</li>
+<li>Run, the transaction: of two files whose second fails, one transaction per file left <code>user_version</code> at the first file's number, one transaction for both left version and schema as they were. A second connection read the version in between while a new database was built file by file. A second <code>BEGIN IMMEDIATE</code> failed with <code>database is locked</code> when its timeout ran out and got the lock with a longer one. A connection opened before a migration read the new version inside its next <code>BEGIN IMMEDIATE</code>, and its write was accepted.</li>
+<li>Run, the rebuild: with a view on the table, or a trigger of another table that changes it, <code>RENAME</code> failed (<code>error in view v: no such table</code>, <code>error in trigger …</code>) and passed with drop and re-create. On 100,000 rows with one index (29.5 MiB) the log held 26.5 MiB inside the transaction; after the commit the file was 44 MiB beside 28 MiB of log; after the connection closed the log was gone and the file stayed at 44 MiB. A review measured 200,000 rows with one index (59 MiB): 57 MiB of log, then a file of 109 MiB. The growth of the file therefore depends on the table and lies between about half and once its size.</li>
+<li>Run, the restore: a <code>VACUUM INTO</code> backup put in place of a migrated database whose <code>-wal</code> was left opened at the migrated version; with <code>-wal</code> and <code>-shm</code> removed it opened at the backup's.</li>
+<li>Run, settings: the JSON rename and the backfill above, with the revision raised by the trigger only for rows that changed; <code>json_extract</code> turned <code>true</code> into <code>1</code> and a 30-digit integer into a float, <code>-&gt;</code> kept both; a violated named <code>CHECK</code> reports its name, an unnamed one its expression.</li>
+<li>Run, Alembic: every result in this section; <code>copy_from</code> and the runner-only form on tables shaped like <code>modules</code> and <code>settings</code>, not on the full schema.</li>
+<li>Read in the code: no service exits on <code>SchemaVersionError</code> (<code>check_database_connection</code> returns <code>False</code>, and <code>sys.exit</code> appears only in <code>silvasonic.core.crypto</code>); web-mock and db-viewer open the database through the same session module; the connect hook sets <code>foreign_keys = ON</code> before it calls <code>ensure_schema</code>; Recorders and BirdNET both carry <code>io.silvasonic.owner=controller</code> and differ in <code>io.silvasonic.service</code>; the statement splitter cuts lines at <code>--</code>.</li>
+<li>Read, not run: SQLite's rebuild procedure, its list of <code>DROP COLUMN</code> limits and its statement that <code>ALTER COLUMN … SET NOT NULL</code> arrived with 3.53.0 (its <code>ALTER TABLE</code> documentation); that <code>-&gt;</code> exists since 3.38; yoyo's PyPI metadata (9.0.0, classifier "Python :: 3" only, no <code>Requires-Python</code>). yoyo was not installed.</li>
+<li>Counted by a review, not re-run here: the 42 autogenerate differences and the 3 indexes among them.</li>
+<li>Not verified: anything on SQLite 3.40 itself, whose version is taken from ADR-0043; yoyo on Python 3.14 and on SQLite; how long a rebuild of a large table takes on the reference hardware, and with it the timeout the step needs; what the version check costs per transaction.</li>
+</ul>
+<h2 id="4-consequences">4. Consequences<a class="headerlink" href="#4-consequences" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Positive:</strong><ul>
+<li>A station keeps its detections, reviews and settings across an update; the database is never recreated again.</li>
+<li>No dependency is added, so nothing has to follow the next Python version.</li>
+<li>A migration reads like the schema, and a review of a rebuild compares two <code>CREATE TABLE</code> statements.</li>
+<li>A new and an upgraded database are built by the same statements.</li>
+<li>A failed run costs a start of the previous images, not a restore, however many files were pending.</li>
+<li>An update changes no setting a station runs with unless a file says so.</li>
+</ul>
+</li>
+<li><strong>Negative:</strong><ul>
+<li><strong>This departs from the house rule to prefer a focused library over utility code.</strong> The runner is our own code, about a hundred lines (estimate), to maintain and to test. The library that would replace it is Alembic used as a runner only (§3). It is not chosen because the code it saves is the loop over the files: the connection settings stay ours as its <code>env.py</code>, and it replaces the tested <code>user_version</code> mechanism instead of extending it. The owner may weigh that differently (question 1).</li>
+<li>A rebuild repeats the whole table definition by hand. A forgotten index or trigger is caught by the snapshot and the tests, not by the tool.</li>
+<li>The schema keeps two descriptions, the SQL and the ORM models, held together by hand. They have drifted already: three indexes of <code>schema.sql</code> are missing from the models (§3). Nothing generates a migration from a changed model.</li>
+<li>Migrations are SQL only. A change that needs Python, such as hashing, means extending the runner first.</li>
+<li>Numbers are linear: two branches that each add the next file collide after the merge, and one of them is renumbered.</li>
+<li>A rebuild of <code>recordings</code> or <code>detections</code> copies every row through the write-ahead log and holds the write lock meanwhile (time unmeasured). At its peak it needs about twice the table with its indexes, beside the backup, and the pending files of one run add up. The database file stays larger by about the table afterwards; its free pages are reused. Where <code>ADD COLUMN</code> suffices, it is preferred.</li>
+<li>A new settings field needs a line in a migration file, and its default then stands in the model and in that file.</li>
+<li>The services need work this ADR only names: the version check at every <code>BEGIN</code>, and a refused version that ends the service or shows as a health state of its own.</li>
+<li><strong>Until v0.13.0 a database the Controller refuses stops new Recorders.</strong> The Controller starts the Recorders and reads the database to do so. A running Recorder goes on, but its restart policy gives up after five failures, and after a reboot none comes back without the Controller. A step that failed or never ran therefore costs recordings from the next power loss on, and before v0.14.0 nothing rolls back by itself. Until both milestones are done, an update that carries a migration needs somebody who can reach the station, and the backup of question 5 is not optional.</li>
+<li>Something must stop the database clients, the Tier 2 ones included, and run the step before they start, in each way of starting them: compose, Quadlets and the units of v0.13.0. With a one-shot step ordered before them (question 3), the database clients wait for it at every start, even when nothing is pending; ADR-0037 counts starting without such a wait as a gain.</li>
+<li>Local tests run on a newer SQLite than the station's, so the upgrade test has to run in an image as well.</li>
+</ul>
+</li>
+<li><strong>With the acceptance these documents changed (2026-12-02):</strong><ul>
+<li>ADR-0033: its closing sentence points here.</li>
+<li>ADR-0037: "Migrations rebuild tables" names this ADR instead of Alembic's batch mode, and <code>foreign_keys = ON</code> "on every connection" got its one exception, the connection that creates or migrates the schema.</li>
+<li>ADR-0023: how a settings field is added, renamed and given a new default.</li>
+<li><code>services/database/README.md</code>: schema management names this ADR as the way from v0.9.0 on.</li>
+<li>The v0.9.0 milestone: the ADR-0039 task of Phase 1, the settings task of Phase 2 and the tasks of Phase 4.</li>
+<li>The v0.14.0 milestone, Phase 4: the order is stop the database clients, back up, migrate, start, health check. A failed step leads back to the previous images without a restore; a failed health check leads to the restore.</li>
+</ul>
+</li>
+<li><strong>These changed with the runner</strong> (v0.9.0 Phase 4, 2026-12-05), because they describe what the code does:<ul>
+<li>The "Schema Management" section of <code>services/database/README.md</code> and the docstring of <code>silvasonic.core.database.schema</code>: schema management no longer edits <code>schema.sql</code>, and nothing claims any more that an update stops every service.</li>
+</ul>
+</li>
+<li><strong>Still open:</strong><ul>
+<li>The one-shot step as a unit in <code>deploy/</code>: question 3 names compose and a unit, and compose has it.</li>
+<li>The API service, web-mock and db-viewer answer <code>/healthy</code> themselves and do not read the health state of question 4.</li>
+<li>ADR-0016: only if question 8 is answered with a seeder that updates built-in profiles.</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-questions-for-the-owner">5. Questions for the Owner<a class="headerlink" href="#5-questions-for-the-owner" title="Permanent link">&para;</a></h2>
+<p><strong>Answered on 2026-12-02.</strong> Kyell accepted this ADR as it stands (translated: "yes, as described, and accept it") and did not answer the questions one by one. That reads as follows, and he can overrule any line of it:</p>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Stands as</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 Runner of our own</td>
+<td>accepted: the exception to the house rule holds</td>
+</tr>
+<tr>
+<td>2 Named <code>CHECK</code> constraints</td>
+<td>yes, in the baseline before the v0.9.0 tag</td>
+</tr>
+<tr>
+<td>3 Who runs the step</td>
+<td>the recommendation: a one-shot container ordered before the database clients</td>
+</tr>
+<tr>
+<td>4 A refused version</td>
+<td>built on 2026-12-05 as: the service stays alive and shows a health state of its own (below); not confirmed by Kyell yet</td>
+</tr>
+<tr>
+<td>5 Backup</td>
+<td>the recommendation: the step writes one with <code>VACUUM INTO</code></td>
+</tr>
+<tr>
+<td>6 Rollback by restore</td>
+<td>accepted as §2 describes it; the rollout ADR of v0.14.0 states the loss and the procedure</td>
+</tr>
+<tr>
+<td>7 Complete settings rows</td>
+<td>the recommendation: complete rows</td>
+</tr>
+<tr>
+<td>8 Built-in profiles</td>
+<td>still open; the behaviour stays as it is</td>
+</tr>
+<tr>
+<td>9 <code>schema.sql</code> as a generated snapshot</td>
+<td>agreed</td>
+</tr>
+</tbody>
+</table>
+<ol>
+<li><strong>The exception to the house rule.</strong> Is a runner of our own acceptable here? If not, the second choice is Alembic as a revision runner over hand-written SQL (§3), not its batch mode. The v0.9.0 tag sets no deadline for this: the baseline is the same SQL either way, and a later change of tool would stamp the existing databases.</li>
+<li><strong>Name the <code>CHECK</code> constraints in the baseline before the v0.9.0 tag?</strong> It is a few lines of the baseline now and a rebuild of every table after the tag. A violated constraint then reports its name instead of its expression. It does not decide the tool. Recommendation: yes.</li>
+<li><strong>Who runs the step, and who stops the Tier 2 database clients, until the update procedure of v0.14.0 exists?</strong> Recommendation: a one-shot container from an image the station already has, ordered before the database clients, in compose and as a unit; never the startup of a service. Order stops nothing, so whoever starts the update stops the Tier 2 database clients first, and the check at every <code>BEGIN</code> catches the one that was missed. ADR-0042 (systemd as supervisor, planned for v0.13.0) then keeps that order.</li>
+<li><strong>What does a service do with a version it refuses?</strong> End the process, which is the fail-fast ADR-0030 words for a malformed schema and under <code>restart: unless-stopped</code> a restart loop; or stay alive with a health state of its own that the health check of v0.14.0 can read. Not decided here; today it soft-fails like a locked database.<ul>
+<li><strong>Built in v0.9.0 Phase 4 as: stay alive, with a health state of its own.</strong> The refusing connection reports the component <code>database_schema</code> for the whole process (<code>silvasonic.core.health.report_condition</code>), so <code>/healthy</code> answers 503 and the heartbeat carries the message that says what resolves it; the first transaction that finds the expected version clears it. Reasons: ending the process is a restart loop under <code>restart: unless-stopped</code> that tells an operator less than a named state, the Controller has to stay up to supervise the Recorders it already started, and the health check of v0.14.0 needs a state it can read. <code>podman-compose</code> does not read the exit code of the one-shot step, so this state is also how a failed step shows. Kyell can overrule it: ending the process instead is one place, where the session reports the refusal.</li>
+</ul>
+</li>
+<li><strong>Who takes the backup until v0.14.0 does, and where does it live?</strong> Recommendation: the step itself writes one with <code>VACUUM INTO</code> before it applies anything to a database that holds data. One copy, in the <code>database/</code> directory, replaced by the next run and counted in the free-space check; v0.14.0 reuses it and deletes it after a passed health check. A copy left lying moves the Janitor's fill levels against the recordings for good.</li>
+<li><strong>Rollback by restoring the backup.</strong> Rows written between the backup and the restore are lost from the database; the audio files are not, and the Indexer registers them again. Is that acceptable? The rollout ADR of v0.14.0 has to state it either way, together with the restore procedure of §2.</li>
+<li><strong>Settings rows stay complete, so changed defaults reach new stations only.</strong> The price is a line in a migration for every new field. The alternatives: no backfill, as the code works today, where a changed default also reaches every station whose row is older than the field; or rows that hold only what somebody set, which changes the seeder and lets a changed default reach every station that did not set the field. Recommendation: complete rows.</li>
+<li><strong>Built-in microphone profiles.</strong> The seeder skips a profile that exists, so a corrected built-in profile never reaches an existing station. <a href="../0016-hybrid-yaml-db-profiles/">ADR-0016</a> §4 names the remedy, an explicit migration script or deleting the profile by hand, and this ADR supplies the script: a data migration per correction. A seeder that updates <code>built_in</code> rows instead would amend ADR-0016. Not decided here; the behaviour stays as it is.</li>
+<li><strong><code>schema.sql</code> as a generated snapshot</strong> instead of retiring it (the milestone leaves both open). Agreed?</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

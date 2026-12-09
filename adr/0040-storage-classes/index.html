@@ -1,0 +1,4714 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/adr/0040-storage-classes/">
+      
+      
+        <link rel="prev" href="../0039-schema-migrations/">
+      
+      
+        <link rel="next" href="../0041-service-status-and-logs-without-redis/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>ADR-0040: Storage - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#adr-0040-storage-what-a-station-keeps-archives-and-runs-on" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              ADR-0040: Storage
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-local-a-ring-buffer-in-full-resolution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Local: a ring buffer in full resolution
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-archive-every-stream-of-every-microphone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Archive: every stream of every microphone
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-what-is-lost-and-what-cannot-be-analysed-again" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 What is lost, and what cannot be analysed again
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-the-budget-a-warning-never-a-cut" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 The budget: a warning, never a cut
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#241-when-the-target-is-full" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4.1 When the target is full
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-the-numbers-for-the-first-three-months" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 The numbers for the first three months
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-hardware-floor-as-far-as-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 Hardware floor (as far as measured)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-the-target-the-nas-over-sftp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 The target: the NAS over SFTP
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 Settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-local-a-ring-buffer-in-full-resolution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Local: a ring buffer in full resolution
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-archive-every-stream-of-every-microphone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Archive: every stream of every microphone
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-what-is-lost-and-what-cannot-be-analysed-again" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 What is lost, and what cannot be analysed again
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-the-budget-a-warning-never-a-cut" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 The budget: a warning, never a cut
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#241-when-the-target-is-full" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4.1 When the target is full
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-the-numbers-for-the-first-three-months" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 The numbers for the first three months
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-hardware-floor-as-far-as-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 Hardware floor (as far as measured)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-the-target-the-nas-over-sftp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 The target: the NAS over SFTP
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 Settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="adr-0040-storage-what-a-station-keeps-archives-and-runs-on">ADR-0040: Storage — What a Station Keeps, Archives and Runs On<a class="headerlink" href="#adr-0040-storage-what-a-station-keeps-archives-and-runs-on" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Accepted (amended 2026-12-06) • <strong>Date:</strong> 2026-12-05 • <strong>Amends:</strong> <a href="../0011-audio-recording-strategy/">ADR-0011</a> §6, <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> (collection policy) • §2.6 answered by <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>, which supersedes <a href="../0015-nvme-only-storage/">ADR-0015</a></p>
+</blockquote>
+<h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
+<p>From 2027-01-01 two stations at the house record for a year. <strong>Station 1</strong> carries an ultrasonic microphone (UltraMic 384K EVO) and a 48 kHz microphone (RØDE NT-USB), the set of the measurement device. <strong>Station 2</strong>, ordered for about 2026-12-15, is a Raspberry Pi 5 with 4 GB of RAM and one inexpensive microphone, no ultrasonic (Kyell to the roadmap session, 2026-12-05); which microphone, and whether it gets an NVMe, is open. Their archive is the NAS in the house, where 2–3 TB are free for both stations together during the first three months. Losing data is accepted; a full station disk is not.</p>
+<p><strong>What a station produces (AS-IS, measured).</strong> The measurement device wrote 88 GB of audio a day with these two microphones (<a href="../../hardware/#measurement-device">hardware</a>). The formats are fixed by the microphone profiles (<code>config/profiles/</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Stream</th>
+<th>Format</th>
+<th>PCM per day</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UltraMic raw</td>
+<td>384 kHz, mono, 16 bit</td>
+<td>66.4 GB</td>
+</tr>
+<tr>
+<td>UltraMic processed</td>
+<td>48 kHz, mono, 16 bit</td>
+<td>8.3 GB</td>
+</tr>
+<tr>
+<td>RØDE raw (no processed stream)</td>
+<td>48 kHz, <strong>stereo</strong>, 16 bit</td>
+<td>16.6 GB</td>
+</tr>
+</tbody>
+</table>
+<p>A 1 TB NVMe at the Janitor's warning threshold of 70 % holds about <strong>8 days</strong> of station 1's audio; at the Panic threshold of 90 % about 10.</p>
+<p><strong>What FLAC saves (measured).</strong> Recordings in the workspace of the development workstation (<code>~/workspaces/silvasonic/recorder/</code>), indoors: the 2026-12-05 sets at the desk, the 2026-05-06 set at a place not recorded. Encoded the way the Upload Worker encodes them (<code>ffmpeg</code>, FLAC level 5), size of the FLAC file over the size of the WAV file:</p>
+<table>
+<thead>
+<tr>
+<th>Stream</th>
+<th>Set</th>
+<th>Files</th>
+<th>Median</th>
+<th>Range</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UltraMic raw, 384 kHz</td>
+<td>2026-05-06, every 20th of 3.7 h</td>
+<td>68</td>
+<td>0.58</td>
+<td>0.58–0.62</td>
+</tr>
+<tr>
+<td>UltraMic raw, 384 kHz</td>
+<td>2026-12-05</td>
+<td>16</td>
+<td>0.49</td>
+<td>0.48–0.50</td>
+</tr>
+<tr>
+<td>UltraMic processed, 48 kHz</td>
+<td>2026-05-06, every 20th</td>
+<td>68</td>
+<td>0.43</td>
+<td>0.42–0.56</td>
+</tr>
+<tr>
+<td>UltraMic processed, 48 kHz</td>
+<td>2026-12-05</td>
+<td>16</td>
+<td>0.69</td>
+<td>0.60–0.72</td>
+</tr>
+<tr>
+<td>RØDE raw, 48 kHz stereo</td>
+<td>2026-12-05</td>
+<td>28</td>
+<td>0.36</td>
+<td>0.31–0.38</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The ultrasonic ratio is stable because the microphone's own noise fills the band above 20 kHz. FLAC level 8 saves one point more, level 12 another half; not worth the CPU.</li>
+<li>The 48 kHz ratio depends on what is heard: 0.43 in one set, 0.69 in the other.</li>
+<li>The RØDE's two channels carry one capsule: their correlation is 0.99999 and their difference has an RMS of 4 against 750 for each channel. FLAC's stereo decorrelation finds that, but not completely: the left channel alone is 0.24 of the stereo WAV, the stereo FLAC 0.36.</li>
+<li><strong>On the measurement device</strong> (indoors, 2026-12-05) FLAC took 48 % at 384 kHz and 15 % at 48 kHz; those figures are to be recorded in <a href="../../hardware/">hardware</a> by the session that took them.</li>
+<li><strong>Not measured:</strong> no set comes from outdoors. Wind, rain and a dawn chorus raise the ratio. The budget below (§2.4) counts the bytes that actually go up, so a wrong ratio moves its warning, not its truth. The calculation in §2.5 gives both ends; the upper uses 0.60 for 384 kHz, 0.70 for 48 kHz mono, 0.36 for the RØDE.</li>
+</ul>
+<p><strong>What exists (AS-IS).</strong> The Upload Worker uploads the raw file of every recording, oldest first, to one rclone target, and sets <code>recordings.uploaded_at</code>. The Janitor deletes in Housekeeping (from 70 %) and Defensive (from 80 %) only recordings with <code>uploaded_at</code> set, and in Panic (from 90 %) the oldest regardless (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/processor/README.md">Processor</a>). With an archive that takes only part of the audio, every recording it does not want would wait for Panic. <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> (proposed) names the way out, "data that is not wanted is released to the Janitor as if it were uploaded", but defines no rule for what is wanted.</p>
+<p><strong>What the milestone asks.</strong> <a href="../../development/milestones/milestone_0_9_0/">Milestone v0.9.0</a> Phase 1 lists this ADR for the storage media too: whether a 48 kHz station may run from an SD card, and the smallest RAM. §2.6 holds what is measured of that, and no more.</p>
+<h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
+<p><strong>We chose:</strong> a local ring buffer of everything at full resolution, an archive of every stream of every microphone, an opt-in per microphone that keeps silent recordings out of the archive, and a byte budget that only warns.</p>
+<p><em>Revised 2026-12-05 (Kyell):</em> the first accepted version chose three archive classes (bat activity, one continuous 48 kHz track that replaced the UltraMic's own track with the RØDE's, and a time sample of the ultrasonic band) and a budget that paused classes when it ran short. Both lost data by default. Microphones are independent, and each keeps every resolution it records; whatever is left out of the archive is left out because its owner switched that on. §3 keeps the first version as an option considered.</p>
+<h3 id="21-local-a-ring-buffer-in-full-resolution">2.1 Local: a ring buffer in full resolution<a class="headerlink" href="#21-local-a-ring-buffer-in-full-resolution" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Every stream is kept as recorded until the Janitor needs the space; the oldest recording goes first. The thresholds and modes of the Janitor stay as they are.</li>
+<li>A recording is <strong>settled</strong> when the archive owes nothing more for it: every file the archive wants (§2.2) is uploaded, or it wants none. A file the Indexer adds to a row later (a processed file promoted more than 30 s after its raw file) reopens the row, and a batch settles a row only if it gained no file since the batch read it. <code>recordings.uploaded_at</code> carries this meaning from now on. Housekeeping and Defensive delete settled recordings, as they delete uploaded ones today.</li>
+<li><strong>Without an archive</strong> (the <code>cloud_sync</code> module off, or on without a target in <code>sync.remote_type</code>) nothing is owed: Housekeeping deletes analysed recordings from 70 % and Defensive any recording from 80 %, without an upload condition (the Cloud-Sync-Fallback). That is this rule with an empty selection, and it stays. The Upload Worker does not run then, so it settles nothing either: <code>uploaded_at</code> stays empty, and an empty <code>uploaded_at</code> means "waiting" only while an archive exists. A count of waiting recordings is meaningless without one (§4, API).</li>
+<li><strong>Switched on later:</strong> recordings made while the archive was off and still on disk are not settled. They go up like new ones, oldest first; until they have, Housekeeping and Defensive cannot free them. A full ring buffer is about 400 GB of FLAC: at the default limit of 1 MiB/s (about 86 GB a day) that takes about five days, so a station switched on with a full disk may reach Panic before it has caught up. Raise the limit for the first days, or switch the archive on early.</li>
+<li><strong>With an archive that cannot be reached</strong>, nothing owed becomes settled: Housekeeping and Defensive find only what the archive released, and the rest waits for Panic at 90 %. On a 1 TB disk that is about one day between Defensive and Panic.</li>
+<li><strong>Preventing a full disk always comes before archiving.</strong> A recording the archive still owes, because the target is down or full, or the bat analysis is behind, is deleted in Panic like any other. Nothing in this ADR delays Panic.</li>
+<li><strong>Deleted locally only after a confirmed upload, with these exceptions.</strong> With an archive set up, Housekeeping and Defensive delete a recording only once it is settled: every stream it owes is uploaded, or released silent by its owner's opt-in (§2.2). Panic deletes the oldest recording whatever it owes, because otherwise the recording stops (<a href="../../AGENTS/">AGENTS.md</a> §1). Without an archive there is no confirmation to wait for, and the Cloud-Sync fallback above applies.</li>
+<li><strong>The thresholds count the whole file system, but the Janitor can free only audio.</strong> On the measurement device's SD card, filled with placeholder files to 73 % and 91 % (2026-12-05), Housekeeping deleted 50 recordings a minute (264 MB a cycle) against 61 MiB of new audio a minute, without an error. In Panic no recording older than a minute stayed: the placeholders held the space, and the Janitor deleted audio to make up for them. Whatever else fills the disk (logs, images, the database, a backup) costs recordings one for one. The Defensive stage is not tested.</li>
+<li><strong>The thresholds an operator sets</strong> (amended 2026-12-06, with the Station API's settings write). Through <code>PATCH /settings/storage</code>, Housekeeping's threshold (<code>warning_percent</code>) lies between 50 and 93 %, Defensive's (<code>critical_percent</code>) between 60 and 94 % and Panic's (<code>emergency_percent</code>) between 70 and 95 % (<code>API_STORAGE_THRESHOLD_BOUNDS</code> in <code>silvasonic.core.schemas.settings</code>).<ul>
+<li>The bounds are hard: no confirmation passes them. Above 95 % of the writable space Panic would start only when the Recorder can no longer write.</li>
+<li>A threshold lowered to or below the disk's present use makes the Janitor delete recordings in its next cycle, so the patch is refused with <code>409 would_delete_recordings</code> unless it carries <code>confirm=true</code>.</li>
+<li>The detection horizon (<code>detection_max_age_days</code>) is at least 30 days, or none. A shorter horizon than the stored one deletes detections and their clips: <code>409 would_delete_detections</code> without <code>confirm=true</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="22-archive-every-stream-of-every-microphone">2.2 Archive: every stream of every microphone<a class="headerlink" href="#22-archive-every-stream-of-every-microphone" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Every file goes up.</strong> Each microphone uploads every stream it records: the raw file, and the processed file where its profile makes one. Two microphones that recorded at the same time are two records; neither stands in for the other. Everything is FLAC, lossless, as recorded. Two channels stay two channels.</li>
+<li><strong>Opt-in per microphone: silent recordings stay out.</strong> For a microphone listed in <code>release_silent</code> (§2.8), a raw ultrasonic file that the bat worker judged silent is not archived. Silent means both: the worker's activity trigger did not fire (<code>analysis_state.bats.ultrasonic_activity</code> is false) <strong>and</strong> its model found nothing (<code>detection_count</code> 0). The trigger fires on any ultrasonic energy above a level, whatever a model makes of it (prior art: WURB-2026 above 17 kHz at −50 dBFS; AudioMoth's amplitude and frequency triggers), so a later model can look again at every call above that level; the model check keeps what the trigger missed. The worker records per recording the highest threshold at which the trigger would still have fired (<code>activity_db</code>) and the band it listened to (<code>trigger_min_frequency_hz</code>), so the rows tell, without audio, what any other threshold would have kept.</li>
+<li><strong>Only the ultrasonic raw file, for now.</strong> The 48 kHz streams (the RØDE, the UltraMic's processed track) have no energy trigger in the audible band yet; until one exists, they always go up, opted in or not. A trigger there would let the same opt-in cover them, judged by that trigger and BirdNET together.</li>
+<li><strong>The audible trigger takes the bat worker's form.</strong> BirdNET's <code>done</code> entry in <code>analysis_state.birdnet</code> gains <code>audible_activity</code> (bool: the trigger fired), <code>activity_db</code> (the highest threshold at which it would still have fired) and <code>trigger_min_frequency_hz</code> / <code>trigger_max_frequency_hz</code> (the band it listened to), beside its <code>detection_count</code>; the bat worker's entry carries <code>ultrasonic_activity</code>, <code>activity_db</code>, <code>trigger_min_frequency_hz</code> and <code>detection_count</code>. Once the fields exist, a 48 kHz file of an opted-in microphone is left out on <code>state = done</code>, <code>audible_activity</code> false and <code>detection_count</code> 0, and on nothing else.</li>
+<li><strong>Unknown is not silent.</strong> A file of an opted-in microphone waits for the bat analysis up to <code>analysis_wait_h</code> (default 24 h) after its start. A failed analysis, or none past the wait (no entry, or only a claim: the worker is down), sends the file up: a fault in the worker must not release exactly the recordings it could not judge. With the bat module switched off, nothing is judged and everything goes up. Microphones without the opt-in never wait.</li>
+<li><strong>The opt-in is for the archive only.</strong> A released file stays in the station's ring buffer until the Janitor needs the space, like an uploaded one (§2.1).</li>
+<li><strong>Ultrasonic</strong> means a native sample rate above 48 kHz (<code>recordings.sample_rate_hz</code>).</li>
+<li><strong>A microphone without a profile</strong> (<code>microphones.profile_slug</code> is null: a device no profile matched) is archived like any other, under <code>silvasonic/{station}/unprofiled-{hardware_id}/{stream}/{YYYY-MM-DD}/{segment}.flac</code> (<code>{station}</code> as in §2.7). Its recordings are not refused: a recording the archive will not take would wait for Panic. The hardware ID alone keeps two such microphones apart; a profile assigned later starts a new directory, and the old one stays.</li>
+</ul>
+<h3 id="23-what-is-lost-and-what-cannot-be-analysed-again">2.3 What is lost, and what cannot be analysed again<a class="headerlink" href="#23-what-is-lost-and-what-cannot-be-analysed-again" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Kept</th>
+<th>Lost</th>
+<th>Cannot be analysed again</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Local ring buffer</strong></td>
+<td>The last days of every stream, full resolution (~8 on station 1's 1 TB NVMe)</td>
+<td>Everything older that the archive did not take</td>
+<td>— (it is the only copy for its 8 days)</td>
+</tr>
+<tr>
+<td><strong>Archive, default</strong></td>
+<td>Every stream of every microphone</td>
+<td>Nothing, while the target has room</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>Archive, microphone opted in</strong></td>
+<td>Every ultrasonic segment with energy above the trigger level or a detection; every 48 kHz stream</td>
+<td>Ultrasonic segments below the trigger level that the model also passed over</td>
+<td>Quiet and distant calls below the trigger level, if today's model missed them too</td>
+</tr>
+<tr>
+<td><strong>Target full</strong></td>
+<td>What went up before</td>
+<td>Everything the ring buffer drops after that (Panic, §2.1)</td>
+<td>All of it</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Results are not audio and stay on the station.</strong> Detections, rollups and clips stay in the station database whatever the archive takes (<a href="../0037-sqlite-station-database/">ADR-0037</a>); this ADR does not archive them.</li>
+<li><strong>The trigger in winter.</strong> Bats hibernate from about November to March; until then the trigger fires on rain, insects and electronics, at a rate not yet measured outdoors. On synthetic noise the default threshold (16 dB above the noise floor) fires on 0.25 % of the recordings, about 0.17 GB of PCM a day and microphone; at 17 dB on none (bat worker, 2026-12-05).</li>
+<li><strong>The trigger in late summer.</strong> Bush crickets can keep it on for whole nights; an opted-in microphone then saves little on those nights.</li>
+</ul>
+<h3 id="24-the-budget-a-warning-never-a-cut">2.4 The budget: a warning, never a cut<a class="headerlink" href="#24-the-budget-a-warning-never-a-cut" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A budget is a share of the target's capacity.</strong> A station expects to write <code>budget_bytes</code> to the target between <code>budget_start</code> and <code>budget_end</code> (UTC days, the end included). Nothing is deleted on the NAS, so a budget that reset every month would mislead.</li>
+<li><strong>It counts what went up:</strong> the FLAC bytes of every successful upload since <code>budget_start</code> (<code>uploads.size_bytes</code>). Measured ratios and a wrong estimate correct themselves.</li>
+<li><strong>It never pauses or releases anything.</strong> The archive takes every file it wants whatever the budget says. When the target is full, uploads fail; nothing is settled, and the ring buffer's Panic stage (§2.1) is where data is then lost, with an alarm.</li>
+<li><strong>It warns early.</strong> The pace is <code>budget_bytes × (days since budget_start + 1) / days of the period</code>, never more than the budget (the extra day lets the first day start). The station raises a warning while it has used more than that pace allows (it will run out before the end), and another once the budget is used or its period has ended. Before <code>budget_start</code> it says nothing. The owner then makes room on the target, extends the budget, or opts microphones in (§2.2).</li>
+<li><strong>The station says where it stands</strong> in <code>GET /sync</code> (§4) and the Upload Worker's health message: budget, used, the pace's allowance, the phase, and while ahead of the pace the day the budget runs out at the average rate so far. No budget (<code>budget_bytes: null</code>) means no warning.</li>
+<li><strong>Two alarms, warnings both, only while a target is set:</strong> <code>sync.budget_ahead</code> while more is used than the pace allows (<code>params</code>: <code>used_bytes</code>, <code>allowance_bytes</code>, <code>exhausted_on</code>), raised as soon as the pace is passed, so that weeks remain to make room; <code>sync.budget_exhausted</code> once the budget is used or its period has ended (<code>params</code>: <code>used_bytes</code>, <code>budget_bytes</code>, <code>phase</code>).</li>
+</ul>
+<h3 id="241-when-the-target-is-full">2.4.1 When the target is full<a class="headerlink" href="#241-when-the-target-is-full" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The Upload Worker tells a full target from a bad file.</strong> rclone's error names it for most backends (<code>no space left on device</code>, <code>quota exceeded</code>, HTTP 507 <code>insufficient storage</code>); such an attempt is recorded with <code>"kind": "target_full"</code> and ends the batch. OpenSSH's SFTP server reports a full disk only as <code>Failure</code>, so five recordings refused in a row end the batch as well, and their refusals are re-marked <code>"kind": "target_failing"</code>. None of the three counts against a recording: like a connection error, a full target holds back no recording for its six-hour cooldown, and every recording goes up once there is room again.</li>
+<li><strong>The alarms follow the station's disk.</strong> The aborted batch turns the Upload Worker's health to error with the reason (<code>connection_error</code>, <code>target_full</code>, <code>target_failing</code>); <code>GET /sync</code> then says <code>failing</code>, and <code>sync.failing</code> is raised from the first failed attempt after the last success, naming the reason in <code>params.reason</code> (the Upload Worker's word first, else the kind of the newest failed upload). Nothing is settled while it lasts, so the disk fills at the recording rate: <code>storage.warning</code> at 70 % (Housekeeping finds nothing to free), <code>storage.critical</code> at 80 % (Defensive neither). At 90 % Panic deletes the oldest recordings, archived or not, and the data the archive still owed is lost; <code>storage.critical</code> stays raised. A station with a working archive sits at about 70 %, where Housekeeping keeps it, so on a 1 TB disk a full target leaves about two days before Panic, the second of them under <code>storage.critical</code>.</li>
+</ul>
+<h3 id="25-the-numbers-for-the-first-three-months">2.5 The numbers for the first three months<a class="headerlink" href="#25-the-numbers-for-the-first-three-months" title="Permanent link">&para;</a></h3>
+<p>Station 1 as in §1. Station 2's microphone is assumed at <strong>48 kHz, mono, 16 bit</strong> (8.3 GB of PCM a day, FLAC 0.43 to 0.70 like the UltraMic's processed track); if it records two identical channels like the RØDE, take 6.0 GB a day. Ratios of §1, lower and upper end; GB = 10⁹ bytes, TB = 10¹² bytes.</p>
+<table>
+<thead>
+<tr>
+<th>Stream</th>
+<th>GB per day</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UltraMic raw, 384 kHz</td>
+<td>32.5 to 39.8</td>
+</tr>
+<tr>
+<td>UltraMic processed, 48 kHz</td>
+<td>3.6 to 5.8</td>
+</tr>
+<tr>
+<td>RØDE raw, 48 kHz stereo as recorded</td>
+<td>6.0</td>
+</tr>
+<tr>
+<td><strong>Station 1, everything</strong></td>
+<td><strong>42.1 to 51.6</strong></td>
+</tr>
+<tr>
+<td><strong>Station 1, UltraMic opted in, winter</strong></td>
+<td><strong>9.6 to 13.1</strong></td>
+</tr>
+<tr>
+<td><strong>Station 2, one 48 kHz mono microphone</strong></td>
+<td><strong>3.6 to 5.8</strong></td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Both stations</th>
+<th>GB per day</th>
+<th>90 days</th>
+<th>Days until 2 TB are full</th>
+<th>Days until 3 TB are full</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Everything archived</td>
+<td>45.7 to 57.4</td>
+<td>4.1 to 5.2 TB</td>
+<td>35 to 44</td>
+<td>52 to 66</td>
+</tr>
+<tr>
+<td>UltraMic opted in, winter</td>
+<td>13.1 to 18.9</td>
+<td>1.2 to 1.7 TB</td>
+<td>106 to 153</td>
+<td>159 to 229</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The opted-in row:</strong> the UltraMic's processed track and the RØDE as above (9.6 to 11.8 GB), plus the raw files the trigger keeps: none, up to one in twenty segments of a sixteen-hour winter night (39.8 × 16/24 × 0.05 = 1.3 GB). On synthetic noise the trigger kept 0.25 % (0.17 GB a day, §2.3); the outdoor rate is the unknown. Station 2 has no ultrasonic microphone, so the opt-in changes nothing there.</li>
+<li><strong>Everything archived does not fit the NAS.</strong> 2–3 TB are free for both stations: full after five to nine weeks, and after that the stations lose what their ring buffers drop. Either the target grows, or station 1's UltraMic is opted in, which keeps both stations within 2 TB for the winter.</li>
+<li><strong>In summer</strong> the trigger fires on bats and bush crickets. At worst it fires on every segment of a short (eight-hour) night, and the UltraMic's raw file adds 13.3 GB a day, about twice the winter total of the opted-in row.</li>
+<li><strong>Recording the RØDE as mono</strong> (its two channels are identical, §1) would save 2 GB a day per station; that is the Recorder's business.</li>
+<li>With everything archived, station 1 uploads 3.9 to 4.8 Mbit/s on average; the default limit of 1 MiB/s (<code>bandwidth_limit_bytes_per_s</code>) carries about twice that, so a three-day backlog takes about three days to catch up. The house LAN carries far more; the limit is a setting.</li>
+<li>Uploading one 10 s segment at a time means about 26,000 files per station and day, one SSH connection each. Whether that holds on the NAS is to be measured before 2027-01-01; bundles of an hour (<a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> §2.4) stay deferred until it fails.</li>
+</ul>
+<h3 id="26-hardware-floor-as-far-as-measured">2.6 Hardware floor (as far as measured)<a class="headerlink" href="#26-hardware-floor-as-far-as-measured" title="Permanent link">&para;</a></h3>
+<p><em>Answered 2026-12-06 by <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>:</em> the reference station is a Raspberry Pi 5 with 4 GB and a 256 GB endurance SD card; a Raspberry Pi 5 with 8 GB and an NVMe is the larger configuration. The open questions below are decided there; the figures stay as measured.</p>
+<ul>
+<li><strong>NVMe, measured.</strong> The measurement device writes about 120 GB a day, 88 GB of it audio. Its rated endurance against that volume is open.</li>
+<li><strong>RAM, measured once.</strong> Limited to 2 GB, the stack ran five minutes with a stand-in for the bat model, without a kill or a lost segment. A run of hours and the real models are open, so the smallest RAM is not decided.</li>
+<li><strong>SD card for a 48 kHz station: open.</strong> Station 2 may be one. The storage rule needs nothing new for it: the thresholds are shares of the file system, the ring buffer and settling work as on an NVMe, and the Janitor ran on an SD card in Housekeeping and Panic (§2.1). What changes, and what is not measured:<ul>
+<li><strong>Days in the ring buffer.</strong> One 48 kHz mono microphone writes 8.3 GB of PCM a day. A 128 GB card holds about 11 days at 70 % and 14 at 90 %, less what the system, its images and the database take, which costs recordings one for one (§2.1). From the 70 % a working archive keeps it at to Panic are about three days, so a target that is down or full costs data after three days; on a 64 GB card after one and a half.</li>
+<li><strong>Endurance.</strong> 8.3 GB of audio a day plus the database's commits and WAL checkpoints on the same card. Whether a card lasts a year of that is not measured; a high-endurance card is the least to start with.</li>
+<li><strong>No ultrasonic microphone on a card.</strong> 66.4 GB of PCM a day fill a 128 GB card to 90 % in under two days.</li>
+<li>~~Until it is measured, ADR-0015 stands: NVMe only. A station on a card is a deviation from it that Kyell decides.~~ Decided by <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>: a card is the reference station's medium.</li>
+</ul>
+</li>
+</ul>
+<h3 id="27-the-target-the-nas-over-sftp">2.7 The target: the NAS over SFTP<a class="headerlink" href="#27-the-target-the-nas-over-sftp" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The archive is storage-agnostic.</strong> It is one rclone remote of any type the station supports (<code>silvasonic.core.schemas.cloud_sync</code>: WebDAV such as Nextcloud, SFTP, S3); nothing in the Upload Worker, the budget or the remote path knows which. The NAS is the target of the first two stations because it is in the house and has room, not a dependency: everything below that names DSM is setup for this one target. A fleet (<a href="../0038-connection-classes-and-upload-path/">ADR-0038</a>) sets each station's target itself, and object storage with a write-only key per station prefix (S3) is its intended target.</li>
+<li><strong>The house NAS is a Synology DS920+ on the home LAN; the stations reach it over SFTP</strong>, rclone's <code>sftp</code> backend, which the station already supports (<code>SFTPConfig</code>).<ul>
+<li>DSM serves SFTP itself; nothing has to be installed on the NAS.</li>
+<li>The connection is encrypted and authenticated, in the LAN today and through the tailnet when a station moves away from the house.</li>
+<li>DSM confines an SFTP user to the shares it may use, so a station sees its own share and nothing of the family's data.</li>
+</ul>
+</li>
+<li><strong>One NAS user per station</strong>, with read and write on one share <code>silvasonic</code> and nothing else. The share carries a quota: it protects the rest of the NAS, the family's data. A station that reaches it gets failed uploads and keeps its files until Panic (§2.1); its budget (§2.4) warns before that, if set a little below the quota.</li>
+<li><strong>The password lives on the station and on the NAS only.</strong> It is the station's own device password, like a laptop's app password: named after the station in DSM, revoked by deleting that NAS user, and kept in no password manager and no file on another machine.<ul>
+<li><strong>How it gets there, until the interface can set it:</strong> the owner creates the NAS user, logs in to the station over SSH and writes the four variables <code>SILVASONIC_CLOUD_REMOTE_TYPE=sftp</code>, <code>_URL=sftp://&lt;NAS address&gt;</code>, <code>_USER</code>, <code>_PASS</code> into the station's <code>.env</code>. At its next start the Controller's Cloud-Sync seeder stores user and password Fernet-encrypted in the <code>sync</code> section (AS-IS for WebDAV; this ADR adds SFTP) and switches upload on.</li>
+<li><strong>Then the four lines go again.</strong> The database keeps the target, and the seeder leaves it alone while the variables are absent. The password then exists only encrypted, with the key beside it in <code>.env</code>: no protection against someone who has the disk, but no plaintext in a file that a backup or a support bundle copies.</li>
+<li><strong>Not through the provisioning playbook.</strong> Its variables live in an inventory on the control machine, which would put the password into a file there.</li>
+<li><strong>Later:</strong> <code>PUT /sync/target</code> of the Station API (<a href="../0032-api-first-station-contract/">ADR-0032</a>) sets the same from the interface.</li>
+</ul>
+</li>
+<li><strong>rclone options for DSM:</strong> <code>shell_type = none</code>, because a DSM user without shell access cannot run <code>md5sum</code> and rclone would otherwise probe for it. Without a hash, <code>--checksum</code> compares sizes.</li>
+<li><strong>A password, not a key.</strong> A key pair the station makes itself would mean no secret is ever typed. DSM does not offer it for a user that is not an administrator: Synology documents key login for administrators only (<a href="https://kb.synology.com/en-uk/DSM/tutorial/How_to_log_in_to_DSM_with_key_pairs_as_admin_or_root_permission_via_SSH_on_computers">KB</a>), and for any other user it takes the user home service, an <code>authorized_keys</code> file placed and given strict modes through an administrator's shell, and in some reports a changed <code>sshd_config</code> that a DSM update can reset (community guides, not verified on this NAS). The house's other machine that writes to the NAS, brain's backup mirror, logs in with a password as well (<code>home_network</code> repository, NETWORK.md §4.1). Revisit when the target is no longer DSM.</li>
+<li><strong>Not yet: the host key.</strong> rclone checks it only against a <code>known_hosts_file</code>, and it has no "trust on first use": pinning it means the owner runs <code>ssh-keyscan &lt;NAS address&gt;</code> once and hands the line to the station, a fifth variable for the seeder. In the home LAN that step buys little; it comes before the first station outside the house.</li>
+<li><strong>The station's folder is its ID</strong> (<em>amended 2026-12-06</em>). <code>{station}</code> in the remote path is the last 12 hex digits of <code>station.id</code>, for example <code>silvasonic/0123456789ab/…</code>, and the name is not in the path:<ul>
+<li>A name is not unique: two stations left at the default name would write into one folder, and a rename in the archive is the only repair once files are there.</li>
+<li>The name can change (<code>PATCH /station</code>), and a path built from it would split one station's archive into two folders.</li>
+<li>A name with nothing left to slug would leave the path part empty.</li>
+<li>The digits are the last group of the UUID's canonical form, random bits of the UUIDv7 (<a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>). The leading digits are its creation time, and two stations set up in the same minute would share them.</li>
+<li>Whoever browses the archive tells the stations apart by the place each writes to: one NAS user per station, named after the station. <code>GET /station</code> gives the ID.</li>
+<li>A station without <code>station.id</code> uploads nothing.</li>
+<li>No station had uploaded before this change, so no archive has an old folder to move.</li>
+</ul>
+</li>
+<li><strong>Not yet: delete protection.</strong> The station may delete on its share. Without snapshots on the NAS (not installed) a station can empty its own share, and the loss is accepted.</li>
+</ul>
+<h3 id="28-settings">2.8 Settings<a class="headerlink" href="#28-settings" title="Permanent link">&para;</a></h3>
+<p>The <code>sync</code> section gets an <code>archive</code> object. Every field has a default.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>release_silent</code></td>
+<td><code>[]</code></td>
+<td>Hardware IDs of microphones whose silent ultrasonic raw files stay out of the archive (§2.2)</td>
+</tr>
+<tr>
+<td><code>analysis_wait_h</code></td>
+<td><code>24</code></td>
+<td>How long a raw ultrasonic file of such a microphone waits for the bat analysis</td>
+</tr>
+<tr>
+<td><code>budget_bytes</code></td>
+<td><code>null</code></td>
+<td>No budget, no warning</td>
+</tr>
+<tr>
+<td><code>budget_start</code>, <code>budget_end</code></td>
+<td><code>null</code></td>
+<td>The period, UTC days, the end included; required with a budget</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Three archive classes with a pausing budget</strong> (the first accepted version, 2026-12-05): Rejected by Kyell the same day. Class a sent an ultrasonic raw file only on bat activity, class b one 48 kHz track per segment (the RØDE's, replacing the UltraMic's own), class c a tenth of every hour of the ultrasonic band; a budget paused c, then b, when the pace ran short. It fitted 2 TB but dropped data by default, and made one microphone stand in for another.</li>
+<li><strong>Keep only what the model flags</strong> (acoupi from a score of 0.4, SPARROW from 0.80): Rejected. The archive would then hold only what one model saw, and its misses could never be looked at again; the opt-in needs the energy trigger and the model to agree (§2.2).</li>
+<li><strong>A fixed duty cycle or time sample</strong> (acoupi 3 s of 10 s; a tenth of every hour): Rejected as a default, because it drops data. It may come back as an opt-in beside <code>release_silent</code>.</li>
+<li><strong>A budget that pauses or releases:</strong> Rejected (§2.4). It hides a shortage as missing data instead of raising it.</li>
+<li><strong>A budget per month:</strong> Rejected. The NAS keeps what it receives, so a monthly reset misleads (§2.4).</li>
+<li><strong>SMB to the NAS:</strong> Rejected. It works in the LAN and the station needs no mount for it (rclone's <code>smb</code> backend), but encryption is optional, and over the tailnet it is the wrong protocol.</li>
+<li><strong>WebDAV to the NAS:</strong> Rejected. It needs DSM's WebDAV package and a certificate the station trusts. WebDAV stays a target type for Nextcloud.</li>
+<li><strong>S3 on the NAS (MinIO or Garage in a container):</strong> Deferred to the fleet. Only S3 gives the write-only credential per station prefix that <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> asks for, but the NAS runs no containers today.</li>
+<li><strong>Deleting the ultrasonic raw file first and keeping the 48 kHz files locally longer:</strong> Deferred. It would keep months of the audible band on the station, but the Janitor would need a second deletion rule per file.</li>
+</ul>
+<h2 id="4-consequences">4. Consequences<a class="headerlink" href="#4-consequences" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Positive:</strong><ul>
+<li>By default nothing is lost while the target has room: every microphone's every stream goes up, lossless.</li>
+<li>The Janitor's rules do not change: a released recording is settled like an uploaded one.</li>
+<li>A shortage shows up as a warning before it costs data, not as data quietly left out.</li>
+</ul>
+</li>
+<li><strong>Negative:</strong><ul>
+<li>Archiving everything needs 4.1 to 5.2 TB for both stations a quarter (§2.5); the NAS has 2–3 TB. Until the target grows or station 1's UltraMic is opted in, the stations lose what their ring buffers drop after five to nine weeks.</li>
+<li>An opted-in microphone's archive is only as complete as the trigger's recall below its level; <code>activity_db</code> makes that countable.</li>
+<li>The remote path gains the stream (<code>…/{profile}-{hardware_id}/{stream}/{YYYY-MM-DD}/{file}.flac</code>), because a raw and a processed file share a name. A microphone without a profile is filed as <code>unprofiled-{hardware_id}</code> (§2.2). The station's folder ends in its short ID (§2.7).</li>
+</ul>
+</li>
+<li><strong>Schema (<a href="../0039-schema-migrations/">ADR-0039</a>, in the baseline before the v0.9.0 tag):</strong> <code>uploads.stream</code> (<code>raw</code> | <code>processed</code>), nullable for the rows before it; the <code>archive</code> object in every <code>sync</code> row.</li>
+<li><strong>API:</strong> <code>GET /sync</code> says whether an archive exists (<code>target_state</code>: <code>off</code>, <code>no_target</code>, <code>set</code>; the count of waiting recordings is null unless <code>set</code>) and carries <code>archive</code>: budget, used, the pace's allowance, the phase (<code>none</code> = no budget, <code>not_started</code>, <code>running</code>, <code>ahead_of_pace</code>, <code>exhausted</code>, <code>ended</code>), the period and <code>exhausted_on</code>, by the same <code>silvasonic.core.archive.budget_state</code> the Upload Worker paces itself by. <code>state</code> gains no value: a full target is <code>failing</code>. Alarms <code>sync.budget_ahead</code> and <code>sync.budget_exhausted</code> (§2.4); <code>sync.failing</code> names its reason (§2.4.1). <code>GET /storage</code> carries <code>held_for_archive_bytes</code>, the local bytes the archive still owes and Housekeeping and Defensive may not delete (0 unless <code>target_state</code> is <code>set</code>). <code>analysis.lagging</code> follows <code>analysis_wait_h</code>: half of it, never less than 30 minutes.</li>
+<li><strong>Decided (Kyell, 2026-12-05, revised the same day):</strong><ol>
+<li>Every microphone archives every stream it records; none stands in for another, and no time sample replaces data.</li>
+<li>The budget only warns, early and at its end; it never pauses or releases.</li>
+<li>Leaving silent recordings out is an opt-in per microphone, for the archive only, and needs the energy trigger and the models to agree. It covers the ultrasonic raw file now and the 48 kHz streams once an audible trigger exists.</li>
+<li>The RØDE's two identical channels (<code>config/profiles/rode_nt_usb.yml</code>: <code>channels: 2</code>, an ALSA constraint) are the Recorder's business; the archive sends what was recorded.</li>
+<li>A budget for the two house stations (2027-01-01 to 2027-03-31) is set at station setup through <code>SILVASONIC_ARCHIVE_BUDGET_BYTES</code>, <code>_START</code> and <code>_END</code> in the station's <code>.env</code>, which the Controller's seeder writes into the <code>archive</code> object at every start. They are no secret and may come from the provisioning inventory. Like the target's variables they win while present; once the Station API can change the budget, the setup leaves them out. Its size follows from the target's free space.</li>
+</ol>
+</li>
+<li><strong>Changed on acceptance:</strong> <code>services/processor/README.md</code> (Upload Worker, Janitor), ADR-0011 §6 (settled instead of uploaded), ADR-0038 §2.2 (this is the collection policy of a station without a fleet), <code>docs/user_stories/cloud_sync.md</code>. <code>docs/api/openapi.yaml</code> follows with the Station API.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

@@ -15,21 +15,25 @@
         <link rel="canonical" href="https://docs.silvasonic.de/adr/0031-runtime-tuning-snapshot-refresh/">
       
       
+        <link rel="prev" href="../0030-logging-cadence-and-stats/">
+      
+      
+        <link rel="next" href="../0032-api-first-station-contract/">
       
       
         
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
-        <title>ADR-0031: Runtime Tuning via DB Snapshot Refresh - Silvasonic</title>
+        <title>ADR-0031: Runtime Tuning Snapshot Refresh - Silvasonic</title>
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
       
 
@@ -102,7 +106,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ADR-0031: Runtime Tuning via DB Snapshot Refresh
+              ADR-0031: Runtime Tuning Snapshot Refresh
             
           </span>
         </div>
@@ -329,6 +333,33 @@
   
   
   
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
     
     
     
@@ -338,10 +369,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
         
           
-          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
             
   
   
@@ -359,8 +390,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -482,6 +513,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -504,10 +591,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
         
           
-          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
             
   
   
@@ -525,8 +612,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_6">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -579,6 +666,34 @@
     
   
     Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
   
 
     
@@ -655,34 +770,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/web_mock/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Web-Mock Service
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../../services/processor/" class="md-nav__link">
         
   
@@ -719,6 +806,34 @@
     
   
     Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
   
 
     
@@ -823,6 +938,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../services/icecast/" class="md-nav__link">
         
   
@@ -907,14 +1050,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/batdetect/" class="md-nav__link">
+      <a href="../../services/bats/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    BatDetect Service
+    Bats Service
   
 
     
@@ -956,39 +1099,21 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-    
-      
-      
+              
+                
   
   
   
   
-    
-    
-    
-    
-    
-    <li class="md-nav__item md-nav__item--nested">
-      
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
         
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
-        
-          
-          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
-            
   
   
   <span class="md-ellipsis">
     
   
-    Deployment
+    Fleet-Agent Service
   
 
     
@@ -996,19 +1121,11 @@
   
   
 
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_7">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Deployment
+      </a>
+    </li>
   
 
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
+              
             
               
                 
@@ -1017,14 +1134,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../deployment/" class="md-nav__link">
+      <a href="../../services/fleet/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Overview
+    Fleet Server
   
 
     
@@ -1070,7 +1187,7 @@
   <span class="md-ellipsis">
     
   
-    ADRs
+    Deployment
   
 
     
@@ -1083,6 +1200,118 @@
         
         <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
           <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1764,6 +1993,841 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-field-classification" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1. Field Classification
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-the-snapshot-refresh-pattern" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2. The Snapshot Refresh Pattern
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-infrastructure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3. Infrastructure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-relationship-to-adr-0013" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4. Relationship to ADR-0013
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-field-classification-matrix" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5. Field Classification Matrix
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2.5. Field Classification Matrix">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#birdnet-settings-sections-birdnet-station" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BirdNET (settings sections: birdnet, station)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#processor-settings-section-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Processor (settings section: storage)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#uploadworker-settings-sections-sync-station" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        UploadWorker (settings sections: sync, station)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1786,10 +2850,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1807,8 +2871,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1993,6 +3057,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
         
   
@@ -2001,6 +3121,34 @@
     
   
     Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
   
 
     
@@ -2049,6 +3197,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
@@ -2057,6 +3261,146 @@
     
   
     Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
   
 
     
@@ -2105,6 +3449,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../development/milestones/_template/" class="md-nav__link">
         
   
@@ -2113,6 +3485,34 @@
     
   
     Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
   
 
     
@@ -2210,6 +3610,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2232,10 +3688,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -2253,8 +3709,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2355,14 +3811,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/batdetect/" class="md-nav__link">
+      <a href="../../user_stories/bats/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    BatDetect
+    Bats
   
 
     
@@ -2503,6 +3959,62 @@
     
   
     Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
   
 
     
@@ -2683,10 +4195,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#birdnet-system_config-keys-birdnet-system" class="md-nav__link">
+  <a href="#birdnet-settings-sections-birdnet-station" class="md-nav__link">
     <span class="md-ellipsis">
       
-        BirdNET (system_config keys: birdnet, system)
+        BirdNET (settings sections: birdnet, station)
       
     </span>
   </a>
@@ -2694,10 +4206,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#processor-system_config-key-processor" class="md-nav__link">
+  <a href="#processor-settings-section-storage" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Processor (system_config key: processor)
+        Processor (settings section: storage)
       
     </span>
   </a>
@@ -2705,10 +4217,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#uploadworker-system_config-keys-cloud_sync-system" class="md-nav__link">
+  <a href="#uploadworker-settings-sections-sync-station" class="md-nav__link">
     <span class="md-ellipsis">
       
-        UploadWorker (system_config keys: cloud_sync, system)
+        UploadWorker (settings sections: sync, station)
       
     </span>
   </a>
@@ -2773,7 +4285,7 @@
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>Silvasonic's Tier 2 containers were originally designed as <strong>strictly immutable</strong> (ADR-0013): all configuration is injected at launch time, and any change requires a container restart via the Controller.</p>
-<p>While this model is correct for <strong>lifecycle orchestration</strong> (starting, stopping, resource limits), it forces unnecessary restarts for <strong>domain tuning parameters</strong> — values like BirdNET's <code>confidence_threshold</code> or the Janitor's disk thresholds that are pure post-processing filters with no impact on container resources.</p>
+<p>While this model is correct for <strong>lifecycle orchestration</strong> (starting, stopping, resource limits), it forces unnecessary restarts for <strong>domain tuning parameters</strong> — values like BirdNET's <code>min_confidence</code> or the Janitor's disk thresholds that are pure post-processing filters with no impact on container resources.</p>
 <p>Users expect a responsive "Mischpult" (mixing console) experience: adjust a threshold in the Web-Interface, see the effect within seconds — without the Controller restarting a container and interrupting in-progress work.</p>
 <h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
 <p><strong>We chose:</strong> A three-tier field classification with worker-owned DB polling at safe loop boundaries.</p>
@@ -2792,27 +4304,27 @@
 <tr>
 <td><strong>Operational Immutable</strong></td>
 <td>Requires container restart</td>
-<td>Controller (via <code>managed_services</code>)</td>
-<td><code>threads</code>, model path, container mounts, QoS limits</td>
+<td>Controller (via <code>modules</code>)</td>
+<td><code>thread_count</code>, model path, container mounts, QoS limits</td>
 </tr>
 <tr>
 <td><strong>Domain Mutable (Snapshot)</strong></td>
 <td>Reloaded at next loop boundary</td>
 <td>Worker (self-polling)</td>
-<td><code>confidence_threshold</code>, <code>sensitivity</code>, <code>overlap</code>, <code>processing_order</code>, Janitor thresholds, <code>indexer_poll_interval</code></td>
+<td><code>min_confidence</code>, <code>sensitivity</code>, <code>overlap_s</code>, <code>processing_order</code>, Janitor thresholds, <code>index_interval_s</code></td>
 </tr>
 <tr>
 <td><strong>Domain Mutable (Snapshot + Recompute)</strong></td>
 <td>Reloaded + triggers derived state recalculation</td>
 <td>Worker (self-polling)</td>
-<td><code>system.latitude</code>, <code>system.longitude</code> → species mask recompute</td>
+<td><code>station.latitude</code>, <code>station.longitude</code> → species mask recompute</td>
 </tr>
 </tbody>
 </table>
 <h3 id="22-the-snapshot-refresh-pattern">2.2. The Snapshot Refresh Pattern<a class="headerlink" href="#22-the-snapshot-refresh-pattern" title="Permanent link">&para;</a></h3>
-<p>Workers poll their relevant <code>system_config</code> rows at the <strong>top of each outer-loop iteration</strong>, before claiming the next work item:</p>
+<p>Workers poll their relevant <code>settings</code> rows at the <strong>top of each outer-loop iteration</strong>, before claiming the next work item:</p>
 <ol>
-<li><code>SELECT key, updated_at FROM system_config WHERE key IN (...)</code> — lightweight index-only scan.</li>
+<li><code>SELECT section, updated_at FROM settings WHERE section IN (...)</code> — lightweight index-only scan.</li>
 <li>Compare <code>updated_at</code> against a local cache (<code>_config_updated_at</code>).</li>
 <li><strong>If changed:</strong> Call <code>load_config()</code> to re-parse the JSONB blob via Pydantic.</li>
 <li><strong>If unchanged:</strong> No-op. No log output, no Pydantic parsing, minimal overhead.</li>
@@ -2823,10 +4335,10 @@
 -  The Controller remains <strong>ignorant</strong> of domain parameter changes.</p>
 <h3 id="23-infrastructure">2.3. Infrastructure<a class="headerlink" href="#23-infrastructure" title="Permanent link">&para;</a></h3>
 <p>The <code>SilvaService</code> base class provides:
-- <code>_config_keys: list[str]</code> — declared by subclasses to specify which <code>system_config</code> keys to monitor.
+- <code>_config_sections: list[str]</code> — declared by subclasses to specify which <code>settings</code> sections to monitor.
 - <code>_config_updated_at: dict[str, datetime]</code> — staleness cache.
 - <code>_refresh_config()</code> — the polling method, called by workers at loop boundaries.</p>
-<p>Subclasses that do not declare <code>_config_keys</code> (e.g. Recorder, which has no DB access) incur zero overhead — <code>_refresh_config()</code> returns immediately.</p>
+<p>Subclasses that do not declare <code>_config_sections</code> (e.g. Recorder, which has no DB access) incur zero overhead — <code>_refresh_config()</code> returns immediately.</p>
 <h3 id="24-relationship-to-adr-0013">2.4. Relationship to ADR-0013<a class="headerlink" href="#24-relationship-to-adr-0013" title="Permanent link">&para;</a></h3>
 <p>ADR-0013's immutability doctrine is preserved in its entirety for <strong>lifecycle orchestration</strong>. This ADR adds a complementary layer for <strong>domain tuning</strong> that does not involve the Controller at all.</p>
 <table>
@@ -2841,26 +4353,26 @@
 <tbody>
 <tr>
 <td>Lifecycle toggle (<code>enabled</code>)</td>
-<td><code>managed_services</code></td>
+<td><code>modules</code></td>
 <td>Controller → start/stop container</td>
 <td>Yes (Redis nudge)</td>
 </tr>
 <tr>
 <td>Domain tuning (thresholds, sensitivity)</td>
-<td><code>system_config</code></td>
+<td><code>settings</code></td>
 <td>Worker → self-polling at loop boundary</td>
 <td>No</td>
 </tr>
 <tr>
-<td>Operational config (threads, model)</td>
-<td><code>system_config</code></td>
+<td>Operational config (thread_count, model)</td>
+<td><code>settings</code></td>
 <td>Requires restart via Controller</td>
 <td>Yes</td>
 </tr>
 </tbody>
 </table>
 <h3 id="25-field-classification-matrix">2.5. Field Classification Matrix<a class="headerlink" href="#25-field-classification-matrix" title="Permanent link">&para;</a></h3>
-<h4 id="birdnet-system_config-keys-birdnet-system">BirdNET (<code>system_config</code> keys: <code>birdnet</code>, <code>system</code>)<a class="headerlink" href="#birdnet-system_config-keys-birdnet-system" title="Permanent link">&para;</a></h4>
+<h4 id="birdnet-settings-sections-birdnet-station">BirdNET (<code>settings</code> sections: <code>birdnet</code>, <code>station</code>)<a class="headerlink" href="#birdnet-settings-sections-birdnet-station" title="Permanent link">&para;</a></h4>
 <table>
 <thead>
 <tr>
@@ -2871,7 +4383,7 @@
 </thead>
 <tbody>
 <tr>
-<td><code>confidence_threshold</code></td>
+<td><code>min_confidence</code></td>
 <td>Snapshot</td>
 <td>Post-processing float comparison</td>
 </tr>
@@ -2881,7 +4393,7 @@
 <td>Sigmoid parameter</td>
 </tr>
 <tr>
-<td><code>overlap</code></td>
+<td><code>overlap_s</code></td>
 <td>Snapshot</td>
 <td>Frame slide rate</td>
 </tr>
@@ -2891,23 +4403,23 @@
 <td>SQL <code>ORDER BY</code> direction</td>
 </tr>
 <tr>
-<td><code>system.latitude</code></td>
+<td><code>station.latitude</code></td>
 <td>Snapshot + Recompute</td>
 <td>Triggers <code>_get_allowed_species_mask()</code></td>
 </tr>
 <tr>
-<td><code>system.longitude</code></td>
+<td><code>station.longitude</code></td>
 <td>Snapshot + Recompute</td>
 <td>Triggers <code>_get_allowed_species_mask()</code></td>
 </tr>
 <tr>
-<td><code>threads</code></td>
+<td><code>thread_count</code></td>
 <td>Operational Immutable</td>
 <td>TFLite Interpreter C++ allocation</td>
 </tr>
 </tbody>
 </table>
-<h4 id="processor-system_config-key-processor">Processor (<code>system_config</code> key: <code>processor</code>)<a class="headerlink" href="#processor-system_config-key-processor" title="Permanent link">&para;</a></h4>
+<h4 id="processor-settings-section-storage">Processor (<code>settings</code> section: <code>storage</code>)<a class="headerlink" href="#processor-settings-section-storage" title="Permanent link">&para;</a></h4>
 <table>
 <thead>
 <tr>
@@ -2918,38 +4430,38 @@
 </thead>
 <tbody>
 <tr>
-<td><code>janitor_threshold_warning</code></td>
+<td><code>warning_percent</code></td>
 <td>Snapshot</td>
 <td>Float comparison in <code>evaluate_mode()</code></td>
 </tr>
 <tr>
-<td><code>janitor_threshold_critical</code></td>
+<td><code>critical_percent</code></td>
 <td>Snapshot</td>
 <td>Float comparison</td>
 </tr>
 <tr>
-<td><code>janitor_threshold_emergency</code></td>
+<td><code>emergency_percent</code></td>
 <td>Snapshot</td>
 <td>Float comparison</td>
 </tr>
 <tr>
-<td><code>janitor_batch_size</code></td>
+<td><code>cleanup_batch_files</code></td>
 <td>Snapshot</td>
-<td>SQL <code>LIMIT</code> clause</td>
+<td>SQL <code>LIMIT</code> clause of one deletion batch</td>
 </tr>
 <tr>
-<td><code>janitor_interval_seconds</code></td>
+<td><code>cleanup_interval_s</code></td>
 <td>Snapshot</td>
-<td>Sleep timing + <code>_janitor_every_n</code> recompute</td>
+<td>Compared with the time since the last Janitor cycle began</td>
 </tr>
 <tr>
-<td><code>indexer_poll_interval</code></td>
+<td><code>index_interval_s</code></td>
 <td>Snapshot</td>
 <td>Sleep duration</td>
 </tr>
 </tbody>
 </table>
-<h4 id="uploadworker-system_config-keys-cloud_sync-system">UploadWorker (<code>system_config</code> keys: <code>cloud_sync</code>, <code>system</code>)<a class="headerlink" href="#uploadworker-system_config-keys-cloud_sync-system" title="Permanent link">&para;</a></h4>
+<h4 id="uploadworker-settings-sections-sync-station">UploadWorker (<code>settings</code> sections: <code>sync</code>, <code>station</code>)<a class="headerlink" href="#uploadworker-settings-sections-sync-station" title="Permanent link">&para;</a></h4>
 <p>All fields are Snapshot. The UploadWorker already implements this pattern natively via <code>_fetch_config()</code> per loop iteration (predates this ADR).</p>
 <h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
 <ul>
@@ -2969,10 +4481,10 @@
 </ul>
 </li>
 <li><strong>Negative:</strong><ul>
-<li>Workers must declare <code>_config_keys</code> — one line per subclass.</li>
-<li><code>SystemConfig.updated_at</code> requires <code>onupdate=</code> — silent timestamp drift if forgotten.</li>
+<li>Workers must declare <code>_config_sections</code> — one line per subclass.</li>
+<li><code>SettingsSection.updated_at</code> requires <code>onupdate=</code> — silent timestamp drift if forgotten.</li>
 <li>Debugging requires awareness that config can change between loop iterations.</li>
-<li>Operational Immutable fields (e.g. <code>threads</code>) update in <code>self.birdnet_config</code> but have no runtime effect until restart — potentially confusing without documentation.</li>
+<li>Operational Immutable fields (e.g. <code>thread_count</code>) update in <code>self.birdnet_config</code> but have no runtime effect until restart — potentially confusing without documentation.</li>
 </ul>
 </li>
 </ul>
@@ -3025,10 +4537,10 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
