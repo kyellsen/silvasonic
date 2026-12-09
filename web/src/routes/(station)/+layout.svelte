@@ -5,8 +5,10 @@
 // one counterpart: head, tab bar, bottom sheet, mini player. The page itself
 // stays where it is when the shells change, and page, range and selection are
 // kept. The root layout renders it only in front of a station (mode.svelte.ts).
+import LoaderCircle from "@lucide/svelte/icons/loader-circle";
 import X from "@lucide/svelte/icons/x";
 import { onMount, type Snippet } from "svelte";
+import { auth } from "#lib/auth/session.svelte.ts";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { setPageZone } from "#lib/components/zone.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -29,7 +31,7 @@ import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import TabBar from "#lib/shell/TabBar.svelte";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
-import { afterNavigate } from "$app/navigation";
+import { afterNavigate, goto } from "$app/navigation";
 import { page } from "$app/state";
 
 let { children }: { children: Snippet } = $props();
@@ -37,17 +39,37 @@ let { children }: { children: Snippet } = $props();
 let entry = $derived(entryOf(page.url.pathname));
 let area = $derived(entry?.area ?? "silvasonic");
 let title = $derived(entry ? `${entry.label()} · Silvasonic` : "Silvasonic");
+let shellReady = $derived(!auth.setupRequired && (!auth.active || auth.status === "authenticated"));
 
 // Times below are told in the range's zone, the station's (range.svelte.ts).
 setPageZone(() => range.zone);
 
 onMount(() => {
-  const stop = station.start();
   const clock = setInterval(() => range.tick(), 60_000);
-  return () => {
-    stop();
-    clearInterval(clock);
-  };
+  return () => clearInterval(clock);
+});
+
+// Gate station routes on setup and authentication before starting station reads.
+$effect(() => {
+  if (auth.setupRequired) {
+    void goto("/setup", { replaceState: true });
+    return;
+  }
+  if (!auth.active) return;
+  if (auth.status === "unknown") {
+    void auth.check();
+    return;
+  }
+  if (auth.status === "unauthenticated") {
+    const next = `${page.url.pathname}${page.url.search}`;
+    const target = next && next !== "/" ? `/login?next=${encodeURIComponent(next)}` : "/login";
+    void goto(target, { replaceState: true });
+  }
+});
+
+$effect(() => {
+  if (!shellReady) return;
+  return station.start();
 });
 
 // Leaving the page clears the selection and closes the drawer (§3, §4); a
@@ -91,8 +113,17 @@ function onkeydown(event: KeyboardEvent): void {
 <svelte:window {onkeydown} />
 
 {#key i18n.locale}
-  <div
-    class="flex h-dvh flex-col overflow-hidden"
+  {#if !shellReady}
+    <main
+      class="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-muted-foreground"
+      data-testid="auth-loading"
+    >
+      <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+      <p role="status">{m.state_loading()}</p>
+    </main>
+  {:else}
+    <div
+      class="flex h-dvh flex-col overflow-hidden"
     data-area={area}
     data-shell={viewport.wide ? "wide" : "phone"}
   >
@@ -166,4 +197,5 @@ function onkeydown(event: KeyboardEvent): void {
     </Sheet>
   {/if}
   <CommandPalette />
+  {/if}
 {/key}

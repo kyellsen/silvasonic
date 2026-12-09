@@ -26,6 +26,7 @@ import { onMount } from "svelte";
 import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
@@ -75,7 +76,7 @@ const known = new Query<Schemas["KnownWifiNetworkPage"]>({ within: REFRESH_MS })
 const scan = new Query<Schemas["VisibleWifiNetworkPage"]>();
 
 /** Whether the station takes changes; until `GET /info` says so, it does not. */
-let writable = $derived(station.info.data?.writes_enabled === true);
+let writable = $derived(auth.can("admin"));
 /** The station's time zone, from which the country is proposed; never the browser's. */
 let zone = $derived(station.identity.data?.timezone ?? null);
 

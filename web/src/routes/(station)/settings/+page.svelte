@@ -12,6 +12,7 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -40,7 +41,7 @@ const OPTION =
 const settings = new Query<Schemas["Settings"]>();
 let editing = $state<WritableSection | null>(null);
 
-let writable = $derived(station.info.data?.writes_enabled === true);
+let writable = $derived(auth.can("admin"));
 
 // A station known to have no time zone: the upload window counts in UTC then.
 let zoneless = $derived(

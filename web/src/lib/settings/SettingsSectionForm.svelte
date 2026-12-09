@@ -6,6 +6,7 @@
 import { onMount, tick } from "svelte";
 import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
@@ -64,7 +65,7 @@ let sending = $state(false);
 let question = $state<Question | null>(null);
 let formEl = $state<HTMLFormElement | null>(null);
 
-let writable = $derived(station.info.data?.writes_enabled === true);
+let writable = $derived(auth.can("admin"));
 let specs = $derived(SECTION_FIELDS[section]);
 let reading = $derived(base ? patchOfSection(section, base, draft) : null);
 let dirty = $derived(base !== null && isDirtySection(section, base, draft));
