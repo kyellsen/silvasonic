@@ -12,18 +12,19 @@
 
 ## Overview
 
-v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9.0 that records, analyses and shows its data without a cloud, runs unattended for months, is operated through its interface on site or remotely through Tailscale, and is updated with a way back. Every feature it needs lands in v0.9.0 to v0.14.0; this milestone adds no feature. It proves the station on real hardware and documents it.
+v1.0.0 is the functional MVP: a station on the reference hardware ([ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md)) that records, analyses birds and bats and shows its data without a cloud, runs unattended for months as native systemd units, is operated through its interface on site or optionally remotely through Tailscale, and updates itself safely via signed RAUC A/B images ([ADR-0044](../../adr/0044-rollout-and-updates.md)). Every feature it needs lands in v0.9.0 to v0.15.0 (executed in the order v0.10/v0.11 → v0.13 → v0.14 → v0.12 → v0.15); this milestone adds no feature. It proves the station on real hardware and documents it.
 
 ### Prerequisites (must be completed first)
 
-| Milestone   | Feature                                            |
-| ----------- | -------------------------------------------------- |
-| **v0.9.0**  | Station Data Foundation (schema, SQLite, migrations) |
-| **v0.10.0** | Station API with authentication and roles          |
-| **v0.11.0** | Web-Interface (Svelte)                             |
-| **v0.12.0** | Secure Access (HTTPS, Tailscale)                   |
-| **v0.13.0** | Supervisor                                         |
-| **v0.14.0** | Rollout & Updates                                  |
+| Milestone   | Feature                                                          |
+| ----------- | ---------------------------------------------------------------- |
+| **v0.9.0**  | Station Data Foundation (schema, SQLite, migrations)             |
+| **v0.10.0** | Station API with authentication and three extensible roles       |
+| **v0.11.0** | Web-Interface (Svelte)                                           |
+| **v0.13.0** | Supervisor (native systemd units, Redis and containers retired)  |
+| **v0.14.0** | Rollout & Updates (RAUC A/B OS image, ADR-0044)                  |
+| **v0.12.0** | Secure Access (native HTTPS, optional Tailscale)                 |
+| **v0.15.0** | Bats & BirdNET+ V3.0 (permissive default models, ADR-0046)       |
 
 ---
 
@@ -38,7 +39,7 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 - [ ] Storage health monitoring per storage class (ADR-0040): SMART for SSD, wear and error counters for SD cards where available
 - [ ] Power-loss recovery: unclean shutdown → clean restart, no corrupt database or segment
 - [ ] 72-hour soak test for memory leaks
-- [ ] Every service recovers from a database lock timeout (ADR-0030), and from a Redis outage if ADR-0041 keeps Redis
+- [ ] Every service recovers from a database lock timeout (ADR-0030)
 - [ ] Dead-letter queue for failed uploads
 - [ ] Measure the OOM order on the Pi: the Recorder is the last service killed (ADR-0020 §2.3)
 
@@ -53,9 +54,8 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 - [ ] Review all environment variables for secrets exposure
 - [ ] Scan shipped images and packages for known vulnerabilities (Trivy or Grype) in CI
 - [ ] Review the Recorder's device access (ADR-0007) against fewer rights; no change that risks recording. The Controller is no longer privileged after v0.13.0
-- [ ] Review Redis access, if ADR-0041 keeps Redis
 - [x] Decide on the BirdNET model licence (CC BY-NC-SA 4.0) for stations that are sold: licence, alternative model, or user-installed model. Decided on 2026-12-02 in ADR-0046: BirdNET+ V3.0 (Apache-2.0) and BSG-BAT (CC BY 4.0) by default, non-commercial models only as an operator's download
-- [ ] Silvasonic's own licence, in the direction of ADR-0046 (permissive by default). Check every incorporated component `LICENCE` lists: on 2026-12-02 no code from BirdNET-Pi was found in the repository, and BirdNET V2.4 leaves the default image once V3.0 is measured (v0.9.0)
+- [ ] Silvasonic's own licence reconciled across `LICENCE`, `README.md` (currently cites Apache-2.0) and ADR-0046 (permissive by default) before shipping devices to external or commercial users. Check every incorporated component `LICENCE` lists: on 2026-12-02 no code from BirdNET-Pi was found in the repository, and BirdNET V2.4 leaves the default image once V3.0 is measured (v0.15.0)
 - [ ] Image licences of the species enrichment (Wikipedia, CC BY-SA): attribution shown wherever an image is shown
 - [ ] Licences of the shipped binaries, FFmpeg builds included
 
@@ -96,6 +96,6 @@ v1.0.0 is the functional MVP: a station on the reference hardware chosen in v0.9
 | BatDetect inference                    | v1.3.0         |
 | Metadata export                        | v1.4.0         |
 | Metered uplinks (ADR-0038)             | v1.5.0         |
-| Fleet server, multi-station dashboard  | post-v1.0.0    |
+| Fleet Stage 2: public Hetzner VM, OIDC ("Arbo-ID"), multi-org tenancy | post-v1.0.0 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)) |
 
 > **Note:** The former Phase 2, "Configuration Architecture Review", is resolved: `config/` sits at the repository root. Per-station configuration moved to v0.13.0 and settings schema evolution to v0.9.0. Supervision moved to v0.13.0, installation and updates to v0.14.0; forced password change and roles to v0.10.0; HTTPS to v0.12.0.

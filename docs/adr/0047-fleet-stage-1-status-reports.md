@@ -1,6 +1,6 @@
 # ADR-0047: Fleet Stage 1 — Stations Report Their Status
 
-> **Status:** Accepted • **Date:** 2026-12-05 • **Accepted by Kyell on 2026-12-06,** with the Console reachable from the tailnet only and the server on `brain` as a Podman Quadlet (§4); the other questions of §4 and the station's critical alerts (§2.6) stay open • **Decides what [ADR-0034](0034-authentication-and-authorization.md) and [ADR-0038](0038-connection-classes-and-upload-path.md) left open:** how a station proves its identity to a fleet server
+> **Status:** Accepted • **Date:** 2026-12-05 • **Accepted by Kyell on 2026-12-06** (Console from tailnet only, server on `brain` as Podman Quadlet); **updated 2026-12-09** (station critical alerts forwarded as Phase 6b, alarm channel `ntfy` + e-mail; outside watcher remains open) • **Decides what [ADR-0034](0034-authentication-and-authorization.md) and [ADR-0038](0038-connection-classes-and-upload-path.md) left open:** how a station proves its identity to a fleet server • **Stage 2 public fleet identity & tenancy:** [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)
 
 ## 1. Context & Problem
 
@@ -102,7 +102,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 *   **One message when an alarm is raised and one when it is resolved.** The second says how long it lasted and, from `dropped_count` and the uptime, whether the station kept running. A report is judged when it arrives, so the second message follows the station's return within seconds.
 *   **The alerts are the record of what was disturbed when.** Every raise is a row of its own and stays after it is resolved, with what ended it and how long it lasted. A station keeps no history of its own alerts.
 *   **The server's own outage is not a station's silence.** After a start it waits one full silence period before it judges anyone. An alarm raised before the restart holds through that wait: the restart neither ends it nor tells it a second time.
-*   **Proposed by the roadmap session, for Kyell to accept: a station's own critical alerts are sent too.** A report carries the station's alerts (§2.1). For each one whose `severity` is `critical` the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as the last step of stage 1, after the Fleet-Agent. A condition is recognised across reports by `alert_id` (station, code, subject) of `silvasonic.core.schemas.alerts`; the row the server keeps has its own id, as every occurrence does.
+*   **Station critical alerts are forwarded (decided by Kyell on 2026-12-09).** A report carries the station's alerts (§2.1). For each one whose `severity` is `critical` the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as Phase 6b of stage 1, after the Fleet-Agent. A condition is recognised across reports by `alert_id` (station, code, subject) of `silvasonic.core.schemas.alerts`; the row the server keeps has its own id, as every occurrence does.
 *   **Everything else is shown, not sent:** an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station `degraded` in the Console. Stage 1 sends no message for them. The same holds for a microphone that has never written a segment: there is no time to measure its silence from, so its recording state shows and no alarm is raised.
 *   **Channel.** Messages leave through one interface whose channels are configured, not coded: Apprise (BSD-2-Clause, pure Python), where a channel is one URL. A message counts as sent when one channel took it. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.
 *   **A server that is down raises no alarm.** Something outside the server's machine has to poll `GET /api/v1/health`. For a server on a VM, Home Assistant on the house's `brain` is at hand: the house watches the server, the server watches the house. For a server on `brain` itself, the place chosen in §2.7, the watcher stands outside the house; which one is open (§4).
@@ -194,23 +194,23 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
     *   When the Station API authenticates (ADR-0034), the fleet-agent needs a `viewer` token that no person had to create. ADR-0034 says only a signed-in person creates one; it needs a provision for the station's own services.
 *   **Not in this stage:** results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain ([ADR-0035](0035-https-and-certificates.md)); repeated reminders and acknowledging an alert.
 
-### Decided by Kyell on 2026-12-06
+### Decided by Kyell (2026-12-06 & 2026-12-09)
 
-| Question | Decision |
-| --- | --- |
-| This ADR | Accepted |
-| Access to the Console in stage 1 | The second listener from the tailnet only, with no public address; the public listener is the server's one path for stations |
-| Where the server runs | On `brain`, as a Podman Quadlet |
+| Question | Decision | Date |
+| --- | --- | --- |
+| This ADR | Accepted | 2026-12-06 |
+| Access to the Console in stage 1 | The second listener from the tailnet only, with no public address; the public listener is the server's one path for stations | 2026-12-06 |
+| Where the server runs in stage 1 | On `brain`, as a Podman Quadlet (public Hetzner VM deferred to Stage 2 / [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)) | 2026-12-06 |
+| A station's own critical alerts are sent (§2.6) | Yes, built as Phase 6b of the milestone | 2026-12-09 |
+| Alarm channel | `ntfy` for push, e-mail as the second channel | 2026-12-09 |
 
 ### Open: Kyell decides
 
-Until he does, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; the critical alerts are not built, no channel is configured and no watcher stands.
+Until he does, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; no outside watcher stands yet.
 
 | Question | Recommended | Alternatives |
 | --- | --- | --- |
-| A station's own critical alerts are sent (§2.6) | yes, built as Phase 6b of the milestone | shown in the Console only |
-| Alarm channel | ntfy for push, e-mail as the second channel | one of the two alone; the others of §3 |
-| The outside watcher of the server on `brain` (§2.6) | not proposed yet | — |
+| The outside watcher of the server on `brain` (§2.6) | external healthcheck / uptime monitor polling `GET /api/v1/health` | — |
 | Silence period | 15 minutes, for the station and for a microphone | 5 minutes (more false alarms from router restarts), 60 minutes |
 | Location on the server | two decimals | none; one decimal (about 11 km); exact |
 | Report interval | 60 s | 5 minutes: a twelfth of the traffic, and "last contact" goes stale |
