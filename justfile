@@ -101,6 +101,10 @@ ci:
 pr *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/pr.py {{args}}
 
+# ⚡ Fast single-service arm64 deploy to the desk test Pi (0 s recording gap)
+deploy-dev *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/deploy_dev.py {{args}}
+
 # ==============================================================================
 # TESTING
 # ==============================================================================
