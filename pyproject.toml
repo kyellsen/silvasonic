@@ -16,6 +16,7 @@ dependencies = [
     "silvasonic-api",
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
+    "silvasonic-network-helper",
 ]
 
 [tool.uv.workspace]
@@ -45,6 +46,7 @@ silvasonic-bats = { workspace = true }
 silvasonic-api = { workspace = true }
 silvasonic-fleet = { workspace = true }
 silvasonic-fleet-agent = { workspace = true }
+silvasonic-network-helper = { workspace = true }
 silvasonic-test-utils = { workspace = true }
 
 
