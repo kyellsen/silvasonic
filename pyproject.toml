@@ -57,7 +57,6 @@ dev = [
     # -- Code Quality & Formatting --
     "beautysh>=6.4.2",
     "djlint>=1.36.4",
-    "pre-commit>=4.0.0",
     "pip-audit>=2.7.0",
     "rich>=13.0.0",               # Pretty logging in interactive dev terminals (not needed in prod containers)
     "ruff>=0.8.0",
@@ -65,6 +64,10 @@ dev = [
     # findings between releases, so an upgrade is a commit of its own.
     "ty==1.2.0",
     "yamlfix>=1.19.1",
+    # Audits .github/ (workflows, Dependabot) in the gate, offline. Pinned to a
+    # minor range: a minor release adds audits, and a new finding on an
+    # unchanged workflow is no reason the commit caused.
+    "zizmor>=1.32,<1.33",
 
     # -- Testing Core --
     "httpx>=0.27.0",            # Modern async HTTP client (replaces requests)

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Checks the commit message against Conventional Commits 1.0.0, with the type
+# list and header rules of @commitlint/config-conventional, in plain bash.
+#
+# Versioned here instead of in .git/hooks so it survives a fresh clone;
+# 'just install-hooks' points core.hooksPath at this directory.
+#
+# No PATH line here on purpose -- this hook is plain bash and coreutils, so it
+# works in a non-login shell without reaching into the Homebrew tree.
+set -euo pipefail
+
+MSG_FILE="$1"
+
+TYPES="build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test"
+MAX_HEADER=100
+GUIDE="https://www.conventionalcommits.org/en/v1.0.0/"
+
+# Strip comments and everything below the --- >8 --- scissors line that
+# 'git commit --verbose' appends, then take the first non-empty line.
+BODY="$(sed -e '/^# ------------------------ >8 ------------------------$/,$d' \
+            -e '/^#/d' "$MSG_FILE")"
+SUBJECT="$(printf '%s\n' "$BODY" | grep -m1 -v '^[[:space:]]*$' || true)"
+
+# git generates these itself; they are not ours to format.
+case "$SUBJECT" in
+    Merge\ *|Revert\ *|fixup!\ *|squash!\ *|amend!\ *) exit 0 ;;
+esac
+
+# An empty message aborts the commit anyway -- let git say so in its own words.
+[ -n "$SUBJECT" ] || exit 0
+
+errors=()
+
+if [[ "$SUBJECT" =~ ^($TYPES)\!\( ]]; then
+    errors+=("the '!' belongs AFTER the scope: 'refactor(config)!: ...', not 'refactor!(config): ...'
+    Why: every changelog parser reads it there. The wrong form parses as an
+    ordinary commit, so the breaking change vanishes silently.")
+elif ! [[ "$SUBJECT" =~ ^($TYPES)(\([a-z0-9._/-]+\))?\!?:\  ]]; then
+    errors+=("does not start with '<type>(<scope>): ' or '<type>: '
+    Allowed types: ${TYPES//|/, }")
+fi
+
+if [ "${#SUBJECT}" -gt "$MAX_HEADER" ]; then
+    errors+=("the first line is ${#SUBJECT} characters, the limit is $MAX_HEADER")
+fi
+
+if [[ "$SUBJECT" =~ \.$ ]]; then
+    errors+=("subject ends with a full stop")
+fi
+
+if [[ "$SUBJECT" =~ :\ [A-Z][a-z] ]]; then
+    errors+=("subject starts with a capital letter -- use the imperative lowercase form")
+fi
+
+# The second line must be blank when a body follows.
+SECOND="$(printf '%s\n' "$BODY" | sed -n '2p')"
+THIRD_ON="$(printf '%s\n' "$BODY" | sed -n '3,$p' | grep -c '[^[:space:]]' || true)"
+if [ -n "$SECOND" ] && [ "$THIRD_ON" -gt 0 ]; then
+    errors+=("no blank line between subject and body")
+fi
+
+[ "${#errors[@]}" -eq 0 ] && exit 0
+
+printf '\n\033[1;31m✗ Commit message rejected\033[0m\n\n'
+printf '  \033[2m%s\033[0m\n\n' "$SUBJECT"
+for e in "${errors[@]}"; do
+    printf '  \033[31m•\033[0m %s\n' "$e"
+done
+printf '\n  The convention: \033[1m%s\033[0m\n' "$GUIDE"
+printf '  Your message is kept -- reuse it with:\n'
+printf '    \033[1mgit commit -e -F .git/COMMIT_EDITMSG\033[0m\n\n'
+
+exit 1

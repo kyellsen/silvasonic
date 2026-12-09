@@ -53,4 +53,10 @@ class TestFleetImageWorkflow:
         assert (_ROOT / "services" / "fleet" / "Containerfile").is_file()
 
     def test_it_may_write_packages_and_nothing_else(self) -> None:
-        assert _workflow()["permissions"] == {"contents": "read", "packages": "write"}
+        workflow = _workflow()
+        assert workflow["permissions"] == {}
+        assert workflow["jobs"]["build"]["permissions"] == {
+            "contents": "read",
+            "packages": "write",
+        }
+        assert workflow["jobs"]["manifest"]["permissions"] == {"packages": "write"}
