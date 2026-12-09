@@ -23,6 +23,7 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
 
 let { microphone: selected }: { microphone: Schemas["Microphone"] } = $props();
 
@@ -42,6 +43,7 @@ let stale = $derived(station.microphones.stale);
 let past = $derived(stale !== null || listed === null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
+let writable = $derived(station.info.data?.writes_enabled === true);
 
 function time(value: string | null | undefined): string | null {
   return value ? formatDateTime(new Date(value), i18n.locale, range.zone) : null;
@@ -101,6 +103,10 @@ function time(value: string | null | undefined): string | null {
       },
     ]}
   />
+
+  {#if writable && listed !== null}
+    <MicrophoneForm microphoneId={microphone.id} />
+  {/if}
 
   <section>
     <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>
