@@ -175,6 +175,11 @@ class EventHub:
                 stream.put(entry.frame)
         return event
 
+    @property
+    def stream_count(self) -> int:
+        """Number of currently open event streams."""
+        return len(self._streams)
+
     def recent(self) -> list[EventEntry]:
         """Return retained events, newest first."""
         return list(reversed(self._entries))

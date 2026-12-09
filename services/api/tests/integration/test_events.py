@@ -119,14 +119,19 @@ class TestEventsFeedAndStream:
         e2 = hub.publish("recording.deleted", data={"n": 2}, time=T0 + timedelta(seconds=1))
         hub.publish("alert.raised", severity="warning", time=T0 + timedelta(seconds=2))
 
-        loop = asyncio.get_running_loop()
+        async def close_once_opened() -> None:
+            while hub.stream_count == 0:
+                await asyncio.sleep(0.005)
+            hub.end_streams()
 
         # Reconnect with Last-Event-ID=e1 and type=recording. -> replays e2 only
-        loop.call_later(0.05, hub.end_streams)
-        response = await http.get(
-            "/api/v1/events/stream",
-            params={"type": "recording."},
-            headers={"Last-Event-ID": str(e1.id)},
+        response, _ = await asyncio.gather(
+            http.get(
+                "/api/v1/events/stream",
+                params={"type": "recording."},
+                headers={"Last-Event-ID": str(e1.id)},
+            ),
+            close_once_opened(),
         )
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
@@ -139,10 +144,12 @@ class TestEventsFeedAndStream:
         assert parsed["id"] == str(e2.id)
 
         # Unknown Last-Event-ID -> emits stream.reset
-        loop.call_later(0.05, hub.end_streams)
-        reset_response = await http.get(
-            "/api/v1/events/stream",
-            headers={"Last-Event-ID": "0193f1c2-0000-7000-8000-000000000000"},
+        reset_response, _ = await asyncio.gather(
+            http.get(
+                "/api/v1/events/stream",
+                headers={"Last-Event-ID": "0193f1c2-0000-7000-8000-000000000000"},
+            ),
+            close_once_opened(),
         )
         assert reset_response.status_code == 200
         assert "event: stream.reset" in reset_response.text.splitlines()
