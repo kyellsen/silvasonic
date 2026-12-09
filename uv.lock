@@ -14,6 +14,7 @@ members = [
     "silvasonic-db-viewer",
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
+    "silvasonic-network-helper",
     "silvasonic-processor",
     "silvasonic-recorder",
     "silvasonic-test-utils",
@@ -2117,6 +2118,7 @@ dependencies = [
     { name = "silvasonic-db-viewer" },
     { name = "silvasonic-fleet" },
     { name = "silvasonic-fleet-agent" },
+    { name = "silvasonic-network-helper" },
     { name = "silvasonic-processor" },
     { name = "silvasonic-recorder" },
 ]
@@ -2169,6 +2171,7 @@ requires-dist = [
     { name = "silvasonic-db-viewer", editable = "services/db-viewer" },
     { name = "silvasonic-fleet", editable = "services/fleet" },
     { name = "silvasonic-fleet-agent", editable = "services/fleet-agent" },
+    { name = "silvasonic-network-helper", editable = "services/network-helper" },
     { name = "silvasonic-processor", editable = "services/processor" },
     { name = "silvasonic-recorder", editable = "services/recorder" },
 ]
@@ -2412,6 +2415,16 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "silvasonic-core", editable = "packages/core" },
 ]
+
+[[package]]
+name = "silvasonic-network-helper"
+source = { editable = "services/network-helper" }
+dependencies = [
+    { name = "silvasonic-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
 
 [[package]]
 name = "silvasonic-processor"

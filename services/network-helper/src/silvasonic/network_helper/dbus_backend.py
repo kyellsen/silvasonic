@@ -1,0 +1,882 @@
+"""D-Bus NetworkManager backend for the host network helper (ADR-0048).
+
+Talks directly to NetworkManager over the system D-Bus — never via ``nmcli``
+subprocesses — so Wi-Fi passwords never appear in ``/proc`` or command lines.
+All secrets are written as system-owned (``psk-flags = 0``) and never logged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import re
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from ipaddress import IPv4Address
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+import structlog
+from pydantic import SecretStr
+from silvasonic.core.schemas import network
+from silvasonic.network_helper.backend import (
+    BackendInternalError,
+    NetworkManagerUnavailableError,
+    ProfileNotFoundError,
+    RadioState,
+    TrialResult,
+)
+
+log = structlog.get_logger()
+
+# --- NetworkManager D-Bus coordinates --------------------------------------------
+
+NM_BUS_NAME: Final = "org.freedesktop.NetworkManager"
+NM_OBJECT_PATH: Final = "/org/freedesktop/NetworkManager"
+NM_SETTINGS_PATH: Final = "/org/freedesktop/NetworkManager/Settings"
+
+NM_IFACE: Final = "org.freedesktop.NetworkManager"
+NM_SETTINGS_IFACE: Final = "org.freedesktop.NetworkManager.Settings"
+NM_CONNECTION_IFACE: Final = "org.freedesktop.NetworkManager.Settings.Connection"
+NM_DEVICE_IFACE: Final = "org.freedesktop.NetworkManager.Device"
+NM_DEVICE_WIRELESS_IFACE: Final = "org.freedesktop.NetworkManager.Device.Wireless"
+NM_AP_IFACE: Final = "org.freedesktop.NetworkManager.AccessPoint"
+NM_ACTIVE_CONN_IFACE: Final = "org.freedesktop.NetworkManager.Connection.Active"
+NM_IP4_CONFIG_IFACE: Final = "org.freedesktop.NetworkManager.IP4Config"
+
+# --- NetworkManager enum / bitflag constants -------------------------------------
+
+NM_DEVICE_TYPE_ETHERNET: Final = 1
+NM_DEVICE_TYPE_WIFI: Final = 2
+
+NM_DEVICE_STATE_ACTIVATED: Final = 100
+NM_DEVICE_STATE_FAILED: Final = 120
+NM_DEVICE_STATE_DISCONNECTED: Final = 30
+
+NM_DEVICE_STATE_REASON_NO_SECRETS: Final = 7
+NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT: Final = 8
+NM_DEVICE_STATE_REASON_SSID_NOT_FOUND: Final = 53
+NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE: Final = 5
+NM_DEVICE_STATE_REASON_DHCP_FAILED: Final = 16
+
+NM_CHECKPOINT_CREATE_FLAG_NONE: Final = 0x00
+NM_CHECKPOINT_CREATE_FLAG_DELETE_NEW_CONNECTIONS: Final = 0x02
+
+NM_METERED_YES: Final = 1
+NM_METERED_GUESS_YES: Final = 3
+
+NM_802_11_AP_FLAGS_PRIVACY: Final = 0x01
+NM_802_11_AP_SEC_KEY_MGMT_PSK: Final = 0x100
+NM_802_11_AP_SEC_KEY_MGMT_802_1X: Final = 0x200
+NM_802_11_AP_SEC_KEY_MGMT_SAE: Final = 0x400
+
+_COUNTRY_RE: Final = re.compile(r"^[A-Z]{2}$")
+_POLL_INTERVAL_S: Final = 0.5
+
+
+# --- Pure translation helpers (100 % unit-testable) ------------------------------
+
+
+def decode_ssid(raw: bytes | bytearray | Sequence[int] | str) -> str:
+    """Decode a NetworkManager SSID byte array to UTF-8, replacing invalid bytes with U+FFFD."""
+    if isinstance(raw, str):
+        return raw
+    data = bytes(raw)
+    return data.decode("utf-8", errors="replace")
+
+
+def frequency_to_band(freq_mhz: int) -> str:
+    """Map an 802.11 channel frequency in MHz to the contract's ``WifiBand`` enum."""
+    if 2400 <= freq_mhz <= 2500:
+        return "2.4ghz"
+    if 4900 <= freq_mhz <= 5900:
+        return "5ghz"
+    if 5925 <= freq_mhz <= 7125:
+        return "6ghz"
+    return "5ghz" if freq_mhz > 2500 else "2.4ghz"
+
+
+def classify_ap_security(flags: int, wpa_flags: int, rsn_flags: int) -> str:
+    """Classify an access point's security flags into ``WifiSecurity``."""
+    combined = wpa_flags | rsn_flags
+    if combined & NM_802_11_AP_SEC_KEY_MGMT_802_1X:
+        return "enterprise"
+    if combined & (NM_802_11_AP_SEC_KEY_MGMT_PSK | NM_802_11_AP_SEC_KEY_MGMT_SAE):
+        return "personal"
+    if (flags & NM_802_11_AP_FLAGS_PRIVACY) or combined:
+        return "other"
+    return "open"
+
+
+def normalize_country(raw: str | None) -> str | None:
+    """Normalize an OS regulatory country code; ``"00"`` or blank becomes ``None``."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().upper()
+    if not cleaned or cleaned == "00":
+        return None
+    return cleaned if _COUNTRY_RE.fullmatch(cleaned) else None
+
+
+def is_wifi_client_profile(settings: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Return True iff ``settings`` represents a Wi-Fi client (infrastructure) profile.
+
+    Refuses Ethernet, VPN, bridge, and setup AP (``mode="ap"``) profiles.
+    """
+    conn = settings.get("connection")
+    if not isinstance(conn, Mapping) or conn.get("type") != "802-11-wireless":
+        return False
+    wireless = settings.get("802-11-wireless")
+    if not isinstance(wireless, Mapping):
+        return False
+    mode = wireless.get("mode")
+    return mode in (None, "", "infrastructure")
+
+
+def profile_has_password(settings: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Return True iff the NetworkManager profile carries a Wi-Fi security section."""
+    sec = settings.get("802-11-wireless-security")
+    if not isinstance(sec, Mapping):
+        return False
+    key_mgmt = sec.get("key-mgmt")
+    return bool(key_mgmt) and key_mgmt != "none"
+
+
+def build_wifi_profile_settings(
+    *,
+    ssid: str,
+    password: SecretStr | None,
+    hidden: bool,
+    priority: int,
+    profile_uuid: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build a NetworkManager ``a{sa{sv}}`` settings dictionary for a Wi-Fi client profile.
+
+    When ``password`` is provided, it is placed in ``802-11-wireless-security``
+    with ``key-mgmt = "wpa-psk"`` and ``psk-flags = 0`` (system-owned secret
+    stored in NetworkManager's root-only keyfile, ADR-0048 §2.3).
+    """
+    conn_uuid = profile_uuid or str(uuid.uuid4())
+    settings: dict[str, dict[str, Any]] = {
+        "connection": {
+            "id": ssid,
+            "uuid": conn_uuid,
+            "type": "802-11-wireless",
+            "autoconnect": True,
+            "autoconnect-priority": priority,
+        },
+        "802-11-wireless": {
+            "ssid": ssid.encode("utf-8"),
+            "mode": "infrastructure",
+            "hidden": hidden,
+        },
+        "ipv4": {"method": "auto"},
+        "ipv6": {"method": "auto"},
+    }
+    if password is not None:
+        settings["802-11-wireless-security"] = {
+            "key-mgmt": "wpa-psk",
+            "psk": password.get_secret_value(),
+            "psk-flags": 0,
+        }
+    return settings
+
+
+def map_failure_reason(nm_reason: int) -> str:
+    """Map a NetworkManager device state reason code to a ``WifiTrial.reason`` value."""
+    if nm_reason in (
+        NM_DEVICE_STATE_REASON_NO_SECRETS,
+        NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT,
+    ):
+        return "wrong_password"
+    if nm_reason == NM_DEVICE_STATE_REASON_SSID_NOT_FOUND:
+        return "not_in_reach"
+    if nm_reason in (
+        NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE,
+        NM_DEVICE_STATE_REASON_DHCP_FAILED,
+    ):
+        return "no_address"
+    return "timeout"
+
+
+# --- Regulatory country storage abstraction --------------------------------------
+
+
+class CountryStore(Protocol):
+    """Reads and writes the host's Wi-Fi regulatory country outside NetworkManager."""
+
+    async def get_country(self) -> str | None:
+        """Read the current regulatory country, or ``None`` if unset (``00``)."""
+        ...
+
+    async def set_country(self, country: str) -> None:
+        """Persist the regulatory country (ISO 3166-1 alpha-2)."""
+        ...
+
+
+@dataclass(slots=True)
+class FileCountryStore:
+    """Simple file-backed regulatory country store (e.g. ``/etc/silvasonic/wifi-country``)."""
+
+    path: Path = Path("/var/lib/silvasonic/network-helper/wifi-country")
+
+    async def get_country(self) -> str | None:
+        """Read the country code from disk if present."""
+        if not self.path.exists():
+            return None
+        try:
+            return normalize_country(self.path.read_text(encoding="utf-8"))
+        except OSError:
+            return None
+
+    async def set_country(self, country: str) -> None:
+        """Write the normalized country code atomically to disk."""
+        normalized = normalize_country(country)
+        if normalized is None:
+            raise BackendInternalError("Invalid regulatory country code")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(f"{normalized}\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+
+# --- Async D-Bus transport protocol ----------------------------------------------
+
+
+class AsyncDBusClient(Protocol):
+    """Minimal async D-Bus transport used by :class:`DBusNetworkManagerBackend`."""
+
+    async def call_method(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        method: str,
+        *args: Any,
+    ) -> Any:
+        """Invoke a D-Bus method and return its unpacked result."""
+        ...
+
+    async def get_property(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        prop: str,
+    ) -> Any:
+        """Read a single D-Bus property."""
+        ...
+
+    async def set_property(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        prop: str,
+        value: Any,
+    ) -> None:
+        """Write a single D-Bus property."""
+        ...
+
+    async def get_all_properties(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+    ) -> dict[str, Any]:
+        """Read all properties on ``interface``."""
+        ...
+
+
+class SystemDBusClient:
+    """Runtime adapter for the host system D-Bus using ``dbus_fast`` if installed.
+
+    Silvasonic's core workspace does not require a D-Bus wheel on developer
+    machines.  On a station host, ``dbus-fast`` is installed in the host
+    environment; when absent, every call raises
+    :class:`NetworkManagerUnavailableError` cleanly.
+    """
+
+    def __init__(self) -> None:
+        """Initialize a lazily connected system bus client."""
+        self._bus: Any | None = None
+
+    async def _connect(self) -> Any:
+        if self._bus is not None:
+            return self._bus
+        try:
+            aio = importlib.import_module("dbus_fast.aio")
+            constants = importlib.import_module("dbus_fast.constants")
+            self._bus = await aio.MessageBus(bus_type=constants.BusType.SYSTEM).connect()
+            return self._bus
+        except Exception as exc:
+            raise NetworkManagerUnavailableError(
+                "System D-Bus is not available on this host"
+            ) from exc
+
+    async def _interface(self, bus_name: str, object_path: str, interface: str) -> Any:
+        bus = await self._connect()
+        try:
+            introspection = await bus.introspect(bus_name, object_path)
+            proxy = bus.get_proxy_object(bus_name, object_path, introspection)
+            return proxy.get_interface(interface)
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+    async def call_method(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        method: str,
+        *args: Any,
+    ) -> Any:
+        """Invoke a NetworkManager D-Bus method."""
+        iface = await self._interface(bus_name, object_path, interface)
+        fn_name = _dbus_to_snake(method)
+        fn = getattr(iface, f"call_{fn_name}")
+        return await fn(*args)
+
+    async def get_property(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        prop: str,
+    ) -> Any:
+        """Read a NetworkManager D-Bus property."""
+        iface = await self._interface(bus_name, object_path, interface)
+        getter = getattr(iface, f"get_{_dbus_to_snake(prop)}")
+        return await getter()
+
+    async def set_property(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        prop: str,
+        value: Any,
+    ) -> None:
+        """Write a NetworkManager D-Bus property."""
+        iface = await self._interface(bus_name, object_path, interface)
+        setter = getattr(iface, f"set_{_dbus_to_snake(prop)}")
+        await setter(value)
+
+    async def get_all_properties(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+    ) -> dict[str, Any]:
+        """Read all properties on a D-Bus interface."""
+        props_iface = await self._interface(
+            bus_name, object_path, "org.freedesktop.DBus.Properties"
+        )
+        raw: dict[str, Any] = await props_iface.call_get_all(interface)
+        return {k: getattr(v, "value", v) for k, v in raw.items()}
+
+
+def _dbus_to_snake(name: str) -> str:
+    """Convert D-Bus PascalCase method/property names to snake_case."""
+    step1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step1).lower()
+
+
+# --- Concrete NetworkManager D-Bus backend ---------------------------------------
+
+
+class DBusNetworkManagerBackend:
+    """NetworkManager backend talking over D-Bus via :class:`AsyncDBusClient`."""
+
+    def __init__(
+        self,
+        dbus: AsyncDBusClient | None = None,
+        country_store: CountryStore | None = None,
+    ) -> None:
+        """Create a D-Bus NetworkManager backend."""
+        self._dbus: AsyncDBusClient = dbus if dbus is not None else SystemDBusClient()
+        self._country_store: CountryStore = (
+            country_store if country_store is not None else FileCountryStore()
+        )
+
+    async def _find_wifi_device(self) -> str | None:
+        """Return the D-Bus object path of the first Wi-Fi device, or ``None``."""
+        try:
+            devices: list[str] = await self._dbus.call_method(
+                NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "GetDevices"
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+        for dev_path in devices:
+            dev_type = await self._dbus.get_property(
+                NM_BUS_NAME, dev_path, NM_DEVICE_IFACE, "DeviceType"
+            )
+            if dev_type == NM_DEVICE_TYPE_WIFI:
+                return dev_path
+        return None
+
+    async def _find_connection_path(self, network_id: str) -> tuple[str, dict[str, dict[str, Any]]]:
+        """Find the D-Bus path and settings of a Wi-Fi client profile by UUID."""
+        try:
+            paths: list[str] = await self._dbus.call_method(
+                NM_BUS_NAME, NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "ListConnections"
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+        for path in paths:
+            settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
+                NM_BUS_NAME, path, NM_CONNECTION_IFACE, "GetSettings"
+            )
+            if not is_wifi_client_profile(settings):
+                continue
+            if settings.get("connection", {}).get("uuid") == network_id:
+                return path, settings
+        raise ProfileNotFoundError()
+
+    async def _active_wifi_uuid(self) -> str | None:
+        """Return the UUID of the currently active Wi-Fi client connection, if any."""
+        active_paths: list[str] = await self._dbus.get_property(
+            NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "ActiveConnections"
+        )
+        for active_path in active_paths:
+            props = await self._dbus.get_all_properties(
+                NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
+            )
+            if props.get("Type") == "802-11-wireless":
+                conn_uuid = props.get("Uuid")
+                if isinstance(conn_uuid, str) and conn_uuid:
+                    return conn_uuid
+        return None
+
+    async def get_radio_state(self) -> RadioState:
+        """Read uplink, Wi-Fi radio, active Wi-Fi link, and Ethernet link status."""
+        try:
+            nm_props = await self._dbus.get_all_properties(NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE)
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+        wifi_enabled = bool(nm_props.get("WirelessEnabled", False))
+        country = await self._country_store.get_country()
+        active_paths: list[str] = list(nm_props.get("ActiveConnections", []))
+
+        uplink: network.NetworkUplink | None = None
+        wifi_link: network.WifiLink | None = None
+        ethernet_up = False
+        access_point_open = False
+
+        for active_path in active_paths:
+            props = await self._dbus.get_all_properties(
+                NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
+            )
+            conn_type = str(props.get("Type", ""))
+            is_default = bool(props.get("Default", False))
+            conn_uuid = str(props.get("Uuid", ""))
+            ip4_path = str(props.get("Ip4Config", "/"))
+            ipv4 = await self._read_ipv4(ip4_path)
+
+            if conn_type == "802-3-ethernet":
+                ethernet_up = True
+                if is_default:
+                    uplink = network.NetworkUplink(
+                        type="ethernet",
+                        connected_at=None,
+                        ipv4_address=ipv4,
+                        metered=False,
+                    )
+            elif conn_type == "802-11-wireless":
+                conn_path = str(props.get("Connection", "/"))
+                mode = await self._read_connection_mode(conn_path)
+                if mode == "ap":
+                    access_point_open = True
+                    continue
+                ssid, signal_pct, band, bitrate = await self._read_wifi_link_metrics(
+                    list(props.get("Devices", []))
+                )
+                wifi_link = network.WifiLink(
+                    network_id=conn_uuid,
+                    ssid=ssid or str(props.get("Id", "")),
+                    connected_at=None,
+                    signal_percent=signal_pct,
+                    band=band,
+                    link_rate_bits_per_s=bitrate,
+                )
+                if is_default:
+                    uplink = network.NetworkUplink(
+                        type="wifi",
+                        connected_at=None,
+                        ipv4_address=ipv4,
+                        metered=False,
+                    )
+
+        radio = network.WifiRadio(
+            enabled=wifi_enabled,
+            country=country,
+            access_point_open=access_point_open,
+            link=wifi_link if wifi_enabled else None,
+        )
+        return RadioState(uplink=uplink, wifi=radio, ethernet_up=ethernet_up)
+
+    async def _read_ipv4(self, ip4_path: str) -> IPv4Address | None:
+        if not ip4_path or ip4_path == "/":
+            return None
+        props = await self._dbus.get_all_properties(NM_BUS_NAME, ip4_path, NM_IP4_CONFIG_IFACE)
+        addr_data = props.get("AddressData", [])
+        if isinstance(addr_data, list) and addr_data:
+            first = addr_data[0]
+            if isinstance(first, Mapping) and isinstance(first.get("address"), str):
+                try:
+                    return IPv4Address(first["address"])
+                except ValueError:
+                    return None
+        return None
+
+    async def _read_connection_mode(self, conn_path: str) -> str:
+        if not conn_path or conn_path == "/":
+            return "infrastructure"
+        settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
+            NM_BUS_NAME, conn_path, NM_CONNECTION_IFACE, "GetSettings"
+        )
+        return str(settings.get("802-11-wireless", {}).get("mode", "infrastructure"))
+
+    async def _read_wifi_link_metrics(
+        self, device_paths: Sequence[str]
+    ) -> tuple[str, int | None, str | None, int | None]:
+        for dev_path in device_paths:
+            props = await self._dbus.get_all_properties(
+                NM_BUS_NAME, dev_path, NM_DEVICE_WIRELESS_IFACE
+            )
+            bitrate_kbps = props.get("Bitrate")
+            bitrate_bps = int(bitrate_kbps) * 1000 if isinstance(bitrate_kbps, int) else None
+            ap_path = str(props.get("ActiveAccessPoint", "/"))
+            if ap_path and ap_path != "/":
+                ap_props = await self._dbus.get_all_properties(NM_BUS_NAME, ap_path, NM_AP_IFACE)
+                ssid = decode_ssid(ap_props.get("Ssid", b""))
+                strength = ap_props.get("Strength")
+                signal_pct = max(0, min(100, int(strength))) if isinstance(strength, int) else None
+                freq = ap_props.get("Frequency")
+                band = frequency_to_band(int(freq)) if isinstance(freq, int) else None
+                return ssid, signal_pct, band, bitrate_bps
+            return "", None, None, bitrate_bps
+        return "", None, None, None
+
+    async def set_wifi_enabled(self, enabled: bool) -> None:
+        """Toggle ``WirelessEnabled`` on NetworkManager."""
+        try:
+            await self._dbus.set_property(
+                NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "WirelessEnabled", enabled
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+    async def set_wifi_country(self, country: str) -> None:
+        """Persist the Wi-Fi regulatory country."""
+        await self._country_store.set_country(country)
+
+    async def scan_wifi(self) -> list[network.VisibleWifiNetwork]:
+        """Request a scan on the Wi-Fi device and return visible non-hidden APs."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            raise BackendInternalError("No Wi-Fi device available")
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME, wifi_dev, NM_DEVICE_WIRELESS_IFACE, "RequestScan", {}
+            )
+            ap_paths: list[str] = await self._dbus.call_method(
+                NM_BUS_NAME, wifi_dev, NM_DEVICE_WIRELESS_IFACE, "GetAllAccessPoints"
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("The scan did not finish") from exc
+
+        known_ssids = {p.ssid for p in await self.list_wifi_profiles()}
+        best_by_ssid: dict[str, network.VisibleWifiNetwork] = {}
+        for ap_path in ap_paths:
+            ap = await self._dbus.get_all_properties(NM_BUS_NAME, ap_path, NM_AP_IFACE)
+            ssid = decode_ssid(ap.get("Ssid", b""))
+            if not ssid:
+                continue  # hidden AP omitted (ADR-0048)
+            strength = max(0, min(100, int(ap.get("Strength", 0))))
+            freq = int(ap.get("Frequency", 2412))
+            sec = classify_ap_security(
+                int(ap.get("Flags", 0)),
+                int(ap.get("WpaFlags", 0)),
+                int(ap.get("RsnFlags", 0)),
+            )
+            candidate = network.VisibleWifiNetwork(
+                ssid=ssid,
+                signal_percent=strength,
+                band=frequency_to_band(freq),
+                security=sec,
+                known=ssid in known_ssids,
+            )
+            prev = best_by_ssid.get(ssid)
+            if prev is None or candidate.signal_percent > prev.signal_percent:
+                best_by_ssid[ssid] = candidate
+        return sorted(best_by_ssid.values(), key=lambda item: item.signal_percent, reverse=True)
+
+    async def list_wifi_profiles(self) -> list[network.KnownWifiNetwork]:
+        """List all Wi-Fi client profiles ordered by priority desc, then timestamp desc."""
+        try:
+            paths: list[str] = await self._dbus.call_method(
+                NM_BUS_NAME, NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "ListConnections"
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+
+        active_uuid = await self._active_wifi_uuid()
+        rows: list[tuple[int, int, network.KnownWifiNetwork]] = []
+        for path in paths:
+            settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
+                NM_BUS_NAME, path, NM_CONNECTION_IFACE, "GetSettings"
+            )
+            if not is_wifi_client_profile(settings):
+                continue
+            conn = settings["connection"]
+            wireless = settings["802-11-wireless"]
+            pid = str(conn.get("uuid", ""))
+            priority = int(conn.get("autoconnect-priority", 0))
+            timestamp = int(conn.get("timestamp", 0))
+            item = network.KnownWifiNetwork(
+                id=pid,
+                ssid=decode_ssid(wireless.get("ssid", b"")),
+                hidden=bool(wireless.get("hidden", False)),
+                priority=max(-999, min(999, priority)),
+                has_password=profile_has_password(settings),
+                active=(pid == active_uuid),
+            )
+            rows.append((priority, timestamp, item))
+        rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        return [row[2] for row in rows]
+
+    async def get_wifi_profile(self, network_id: str) -> network.KnownWifiNetwork:
+        """Return a single Wi-Fi client profile by UUID."""
+        _, settings = await self._find_connection_path(network_id)
+        active_uuid = await self._active_wifi_uuid()
+        conn = settings["connection"]
+        wireless = settings["802-11-wireless"]
+        return network.KnownWifiNetwork(
+            id=network_id,
+            ssid=decode_ssid(wireless.get("ssid", b"")),
+            hidden=bool(wireless.get("hidden", False)),
+            priority=max(-999, min(999, int(conn.get("autoconnect-priority", 0)))),
+            has_password=profile_has_password(settings),
+            active=(network_id == active_uuid),
+        )
+
+    async def add_wifi_profile(
+        self,
+        *,
+        ssid: str,
+        password: SecretStr | None,
+        hidden: bool,
+        priority: int,
+    ) -> network.KnownWifiNetwork:
+        """Create a new Wi-Fi client profile in NetworkManager without activating it."""
+        profile_uuid = str(uuid.uuid4())
+        settings = build_wifi_profile_settings(
+            ssid=ssid,
+            password=password,
+            hidden=hidden,
+            priority=priority,
+            profile_uuid=profile_uuid,
+        )
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME, NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "AddConnection", settings
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not store Wi-Fi profile") from exc
+        return network.KnownWifiNetwork(
+            id=profile_uuid,
+            ssid=ssid,
+            hidden=hidden,
+            priority=priority,
+            has_password=password is not None,
+            active=False,
+        )
+
+    async def update_wifi_profile(
+        self,
+        network_id: str,
+        *,
+        update_password: bool,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Update an existing Wi-Fi client profile in place."""
+        conn_path, settings = await self._find_connection_path(network_id)
+        updated: dict[str, dict[str, Any]] = {
+            section: dict(values) for section, values in settings.items()
+        }
+        if hidden is not None:
+            updated.setdefault("802-11-wireless", {})["hidden"] = hidden
+        if priority is not None:
+            updated.setdefault("connection", {})["autoconnect-priority"] = priority
+        if update_password:
+            if password is None:
+                updated.pop("802-11-wireless-security", None)
+            else:
+                updated["802-11-wireless-security"] = {
+                    "key-mgmt": "wpa-psk",
+                    "psk": password.get_secret_value(),
+                    "psk-flags": 0,
+                }
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME, conn_path, NM_CONNECTION_IFACE, "Update", updated
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not update Wi-Fi profile") from exc
+        active_uuid = await self._active_wifi_uuid()
+        conn = updated["connection"]
+        wireless = updated["802-11-wireless"]
+        return network.KnownWifiNetwork(
+            id=network_id,
+            ssid=decode_ssid(wireless.get("ssid", b"")),
+            hidden=bool(wireless.get("hidden", False)),
+            priority=max(-999, min(999, int(conn.get("autoconnect-priority", 0)))),
+            has_password=profile_has_password(updated),
+            active=(network_id == active_uuid),
+        )
+
+    async def remove_wifi_profile(self, network_id: str) -> None:
+        """Delete a Wi-Fi client profile from NetworkManager."""
+        conn_path, _ = await self._find_connection_path(network_id)
+        try:
+            await self._dbus.call_method(NM_BUS_NAME, conn_path, NM_CONNECTION_IFACE, "Delete")
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not delete Wi-Fi profile") from exc
+
+    async def create_wifi_checkpoint(
+        self,
+        *,
+        rollback_timeout_s: int,
+        delete_new_connections: bool = True,
+    ) -> str:
+        """Create a NetworkManager checkpoint for the Wi-Fi device only."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            raise BackendInternalError("No Wi-Fi device available")
+        flags = (
+            NM_CHECKPOINT_CREATE_FLAG_DELETE_NEW_CONNECTIONS
+            if delete_new_connections
+            else NM_CHECKPOINT_CREATE_FLAG_NONE
+        )
+        try:
+            checkpoint_path: str = await self._dbus.call_method(
+                NM_BUS_NAME,
+                NM_OBJECT_PATH,
+                NM_IFACE,
+                "CheckpointCreate",
+                [wifi_dev],
+                rollback_timeout_s,
+                flags,
+            )
+            return checkpoint_path
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not create NetworkManager checkpoint") from exc
+
+    async def destroy_checkpoint(self, checkpoint_id: str) -> None:
+        """Destroy (commit) a NetworkManager checkpoint."""
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "CheckpointDestroy", checkpoint_id
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not destroy NetworkManager checkpoint") from exc
+
+    async def rollback_checkpoint(self, checkpoint_id: str) -> None:
+        """Explicitly roll back a NetworkManager checkpoint."""
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "CheckpointRollback", checkpoint_id
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not roll back NetworkManager checkpoint") from exc
+
+    async def activate_wifi_profile(self, network_id: str) -> None:
+        """Activate a Wi-Fi client profile on the Wi-Fi device."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            raise BackendInternalError("No Wi-Fi device available")
+        conn_path, _ = await self._find_connection_path(network_id)
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME,
+                NM_OBJECT_PATH,
+                NM_IFACE,
+                "ActivateConnection",
+                conn_path,
+                wifi_dev,
+                "/",
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not activate Wi-Fi profile") from exc
+
+    async def wait_for_wifi_activation(
+        self,
+        network_id: str,
+        *,
+        timeout_s: float,
+    ) -> TrialResult:
+        """Poll NetworkManager until the Wi-Fi device activates with IPv4 or fails."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            return TrialResult(connected=False, reason="not_in_reach")
+        deadline = datetime.now(UTC).timestamp() + timeout_s
+        while datetime.now(UTC).timestamp() < deadline:
+            props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
+            state = int(props.get("State", 0))
+            if state == NM_DEVICE_STATE_ACTIVATED:
+                active_uuid = await self._active_wifi_uuid()
+                ip4_path = str(props.get("Ip4Config", "/"))
+                ipv4 = await self._read_ipv4(ip4_path)
+                if active_uuid == network_id and ipv4 is not None:
+                    return TrialResult(connected=True, reason=None)
+            if state == NM_DEVICE_STATE_FAILED:
+                state_reason = props.get("StateReason", (state, 0))
+                reason_code = (
+                    int(state_reason[1])
+                    if isinstance(state_reason, Sequence) and len(state_reason) >= 2
+                    else 0
+                )
+                mapped = map_failure_reason(reason_code)
+                if mapped == "wrong_password":
+                    return TrialResult(connected=False, reason="wrong_password")
+                if mapped == "not_in_reach":
+                    return TrialResult(connected=False, reason="not_in_reach")
+                if mapped == "no_address":
+                    return TrialResult(connected=False, reason="no_address")
+                return TrialResult(connected=False, reason="timeout")
+            await asyncio.sleep(_POLL_INTERVAL_S)
+        return TrialResult(connected=False, reason="timeout")
