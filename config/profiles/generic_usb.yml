@@ -21,4 +21,4 @@ stream:
   raw_enabled: true
   processed_enabled: false    # 48kHz = already standard, no downsampling needed
   live_stream_enabled: false
-  segment_duration_s: 10
+  segment_duration_s: 30

@@ -1,0 +1,1010 @@
+//! Dual-stream sample-accurate segment writer and capture-to-disk pipeline.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::capture::{run_capture, shift_s32_to_s24, CaptureCounters};
+use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
+use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
+use crate::dsp::{select_channels, ProcessedDsp};
+use crate::durable::{build_segment_filename, generate_run_id, DurableMover};
+use crate::ffi_flac::FlacEncoder;
+use crate::health::{sd_notify, HealthState};
+use crate::logging;
+use crate::ring::{create_sample_ring, SampleConsumer};
+use crate::stats::RecordingStats;
+use crate::wav::WavWriter;
+
+/// Wall-clock vs sample-counter drift threshold (seconds) above which real-time
+/// segment timestamps re-anchor to the capture wall clock (covers NTP steps,
+/// ALSA XRUNs, and long-term USB crystal drift while ignoring write stalls
+/// compensated by `buffered_s`).
+const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
+
+/// Shared per-sequence segment metadata registry ensuring `raw` and `processed`
+/// streams always receive identical timestamps and `_unsynced` flags, while
+/// re-anchoring cleanly on NTP sync transitions, XRUN/overrun gaps, or wall drift.
+pub struct SegmentMetaRegistry {
+    anchor_unix_secs: i64,
+    anchor_seq: u64,
+    last_synced: bool,
+    fast_mock: bool,
+    by_seq: HashMap<u64, (i64, bool)>,
+}
+
+impl SegmentMetaRegistry {
+    pub fn new(anchor_unix_secs: i64, initial_synced: bool, fast_mock: bool) -> Self {
+        Self {
+            anchor_unix_secs,
+            anchor_seq: 0,
+            last_synced: initial_synced,
+            fast_mock,
+            by_seq: HashMap::new(),
+        }
+    }
+
+    /// Resolve `(start_unix_secs, clock_synced)` for `seq`.
+    ///
+    /// - Returns the cached value if the sibling stream already opened `seq`.
+    /// - Re-anchors to `wall_now_secs - buffered_s` on `false -> true` NTP sync
+    ///   transition so synced filenames never inherit stale pre-NTP boot times.
+    /// - In real-time mode (`!fast_mock`), re-anchors after an XRUN/ring-drop gap
+    ///   or when capture-time drift exceeds `REANCHOR_DRIFT_THRESHOLD_S`.
+    pub fn resolve(
+        &mut self,
+        seq: u64,
+        segment_duration_s: u32,
+        wall_now_secs: i64,
+        buffered_s: f64,
+        clock_synced: bool,
+        gap_occurred: bool,
+    ) -> (i64, bool) {
+        if let Some(&cached) = self.by_seq.get(&seq) {
+            return cached;
+        }
+
+        let nominal = self.anchor_unix_secs
+            + (seq as i64 - self.anchor_seq as i64) * i64::from(segment_duration_s);
+        let capture_now = (wall_now_secs as f64 - buffered_s.max(0.0)).round() as i64;
+
+        let ntp_just_synced = !self.last_synced && clock_synced;
+        let drift_exceeded =
+            !self.fast_mock && (capture_now - nominal).abs() >= REANCHOR_DRIFT_THRESHOLD_S;
+        let gap_reanchor = !self.fast_mock && gap_occurred;
+
+        let seg_start = if ntp_just_synced || gap_reanchor || drift_exceeded {
+            let reason = if ntp_just_synced {
+                "ntp_synced"
+            } else if gap_reanchor {
+                "audio_gap"
+            } else {
+                "wall_drift"
+            };
+            logging::info(
+                "clock.reanchored",
+                &[
+                    ("reason", json!(reason)),
+                    ("seq", json!(seq)),
+                    ("nominal_unix_s", json!(nominal)),
+                    ("reanchored_unix_s", json!(capture_now)),
+                    ("drift_s", json!(capture_now - nominal)),
+                ],
+            );
+            self.anchor_unix_secs = capture_now;
+            self.anchor_seq = seq;
+            capture_now
+        } else {
+            nominal
+        };
+
+        self.last_synced = clock_synced;
+        self.by_seq.insert(seq, (seg_start, clock_synced));
+        if self.by_seq.len() > 64 {
+            let cutoff = seq.saturating_sub(16);
+            self.by_seq.retain(|&k, _| k >= cutoff);
+        }
+        (seg_start, clock_synced)
+    }
+}
+
+enum SegmentEncoder {
+    Flac(FlacEncoder),
+    Wav(WavWriter),
+}
+
+impl SegmentEncoder {
+    fn write_interleaved(&mut self, samples: &[i32]) -> Result<(), String> {
+        match self {
+            Self::Flac(enc) => enc.write_interleaved(samples),
+            Self::Wav(wav) => wav.write_interleaved(samples),
+        }
+    }
+
+    fn finish(self) -> Result<u64, String> {
+        match self {
+            Self::Flac(enc) => enc.finish(),
+            Self::Wav(wav) => wav.finish(),
+        }
+    }
+
+    fn frames_written(&self) -> u64 {
+        match self {
+            Self::Flac(enc) => enc.frames_written(),
+            Self::Wav(wav) => wav.frames_written(),
+        }
+    }
+}
+
+struct OpenSegment {
+    encoder: SegmentEncoder,
+    part_path: PathBuf,
+    final_name: String,
+    target_frames: u64,
+}
+
+struct StreamWriter {
+    stream_name: &'static str,
+    sample_rate_hz: u32,
+    channels: u32,
+    sample_format: SampleFormat,
+    output_format: OutputFormat,
+    flac_level: u32,
+    segment_duration_s: u32,
+    run_id: String,
+    buffer_dir: PathBuf,
+    data_dir: PathBuf,
+    seq: u64,
+    open: Option<OpenSegment>,
+    registry: Arc<Mutex<SegmentMetaRegistry>>,
+    mover: DurableMover,
+    inject_write_delay_ms: u64,
+    delay_injected: bool,
+    s24_scratch: Vec<i32>,
+}
+
+impl StreamWriter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        stream_name: &'static str,
+        sample_rate_hz: u32,
+        channels: u32,
+        sample_format: SampleFormat,
+        output_format: OutputFormat,
+        flac_level: u32,
+        segment_duration_s: u32,
+        run_id: String,
+        workspace: &std::path::Path,
+        registry: Arc<Mutex<SegmentMetaRegistry>>,
+        inject_write_delay_ms: u64,
+    ) -> Self {
+        Self {
+            stream_name,
+            sample_rate_hz,
+            channels,
+            sample_format,
+            output_format,
+            flac_level,
+            segment_duration_s,
+            run_id,
+            buffer_dir: workspace.join(".buffer").join(stream_name),
+            data_dir: workspace.join("data").join(stream_name),
+            seq: 0,
+            open: None,
+            registry,
+            mover: DurableMover::new(stream_name),
+            inject_write_delay_ms,
+            delay_injected: false,
+            s24_scratch: Vec::new(),
+        }
+    }
+
+    fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), String> {
+        let (wall_now, _) = now_utc_parts();
+        let clock_synced = is_clock_synced();
+        let (seg_start, synced) = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.resolve(
+                self.seq,
+                self.segment_duration_s,
+                wall_now,
+                buffered_s,
+                clock_synced,
+                gap_occurred,
+            )
+        };
+        let final_name = build_segment_filename(
+            seg_start,
+            self.segment_duration_s,
+            &self.run_id,
+            self.seq,
+            synced,
+            self.output_format,
+        );
+        let ext = self.output_format.extension();
+        let part_path = self
+            .buffer_dir
+            .join(format!("{}_{:08}.part.{ext}", self.run_id, self.seq));
+        let target_frames = u64::from(self.sample_rate_hz) * u64::from(self.segment_duration_s);
+
+        let encoder = match self.output_format {
+            OutputFormat::Flac => {
+                let seq_str = self.seq.to_string();
+                let started_str = format_rfc3339(seg_start, 0);
+                let synced_str = if synced { "true" } else { "false" };
+                let recorder_tag = format!("silvasonic-recorder/{}", env!("CARGO_PKG_VERSION"));
+                let tags = [
+                    ("SILVASONIC_RECORDER", recorder_tag.as_str()),
+                    ("SILVASONIC_STREAM", self.stream_name),
+                    ("SILVASONIC_RUN_ID", self.run_id.as_str()),
+                    ("SILVASONIC_SEQ", seq_str.as_str()),
+                    ("SILVASONIC_STARTED_AT", started_str.as_str()),
+                    ("SILVASONIC_CLOCK_SYNCED", synced_str),
+                ];
+                SegmentEncoder::Flac(FlacEncoder::create(
+                    &part_path,
+                    self.sample_rate_hz,
+                    self.channels,
+                    self.sample_format.bits_per_sample(),
+                    self.flac_level,
+                    target_frames,
+                    &tags,
+                )?)
+            }
+            OutputFormat::Wav => SegmentEncoder::Wav(WavWriter::create(
+                &part_path,
+                self.sample_rate_hz,
+                self.channels,
+                self.sample_format,
+            )?),
+        };
+
+        self.open = Some(OpenSegment {
+            encoder,
+            part_path,
+            final_name,
+            target_frames,
+        });
+        Ok(())
+    }
+
+    /// Write interleaved samples, splitting at exact `target_frames` boundaries.
+    /// Returns number of segments promoted during this call.
+    #[allow(clippy::too_many_arguments)]
+    fn write_samples(
+        &mut self,
+        samples: &[i32],
+        buffered_s_fn: &impl Fn() -> f64,
+        gap_occurred: &mut bool,
+        stats: &RecordingStats,
+        last_promo_ms: &AtomicU64,
+        epoch: Instant,
+    ) -> Result<u64, String> {
+        let ch = self.channels as usize;
+        let mut offset_frames = 0usize;
+        let total_frames = samples.len() / ch;
+        let mut promoted = 0u64;
+
+        while offset_frames < total_frames {
+            if self.open.is_none() {
+                let had_gap = *gap_occurred;
+                *gap_occurred = false;
+                let rem_batch_s =
+                    ((total_frames - offset_frames) as f64) / f64::from(self.sample_rate_hz);
+                self.open_next(buffered_s_fn() + rem_batch_s, had_gap)?;
+            }
+            let seg = self.open.as_mut().unwrap();
+            let remaining_in_seg = (seg.target_frames - seg.encoder.frames_written()) as usize;
+            let take_frames = (total_frames - offset_frames).min(remaining_in_seg);
+            let slice = &samples[offset_frames * ch..(offset_frames + take_frames) * ch];
+            if self.sample_format == SampleFormat::S32LE && self.output_format == OutputFormat::Flac
+            {
+                // Standard FLAC caps at 24-bit; down-shift full 32-bit PCM only for FLAC
+                // while WAV output preserves all 32 bits unchanged.
+                self.s24_scratch.clear();
+                self.s24_scratch.extend_from_slice(slice);
+                shift_s32_to_s24(&mut self.s24_scratch);
+                seg.encoder.write_interleaved(&self.s24_scratch)?;
+            } else {
+                seg.encoder.write_interleaved(slice)?;
+            }
+            offset_frames += take_frames;
+
+            if seg.encoder.frames_written() >= seg.target_frames {
+                self.close_and_promote(false, stats, last_promo_ms, epoch)?;
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
+
+    fn close_and_promote(
+        &mut self,
+        is_final_partial: bool,
+        stats: &RecordingStats,
+        last_promo_ms: &AtomicU64,
+        epoch: Instant,
+    ) -> Result<bool, String> {
+        let Some(seg) = self.open.take() else {
+            return Ok(false);
+        };
+        let frames = seg.encoder.finish()?;
+        if frames == 0 {
+            let _ = std::fs::remove_file(&seg.part_path);
+            return Ok(false);
+        }
+
+        if self.inject_write_delay_ms > 0 && !self.delay_injected {
+            self.delay_injected = true;
+            thread::sleep(Duration::from_millis(self.inject_write_delay_ms));
+        }
+
+        if !is_final_partial && frames < seg.target_frames {
+            let missing_s = ((seg.target_frames - frames) as f64) / f64::from(self.sample_rate_hz);
+            if missing_s > 0.05 {
+                logging::warning(
+                    "segment.short",
+                    &[
+                        ("stream", json!(self.stream_name)),
+                        ("filename", json!(seg.final_name)),
+                        ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
+                    ],
+                );
+                stats.record_short(self.stream_name, missing_s);
+            }
+        }
+
+        match self
+            .mover
+            .promote(&seg.part_path, &self.data_dir, &seg.final_name)
+        {
+            Ok(outcome) => {
+                stats.record_promotion(
+                    self.stream_name,
+                    &seg.final_name,
+                    outcome.size_bytes,
+                    outcome.sync_s,
+                    outcome.durable,
+                );
+                last_promo_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                sd_notify("WATCHDOG=1");
+                self.seq += 1;
+                Ok(true)
+            }
+            Err(err) => {
+                stats.record_error(self.stream_name, &seg.final_name, &err);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Execute one recording run (Capture thread + Writer/DSP thread) until `stop`
+/// is set, `oneshot_segments` is reached, a stall is detected, or an error occurs.
+pub fn run_pipeline_once(
+    cfg: &RecorderConfig,
+    health: &Arc<HealthState>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let run_id = generate_run_id();
+    let (anchor_unix_secs, _) = now_utc_parts();
+    let initial_synced = is_clock_synced();
+    let epoch = Instant::now();
+    let last_promo_ms = Arc::new(AtomicU64::new(0));
+    let run_stop = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new(CaptureCounters::default());
+
+    logging::info(
+        "pipeline.starting",
+        &[
+            ("engine", json!("rust")),
+            ("run_id", json!(run_id)),
+            ("format", json!(cfg.output_format.as_str())),
+            ("device", json!(cfg.device)),
+            ("mock_source", json!(cfg.mock_source)),
+            ("sample_rate_hz", json!(cfg.sample_rate_hz)),
+            ("capture_channels", json!(cfg.capture_channels)),
+            ("channels", json!(cfg.output_channels)),
+            ("sample_format", json!(cfg.sample_format.as_str())),
+            ("gain_db", json!(cfg.gain_db)),
+            ("segment_duration_s", json!(cfg.segment_duration_s)),
+            ("raw_enabled", json!(cfg.raw_enabled)),
+            ("processed_enabled", json!(cfg.processed_enabled)),
+            ("ring_buffer_s", json!(cfg.ring_buffer_s)),
+        ],
+    );
+
+    let ring_capacity = (cfg.sample_rate_hz as usize)
+        * (cfg.capture_channels as usize)
+        * (cfg.ring_buffer_s as usize);
+    let (mut producer, consumer) = create_sample_ring(cfg.sample_format, ring_capacity);
+
+    let max_frames = cfg
+        .oneshot_segments
+        .map(|segs| segs * u64::from(cfg.sample_rate_hz) * u64::from(cfg.segment_duration_s));
+
+    // Spawn dedicated capture thread
+    let cap_cfg = cfg.clone();
+    let cap_stop = Arc::clone(&run_stop);
+    let cap_counters = Arc::clone(&counters);
+    let cap_handle = thread::Builder::new()
+        .name("silva-capture".to_string())
+        .spawn(move || -> Result<(), String> {
+            run_capture(
+                &cap_cfg,
+                &mut producer,
+                &cap_stop,
+                &cap_counters,
+                max_frames,
+            )
+        })
+        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+
+    // Spawn writer + DSP thread
+    let writer_cfg = cfg.clone();
+    let writer_run_id = run_id.clone();
+    let writer_stats = Arc::clone(stats);
+    let writer_health = Arc::clone(health);
+    let writer_last_promo = Arc::clone(&last_promo_ms);
+    let writer_counters = Arc::clone(&counters);
+    let writer_handle = thread::Builder::new()
+        .name("silva-writer".to_string())
+        .spawn(move || -> Result<(), String> {
+            run_writer_loop(
+                &writer_cfg,
+                consumer,
+                writer_run_id,
+                anchor_unix_secs,
+                initial_synced,
+                epoch,
+                &writer_stats,
+                &writer_health,
+                &writer_last_promo,
+                &writer_counters,
+            )
+        })
+        .map_err(|e| format!("failed to spawn writer thread: {e}"))?;
+
+    health.set_pipeline_status(true, "recording");
+
+    // Supervisor loop: propagate SIGTERM, check stall timeout, wait for completion
+    let stall_limit_ms = (cfg.watchdog_stall_timeout_s * 1000.0) as u64 + cfg.inject_write_delay_ms;
+    let check_step = Duration::from_secs_f64(cfg.watchdog_check_interval_s.clamp(0.02, 0.25));
+    let mut stalled_err: Option<String> = None;
+
+    while !cap_handle.is_finished() || !writer_handle.is_finished() {
+        if global_stop.load(Ordering::Relaxed) {
+            run_stop.store(true, Ordering::Relaxed);
+        }
+        if !run_stop.load(Ordering::Relaxed) {
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            let last_ms = last_promo_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) > stall_limit_ms {
+                stalled_err = Some(format!(
+                    "pipeline stalled: no segment promoted for {:.1}s",
+                    (now_ms.saturating_sub(last_ms)) as f64 / 1000.0
+                ));
+                run_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        thread::sleep(check_step);
+    }
+
+    run_stop.store(true, Ordering::Relaxed);
+    let cap_res = cap_handle
+        .join()
+        .unwrap_or_else(|_| Err("capture thread panicked".to_string()));
+    let writer_res = writer_handle
+        .join()
+        .unwrap_or_else(|_| Err("writer thread panicked".to_string()));
+
+    if let Some(err) = stalled_err {
+        health.set_pipeline_status(false, &err);
+        return Err(err);
+    }
+    if let Err(err) = cap_res {
+        health.set_pipeline_status(false, &err);
+        return Err(err);
+    }
+    if let Err(err) = writer_res {
+        health.set_pipeline_status(false, &err);
+        return Err(err);
+    }
+    health.set_active(false);
+    Ok(())
+}
+
+/// Supervise `run_once` with consecutive-failure streak reset and exponential backoff.
+///
+/// Mirrors `services/recorder/src/silvasonic/recorder/watchdog.py`:
+/// - An isolated failure after promoting at least one segment resets the streak so
+///   rare USB glitches never exhaust `watchdog_max_restarts`.
+/// - A crash loop without promoted segments exhausts `watchdog_max_restarts`, marks
+///   `watchdog_giving_up = true` in `HealthState`, logs `watchdog.giving_up`, and
+///   returns `Err(last_err)` so the process exits non-zero.
+/// - Setting `stop` during backoff exits cleanly (`Ok(())`) immediately.
+pub fn run_watchdog_loop<F>(
+    cfg: &RecorderConfig,
+    health: &Arc<HealthState>,
+    stats: &Arc<RecordingStats>,
+    stop: &Arc<AtomicBool>,
+    mut run_once: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), String>,
+{
+    let mut consecutive_failures = 0u32;
+
+    while !stop.load(Ordering::Relaxed) {
+        let promoted_before = stats.total_promoted();
+        match run_once() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if stats.total_promoted() > promoted_before {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures += 1;
+                let giving_up = consecutive_failures >= cfg.watchdog_max_restarts;
+                health.record_watchdog_failure(consecutive_failures, giving_up, Some(&err));
+                logging::error(
+                    "watchdog.pipeline_failed",
+                    &[
+                        ("attempt", json!(consecutive_failures)),
+                        ("max_restarts", json!(cfg.watchdog_max_restarts)),
+                        ("error", json!(err)),
+                    ],
+                );
+                if giving_up {
+                    logging::error(
+                        "watchdog.giving_up",
+                        &[
+                            ("consecutive_failures", json!(consecutive_failures)),
+                            ("error", json!(err)),
+                        ],
+                    );
+                    return Err(err);
+                }
+                let backoff_s = cfg.watchdog_base_backoff_s
+                    * 2.0f64.powi((consecutive_failures - 1).min(8) as i32);
+                logging::warning(
+                    "watchdog.restarting",
+                    &[
+                        ("attempt", json!(consecutive_failures)),
+                        ("backoff_s", json!(backoff_s)),
+                    ],
+                );
+                let deadline = Instant::now() + Duration::from_secs_f64(backoff_s);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_loop(
+    cfg: &RecorderConfig,
+    mut consumer: SampleConsumer,
+    run_id: String,
+    anchor_unix_secs: i64,
+    initial_synced: bool,
+    epoch: Instant,
+    stats: &RecordingStats,
+    health: &HealthState,
+    last_promo_ms: &AtomicU64,
+    counters: &CaptureCounters,
+) -> Result<(), String> {
+    let cap_ch = cfg.capture_channels as usize;
+    let out_ch = cfg.output_channels as usize;
+    let samples_per_sec = f64::from(cfg.sample_rate_hz) * (cap_ch as f64);
+    let registry = Arc::new(Mutex::new(SegmentMetaRegistry::new(
+        anchor_unix_secs,
+        initial_synced,
+        cfg.fast_mock,
+    )));
+
+    let mut raw_writer = if cfg.raw_enabled {
+        Some(StreamWriter::new(
+            "raw",
+            cfg.sample_rate_hz,
+            cfg.output_channels,
+            cfg.sample_format,
+            cfg.output_format,
+            cfg.flac_compression_level,
+            cfg.segment_duration_s,
+            run_id.clone(),
+            &cfg.workspace,
+            Arc::clone(&registry),
+            cfg.inject_write_delay_ms,
+        ))
+    } else {
+        None
+    };
+
+    let mut processed_dsp = if cfg.processed_enabled {
+        Some(ProcessedDsp::new(
+            cfg.sample_rate_hz,
+            cfg.output_channels,
+            cfg.sample_format,
+            cfg.gain_db,
+        )?)
+    } else {
+        None
+    };
+
+    let mut processed_writer = if cfg.processed_enabled {
+        Some(StreamWriter::new(
+            "processed",
+            PROCESSED_SAMPLE_RATE_HZ,
+            cfg.output_channels,
+            SampleFormat::S16LE,
+            cfg.output_format,
+            cfg.flac_compression_level,
+            cfg.segment_duration_s,
+            run_id,
+            &cfg.workspace,
+            Arc::clone(&registry),
+            0, // inject delay on raw only so test measures one deterministic stall
+        ))
+    } else {
+        None
+    };
+
+    let batch_samples = cfg.chunk_frames * cap_ch;
+    let mut raw_in = Vec::with_capacity(batch_samples);
+    let mut selected = Vec::with_capacity(cfg.chunk_frames * out_ch);
+    let mut proc_out = Vec::with_capacity(cfg.chunk_frames * out_ch);
+    let mut seen_overruns = 0u64;
+    let mut seen_ring_dropped = 0u64;
+    let mut raw_gap = false;
+    let mut proc_gap = false;
+
+    loop {
+        let got = consumer.pop_into_i32(&mut raw_in, batch_samples, cap_ch);
+        let cur_dropped = consumer.dropped_samples();
+        health.set_ring_metrics(consumer.fill_percent(), cur_dropped);
+
+        let cur_overruns = counters.overruns.load(Ordering::Relaxed);
+        if cur_overruns > seen_overruns {
+            let delta = cur_overruns - seen_overruns;
+            seen_overruns = cur_overruns;
+            raw_gap = true;
+            proc_gap = true;
+            stats.record_overrun(delta);
+            logging::warning(
+                "capture.xrun",
+                &[
+                    ("delta", json!(delta)),
+                    ("total_overruns", json!(cur_overruns)),
+                ],
+            );
+            // Close partial open segments on XRUN so audio discontinuities are never
+            // stitched silently into a nominal-length segment and short_segments reports them.
+            if let Some(ref mut rw) = raw_writer {
+                rw.close_and_promote(false, stats, last_promo_ms, epoch)?;
+            }
+            if let Some(ref mut pw) = processed_writer {
+                pw.close_and_promote(false, stats, last_promo_ms, epoch)?;
+            }
+        }
+
+        if cur_dropped > seen_ring_dropped {
+            let delta_samples = cur_dropped - seen_ring_dropped;
+            seen_ring_dropped = cur_dropped;
+            raw_gap = true;
+            proc_gap = true;
+            let missing_s = (delta_samples as f64) / samples_per_sec;
+            logging::warning(
+                "ring.overrun",
+                &[
+                    ("dropped_samples", json!(delta_samples)),
+                    ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
+                ],
+            );
+            if raw_writer.is_some() {
+                stats.record_short("raw", missing_s);
+            }
+            if processed_writer.is_some() {
+                stats.record_short("processed", missing_s);
+            }
+        }
+
+        if got == 0 {
+            if consumer.is_abandoned() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
+        select_channels(&raw_in, cap_ch, out_ch, &mut selected);
+
+        let live_buffered_s = || (consumer.buffered_samples() as f64) / samples_per_sec;
+        if let Some(ref mut rw) = raw_writer {
+            rw.write_samples(
+                &selected,
+                &live_buffered_s,
+                &mut raw_gap,
+                stats,
+                last_promo_ms,
+                epoch,
+            )?;
+        }
+        if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
+            dsp.process(&selected, &mut proc_out)?;
+            if !proc_out.is_empty() {
+                pw.write_samples(
+                    &proc_out,
+                    &live_buffered_s,
+                    &mut proc_gap,
+                    stats,
+                    last_promo_ms,
+                    epoch,
+                )?;
+            }
+        }
+    }
+
+    // Drain any remaining resampler filter tail and finalize open partial segments
+    let zero_buffered = || 0.0;
+    if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
+        dsp.flush(&mut proc_out)?;
+        if !proc_out.is_empty() {
+            pw.write_samples(
+                &proc_out,
+                &zero_buffered,
+                &mut proc_gap,
+                stats,
+                last_promo_ms,
+                epoch,
+            )?;
+        }
+    }
+    if let Some(ref mut rw) = raw_writer {
+        rw.close_and_promote(true, stats, last_promo_ms, epoch)?;
+    }
+    if let Some(ref mut pw) = processed_writer {
+        pw.close_and_promote(true, stats, last_promo_ms, epoch)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable::init_workspace;
+
+    #[test]
+    fn meta_registry_reanchors_on_ntp_sync_and_keeps_streams_identical() {
+        // Station booted with stale clock (1000), unsynced
+        let mut reg = SegmentMetaRegistry::new(1000, false, false);
+        assert_eq!(reg.resolve(0, 10, 1000, 0.0, false, false), (1000, false));
+        assert_eq!(reg.resolve(1, 10, 1010, 0.0, false, false), (1010, false));
+
+        // NTP jumps clock to real time (1_765_310_400) and flips synced -> true
+        let (ts, synced) = reg.resolve(2, 10, 1_765_310_400, 0.0, true, false);
+        assert_eq!((ts, synced), (1_765_310_400, true));
+        // Sibling stream querying seq 2 gets exact same cached metadata
+        assert_eq!(
+            reg.resolve(2, 10, 1_765_310_405, 0.0, true, false),
+            (1_765_310_400, true)
+        );
+        // Subsequent seq advances cleanly from new anchor
+        assert_eq!(
+            reg.resolve(3, 10, 1_765_310_410, 0.0, true, false),
+            (1_765_310_410, true)
+        );
+
+        // Even a small 1 s clock adjustment (below REANCHOR_DRIFT_THRESHOLD_S=2)
+        // MUST re-anchor when NTP transitions unsynced -> synced!
+        let mut small_ntp = SegmentMetaRegistry::new(1_700_000_000, false, false);
+        assert_eq!(
+            small_ntp.resolve(0, 10, 1_700_000_000, 0.0, false, false),
+            (1_700_000_000, false)
+        );
+        assert_eq!(
+            small_ntp.resolve(1, 10, 1_700_000_011, 0.0, true, false),
+            (1_700_000_011, true)
+        );
+    }
+
+    #[test]
+    fn meta_registry_ignores_write_stall_when_buffered_s_compensates_and_reanchors_on_gap() {
+        let mut reg = SegmentMetaRegistry::new(1_700_000_000, true, false);
+        assert_eq!(
+            reg.resolve(0, 10, 1_700_000_000, 0.0, true, false),
+            (1_700_000_000, true)
+        );
+        // 15 s write stall: wall clock is +25 s, ring holds 15 s -> capture_now = +10 s == nominal!
+        assert_eq!(
+            reg.resolve(1, 10, 1_700_000_025, 15.0, true, false),
+            (1_700_000_010, true)
+        );
+        // After an ALSA XRUN that dropped 3 s of audio, wall clock is +23 s with 0 buffered -> re-anchor!
+        assert_eq!(
+            reg.resolve(2, 10, 1_700_000_023, 0.0, true, true),
+            (1_700_000_023, true)
+        );
+    }
+
+    #[test]
+    fn supervisor_stall_watchdog_triggers_when_no_segment_is_promoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            mock_source: true,
+            fast_mock: false,
+            sample_rate_hz: 48_000,
+            segment_duration_s: 10, // takes 10 s to promote a segment
+            raw_enabled: true,
+            processed_enabled: false,
+            watchdog_stall_timeout_s: 0.25, // stall timeout fires before first segment
+            watchdog_check_interval_s: 0.05,
+            redis_url: None,
+            ..Default::default()
+        };
+
+        let health = HealthState::new(cfg.output_format);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let err = run_pipeline_once(&cfg, &health, &stats, &stop)
+            .expect_err("stall watchdog must fail stalled pipeline");
+        assert!(err.contains("pipeline stalled"), "unexpected err: {err}");
+        assert!(!health.is_healthy());
+    }
+
+    #[test]
+    fn xrun_closes_partial_segment_and_records_short_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 2, // 96_000 frames target
+            raw_enabled: true,
+            processed_enabled: false,
+            fast_mock: true,
+            ..Default::default()
+        };
+
+        let (mut prod, cons) = create_sample_ring(SampleFormat::S16LE, 96_000);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let health = HealthState::new(OutputFormat::Flac);
+        let last_promo = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(CaptureCounters::default());
+
+        // Push 0.5 s of audio, let writer consume it, then signal an ALSA XRUN and close producer
+        prod.push_i16(&vec![1000i16; 24_000]);
+        let counters_w = Arc::clone(&counters);
+        let stats_w = Arc::clone(&stats);
+        let health_w = Arc::clone(&health);
+        let last_w = Arc::clone(&last_promo);
+        let cfg_w = cfg.clone();
+
+        let writer = thread::spawn(move || {
+            run_writer_loop(
+                &cfg_w,
+                cons,
+                "1a2b3c4d".to_string(),
+                1_765_310_400,
+                true,
+                Instant::now(),
+                &stats_w,
+                &health_w,
+                &last_w,
+                &counters_w,
+            )
+        });
+
+        thread::sleep(Duration::from_millis(80));
+        counters.overruns.fetch_add(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(80));
+        drop(prod);
+
+        writer.join().unwrap().expect("writer exits cleanly");
+        assert_eq!(stats.total_overruns(), 1);
+        assert_eq!(stats.total_promoted(), 1);
+        let short = stats.short_segments_json();
+        assert_eq!(short["raw"]["count"], 1);
+        let missing_s = short["raw"]["missing_s"].as_f64().unwrap();
+        assert!(
+            (missing_s - 1.5).abs() < 0.05,
+            "expected ~1.5s missing, got {missing_s}"
+        );
+    }
+
+    #[test]
+    fn watchdog_resets_streak_after_promotion_and_gives_up_on_crash_loop() {
+        let cfg = RecorderConfig {
+            watchdog_max_restarts: 2,
+            watchdog_base_backoff_s: 0.01,
+            ..Default::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 4 isolated crashes, each after promoting a segment -> NEVER exhausts max_restarts=2!
+        let mut calls = 0u32;
+        let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
+            calls += 1;
+            if calls <= 4 {
+                stats.record_promotion("raw", "seg.flac", 100, 0.0, true);
+                Err(format!("transient ENODEV #{calls}"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(res.is_ok(), "isolated crashes must reset failure streak");
+        assert_eq!(calls, 5);
+        let hb = health.heartbeat_json("mic", 10.0, &stats, json!({}));
+        assert_eq!(hb["meta"]["recording"]["watchdog_giving_up"], false);
+
+        // Now a crash loop with ZERO promotions -> exhausts max_restarts=2 and sets giving_up
+        let mut crash_calls = 0u32;
+        let err = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
+            crash_calls += 1;
+            Err(format!("hard failure #{crash_calls}"))
+        })
+        .expect_err("crash loop without promotions must give up");
+        assert_eq!(crash_calls, 2);
+        assert!(err.contains("hard failure #2"));
+        let hb_fail = health.heartbeat_json("mic", 10.0, &stats, json!({}));
+        assert_eq!(hb_fail["meta"]["recording"]["watchdog_restarts"], 2);
+        assert_eq!(hb_fail["meta"]["recording"]["watchdog_giving_up"], true);
+        assert_eq!(
+            hb_fail["meta"]["recording"]["watchdog_last_failure"],
+            "hard failure #2"
+        );
+    }
+
+    #[test]
+    fn watchdog_respects_stop_signal_during_backoff() {
+        let cfg = RecorderConfig {
+            watchdog_max_restarts: 5,
+            watchdog_base_backoff_s: 10.0, // long backoff
+            ..Default::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let stop_bg = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            stop_bg.store(true, Ordering::Relaxed);
+        });
+
+        let t0 = Instant::now();
+        let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
+            Err("temporary failure".to_string())
+        });
+        let elapsed = t0.elapsed();
+        stopper.join().unwrap();
+
+        assert!(res.is_ok(), "SIGTERM during backoff must exit cleanly");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must not wait out 10s backoff after stop (took {elapsed:?})"
+        );
+    }
+}

@@ -12,6 +12,8 @@
 .python-version
 pyproject.toml
 uv.lock
+Cargo.toml
+Cargo.lock
 .containerignore
 compose.yml
 compose.override.yml
@@ -29,6 +31,7 @@ VISION.md
 
 # === Project Directories ===
 config/
+crates/
 deploy/
 docs/
 packages/

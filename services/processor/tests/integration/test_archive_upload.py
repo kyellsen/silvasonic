@@ -212,16 +212,16 @@ def _streams(rows: list[tuple[str, str, int]]) -> list[str]:
 
 
 class TestWhatGoesUp:
-    """By default every stream of every microphone goes up."""
+    """Lossless ``raw`` goes up; derivable ``processed`` is omitted when ``raw`` is archived."""
 
-    async def test_both_microphones_send_every_stream(self, station: Station, remote: Any) -> None:
-        """The UltraMic sends raw and processed, the RØDE its raw file, each on its own."""
+    async def test_both_microphones_send_raw_stream(self, station: Station, remote: Any) -> None:
+        """The UltraMic and RØDE send their lossless raw stream without redundant processed."""
         ultra = await station.recording("ultra", NIGHT, bats=SILENT)
         rode = await station.recording("rode", NIGHT)
 
         await _run(station, _settings())
 
-        assert _streams(await station.uploads(ultra)) == ["processed", "raw"]
+        assert _streams(await station.uploads(ultra)) == ["raw"]
         [(stream, path, ok)] = await station.uploads(rode)
         assert (stream, ok) == ("raw", 1)
         assert path.startswith("silvasonic/0123456789ab/unprofiled-rode/raw/2026-11-05/")
@@ -234,11 +234,11 @@ class TestWhatGoesUp:
 
         await _run(station, _settings())
 
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
 
 
 class TestReleaseSilent:
-    """An opted-in microphone leaves out raw ultrasonic files judged silent."""
+    """Opted-in mics leave out silent raw ultrasonic files and upload processed instead."""
 
     async def test_silent_raw_file_stays_home(self, station: Station, remote: Any) -> None:
         silent = await station.recording("ultra", NIGHT, bats=SILENT)
@@ -252,8 +252,8 @@ class TestReleaseSilent:
         await _run(station, _settings(release_silent=["ultra"]))
 
         assert _streams(await station.uploads(silent)) == ["processed"]
-        assert _streams(await station.uploads(active)) == ["processed", "raw"]
-        assert _streams(await station.uploads(failed)) == ["processed", "raw"]
+        assert _streams(await station.uploads(active)) == ["raw"]
+        assert _streams(await station.uploads(failed)) == ["raw"]
         assert await station.settled(silent)
 
     async def test_young_recording_waits_for_the_analysis(
@@ -278,7 +278,7 @@ class TestReleaseSilent:
 
         await _run(station, _settings(release_silent=["ultra"]))
 
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
         assert await station.settled(rec)
 
     async def test_no_wait_with_the_bat_module_off(self, station: Station, remote: Any) -> None:
@@ -287,11 +287,11 @@ class TestReleaseSilent:
 
         await _run(station, _settings(release_silent=["ultra"]))
 
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
 
 
 class TestLateProcessedFile:
-    """A processed file the Indexer adds after the raw file still goes up (ADR-0040)."""
+    """A processed file the Indexer adds after a silent recording still goes up (ADR-0051)."""
 
     async def _add_processed(self, station: Station, rec: uuid.UUID, *, reopen: bool) -> None:
         """What the Indexer does when the late file arrives (``indexer._complete``)."""
@@ -313,8 +313,8 @@ class TestLateProcessedFile:
             )
             await session.commit()
 
-    async def _raw_only(self, station: Station) -> uuid.UUID:
-        rec = await station.recording("ultra", NIGHT)
+    async def _silent_raw_only(self, station: Station) -> uuid.UUID:
+        rec = await station.recording("ultra", NIGHT, bats=SILENT)
         async with station.factory() as session:
             await session.execute(
                 text("UPDATE recordings SET processed_path = NULL WHERE id = :id"), {"id": rec.hex}
@@ -323,38 +323,30 @@ class TestLateProcessedFile:
         return rec
 
     async def test_after_settling_it_reopens_the_row(self, station: Station, remote: Any) -> None:
-        rec = await self._raw_only(station)
+        rec = await self._silent_raw_only(station)
+        await _run(station, _settings(release_silent=["ultra"]))
+        assert await station.settled(rec)
+
+        await self._add_processed(station, rec, reopen=True)
+        await _run(station, _settings(release_silent=["ultra"]))
+
+        assert [s for s, _p, ok in await station.uploads(rec) if ok] == ["processed"]
+        assert await station.settled(rec)
+
+    async def test_during_the_batch_the_row_stays_open(self, station: Station, remote: Any) -> None:
+        """A non-silent recording whose raw went up does not re-upload late processed."""
+        rec = await station.recording("ultra", NIGHT)
+        async with station.factory() as session:
+            await session.execute(
+                text("UPDATE recordings SET processed_path = NULL WHERE id = :id"), {"id": rec.hex}
+            )
+            await session.commit()
         await _run(station, _settings())
         assert await station.settled(rec)
 
         await self._add_processed(station, rec, reopen=True)
         await _run(station, _settings())
-
-        assert [s for s, _p, ok in await station.uploads(rec) if ok] == ["raw", "processed"]
-        assert await station.settled(rec)
-
-    async def test_during_the_batch_the_row_stays_open(self, station: Station, mocker: Any) -> None:
-        """The file arrives while the raw file is uploading: the batch must not settle the row."""
-        rec = await self._raw_only(station)
-        arrived = False
-
-        async def upload(_self: Any, local: Path, _remote: str) -> RcloneResult:
-            nonlocal arrived
-            if not arrived:
-                arrived = True
-                await self._add_processed(station, rec, reopen=True)
-            return RcloneResult(True, local.stat().st_size, None, 0.0, False)
-
-        mocker.patch(
-            "silvasonic.processor.modules.rclone_client.RcloneClient.upload_file",
-            side_effect=upload,
-            autospec=True,
-        )
-        await _run(station, _settings())
-        assert not await station.settled(rec)
-
-        await _run(station, _settings())
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
         assert await station.settled(rec)
 
 
@@ -395,7 +387,7 @@ class TestLateRawFile:
         assert not await station.settled(rec)
 
         await _run(station, _settings())
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
         assert await station.settled(rec)
 
 
@@ -504,19 +496,17 @@ async def test_a_bat_entry_without_its_fields_is_not_silent(station: Station, re
 
     await _run(station, _settings(release_silent=["ultra"]))
 
-    assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+    assert _streams(await station.uploads(rec)) == ["raw"]
 
 
-async def test_partial_upload_is_retried_for_the_missing_file_only(
-    station: Station, mocker: Any
-) -> None:
-    """The raw file went up, the processed file failed: the next batch sends only that."""
+async def test_failed_upload_is_retried_until_settled(station: Station, mocker: Any) -> None:
+    """A failed raw upload is retried in the next batch and settles once succeeded."""
     rec = await station.recording("ultra", NIGHT, bats={"state": "done", "detection_count": 1})
     calls: list[str] = []
 
     async def upload(_self: Any, local: Path, remote_path: str) -> RcloneResult:
         calls.append(remote_path)
-        ok = "/raw/" in remote_path or len(calls) > 2
+        ok = len(calls) > 1
         return RcloneResult(
             ok, local.stat().st_size if ok else 0, None if ok else "403", 0.0, False
         )
@@ -531,12 +521,11 @@ async def test_partial_upload_is_retried_for_the_missing_file_only(
     assert not await station.settled(rec)
     await _run(station, _settings())
 
-    assert ["/raw/" in c for c in calls] == [True, False, False]
+    assert ["/raw/" in c for c in calls] == [True, True]
     assert await station.settled(rec)
     assert [(s, ok) for s, _p, ok in await station.uploads(rec)] == [
+        ("raw", 0),
         ("raw", 1),
-        ("processed", 0),
-        ("processed", 1),
     ]
 
 
@@ -614,9 +603,9 @@ class TestWithTheBatWorker:
 
         assert _streams(await station.uploads(recs["silent"])) == ["processed"]
         for name in ("active", "detected", "failed"):
-            assert _streams(await station.uploads(recs[name])) == ["processed", "raw"], name
+            assert _streams(await station.uploads(recs[name])) == ["raw"], name
         # No entry long past the wait: the worker is behind or down, unknown goes up
-        assert _streams(await station.uploads(unanalysed)) == ["processed", "raw"]
+        assert _streams(await station.uploads(unanalysed)) == ["raw"]
 
     async def test_with_the_module_off_nothing_waits(self, station: Station, remote: Any) -> None:
         """The module ships switched off: an opted-in microphone's files go up at once."""
@@ -625,7 +614,7 @@ class TestWithTheBatWorker:
 
         await _run(station, _settings(release_silent=["ultra"]))
 
-        assert _streams(await station.uploads(rec)) == ["processed", "raw"]
+        assert _streams(await station.uploads(rec)) == ["raw"]
 
     async def _housekeeping(self, station: Station) -> set[uuid.UUID]:
         """What Housekeeping may delete with no archive set up (only the analysis rule)."""

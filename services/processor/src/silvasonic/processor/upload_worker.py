@@ -253,31 +253,35 @@ class UploadWorker:
             choice.stream,
         )
 
-        # 1. Encode, into the Processor's own workspace, never beside the
-        # Recorder's files
-        try:
-            flac_path = await encode_wav_to_flac(choice.path, self._temp_dir)
-        except (FlacEncodingError, OSError, RuntimeError) as e:
+        # 1. Pass through files already recorded as FLAC (ADR-0051);
+        #    encode legacy WAV files into temp_dir (RAM tmpfs) in-process.
+        already_flac = choice.path.suffix.lower() == ".flac"
+        if already_flac:
+            flac_path = choice.path
+        else:
             try:
-                size_bytes = choice.path.stat().st_size
-            except FileNotFoundError:
-                # Gone since the check (the Janitor): skip it like a missing file.
-                log.warning("upload_worker.file_missing", file=choice.path.name)
+                flac_path = await encode_wav_to_flac(choice.path, self._temp_dir)
+            except (FlacEncodingError, OSError, RuntimeError) as e:
+                try:
+                    size_bytes = choice.path.stat().st_size
+                except FileNotFoundError:
+                    # Gone since the check (the Janitor): skip it like a missing file.
+                    log.warning("upload_worker.file_missing", file=choice.path.name)
+                    return False, None
+                self.stats.record_attempt(False, 0, choice.path.name, remote_path, 0.0)
+                await log_upload_attempt(
+                    session,
+                    item.recording_id,
+                    target_filename,
+                    remote_path,
+                    size_bytes,
+                    False,
+                    str(e),
+                    0.0,
+                    stream=choice.stream,
+                )
+                await session.commit()
                 return False, None
-            self.stats.record_attempt(False, 0, choice.path.name, remote_path, 0.0)
-            await log_upload_attempt(
-                session,
-                item.recording_id,
-                target_filename,
-                remote_path,
-                size_bytes,
-                False,
-                str(e),
-                0.0,
-                stream=choice.stream,
-            )
-            await session.commit()
-            return False, None
 
         # 2. Upload
         try:
@@ -319,8 +323,9 @@ class UploadWorker:
                 self._refusals.append(upload_id)
             return result.success, abort
         finally:
-            # Always clean up the temporary FLAC file
-            flac_path.unlink(missing_ok=True)
+            # Never unlink source FLAC files from the Recorder workspace!
+            if not already_flac:
+                flac_path.unlink(missing_ok=True)
 
     async def _process_batch(
         self,
@@ -364,57 +369,64 @@ class UploadWorker:
 
             refused_in_a_row = 0
             self._refusals = []
-            for item in pending:
-                if self._shutdown_event.is_set():
-                    break
-
-                item.station = station
-                choices = select_files(item, archive)
-
-                # Verify the files still exist (Janitor might have deleted them).
-                # A recording is not settled while a wanted file is missing, to
-                # avoid false audits: the Janitor sets deleted_at, so it falls
-                # out of the queue.
-                missing = [c for c in choices if not c.path.exists()]
-                if missing:
-                    log.warning("upload_worker.file_missing", file=missing[0].path.name)
-                    continue
-
-                settled = True
-                for choice in choices:
-                    uploaded, abort = await self._upload_one(session, rclone, item, choice)
-                    if abort is not None:
-                        # The target cannot take files: no point in 50 more tries
-                        self.abort_reason = abort
-                        return False
-                    settled = settled and uploaded
-                    if not uploaded:
+            managed_rclone = isinstance(RcloneClient, type) and isinstance(rclone, RcloneClient)
+            try:
+                if managed_rclone:
+                    await rclone.__aenter__()
+                for item in pending:
+                    if self._shutdown_event.is_set():
                         break
 
-                if settled:
-                    refused_in_a_row = 0
-                    self._refusals = []
-                else:
-                    refused_in_a_row += 1
-                if refused_in_a_row >= TARGET_FAILURE_STREAK:
-                    # The target, not these recordings, is at fault: their
-                    # refusals must not send them into the retry cooldown.
-                    await mark_target_failing(session, self._refusals)
-                    await session.commit()
-                    log.warning("upload_worker.target_failing", recordings=refused_in_a_row)
-                    self.abort_reason = "target_failing"
-                    return False
+                    item.station = station
+                    choices = select_files(item, archive)
 
-                if settled:
-                    done = await settle_recording(
-                        session,
-                        item.recording_id,
-                        had_raw=item.raw_indexed,
-                        had_processed=item.processed_path is not None,
-                    )
-                    if done and not choices:
-                        self.stats.released_count += 1
-                    await session.commit()
+                    # Verify the files still exist (Janitor might have deleted them).
+                    # A recording is not settled while a wanted file is missing, to
+                    # avoid false audits: the Janitor sets deleted_at, so it falls
+                    # out of the queue.
+                    missing = [c for c in choices if not c.path.exists()]
+                    if missing:
+                        log.warning("upload_worker.file_missing", file=missing[0].path.name)
+                        continue
+
+                    settled = True
+                    for choice in choices:
+                        uploaded, abort = await self._upload_one(session, rclone, item, choice)
+                        if abort is not None:
+                            # The target cannot take files: no point in 50 more tries
+                            self.abort_reason = abort
+                            return False
+                        settled = settled and uploaded
+                        if not uploaded:
+                            break
+
+                    if settled:
+                        refused_in_a_row = 0
+                        self._refusals = []
+                    else:
+                        refused_in_a_row += 1
+                    if refused_in_a_row >= TARGET_FAILURE_STREAK:
+                        # The target, not these recordings, is at fault: their
+                        # refusals must not send them into the retry cooldown.
+                        await mark_target_failing(session, self._refusals)
+                        await session.commit()
+                        log.warning("upload_worker.target_failing", recordings=refused_in_a_row)
+                        self.abort_reason = "target_failing"
+                        return False
+
+                    if settled:
+                        done = await settle_recording(
+                            session,
+                            item.recording_id,
+                            had_raw=item.raw_indexed,
+                            had_processed=item.processed_path is not None,
+                        )
+                        if done and not choices:
+                            self.stats.released_count += 1
+                        await session.commit()
+            finally:
+                if managed_rclone:
+                    rclone.close()
 
             return True
 

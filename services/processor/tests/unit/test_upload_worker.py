@@ -846,3 +846,43 @@ async def test_a_refused_sync_row_stops_the_upload_loudly(
         "required": False,
     }
     assert status["status"] == "ok"
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_flac_recording_uploads_directly_without_unlinking_source(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_encode: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """Recordings already stored as .flac skip re-encoding and stay intact on disk (ADR-0051)."""
+    source_flac = tmp_path / "2026-12-09T20-00-00Z_10s_aabbccdd_00000000.flac"
+    source_flac.write_bytes(b"fLaC-source-bytes")
+    mock_find.return_value = [_pending(1, source_flac)]
+
+    mock_rclone = AsyncMock()
+    mock_rclone.upload_file.return_value = RcloneResult(
+        success=True,
+        bytes_transferred=len(source_flac.read_bytes()),
+        error_message=None,
+        duration_s=0.1,
+        is_connection_error=False,
+    )
+    mock_rclone_cls.return_value = mock_rclone
+
+    success = await worker._process_batch("my-station", S3_SETTINGS, b"dummy-key")
+
+    assert success is True
+    mock_encode.assert_not_called()
+    mock_rclone.upload_file.assert_awaited_once()
+    assert mock_rclone.upload_file.await_args is not None
+    assert mock_rclone.upload_file.await_args.args[0] == source_flac
+    mock_log.assert_called_once()
+    # Source recording MUST NOT be deleted by UploadWorker!
+    assert source_flac.exists()

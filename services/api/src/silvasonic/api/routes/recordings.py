@@ -11,7 +11,13 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
 from silvasonic.api.deps import MediaSession, Renderer, Session, Settings, recording_audio_url
-from silvasonic.api.media import IMMUTABLE, file_response, media_unavailable, resolve
+from silvasonic.api.media import (
+    IMMUTABLE,
+    audio_media_type,
+    file_response,
+    media_unavailable,
+    resolve,
+)
 from silvasonic.api.spectrogram import etag
 from silvasonic.apikit.pagination import SortOrder, fetch_page
 from silvasonic.apikit.params import (
@@ -322,10 +328,12 @@ async def get_recording_audio(
     path = resolve(settings.API_RECORDINGS_PATH, relative)
     if path is None:
         raise media_unavailable("audio of this recording")
+    media_type = audio_media_type(path)
+    ext = path.suffix.lower() or ".wav"
     response = await file_response(
-        request, path, AUDIO_WAV, missing=media_unavailable("audio of this recording")
+        request, path, media_type, missing=media_unavailable("audio of this recording")
     )
-    response.headers["Content-Disposition"] = f'inline; filename="{recording_id}_{stream}.wav"'
+    response.headers["Content-Disposition"] = f'inline; filename="{recording_id}_{stream}{ext}"'
     return response
 
 

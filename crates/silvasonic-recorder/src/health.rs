@@ -1,0 +1,956 @@
+//! Health HTTP server (`/healthy`), ADR-0041 atomic `status.json`, best-effort
+//! Redis RESP2 heartbeat publisher (ADR-0019), `/proc` resource telemetry, and
+//! systemd `sd_notify`.
+
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::clock::{is_clock_synced, now_utc_parts};
+use crate::config::{OutputFormat, RecorderConfig};
+use crate::logging;
+use crate::stats::RecordingStats;
+
+/// Redis key prefix matching `packages/core/src/silvasonic/core/heartbeat.py`
+/// and `services/controller/src/silvasonic/controller/reconciler.py`.
+pub const REDIS_STATUS_KEY_PREFIX: &str = "silvasonic:status:";
+
+/// Redis Pub/Sub channel matching `HeartbeatPublisher` (`ADR-0017`, `ADR-0019`).
+pub const REDIS_STATUS_CHANNEL: &str = "silvasonic:status";
+
+/// Minimum Redis heartbeat TTL in seconds (`HEARTBEAT_TTL_MIN_S` in `core.schemas.status`).
+pub const HEARTBEAT_TTL_MIN_S: u32 = 30;
+
+/// Multiplier applied to `interval_s` for heartbeat TTL (`HEARTBEAT_TTL_MULTIPLIER`).
+pub const HEARTBEAT_TTL_MULTIPLIER: f64 = 3.0;
+
+/// Read effective Linux `oom_score_adj` from `/proc/self/oom_score_adj` (ADR-0020).
+pub fn read_oom_score_adj() -> Option<i32> {
+    fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+}
+
+/// Static recording metadata mirrored into every heartbeat's `meta.recording`.
+#[derive(Debug, Clone)]
+struct RecorderMetaConfig {
+    device: String,
+    sample_rate_hz: u32,
+    channels: u32,
+    sample_format: &'static str,
+    segment_duration_s: u32,
+    raw_enabled: bool,
+    processed_enabled: bool,
+    watchdog_max_restarts: u32,
+    format: OutputFormat,
+}
+
+impl Default for RecorderMetaConfig {
+    fn default() -> Self {
+        Self {
+            device: "hw:1,0".to_string(),
+            sample_rate_hz: 48_000,
+            channels: 1,
+            sample_format: "S16LE",
+            segment_duration_s: 10,
+            raw_enabled: true,
+            processed_enabled: true,
+            watchdog_max_restarts: 5,
+            format: OutputFormat::Flac,
+        }
+    }
+}
+
+/// Shared health and telemetry state updated by the pipeline and read by
+/// `/healthy` and the heartbeat writer.
+pub struct HealthState {
+    started_at: Instant,
+    healthy: AtomicBool,
+    live: AtomicBool,
+    active: AtomicBool,
+    details: Mutex<String>,
+    ring_fill_x10: AtomicU64,
+    ring_overruns: AtomicU64,
+    watchdog_restarts: AtomicU32,
+    watchdog_giving_up: AtomicBool,
+    watchdog_last_failure: Mutex<Option<String>>,
+    meta_cfg: RecorderMetaConfig,
+}
+
+impl HealthState {
+    pub fn new(format: OutputFormat) -> Arc<Self> {
+        let meta_cfg = RecorderMetaConfig {
+            format,
+            ..RecorderMetaConfig::default()
+        };
+        Self::with_meta(meta_cfg)
+    }
+
+    pub fn new_from_config(cfg: &RecorderConfig) -> Arc<Self> {
+        Self::with_meta(RecorderMetaConfig {
+            device: cfg.device.clone(),
+            sample_rate_hz: cfg.sample_rate_hz,
+            channels: cfg.output_channels,
+            sample_format: cfg.sample_format.as_str(),
+            segment_duration_s: cfg.segment_duration_s,
+            raw_enabled: cfg.raw_enabled,
+            processed_enabled: cfg.processed_enabled,
+            watchdog_max_restarts: cfg.watchdog_max_restarts,
+            format: cfg.output_format,
+        })
+    }
+
+    fn with_meta(meta_cfg: RecorderMetaConfig) -> Arc<Self> {
+        Arc::new(Self {
+            started_at: Instant::now(),
+            healthy: AtomicBool::new(false),
+            live: AtomicBool::new(true),
+            active: AtomicBool::new(false),
+            details: Mutex::new("starting".to_string()),
+            ring_fill_x10: AtomicU64::new(0),
+            ring_overruns: AtomicU64::new(0),
+            watchdog_restarts: AtomicU32::new(0),
+            watchdog_giving_up: AtomicBool::new(false),
+            watchdog_last_failure: Mutex::new(None),
+            meta_cfg,
+        })
+    }
+
+    pub fn set_pipeline_status(&self, healthy: bool, details: &str) {
+        self.healthy.store(healthy, Ordering::Relaxed);
+        self.active.store(healthy, Ordering::Relaxed);
+        let mut g = self.details.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        g.push_str(details);
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn record_watchdog_failure(&self, restarts: u32, giving_up: bool, reason: Option<&str>) {
+        self.watchdog_restarts.store(restarts, Ordering::Relaxed);
+        self.watchdog_giving_up.store(giving_up, Ordering::Relaxed);
+        let mut g = self
+            .watchdog_last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = reason.map(ToString::to_string);
+    }
+
+    pub fn set_ring_metrics(&self, fill_pct: f32, dropped_samples: u64) {
+        self.ring_fill_x10
+            .store((fill_pct * 10.0).round().max(0.0) as u64, Ordering::Relaxed);
+        self.ring_overruns.store(dropped_samples, Ordering::Relaxed);
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn uptime_s(&self) -> f64 {
+        (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0
+    }
+
+    pub fn health_json(&self) -> Value {
+        let healthy = self.is_healthy();
+        let live = self.live.load(Ordering::Relaxed);
+        let details = self
+            .details
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        json!({
+            "status": if healthy { "ok" } else { "error" },
+            "live": live,
+            "components": {
+                "pipeline": {
+                    "healthy": healthy,
+                    "details": details,
+                    "required": true
+                }
+            }
+        })
+    }
+
+    pub fn heartbeat_json(
+        &self,
+        instance_id: &str,
+        interval_s: f64,
+        stats: &RecordingStats,
+        resources: Value,
+    ) -> Value {
+        let healthy = self.is_healthy();
+        let details = self
+            .details
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let fill_pct = (self.ring_fill_x10.load(Ordering::Relaxed) as f64) / 10.0;
+        let ring_overruns = self.ring_overruns.load(Ordering::Relaxed);
+        let promoted = stats.total_promoted();
+        let watchdog_restarts = self.watchdog_restarts.load(Ordering::Relaxed);
+        let watchdog_giving_up = self.watchdog_giving_up.load(Ordering::Relaxed);
+        let watchdog_last_failure = self
+            .watchdog_last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (secs, micros) = now_utc_parts();
+        let timestamp = (secs as f64) + (f64::from(micros) / 1_000_000.0);
+
+        let mut recording_meta = Map::new();
+        recording_meta.insert("engine".to_string(), json!("rust"));
+        recording_meta.insert("format".to_string(), json!(self.meta_cfg.format.as_str()));
+        recording_meta.insert("device".to_string(), json!(self.meta_cfg.device));
+        recording_meta.insert(
+            "sample_rate_hz".to_string(),
+            json!(self.meta_cfg.sample_rate_hz),
+        );
+        recording_meta.insert("channels".to_string(), json!(self.meta_cfg.channels));
+        recording_meta.insert(
+            "sample_format".to_string(),
+            json!(self.meta_cfg.sample_format),
+        );
+        recording_meta.insert(
+            "segment_duration_s".to_string(),
+            json!(self.meta_cfg.segment_duration_s),
+        );
+        recording_meta.insert("active".to_string(), json!(self.is_active()));
+        recording_meta.insert("segments_promoted".to_string(), json!(promoted));
+        recording_meta.insert("total_promoted".to_string(), json!(promoted));
+        recording_meta.insert("raw_enabled".to_string(), json!(self.meta_cfg.raw_enabled));
+        recording_meta.insert(
+            "processed_enabled".to_string(),
+            json!(self.meta_cfg.processed_enabled),
+        );
+        recording_meta.insert("watchdog_restarts".to_string(), json!(watchdog_restarts));
+        recording_meta.insert(
+            "watchdog_max_restarts".to_string(),
+            json!(self.meta_cfg.watchdog_max_restarts),
+        );
+        recording_meta.insert("watchdog_giving_up".to_string(), json!(watchdog_giving_up));
+        recording_meta.insert(
+            "watchdog_last_failure".to_string(),
+            json!(watchdog_last_failure),
+        );
+        recording_meta.insert("clock_synchronized".to_string(), json!(is_clock_synced()));
+        recording_meta.insert("oom_score_adj".to_string(), json!(read_oom_score_adj()));
+        recording_meta.insert("overruns".to_string(), json!(stats.total_overruns()));
+        recording_meta.insert("ring_overruns".to_string(), json!(ring_overruns));
+        recording_meta.insert("ring_fill_pct".to_string(), json!(fill_pct));
+        recording_meta.insert("short_segments".to_string(), stats.short_segments_json());
+
+        let activity = if healthy { details.as_str() } else { "error" };
+
+        json!({
+            "service": "recorder",
+            "instance_id": instance_id,
+            "timestamp": timestamp,
+            "health": self.health_json(),
+            "activity": activity,
+            "interval_s": interval_s,
+            "meta": {
+                "uptime_s": self.uptime_s(),
+                "resources": resources,
+                "recording": Value::Object(recording_meta)
+            }
+        })
+    }
+}
+
+/// Validate `instance_id` for `SILVASONIC_RUNTIME_PATH/<instance_id>/status.json`.
+///
+/// Mirrors `_SAFE_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"` in
+/// `packages/core/src/silvasonic/core/runtime_status.py` exactly: returns
+/// `Some(instance_id)` if valid, or `None` if unsafe/invalid.
+pub fn status_dir_name(instance_id: &str) -> Option<&str> {
+    let bytes = instance_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return None;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Some(instance_id)
+    } else {
+        None
+    }
+}
+
+/// Atomically write `<runtime_path>/<instance_id>/status.json` (best-effort).
+///
+/// Mirrors `StatusFileWriter.write()` in `packages/core/src/silvasonic/core/runtime_status.py`:
+/// never creates `runtime_path` itself (so a missing mount stays visible), creates
+/// only the instance subdirectory inside an existing `runtime_path`, and atomically
+/// replaces `status.json` via a sibling temporary file.
+pub fn write_status_file(runtime_path: &Path, instance_id: &str, payload: &Value) -> bool {
+    let Some(name) = status_dir_name(instance_id) else {
+        return false;
+    };
+    if !runtime_path.is_dir() {
+        return false;
+    }
+    let dir = runtime_path.join(name);
+    if !dir.is_dir() && fs::create_dir(&dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join(format!(".status.{}.tmp", std::process::id()));
+    let final_path = dir.join("status.json");
+    let Ok(bytes) = serde_json::to_vec(payload) else {
+        return false;
+    };
+    if fs::write(&tmp, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// Send a systemd `sd_notify` datagram to an explicit socket path (or Linux
+/// abstract socket starting with `@`). Returns `true` if sent.
+pub fn sd_notify_to(socket_path: &str, state: &str) -> bool {
+    if socket_path.is_empty() {
+        return false;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(abstract_name) = socket_path.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+            return sock.send_to_addr(state.as_bytes(), &addr).is_ok();
+        }
+        return false;
+    }
+    sock.send_to(state.as_bytes(), socket_path).is_ok()
+}
+
+/// Send a systemd `sd_notify` datagram if `NOTIFY_SOCKET` is set.
+pub fn sd_notify(state: &str) {
+    if let Ok(socket_path) = env::var("NOTIFY_SOCKET") {
+        let _ = sd_notify_to(&socket_path, state);
+    }
+}
+
+/// Compute Redis heartbeat TTL in seconds, matching `HeartbeatPayload.stale_after_s`.
+pub fn heartbeat_ttl_s(interval_s: f64) -> u32 {
+    ((interval_s * HEARTBEAT_TTL_MULTIPLIER).ceil() as u32).max(HEARTBEAT_TTL_MIN_S)
+}
+
+/// Lightweight `/proc/self` + `statvfs` collector matching `ProcessResources`.
+pub struct ResourceCollector {
+    workspace: PathBuf,
+    prev_cpu_ticks: u64,
+    prev_time: Instant,
+    ticks_per_sec: f64,
+    page_size: u64,
+}
+
+impl ResourceCollector {
+    pub fn new(workspace: PathBuf) -> Self {
+        let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        Self {
+            workspace,
+            prev_cpu_ticks: read_proc_cpu_ticks().unwrap_or(0),
+            prev_time: Instant::now(),
+            ticks_per_sec,
+            page_size,
+        }
+    }
+
+    pub fn collect(&mut self) -> Value {
+        let now = Instant::now();
+        let elapsed_s = now.duration_since(self.prev_time).as_secs_f64();
+        let cur_ticks = read_proc_cpu_ticks().unwrap_or(self.prev_cpu_ticks);
+        let delta_ticks = cur_ticks.saturating_sub(self.prev_cpu_ticks);
+        self.prev_cpu_ticks = cur_ticks;
+        self.prev_time = now;
+
+        let cpu_percent = if elapsed_s > 0.05 {
+            ((delta_ticks as f64 / self.ticks_per_sec) / elapsed_s * 100.0 * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let memory_mb = read_proc_rss_pages()
+            .map(|pages| {
+                let mb = (pages as f64 * self.page_size as f64) / (1024.0 * 1024.0);
+                (mb * 100.0).round() / 100.0
+            })
+            .unwrap_or(0.0);
+
+        let num_threads = read_proc_threads().unwrap_or(1);
+
+        let mut map = Map::new();
+        map.insert("cpu_percent".to_string(), json!(cpu_percent));
+        map.insert("memory_mb".to_string(), json!(memory_mb));
+        map.insert("num_threads".to_string(), json!(num_threads));
+
+        if let Some((used_gb, total_gb, pct)) = collect_disk_usage(&self.workspace) {
+            map.insert("storage_used_gb".to_string(), json!(used_gb));
+            map.insert("storage_total_gb".to_string(), json!(total_gb));
+            map.insert("storage_percent".to_string(), json!(pct));
+        }
+
+        Value::Object(map)
+    }
+}
+
+fn read_proc_cpu_ticks() -> Option<u64> {
+    let text = fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = text.rsplit_once(") ")?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // utime is field 14 (index 11 after ') '), stime is field 15 (index 12)
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+fn read_proc_rss_pages() -> Option<u64> {
+    let text = fs::read_to_string("/proc/self/statm").ok()?;
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn read_proc_threads() -> Option<u32> {
+    let text = fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
+}
+
+fn collect_disk_usage(path: &Path) -> Option<(f64, f64, f64)> {
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let frsize = st.f_frsize as f64;
+    let total = (st.f_blocks as f64) * frsize;
+    let free = (st.f_bfree as f64) * frsize;
+    let avail = (st.f_bavail as f64) * frsize;
+    let used = (total - free).max(0.0);
+    let writable_total = used + avail;
+    let pct = if writable_total > 0.0 {
+        (used / writable_total) * 100.0
+    } else {
+        0.0
+    };
+    let gb = 1024.0 * 1024.0 * 1024.0;
+    Some((
+        (used / gb * 100.0).round() / 100.0,
+        (total / gb * 100.0).round() / 100.0,
+        (pct * 10.0).round() / 10.0,
+    ))
+}
+
+fn is_healthy_request(req_line: &str) -> bool {
+    let Some(rest) = req_line.strip_prefix("GET /healthy") else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('?')
+}
+
+/// Bind and spawn the lightweight HTTP `/healthy` server thread, returning the
+/// bound port (supports ephemeral port `0` in tests).
+pub fn spawn_health_server_bound(
+    host: &str,
+    port: u16,
+    health: Arc<HealthState>,
+    stop: Arc<AtomicBool>,
+) -> Result<(u16, thread::JoinHandle<()>), String> {
+    let listener = TcpListener::bind((host, port))
+        .map_err(|e| format!("failed to bind health server on {host}:{port}: {e}"))?;
+    let bound_port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read health server local_addr: {e}"))?
+        .port();
+    let _ = listener.set_nonblocking(true);
+
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut req = [0u8; 512];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let req_line = std::str::from_utf8(&req[..n])
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    let (status_line, body) = if is_healthy_request(req_line) {
+                        let ok = health.is_healthy();
+                        let code = if ok {
+                            "200 OK"
+                        } else {
+                            "503 Service Unavailable"
+                        };
+                        (code, health.health_json().to_string())
+                    } else {
+                        ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    });
+    Ok((bound_port, handle))
+}
+
+/// Spawn the lightweight HTTP `/healthy` server thread on `0.0.0.0:<port>`.
+pub fn spawn_health_server(
+    port: u16,
+    health: Arc<HealthState>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    match spawn_health_server_bound("0.0.0.0", port, health, stop) {
+        Ok((_, handle)) => handle,
+        Err(err) => {
+            logging::warning(
+                "health.bind_failed",
+                &[("port", json!(port)), ("error", json!(err))],
+            );
+            thread::spawn(|| {})
+        }
+    }
+}
+
+/// Build the RESP2 wire payload for one heartbeat (`AUTH` + `SELECT` + `SET` + `PUBLISH`).
+///
+/// Matches `HeartbeatPublisher.publish_once()` in `packages/core/src/silvasonic/core/heartbeat.py`:
+/// 1. `SET silvasonic:status:<instance_id> <payload_json> EX <ttl_s>`
+/// 2. `PUBLISH silvasonic:status <payload_json>`
+pub fn build_redis_heartbeat_wire(
+    instance_id: &str,
+    payload_json: &str,
+    ttl_s: u32,
+    password: Option<&str>,
+    db: u32,
+) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(payload_json.len() * 2 + 256);
+    if let Some(pass) = password {
+        append_resp_cmd(&mut wire, &["AUTH", pass]);
+    }
+    if db != 0 {
+        let db_s = db.to_string();
+        append_resp_cmd(&mut wire, &["SELECT", &db_s]);
+    }
+    let key = format!("{REDIS_STATUS_KEY_PREFIX}{instance_id}");
+    let ttl_str = ttl_s.to_string();
+    append_resp_cmd(&mut wire, &["SET", &key, payload_json, "EX", &ttl_str]);
+    append_resp_cmd(&mut wire, &["PUBLISH", REDIS_STATUS_CHANNEL, payload_json]);
+    wire
+}
+
+/// Best-effort RESP2 TCP publish of a heartbeat payload to Redis (ADR-0019).
+/// Silently ignores errors so Redis outages never impact recording.
+pub fn publish_redis_heartbeat(redis_url: &str, instance_id: &str, payload_json: &str, ttl_s: u32) {
+    let Some((host, port, password, db)) = parse_redis_url(redis_url) else {
+        return;
+    };
+    let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return;
+    };
+    let Some(addr) = addrs.next() else {
+        return;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+
+    let wire =
+        build_redis_heartbeat_wire(instance_id, payload_json, ttl_s, password.as_deref(), db);
+    let _ = stream.write_all(&wire);
+    let _ = stream.flush();
+}
+
+fn append_resp_cmd(buf: &mut Vec<u8>, parts: &[&str]) {
+    let _ = write!(buf, "*{}\r\n", parts.len());
+    for part in parts {
+        let _ = write!(buf, "${}\r\n{}\r\n", part.len(), part);
+    }
+}
+
+pub fn parse_redis_url(url: &str) -> Option<(String, u16, Option<String>, u32)> {
+    let rest = url.strip_prefix("redis://")?;
+    let (auth_host, db_part) = match rest.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (password, host_port) = match auth_host.rsplit_once('@') {
+        Some((creds, hp)) => {
+            let pass = match creds.split_once(':') {
+                Some((_, p)) => p.to_string(),
+                None => creds.to_string(),
+            };
+            (if pass.is_empty() { None } else { Some(pass) }, hp)
+        }
+        None => (None, auth_host),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+        None => (host_port.to_string(), 6379),
+    };
+    let db = db_part.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, password, db))
+}
+
+/// Spawn the background heartbeat thread (writes `status.json` + Redis best-effort).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_heartbeat_thread(
+    instance_id: String,
+    workspace: PathBuf,
+    runtime_path: Option<PathBuf>,
+    redis_url: Option<String>,
+    interval_s: f64,
+    health: Arc<HealthState>,
+    stats: Arc<RecordingStats>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut collector = ResourceCollector::new(workspace);
+        let ttl_s = heartbeat_ttl_s(interval_s);
+        let step = Duration::from_millis(200);
+        let interval = Duration::from_secs_f64(interval_s);
+        // Use Option<Instant> instead of `Instant::now() - interval` to avoid
+        // monotonic clock underflow panic on freshly booted systems.
+        let mut last: Option<Instant> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            if last.is_none_or(|t| t.elapsed() >= interval) {
+                last = Some(Instant::now());
+                let res = collector.collect();
+                let payload = health.heartbeat_json(&instance_id, interval_s, &stats, res);
+                if let Some(ref rt) = runtime_path {
+                    let _ = write_status_file(rt, &instance_id, &payload);
+                }
+                if let Some(ref url) = redis_url {
+                    if let Ok(json_str) = serde_json::to_string(&payload) {
+                        publish_redis_heartbeat(url, &instance_id, &json_str, ttl_s);
+                    }
+                }
+            }
+            thread::sleep(step);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_dir_name_matches_core_contract() {
+        assert_eq!(status_dir_name("mic-01"), Some("mic-01"));
+        assert_eq!(
+            status_dir_name("0869-0389-00000000034F"),
+            Some("0869-0389-00000000034F")
+        );
+        assert_eq!(status_dir_name("a.b_c-1"), Some("a.b_c-1"));
+        let max_len = "a".repeat(128);
+        assert_eq!(status_dir_name(&max_len), Some(max_len.as_str()));
+        let too_long = "a".repeat(129);
+        assert_eq!(status_dir_name(&too_long), None);
+
+        // Reject empty, leading dot/underscore/hyphen, path traversal, spaces
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "_leading",
+            "-leading",
+            "a/b",
+            "../escape",
+            "mic 01",
+            "mic:01",
+        ] {
+            assert_eq!(status_dir_name(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn write_status_file_requires_existing_runtime_root_and_valid_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_root = tmp.path().join("does-not-exist");
+        let payload = json!({"service": "recorder"});
+
+        assert!(!write_status_file(&missing_root, "mic-01", &payload));
+        assert!(
+            !missing_root.exists(),
+            "must never create missing runtime mount root"
+        );
+
+        let rt = tmp.path().join("runtime");
+        fs::create_dir(&rt).unwrap();
+        assert!(!write_status_file(&rt, "../escape", &payload));
+        assert!(write_status_file(&rt, "mic-01", &payload));
+
+        let status_path = rt.join("mic-01").join("status.json");
+        assert!(status_path.is_file());
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(saved, payload);
+        // No leftover temp files
+        let entries: Vec<_> = fs::read_dir(rt.join("mic-01"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn parse_redis_url_handles_variants_and_rejects_invalid() {
+        assert_eq!(
+            parse_redis_url("redis://redis:6379/0"),
+            Some(("redis".to_string(), 6379, None, 0))
+        );
+        assert_eq!(
+            parse_redis_url("redis://localhost"),
+            Some(("localhost".to_string(), 6379, None, 0))
+        );
+        assert_eq!(
+            parse_redis_url("redis://:secret@127.0.0.1:6380/2"),
+            Some(("127.0.0.1".to_string(), 6380, Some("secret".to_string()), 2))
+        );
+        assert_eq!(
+            parse_redis_url("redis://user:pw@host:6379/1"),
+            Some(("host".to_string(), 6379, Some("pw".to_string()), 1))
+        );
+        assert_eq!(parse_redis_url("http://localhost:6379"), None);
+        assert_eq!(parse_redis_url("redis://:6379/0"), None);
+        assert_eq!(parse_redis_url("redis://localhost:notaport/0"), None);
+    }
+
+    #[test]
+    fn redis_heartbeat_wire_matches_core_key_channel_and_ttl() {
+        assert_eq!(heartbeat_ttl_s(1.0), 30);
+        assert_eq!(heartbeat_ttl_s(10.0), 30);
+        assert_eq!(heartbeat_ttl_s(15.0), 45);
+
+        let payload = r#"{"service":"recorder"}"#;
+        let wire = build_redis_heartbeat_wire("mic-01", payload, 30, Some("pw"), 2);
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("AUTH\r\n$2\r\npw\r\n"), "wire={text}");
+        assert!(text.contains("SELECT\r\n$1\r\n2\r\n"), "wire={text}");
+        assert!(
+            text.contains("SET\r\n$24\r\nsilvasonic:status:mic-01\r\n"),
+            "must use silvasonic:status:<instance_id>, wire={text}"
+        );
+        assert!(text.contains("EX\r\n$2\r\n30\r\n"), "wire={text}");
+        assert!(
+            text.contains("PUBLISH\r\n$17\r\nsilvasonic:status\r\n"),
+            "must publish to silvasonic:status, wire={text}"
+        );
+    }
+
+    #[test]
+    fn publish_redis_heartbeat_sends_resp2_over_tcp() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let _ = stream.read_to_end(&mut buf);
+                        return Some(String::from_utf8(buf).unwrap());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
+
+        let url = format!("redis://127.0.0.1:{port}/0");
+        publish_redis_heartbeat(&url, "dev-42", r#"{"ok":true}"#, 30);
+        let received = server
+            .join()
+            .unwrap()
+            .expect("publish_redis_heartbeat never connected to mock Redis");
+        assert!(
+            received.contains("silvasonic:status:dev-42"),
+            "got={received}"
+        );
+        assert!(received.contains("silvasonic:status\r\n"), "got={received}");
+        assert!(received.contains(r#"{"ok":true}"#), "got={received}");
+    }
+
+    #[test]
+    fn heartbeat_json_matches_station_api_and_smoke_contract() {
+        let cfg = RecorderConfig {
+            device: "hw:2,0".to_string(),
+            sample_rate_hz: 384_000,
+            output_channels: 1,
+            segment_duration_s: 10,
+            raw_enabled: true,
+            processed_enabled: true,
+            watchdog_max_restarts: 7,
+            ..RecorderConfig::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let stats = RecordingStats::new(60.0, 60.0);
+
+        // Before pipeline becomes active
+        let initial = health.heartbeat_json("mic-1", 10.0, &stats, json!({}));
+        assert_eq!(initial["meta"]["recording"]["active"], false);
+        assert_eq!(initial["meta"]["recording"]["segments_promoted"], 0);
+        assert_eq!(initial["meta"]["recording"]["raw_enabled"], true);
+        assert_eq!(initial["meta"]["recording"]["processed_enabled"], true);
+        assert_eq!(initial["meta"]["recording"]["watchdog_restarts"], 0);
+        assert_eq!(initial["meta"]["recording"]["watchdog_max_restarts"], 7);
+        assert_eq!(initial["meta"]["recording"]["watchdog_giving_up"], false);
+        assert!(initial["meta"]["recording"]["watchdog_last_failure"].is_null());
+        assert!(initial["meta"]["recording"]["clock_synchronized"].is_boolean());
+        assert!(
+            initial["meta"]["recording"]["oom_score_adj"].is_i64()
+                || initial["meta"]["recording"]["oom_score_adj"].is_null()
+        );
+
+        // Active recording + promoted segment + watchdog restart reporting
+        health.set_pipeline_status(true, "recording");
+        stats.record_promotion("raw", "seg0.flac", 1024, 0.01, true);
+        health.record_watchdog_failure(2, false, Some("alsa ENODEV"));
+        let live = health.heartbeat_json("mic-1", 10.0, &stats, json!({}));
+        assert_eq!(live["meta"]["recording"]["active"], true);
+        assert_eq!(live["meta"]["recording"]["segments_promoted"], 1);
+        assert_eq!(live["meta"]["recording"]["device"], "hw:2,0");
+        assert_eq!(live["meta"]["recording"]["sample_rate_hz"], 384_000);
+        assert_eq!(live["meta"]["recording"]["watchdog_restarts"], 2);
+        assert_eq!(
+            live["meta"]["recording"]["watchdog_last_failure"],
+            "alsa ENODEV"
+        );
+
+        // Giving up marks active false and watchdog_giving_up true
+        health.set_pipeline_status(false, "giving up");
+        health.record_watchdog_failure(7, true, Some("device lost"));
+        let failed = health.heartbeat_json("mic-1", 10.0, &stats, json!({}));
+        assert_eq!(failed["meta"]["recording"]["active"], false);
+        assert_eq!(failed["meta"]["recording"]["watchdog_giving_up"], true);
+        assert_eq!(
+            failed["meta"]["recording"]["watchdog_last_failure"],
+            "device lost"
+        );
+    }
+
+    #[test]
+    fn health_server_handles_200_503_and_404() {
+        let health = HealthState::new(OutputFormat::Flac);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (port, handle) =
+            spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
+                .expect("bind");
+
+        let fetch = |path: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // Initially unhealthy -> 503
+        let r503 = fetch("/healthy");
+        assert!(
+            r503.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "r503={r503}"
+        );
+        let body503: Value = serde_json::from_str(r503.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body503["status"], "error");
+        assert_eq!(body503["components"]["pipeline"]["healthy"], false);
+
+        // Healthy -> 200
+        health.set_pipeline_status(true, "recording");
+        let r200 = fetch("/healthy");
+        assert!(r200.starts_with("HTTP/1.1 200 OK"), "r200={r200}");
+        let body200: Value = serde_json::from_str(r200.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body200["status"], "ok");
+
+        // Unknown routes (including prefix collision /healthyfoo) -> 404
+        let r404 = fetch("/other");
+        assert!(r404.starts_with("HTTP/1.1 404 Not Found"), "r404={r404}");
+        let r404_prefix = fetch("/healthyfoo");
+        assert!(
+            r404_prefix.starts_with("HTTP/1.1 404 Not Found"),
+            "r404_prefix={r404_prefix}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn sd_notify_to_delivers_datagram() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("notify.sock");
+        let receiver = UnixDatagram::bind(&sock_path).expect("bind unix dgram");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        assert!(sd_notify_to(sock_path.to_str().unwrap(), "WATCHDOG=1"));
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).expect("recv");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+        assert!(!sd_notify_to("", "READY=1"));
+    }
+}
