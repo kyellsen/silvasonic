@@ -2943,7 +2943,7 @@ components:
         sensitivity: {type: number, minimum: 0.5, maximum: 1.5, default: 1.0, description: "Slope on the model's logit; BirdNET-Analyzer's own range"}
         overlap_s: {type: number, minimum: 0, exclusiveMaximum: 3.0, default: 0, description: Overlap of consecutive analysis windows; below the 3 s window}
         clip_padding_s: {type: number, minimum: 0, maximum: 10, default: 3, description: "Audio kept before and after a detection's window in its clip"}
-        model: {type: string, enum: [birdnet-2.4, birdnet-plus-3.0-10k-bnl], default: birdnet-2.4, description: Which model analyses; a change takes effect at the worker's next cycle}
+        model: {type: string, enum: [auto, birdnet-plus-3.0-12k, birdnet-plus-3.0-12k-fp16, birdnet-plus-3.0-10k-bnl, birdnet-2.4], default: birdnet-2.4, description: "Which model analyses, or auto: the best model the station's memory holds; a change recreates the worker with the limit that model needs"}
         thread_count: {type: integer, minimum: 1, maximum: 4, default: 1, description: "Inference threads of the model, read when a model loads; at most the reference station's four cores"}
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
     BatsSettings:

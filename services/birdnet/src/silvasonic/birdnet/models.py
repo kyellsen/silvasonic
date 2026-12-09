@@ -225,6 +225,37 @@ _V3_LICENSE = PinnedFile(
     size_bytes=11_836,
 )
 
+_12K_LABELS = PinnedFile(
+    role="labels",
+    name="BirdNET+_V3.0_Global_12K_Labels.csv",
+    sha256="88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640",
+    size_bytes=8_007_144,
+)
+
+# The range model of both 12K builds: its own list of 14 057 species in its
+# own order, matched by birdnet_id.
+_GEO_14K = PinnedModel(
+    name="BirdNET+ Geomodel Global 14K",
+    version="3.0.5",
+    license="Apache-2.0",
+    label_set="birdnet-plus-geomodel-3-0-5-global-14k",
+    source_url=_V3_SOURCE,
+    weights=PinnedFile(
+        role="weights",
+        name="BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx",
+        sha256="d10a2e3194a7ad36776dc15128f6301ff3ea6dc7b2b880769aa2fd51c4904cc3",
+        size_bytes=15_280_275,
+    ),
+    labels=PinnedFile(
+        role="labels",
+        name="BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.csv",
+        sha256="7c397572a08e2dd2b4f3cd3931395fb278eab064d6107d443c2ce60fa8b36f39",
+        size_bytes=9_020_177,
+    ),
+    license_files=(_V3_LICENSE,),
+)
+
+#: The full model, the one the authors' WABAD figure (AP 0.552) is for.
 BIRDNET_PLUS_V3_0_12K = BirdnetModel(
     key="birdnet-plus-3.0-12k",
     acoustic=PinnedModel(
@@ -239,35 +270,40 @@ BIRDNET_PLUS_V3_0_12K = BirdnetModel(
             sha256="1486452fd754cbddca267f1ef6f15bd244178f117fd1461a4fbc0b14a8dca223",
             size_bytes=345_363_389,
         ),
-        labels=PinnedFile(
-            role="labels",
-            name="BirdNET+_V3.0_Global_12K_Labels.csv",
-            sha256="88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640",
-            size_bytes=8_007_144,
-        ),
+        labels=_12K_LABELS,
         license_files=(_V3_LICENSE,),
     ),
-    # Its own list of 14 057 species in its own order: matched by birdnet_id.
-    geo=PinnedModel(
-        name="BirdNET+ Geomodel Global 14K",
-        version="3.0.5",
+    geo=_GEO_14K,
+    runtime="onnx",
+    labels_format="csv",
+    geo_index="birdnet_id",
+    sigmoid_in_graph=True,
+    sample_rate_hz=32_000,
+    window_s=3.0,
+)
+
+#: The same model in half precision, half the size; its scores differ from
+#: FP32 by at most 0.005 on the authors' example soundscape.  The same
+#: classes, so the same label set and species rows; its own weights, so its
+#: own ``analysis_models`` row.
+BIRDNET_PLUS_V3_0_12K_FP16 = BirdnetModel(
+    key="birdnet-plus-3.0-12k-fp16",
+    acoustic=PinnedModel(
+        name="BirdNET+ Global 12K FP16",
+        version="3.0",
         license="Apache-2.0",
-        label_set="birdnet-plus-geomodel-3-0-5-global-14k",
+        label_set="birdnet-plus-3-0-global-12k",
         source_url=_V3_SOURCE,
         weights=PinnedFile(
             role="weights",
-            name="BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx",
-            sha256="d10a2e3194a7ad36776dc15128f6301ff3ea6dc7b2b880769aa2fd51c4904cc3",
-            size_bytes=15_280_275,
+            name="BirdNET+_V3.0_Global_12K_FP16.onnx",
+            sha256="ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928",
+            size_bytes=173_871_766,
         ),
-        labels=PinnedFile(
-            role="labels",
-            name="BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.csv",
-            sha256="7c397572a08e2dd2b4f3cd3931395fb278eab064d6107d443c2ce60fa8b36f39",
-            size_bytes=9_020_177,
-        ),
+        labels=_12K_LABELS,
         license_files=(_V3_LICENSE,),
     ),
+    geo=_GEO_14K,
     runtime="onnx",
     labels_format="csv",
     geo_index="birdnet_id",
@@ -328,13 +364,16 @@ BIRDNET_PLUS_V3_0_10K_BNL = BirdnetModel(
 
 #: Every model whose files are pinned here, by key.
 PINNED: dict[str, BirdnetModel] = {
-    model.key: model for model in (BIRDNET_V2_4, BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL)
+    model.key: model
+    for model in (
+        BIRDNET_V2_4,
+        BIRDNET_PLUS_V3_0_12K,
+        BIRDNET_PLUS_V3_0_12K_FP16,
+        BIRDNET_PLUS_V3_0_10K_BNL,
+    )
 }
 
-#: The models a station may choose, by the value of the ``model`` setting
-#: (``silvasonic.core.schemas.settings.BirdnetModelKey``).  Not the 12K build:
-#: its peak of about 700 MB (x86_64) is above the worker's 512 MB limit until
-#: a measurement on the Pi says otherwise.
-MODELS: dict[str, BirdnetModel] = {
-    key: PINNED[key] for key in (BIRDNET_V2_4.key, BIRDNET_PLUS_V3_0_10K_BNL.key)
-}
+#: The models a station may run, by key: every pinned one.  Which of them
+#: runs, and in how much memory, the Controller decides
+#: (``silvasonic.core.schemas.birdnet_models``).
+MODELS: dict[str, BirdnetModel] = PINNED

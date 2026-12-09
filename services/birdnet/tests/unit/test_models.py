@@ -9,6 +9,7 @@ import pytest
 from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
     BIRDNET_PLUS_V3_0_12K,
+    BIRDNET_PLUS_V3_0_12K_FP16,
     BIRDNET_V2_4,
     MODELS,
     PINNED,
@@ -17,6 +18,12 @@ from silvasonic.birdnet.models import (
     PinnedFile,
     PinnedModel,
     verify_files,
+)
+from silvasonic.core.schemas.birdnet_models import (
+    AUTO,
+    BY_QUALITY,
+    RunnableModelKey,
+    fallback_chain,
 )
 from silvasonic.core.schemas.settings import BirdnetModelKey
 
@@ -136,19 +143,30 @@ class TestCatalogue:
             assert entry.key == key
             assert entry.acoustic.id != entry.geo.id
 
-    def test_the_setting_offers_exactly_the_selectable_models(self) -> None:
+    def test_the_setting_offers_every_model_and_auto(self) -> None:
         """A value of ``model`` the worker cannot run is refused by the settings model."""
-        assert set(MODELS) == set(get_args(BirdnetModelKey))
+        assert set(MODELS) == set(get_args(RunnableModelKey))
+        assert set(get_args(BirdnetModelKey)) == {*MODELS, AUTO}
 
-    def test_the_12k_build_is_pinned_but_not_selectable(self) -> None:
-        """About 700 MB at its peak, above the worker's 512 MB: no station may choose it yet."""
-        assert PINNED[BIRDNET_PLUS_V3_0_12K.key] is BIRDNET_PLUS_V3_0_12K
-        assert BIRDNET_PLUS_V3_0_12K.key not in MODELS
-        assert set(MODELS) < set(PINNED)
+    def test_every_model_has_its_memory(self) -> None:
+        """The Controller sets the limit from these numbers; none may be missing."""
+        assert [memory.key for memory in BY_QUALITY] == list(fallback_chain(AUTO))
+        assert {memory.key for memory in BY_QUALITY} == set(MODELS)
 
-    @pytest.mark.parametrize("entry", [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL])
+    def test_the_fp16_build_is_the_12k_model_at_half_the_size(self) -> None:
+        """Same classes, same range model; its own weights, so its own row."""
+        fp32, fp16 = BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_12K_FP16
+        assert fp16.acoustic.labels == fp32.acoustic.labels
+        assert fp16.acoustic.label_set == fp32.acoustic.label_set
+        assert fp16.geo is fp32.geo
+        assert fp16.acoustic.id != fp32.acoustic.id
+        assert fp16.acoustic.weights.size_bytes < fp32.acoustic.weights.size_bytes / 1.9
+
+    @pytest.mark.parametrize(
+        "entry", [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_12K_FP16, BIRDNET_PLUS_V3_0_10K_BNL]
+    )
     def test_v30_runs_on_onnx_at_32_khz_under_apache(self, entry: BirdnetModel) -> None:
-        """Both V3.0 builds: probabilities out of the graph, 3 s at 32 kHz, licence pinned."""
+        """Every V3.0 build: probabilities out of the graph, 3 s at 32 kHz, licence pinned."""
         assert (entry.runtime, entry.labels_format, entry.sigmoid_in_graph) == ("onnx", "csv", True)
         assert (entry.sample_rate_hz, entry.window_s) == (32_000, 3.0)
         for pinned in entry.models:
@@ -163,5 +181,7 @@ class TestCatalogue:
         assert BIRDNET_PLUS_V3_0_12K.geo_index == "birdnet_id"
 
     def test_no_two_models_share_an_id(self) -> None:
-        ids = [pinned.id for entry in PINNED.values() for pinned in entry.models]
+        """Two builds may share a range model (the 12K's); different weights never share an id."""
+        pinned = {id(p): p for entry in PINNED.values() for p in entry.models}.values()
+        ids = [p.id for p in pinned]
         assert len(ids) == len(set(ids))

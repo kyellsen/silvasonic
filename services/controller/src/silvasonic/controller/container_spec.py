@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -572,6 +573,8 @@ def build_worker_spec(
     *,
     network: str | None = None,
     workspace_path: str | None = None,
+    memory_limit: str | None = None,
+    extra_environment: Mapping[str, str] | None = None,
 ) -> Tier2ServiceSpec:
     """Build a ``Tier2ServiceSpec`` for a singleton background worker.
 
@@ -579,6 +582,9 @@ def build_worker_spec(
         worker: BackgroundWorker definition from registry.
         network: Override for SILVASONIC_NETWORK.
         workspace_path: Override for SILVASONIC_WORKSPACE_PATH.
+        memory_limit: The limit where it follows a choice made at run time
+            (the BirdNET worker's model); else the registry's.
+        extra_environment: Variables of that choice, added to the worker's own.
 
     Returns:
         Complete spec ready for ContainerManager.start().
@@ -595,6 +601,7 @@ def build_worker_spec(
         "SILVASONIC_REDIS_URL": env.REDIS_URL,
         "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
         "SILVASONIC_DB_PATH": str(DEFAULT_DB_PATH),
+        **(extra_environment or {}),
     }
 
     # Every worker pulls its work from the station database (ADR-0018). SQLite
@@ -650,7 +657,7 @@ def build_worker_spec(
         },
         mounts=mounts,
         restart_policy=WORKER_RESTART_POLICY,
-        memory_limit=worker.memory_limit,
+        memory_limit=memory_limit or worker.memory_limit,
         cpu_limit=worker.cpu_limit,
         oom_score_adj=worker.oom_score_adj,
     )

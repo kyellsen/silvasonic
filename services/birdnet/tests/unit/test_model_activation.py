@@ -25,6 +25,7 @@ import soundfile as sf
 from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
+from silvasonic.core.schemas.birdnet_models import MODEL_VARIABLE
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from silvasonic.test_utils.loops import budgeted
 from sqlalchemy.exc import OperationalError
@@ -726,7 +727,7 @@ class TestCommonNamesOnLoad:
     def _table() -> Any:
         return SimpleNamespace(labels=())
 
-    async def test_the_rows_of_the_model_label_set(self, service: BirdNETService) -> None:
+    async def test_the_rows_of_the_models_classes(self, service: BirdNETService) -> None:
         with (
             patch(
                 "silvasonic.birdnet.service.add_missing_common_names",
@@ -737,9 +738,10 @@ class TestCommonNamesOnLoad:
             await service._add_missing_common_names(BIRDNET_V2_4, self._table())
 
         assert add.await_args is not None
-        assert add.await_args.args[1] == BIRDNET_V2_4.acoustic.label_set
+        assert add.await_args.args == ((),)
         (event,) = [e for e in logs if e["event"] == "birdnet.common_names_added"]
         assert event["species"] == 3
+        assert event["label_set"] == BIRDNET_V2_4.acoustic.label_set
 
     async def test_a_database_error_is_logged_and_the_load_goes_on(
         self, service: BirdNETService
@@ -756,3 +758,44 @@ class TestCommonNamesOnLoad:
         (event,) = [e for e in logs if e["event"] == "birdnet.common_names_not_added"]
         assert event["log_level"] == "warning"
         assert event["error_type"] == "OperationalError"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestNoSwitchForAFixedChoice:
+    """The loop loads another model only when the value it was loaded for changes."""
+
+    async def test_the_controllers_choice_holds_for_the_containers_life(
+        self, tmp_path: Path, model_runtime: SimpleNamespace
+    ) -> None:
+        """The Controller recreates the worker for another choice; loading here would be twice."""
+        with patch.dict("os.environ", {MODEL_VARIABLE: BIRDNET_PLUS_V3_0_10K_BNL.key}):
+            service = _fresh_service(tmp_path)
+
+        await _run_two_recordings(service, BIRDNET_PLUS_V3_0_12K.key, recordings=3)
+
+        loaded = [c.args[0] for c in model_runtime.load_engine.call_args_list]
+        assert loaded == [BIRDNET_PLUS_V3_0_10K_BNL]
+
+    async def test_auto_is_not_loaded_again_in_every_cycle(
+        self, tmp_path: Path, model_runtime: SimpleNamespace
+    ) -> None:
+        """``auto`` is no model's key: the loop compares the setting, not the model."""
+        service = _fresh_service(tmp_path)
+        service.birdnet_config = BirdnetSettings(model="auto")
+
+        await _run_two_recordings(service, "auto", recordings=3)
+
+        loaded = [c.args[0] for c in model_runtime.load_engine.call_args_list]
+        assert loaded == [BIRDNET_PLUS_V3_0_12K]
+
+
+def _fresh_service(tmp_path: Path) -> BirdNETService:
+    with patch.dict(
+        "os.environ",
+        {"SILVASONIC_INSTANCE_ID": "birdnet-test", "SILVASONIC_WORKSPACE_DIR": str(tmp_path)},
+    ):
+        service = BirdNETService()
+    service.birdnet_config = BirdnetSettings()
+    service.station_config = StationSettings(latitude=53.5, longitude=10.0)
+    return service
