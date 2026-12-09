@@ -182,6 +182,15 @@ Service-specific tests live inside `services/<svc>/tests/`. Cross-cutting tests 
 
 ---
 
+## Contributing & Domain Evaluation
+
+Contributions and domain evaluation are explicitly welcome — whether in bioacoustics, ornithology, bat ecology, field testing, hardware, or software engineering.
+
+- **Issues & Feature Requests:** Please open an issue on [GitHub Issues](https://github.com/kyellsen/silvasonic/issues) for bug reports, questions, or feature requests, or submit a pull request.
+- **Direct Exchange:** For deeper domain evaluation or joint field deployments, feel free to get in touch directly at `io@arbosphere.de`.
+
+---
+
 ## Contact
 
 - 🌐 Website: [silvasonic.de](https://silvasonic.de/)
