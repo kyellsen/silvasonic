@@ -47,8 +47,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, tzinfo
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import ValidationError
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats, components_of
 from silvasonic.api.redaction import is_encrypted, is_secret_key
@@ -74,7 +75,7 @@ from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
 from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
-router = APIRouter(tags=["Sync"])
+router = APIRouter(tags=["Sync"], dependencies=[Depends(require_role("viewer"))])
 
 #: The module that switches the upload on and off (ADR-0029).
 SYNC_MODULE = "cloud_sync"

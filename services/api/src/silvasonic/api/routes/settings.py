@@ -62,9 +62,10 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Body, Header, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import API_PREFIX, Session, Settings
 from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.api.routes.storage import disk_usage
@@ -234,7 +235,7 @@ def section_path(name: str) -> str:
     return f"{API_PREFIX}/settings/{name}"
 
 
-@router.get("/settings")
+@router.get("/settings", dependencies=[Depends(require_role("viewer"))])
 async def get_settings(request: Request, session: Session) -> JSONResponse:
     """All sections at once; one that does not validate is under ``invalid_sections``."""
     body: dict[str, Any] = {}
@@ -364,7 +365,7 @@ async def _deletions(
     return deletions
 
 
-@router.get("/settings/{section}")
+@router.get("/settings/{section}", dependencies=[Depends(require_role("viewer"))])
 async def get_settings_section(section: str, session: Session) -> JSONResponse:
     """One section, with the ETag of the version shown, a valid one or not."""
     if section not in SECTIONS:
@@ -376,7 +377,7 @@ async def get_settings_section(section: str, session: Session) -> JSONResponse:
     return JSONResponse(reading.values, headers={"ETag": etag_of(reading)})
 
 
-@router.patch("/settings/{section}")
+@router.patch("/settings/{section}", dependencies=[Depends(require_role("admin"))])
 async def update_settings_section(
     section: str,
     patch: Annotated[dict[str, Any], Body(media_type="application/merge-patch+json")],

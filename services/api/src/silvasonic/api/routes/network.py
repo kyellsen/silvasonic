@@ -31,6 +31,7 @@ from typing import Annotated, Any
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Response, status
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import Helper
 from silvasonic.api.writes import get_writers
 from silvasonic.core.schemas import api as v1
@@ -69,13 +70,19 @@ def _audit(resource: str, op: str, identifier: str, fields: Iterable[str], **det
     )
 
 
-@router.get("/network", response_model=network.NetworkStatus)
+@router.get(
+    "/network", response_model=network.NetworkStatus, dependencies=[Depends(require_role("viewer"))]
+)
 async def get_network_status(helper: Helper) -> network.NetworkStatus:
     """The uplink, the Wi-Fi radio and the latest trial of a network."""
     return await helper.status()
 
 
-@router.patch("/network/wifi", response_model=network.WifiRadio, dependencies=WRITE)
+@router.patch(
+    "/network/wifi",
+    response_model=network.WifiRadio,
+    dependencies=[Depends(require_role("admin")), *WRITE],
+)
 async def update_wifi(
     update: network.WifiUpdate, helper: Helper, confirm: Confirm = False
 ) -> network.WifiRadio:
@@ -86,14 +93,22 @@ async def update_wifi(
     return radio
 
 
-@router.get("/network/wifi/scan", response_model=v1.Page[network.VisibleWifiNetwork])
+@router.get(
+    "/network/wifi/scan",
+    response_model=v1.Page[network.VisibleWifiNetwork],
+    dependencies=[Depends(require_role("admin"))],
+)
 async def scan_wifi_networks(helper: Helper) -> v1.Page[network.VisibleWifiNetwork]:
     """The Wi-Fi networks in reach."""
     scan = await helper.scan()
     return v1.Page[network.VisibleWifiNetwork](items=scan.items, next_cursor=None)
 
 
-@router.get("/network/wifi/networks", response_model=v1.Page[network.KnownWifiNetwork])
+@router.get(
+    "/network/wifi/networks",
+    response_model=v1.Page[network.KnownWifiNetwork],
+    dependencies=[Depends(require_role("viewer"))],
+)
 async def list_known_wifi_networks(helper: Helper) -> v1.Page[network.KnownWifiNetwork]:
     """The Wi-Fi networks the station joins when in reach."""
     known = await helper.list_networks()
@@ -104,7 +119,7 @@ async def list_known_wifi_networks(helper: Helper) -> v1.Page[network.KnownWifiN
     "/network/wifi/networks",
     response_model=network.KnownWifiNetwork,
     status_code=status.HTTP_201_CREATED,
-    dependencies=WRITE,
+    dependencies=[Depends(require_role("admin")), *WRITE],
 )
 async def add_known_wifi_network(
     create: network.KnownWifiNetworkCreate, helper: Helper
@@ -131,7 +146,7 @@ async def add_known_wifi_network(
 @router.patch(
     "/network/wifi/networks/{network_id}",
     response_model=network.KnownWifiNetwork | network.WifiTrial,
-    dependencies=WRITE,
+    dependencies=[Depends(require_role("admin")), *WRITE],
 )
 async def update_known_wifi_network(
     network_id: str,
@@ -163,7 +178,7 @@ async def update_known_wifi_network(
 @router.delete(
     "/network/wifi/networks/{network_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=WRITE,
+    dependencies=[Depends(require_role("admin")), *WRITE],
 )
 async def delete_known_wifi_network(
     network_id: str, helper: Helper, confirm: Confirm = False
@@ -178,7 +193,7 @@ async def delete_known_wifi_network(
     "/network/wifi/networks/{network_id}/connect",
     response_model=network.WifiTrial,
     status_code=status.HTTP_202_ACCEPTED,
-    dependencies=WRITE,
+    dependencies=[Depends(require_role("admin")), *WRITE],
 )
 async def connect_known_wifi_network(network_id: str, helper: Helper) -> network.WifiTrial:
     """Try a known network now; the answer is the trial as it starts."""

@@ -56,6 +56,9 @@ ANY_TABLE = "*"
 TABLE_WRITERS: dict[str, frozenset[str]] = {
     "alerts": frozenset({"fleet.alerting", "fleet.watch"}),
     "analysis_models": frozenset({"core.database.analysis_models"}),
+    "api_tokens": frozenset({"api.auth", "api.routes.auth"}),
+    "audit_log": frozenset({"api.audit"}),
+    "auth_throttle": frozenset({"api.auth_throttle"}),
     "daily_counts": frozenset({"fleet.reports"}),
     "detection_rollups": frozenset({"core.database.rollups"}),
     # The analyzers build the rows; core.database.rollups adds them in the
@@ -87,15 +90,18 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
         }
     ),
     "report_samples": frozenset({"fleet.reports", "fleet.watch"}),
+    "sessions": frozenset({"api.auth", "api.routes.auth", "api.routes.setup", "api.routes.users"}),
     # The seeder writes every section's first state and the infrastructure
     # values from .env; the Station API writes the station section
-    # (PATCH /station) and the sections it serves (PATCH /settings/{section}).
-    "settings": frozenset({"api.routes.settings", "api.routes.station", "controller.seeder"}),
+    # (POST /setup, PATCH /station) and the sections it serves (PATCH /settings/{section}).
+    "settings": frozenset(
+        {"api.routes.settings", "api.routes.setup", "api.routes.station", "controller.seeder"}
+    ),
     "species": frozenset({"bats.species", "birdnet.species", "core.enrichment.wiki_enricher"}),
     "station_tokens": frozenset({"fleet.reports", "fleet.tokens"}),
     "stations": frozenset({"fleet.reports", "fleet.routes.stations"}),
     "uploads": frozenset({"processor.modules.audit_logger"}),
-    "users": frozenset({"controller.seeder"}),
+    "users": frozenset({"api.routes.auth", "api.routes.setup", "api.routes.users"}),
 }
 
 #: Writers the architecture does not want, each with the reason and when it

@@ -44,9 +44,12 @@ async def writable(
     station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
 ) -> AsyncIterator[httpx.AsyncClient]:
     """The API with writes switched on, on its own writable engine."""
+    headers = await station.bearer_headers("admin")
     app, engines = _app(status, workspace, tmp_path)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield http
     for engine in engines:
         await engine.dispose()
@@ -189,12 +192,15 @@ class TestUpdateModule:
         """A database another writer holds past the busy timeout: 503 with Retry-After."""
         monkeypatch.setattr(database_session, "BUSY_TIMEOUT_MS", 200)
         await station.modules(birdnet=True)
+        headers = await station.bearer_headers("admin")
         app, engines = _app(status, workspace, tmp_path)
         holder = sqlite3.connect(tmp_path / "silvasonic.db", isolation_level=None)
         holder.execute("BEGIN IMMEDIATE")
         try:
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://station", headers=headers
+            ) as http:
                 response = await _patch(http, "birdnet", {"enabled": False})
         finally:
             holder.rollback()

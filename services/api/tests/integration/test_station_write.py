@@ -40,9 +40,12 @@ async def writable(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """The API with writes on, on a station with an identity and no location."""
     await station.identity()
+    headers = await station.bearer_headers("admin")
     app, engines = _app(status, workspace, tmp_path)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield http
     for engine in engines:
         await engine.dispose()
@@ -402,9 +405,12 @@ class TestRefused:
         """Another writer holding the database past the busy timeout: 503, nothing logged."""
         monkeypatch.setattr(database_session, "BUSY_TIMEOUT_MS", 200)
         await station.identity()
+        headers = await station.bearer_headers("admin")
         app, engines = _app(status, workspace, tmp_path)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://station", headers=headers
+        ) as http:
             etag = (await http.get(STATION)).headers["etag"]
             holder = sqlite3.connect(tmp_path / "silvasonic.db", isolation_level=None)
             holder.execute("BEGIN IMMEDIATE")
@@ -430,9 +436,12 @@ class TestRefused:
         contract: dict[str, Any],
     ) -> None:
         """Before the Controller made the identity: 503 ``station_not_initialized``."""
+        headers = await station.bearer_headers("admin")
         app, engines = _app(status, workspace, tmp_path)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://station", headers=headers
+        ) as http:
             response = await _patch(http, {"name": "x"}, "*")
         for engine in engines:
             await engine.dispose()

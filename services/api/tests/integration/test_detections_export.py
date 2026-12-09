@@ -106,8 +106,8 @@ def _between_chunks(monkeypatch: pytest.MonkeyPatch, write: Callable[[], Awaitab
 class Gate:
     """``app.state.sessions`` that holds its ``hold``-th session in a query until ``go``.
 
-    The route's own session (the count) is the first; the first chunk's is
-    the second.
+    Authentication is the first; the route's own session (the count) is the
+    second; the first chunk's is the third.
     """
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession], *, hold: int) -> None:
@@ -138,7 +138,7 @@ class Api:
     client: httpx.AsyncClient
     pool: QueuePool
 
-    def gate(self, *, hold: int = 2) -> Gate:
+    def gate(self, *, hold: int = 3) -> Gate:
         """Put a :class:`Gate` in front of the app's sessions."""
         gate = Gate(self.app.state.sessions, hold=hold)
         self.app.state.sessions = gate
@@ -157,6 +157,7 @@ async def api(
 
     Settings of its own come as the indirect parameter, a dict.
     """
+    headers = await station.bearer_headers("admin")
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
     settings = ApiSettings(
         API_STORAGE_PATH=tmp_path,
@@ -168,13 +169,18 @@ async def api(
     pool = reader.sync_engine.pool
     assert isinstance(pool, QueuePool)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield Api(app, http, pool)
     await reader.dispose()
 
 
-def _export_scope(query: bytes) -> Scope:
+def _export_scope(query: bytes, authorization: str = "") -> Scope:
     """A raw ASGI request for the export, as a server hands it over."""
+    headers: list[tuple[bytes, bytes]] = [(b"host", b"station")]
+    if authorization:
+        headers.append((b"authorization", authorization.encode("ascii")))
     return {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -184,7 +190,7 @@ def _export_scope(query: bytes) -> Scope:
         "path": EXPORT,
         "raw_path": EXPORT.encode(),
         "query_string": query,
-        "headers": [(b"host", b"station")],
+        "headers": headers,
         "client": ("127.0.0.1", 1),
         "server": ("station", 80),
         "root_path": "",
@@ -196,6 +202,7 @@ async def limited(
     station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
 ) -> AsyncIterator[httpx.AsyncClient]:
     """The API with an export limit of three detections."""
+    headers = await station.bearer_headers("admin")
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
     settings = ApiSettings(
         API_STORAGE_PATH=tmp_path,
@@ -205,7 +212,9 @@ async def limited(
     )
     app = create_app(settings, engine=reader, status_source=status)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield http
     await reader.dispose()
 
@@ -466,7 +475,11 @@ class TestDetectionsExport:
             sent.append(message["type"])
 
         with anyio.fail_after(5):
-            await api.app(_export_scope(b"format=csv"), receive, send)
+            await api.app(
+                _export_scope(b"format=csv", api.client.headers["authorization"]),
+                receive,
+                send,
+            )
         assert sent == ["http.response.start"]
         assert api.pool.checkedout() == 0
         gate.go.set()
@@ -497,7 +510,11 @@ class TestDetectionsExport:
                 await anyio.sleep_forever()  # the client stops reading
 
         with anyio.fail_after(5), pytest.raises(ExportDeadlineError, match=r"0\.5 s"):
-            await api.app(_export_scope(b"format=csv"), receive, send)
+            await api.app(
+                _export_scope(b"format=csv", api.client.headers["authorization"]),
+                receive,
+                send,
+            )
         # The headers went out, the body never ended: no terminating chunk.
         assert sent == ["http.response.start", "http.response.body"]
         assert api.pool.checkedout() == 0

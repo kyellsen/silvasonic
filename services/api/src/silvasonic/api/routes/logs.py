@@ -8,8 +8,9 @@ Events.  The Tier 1 services' own logs are not among them.
 
 from typing import Annotated, get_args
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import LogLines
 from silvasonic.api.logs import LogEntry, LogFilter, LogsUnavailableError, TooManyStreamsError
 from silvasonic.apikit.pagination import SortOrder, page_of_sorted
@@ -28,7 +29,7 @@ from silvasonic.apikit.problems import ApiError, invalid_parameter
 from silvasonic.core.schemas import api as v1
 from starlette.background import BackgroundTask
 
-router = APIRouter(tags=["Logs"])
+router = APIRouter(tags=["Logs"], dependencies=[Depends(require_role("operator"))])
 
 #: Newest first: by the line's place in the order of arrival, descending.
 LOG_ORDER = SortOrder("-seq", (), (), (int,))

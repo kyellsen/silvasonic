@@ -17,14 +17,14 @@ PROBLEM = "application/problem+json"
 class TestInfoAndHealth:
     """Discovery and liveness."""
 
-    async def test_info_on_an_empty_database(self, client: httpx.AsyncClient) -> None:
-        """A fresh station speaks the contract version and has no modules yet."""
-        response = await client.get("/api/v1/info")
+    async def test_info_on_an_empty_database(self, anon_client: httpx.AsyncClient) -> None:
+        """A fresh station speaks the contract version, requires setup and has no modules yet."""
+        response = await anon_client.get("/api/v1/info")
         assert response.status_code == 200
         body = response.json()
         assert body["api_version"] == "1.0.0-draft.1"
-        assert body["setup_required"] is False
-        assert body["auth_methods"] == []
+        assert body["setup_required"] is True
+        assert body["auth_methods"] == ["password"]
         assert body["capabilities"] == []
 
     async def test_info_lists_the_modules(

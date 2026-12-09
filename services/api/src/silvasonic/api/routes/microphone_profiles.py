@@ -12,8 +12,9 @@ profile restart recordings and wait for their own decision.
 from typing import Any
 
 import structlog
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import ValidationError
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import Session
 from silvasonic.core.database.models import Microphone, MicrophoneProfile
 from silvasonic.core.schemas import api as v1
@@ -21,7 +22,7 @@ from sqlalchemy import exists, select
 
 logger = structlog.get_logger()
 
-router = APIRouter(tags=["Microphone Profiles"])
+router = APIRouter(tags=["Microphone Profiles"], dependencies=[Depends(require_role("viewer"))])
 
 
 def profile_document(profile: MicrophoneProfile) -> dict[str, Any]:

@@ -89,3 +89,15 @@ class ApiSettings(BaseSettings):
     #: Seconds between the comment lines that keep an idle log stream open
     #: through proxies.
     API_LOG_HEARTBEAT_S: float = Field(default=15.0, gt=0, le=60)
+
+    #: Path to the station's unique setup code file (mode 0600, ADR-0034 §5.1).
+    #: Read by ``POST /setup`` to claim an unprovisioned station.
+    API_SETUP_CODE_PATH: Path | None = None
+
+    #: Client IPs of trusted reverse proxies (e.g. local Caddy Gateway).
+    #: ``X-Forwarded-For`` and ``X-Forwarded-Proto`` are honored only from these peers.
+    API_TRUSTED_PROXIES: tuple[str, ...] = ()
+
+    #: Filename inside ``<RUNTIME_PATH>/api/`` where the API writes the
+    #: station-owned ``fleet-agent`` viewer token at startup (ADR-0034 §5.2).
+    API_FLEET_TOKEN_FILENAME: str = "fleet-agent.token"

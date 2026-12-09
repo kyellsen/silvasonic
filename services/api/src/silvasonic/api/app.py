@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI
 from silvasonic.api.alerts import FirstSeen, OutcomeCache
+from silvasonic.api.auth import NoStoreAuthMiddleware, issue_fleet_agent_token
 from silvasonic.api.contract import load_reserved
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.export import ExportSlot
@@ -63,6 +64,7 @@ def create_app(
     status_source: StatusSource | None = None,
     host: HostProbe | None = None,
     writer: AsyncEngine | None = None,
+    auth_writer: AsyncEngine | None = None,
     log_hub: LogHub | None = None,
 ) -> FastAPI:
     """Build the application.
@@ -77,6 +79,9 @@ def create_app(
         host: The probe of the station's computer.
         writer: The writable engine, used only while writes are enabled; a
             writable engine on ``SILVASONIC_DB_PATH`` if omitted.
+        auth_writer: The writable engine for authentication tables (sessions,
+            tokens, throttle, audit log, users); reuses *writer* when given or
+            opens ``SILVASONIC_DB_PATH`` in production.
         log_hub: The subscription to the live log lines; one on
             ``SILVASONIC_REDIS_URL`` if omitted.  The lifespan starts and
             stops it either way.
@@ -87,6 +92,13 @@ def create_app(
     owns_writer = settings.API_WRITES_ENABLED and writer is None
     if settings.API_WRITES_ENABLED and writer is None:
         writer = create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH)
+    owns_auth_writer = False
+    if auth_writer is None:
+        if writer is not None:
+            auth_writer = writer
+        elif owns_engine:
+            auth_writer = create_station_engine(DatabaseSettings().SILVASONIC_DB_PATH)
+            owns_auth_writer = True
     status_source = status_source or _status_source(settings)
     log_hub = log_hub or LogHub(
         settings.REDIS_URL,
@@ -106,6 +118,11 @@ def create_app(
         ) as ctx:
             app.state.ctx = ctx
             ctx.health.update_status("main", True, "serving")
+            if app.state.auth_writers is not None and settings.RUNTIME_PATH is not None:
+                await issue_fleet_agent_token(
+                    app.state.auth_writers,
+                    settings.RUNTIME_PATH / SERVICE_NAME / settings.API_FLEET_TOKEN_FILENAME,
+                )
             logger.info(
                 "api.ready",
                 port=settings.API_PORT,
@@ -122,6 +139,8 @@ def create_app(
                     await engine.dispose()
                 if owns_writer and writer is not None:
                     await writer.dispose()
+                if owns_auth_writer and auth_writer is not None and auth_writer is not engine:
+                    await auth_writer.dispose()
 
     app = FastAPI(
         title="Silvasonic Station API",
@@ -151,6 +170,12 @@ def create_app(
         if settings.API_WRITES_ENABLED and writer is not None
         else None
     )
+    app.state.auth_writers = (
+        async_sessionmaker(auth_writer, class_=AsyncSession, expire_on_commit=False)
+        if auth_writer is not None
+        else None
+    )
+    app.add_middleware(NoStoreAuthMiddleware)
     app.add_middleware(RequestIdMiddleware)
     register_problem_handlers(app)
     app.add_api_route("/healthy", healthy, methods=["GET"], include_in_schema=False)

@@ -606,10 +606,13 @@ class TestStorage:
 
     async def test_unmeasurable_filesystem(self, station: Station, tmp_path: Path) -> None:
         """A missing mount is a 503 problem, not a crash."""
+        headers = await station.bearer_headers("admin")
         reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
         app = create_app(ApiSettings(API_STORAGE_PATH=tmp_path / "absent"), engine=reader)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://station", headers=headers
+        ) as http:
             response = await http.get("/api/v1/storage")
         await reader.dispose()
         assert response.status_code == 503

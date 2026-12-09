@@ -25,7 +25,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import structlog
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from silvasonic.api.auth import require_role
 from silvasonic.api.clips import CLIP_SIZES
 from silvasonic.api.deps import Session, Settings
 from silvasonic.api.routes.sync import target_state
@@ -41,7 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = structlog.get_logger()
 
 
-router = APIRouter(tags=["Storage"])
+router = APIRouter(tags=["Storage"], dependencies=[Depends(require_role("viewer"))])
 
 #: The growth rate is measured on the recordings that started in this window.
 GROWTH_WINDOW = timedelta(hours=24)

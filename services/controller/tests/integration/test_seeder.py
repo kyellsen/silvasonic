@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 from silvasonic.controller.seeder import (
-    AuthSeeder,
     ConfigSeeder,
     ModuleSeeder,
     ProfileBootstrapper,
@@ -222,40 +221,6 @@ class TestProfileBootstrapperIntegration:
 
 
 @pytest.mark.integration
-class TestAuthSeederIntegration:
-    """Verify AuthSeeder creates an admin user in a real station database."""
-
-    async def test_seed_creates_admin_with_bcrypt(
-        self,
-        tmp_path: Path,
-        station_db: Path,
-    ) -> None:
-        """AuthSeeder inserts an admin user with bcrypt-hashed password."""
-        engine = create_station_engine(station_db)
-        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        async with session_factory() as session:
-            await seeder.seed(session)
-            await session.commit()
-
-        # Verify the user exists and password is bcrypt-hashed
-        async with session_factory() as session:
-            result = await session.execute(
-                text("SELECT username, password_hash FROM users WHERE username = 'admin'")
-            )
-            row = result.one_or_none()
-
-        await engine.dispose()
-
-        assert row is not None, "admin user not found after seeding"
-        assert row[0] == "admin"
-        assert row[1].startswith("$2"), f"Expected bcrypt hash, got: {row[1][:10]}..."
-
-
-@pytest.mark.integration
 class TestRunAllSeedersIntegration:
     """Verify run_all_seeders executes all seeders against a real DB."""
 
@@ -264,7 +229,7 @@ class TestRunAllSeedersIntegration:
         tmp_path: Path,
         station_db: Path,
     ) -> None:
-        """Seeders populate settings, microphone_profiles, modules, and users."""
+        """Seeders populate settings, microphone_profiles, modules and leave users empty."""
         engine = create_station_engine(station_db)
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -277,11 +242,10 @@ class TestRunAllSeedersIntegration:
         async with session_factory() as session:
             await ConfigSeeder(defaults_path=yml).seed(session)
             await ProfileBootstrapper(profiles_dir=profiles_dir).seed(session)
-            await AuthSeeder(defaults_path=yml).seed(session)
             await ModuleSeeder().seed(session)
             await session.commit()
 
-        # Verify all tables have data
+        # Verify all tables have data and no default credentials are seeded (ADR-0034)
         async with session_factory() as session:
             settings_count = (
                 await session.execute(text("SELECT count(*) FROM settings"))
@@ -296,7 +260,7 @@ class TestRunAllSeedersIntegration:
 
         assert settings_count >= 1, "settings should have at least 1 row"
         assert profile_count >= 1, "microphone_profiles should have at least 1 row"
-        assert user_count >= 1, "users should have at least 1 row"
+        assert user_count == 0, "users must remain empty until POST /setup (ADR-0034)"
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
 
 

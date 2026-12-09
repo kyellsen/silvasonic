@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Header, Response
+from fastapi import APIRouter, Depends, Header, Response
 from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
 from silvasonic.api.alerts import (
     ANALYSIS_STALL,
@@ -33,6 +33,7 @@ from silvasonic.api.alerts import (
     conditions,
     counts,
 )
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.host import HostProbe
@@ -138,7 +139,7 @@ def _location(settings: StationSettings) -> v1.Location | None:
     return v1.Location(latitude=settings.latitude, longitude=settings.longitude)
 
 
-@router.get("/station", response_model=v1.Station)
+@router.get("/station", response_model=v1.Station, dependencies=[Depends(require_role("viewer"))])
 async def get_station(session: Session, response: Response) -> v1.Station:
     """Identity, location and software of the station, with its ``ETag``."""
     row = await session.get(SettingsSection, "station")
@@ -174,7 +175,7 @@ def _changes(update: v1.StationUpdate, stored: StationSettings) -> dict[str, Any
     return {field: value for field, value in new.items() if getattr(stored, field) != value}
 
 
-@router.patch("/station", response_model=v1.Station)
+@router.patch("/station", response_model=v1.Station, dependencies=[Depends(require_role("admin"))])
 async def update_station(
     update: v1.StationUpdate,
     writers: Writers,
@@ -472,7 +473,11 @@ async def read_station(
     return StationReading(station=station, enabled=enabled, facts=facts, analysis=analysis)
 
 
-@router.get("/station/status", response_model=v1.StationStatus)
+@router.get(
+    "/station/status",
+    response_model=v1.StationStatus,
+    dependencies=[Depends(require_role("viewer"))],
+)
 async def get_station_status(
     session: Session,
     settings: Settings,

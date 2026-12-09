@@ -1,7 +1,10 @@
 """Startup seeders for Controller — idempotent DB bootstrapping (ADR-0023).
 
 Seeder execution order (recorder-critical first):
-    ConfigSeeder → ProfileBootstrapper → ModuleSeeder → CloudSyncSeeder → AuthSeeder
+    ConfigSeeder → ProfileBootstrapper → ModuleSeeder → CloudSyncSeeder → ArchiveBudgetSeeder
+
+Default credentials (``AuthSeeder``) were retired with ADR-0034: a fresh
+station has no users until ``POST /api/v1/setup`` claims it.
 
 Each seeder runs in its own transaction (per-seeder commit/rollback).
 All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwritten.
@@ -14,23 +17,20 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Protocol
 
-import bcrypt
 import structlog
 import yaml
 from pydantic import ValidationError
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
-from silvasonic.core.database.models.system import Module, SettingsSection, User
+from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.cloud_sync import validate_rclone_config
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
 from silvasonic.core.schemas.settings import (
     SETTINGS_SECTIONS,
     ArchiveSettings,
-    AuthDefaults,
     SyncSettings,
 )
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -180,7 +180,7 @@ class ConfigSeeder:
 
         for section, value in defaults.items():
             if section == "auth":
-                continue  # Handled by AuthSeeder
+                continue  # Retired with ADR-0034; ignore legacy override blocks
 
             # Validate against the section's Pydantic schema if one exists
             schema = SETTINGS_SECTIONS.get(section)
@@ -290,70 +290,6 @@ class ProfileBootstrapper:
             )
             session.add(db_profile)
             log.info("seeder.profiles.inserted", slug=slug, file=yml_path.name)
-
-
-class AuthSeeder:
-    """Seed default admin user with bcrypt-hashed password (ADR-0023)."""
-
-    name = "auth"
-
-    def __init__(
-        self,
-        defaults_path: Path | None = None,
-        defaults: dict[str, Any] | None = None,
-    ) -> None:
-        """Initialize with path to defaults YAML file.
-
-        Args:
-            defaults_path: Path to defaults.yml (lazy-loaded when *defaults* is ``None``).
-            defaults: Pre-loaded defaults dict.  Takes precedence over *defaults_path*.
-        """
-        self._defaults_path = defaults_path
-        self._defaults = defaults
-
-    async def seed(self, session: AsyncSession) -> None:
-        """Create default admin user if not exists."""
-        defaults = self._defaults
-        if defaults is None:
-            defaults_path = self._defaults_path or _get_defaults_yml()
-            defaults = _load_defaults(defaults_path)
-        if defaults is None:
-            return
-
-        if "auth" not in defaults:
-            log.debug("seeder.auth.no_auth_section")
-            return
-
-        try:
-            auth = AuthDefaults(**defaults["auth"])
-        except ValidationError as exc:  # pragma: no cover — defensive
-            log.error("seeder.auth.validation_failed", errors=exc.error_count())
-            return
-
-        username = auth.default_username
-        password = auth.default_password
-
-        # Check if user already exists
-        result = await session.execute(select(User).where(User.username == username))
-        existing = result.scalar_one_or_none()
-
-        if existing is not None:
-            log.debug("seeder.auth.skipped", username=username)
-            return
-
-        # Hash password with bcrypt
-        password_hash = bcrypt.hashpw(
-            password.encode("utf-8"),
-            bcrypt.gensalt(),
-        ).decode("utf-8")
-
-        session.add(
-            User(
-                username=username,
-                password_hash=password_hash,
-            )
-        )
-        log.info("seeder.auth.created", username=username)
 
 
 def _sftp_address(url: str) -> dict[str, str] | None:
@@ -667,7 +603,6 @@ async def run_all_seeders(
         ModuleSeeder(),
         CloudSyncSeeder(),
         ArchiveBudgetSeeder(),
-        AuthSeeder(defaults=defaults),
     ]
 
     log.info("seeder.start", count=len(seeders))

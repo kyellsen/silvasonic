@@ -39,7 +39,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from silvasonic.api.auth import require_role
 from silvasonic.api.coverage import MAX_BUCKETS, recording_coverage
 from silvasonic.api.deps import Session
 from silvasonic.api.station_settings import station_timezone
@@ -61,7 +62,7 @@ from silvasonic.core.schemas import api as v1
 from sqlalchemy import ColumnElement, Integer, case, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
-router = APIRouter(tags=["Statistics"])
+router = APIRouter(tags=["Statistics"], dependencies=[Depends(require_role("viewer"))])
 
 Bucket = Literal["hour", "day", "week", "month"]
 CoverageBucket = Literal["hour", "day"]

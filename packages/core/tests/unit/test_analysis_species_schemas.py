@@ -15,7 +15,6 @@ from silvasonic.core.schemas.analysis import (
 )
 from silvasonic.core.schemas.bats import BatsSettings
 from silvasonic.core.schemas.settings import (
-    AuthDefaults,
     BirdnetSettings,
     RecordingSettings,
     StationSettings,
@@ -119,7 +118,6 @@ class TestSettingsDefaultsMatchYaml:
     SCHEMAS: dict[str, type[BaseModel]] = {  # noqa: RUF012
         "station": StationSettings,
         "recording": RecordingSettings,
-        "auth": AuthDefaults,
         "storage": StorageSettings,
         "sync": SyncSettings,
         "birdnet": BirdnetSettings,

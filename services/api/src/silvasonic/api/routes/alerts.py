@@ -9,7 +9,7 @@ gives an empty page.
 from datetime import UTC, datetime
 from typing import Annotated, get_args
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from silvasonic.api.alerts import (
     ALERT_ORDER,
     SEVERITY_RANK,
@@ -17,13 +17,14 @@ from silvasonic.api.alerts import (
     conditions,
     sort_key,
 )
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import AlertsSeen, Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.routes.station import read_station
 from silvasonic.apikit.pagination import page_of_sorted
 from silvasonic.apikit.params import DEFAULT_LIMIT, Cursor, Limit, ListParam, parse_choices
 from silvasonic.core.schemas import api as v1
 
-router = APIRouter(tags=["Events"])
+router = APIRouter(tags=["Events"], dependencies=[Depends(require_role("viewer"))])
 
 
 @router.get("/alerts", response_model=v1.Page[v1.Alert])

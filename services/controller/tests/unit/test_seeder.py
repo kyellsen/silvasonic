@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from silvasonic.controller.seeder import (
-    AuthSeeder,
     ConfigSeeder,
     ModuleSeeder,
     ProfileBootstrapper,
@@ -617,88 +616,6 @@ class TestAllRealProfilesValid:
 
 
 # ===================================================================
-# AuthSeeder
-# ===================================================================
-
-
-@pytest.mark.unit
-class TestAuthSeeder:
-    """Tests for the AuthSeeder class."""
-
-    async def test_seed_creates_admin(self, tmp_path: Path) -> None:
-        """AuthSeeder creates default admin user with bcrypt hash."""
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        # Mock: no existing user
-        result_mock = MagicMock()
-        result_mock.scalar_one_or_none.return_value = None
-        session = AsyncMock(add=MagicMock())
-        session.execute = AsyncMock(return_value=result_mock)
-
-        # Mock bcrypt to avoid ~200ms CPU-intensive hashing in unit tests.
-        # Real bcrypt behaviour is covered by integration tests.
-        with patch(
-            "silvasonic.controller.seeder.bcrypt.hashpw",
-            return_value=b"$2b$12$mockhashvalue",
-        ):
-            await seeder.seed(session)
-
-        assert session.add.call_count == 1
-        added = session.add.call_args[0][0]
-        assert added.username == "admin"
-        # Verify bcrypt hash format
-        assert added.password_hash.startswith("$2")
-
-    async def test_seed_skips_existing_user(self, tmp_path: Path) -> None:
-        """AuthSeeder skips if admin user already exists."""
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        existing = MagicMock()
-        result_mock = MagicMock()
-        result_mock.scalar_one_or_none.return_value = existing
-        session = AsyncMock(add=MagicMock())
-        session.execute = AsyncMock(return_value=result_mock)
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_missing_defaults_file(self, tmp_path: Path) -> None:
-        """AuthSeeder gracefully handles missing defaults.yml."""
-        seeder = AuthSeeder(defaults_path=tmp_path / "nonexistent.yml")
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_no_auth_section(self, tmp_path: Path) -> None:
-        """AuthSeeder skips when defaults.yml has no auth section."""
-        yml = tmp_path / "defaults.yml"
-        yml.write_text(
-            """
-system:
-  latitude: null
-""",
-            encoding="utf-8",
-        )
-        seeder = AuthSeeder(defaults_path=yml)
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_invalid_yaml_content(self, tmp_path: Path) -> None:
-        """AuthSeeder handles non-dict YAML content."""
-        yml = tmp_path / "defaults.yml"
-        yml.write_text("just a string\n", encoding="utf-8")
-        seeder = AuthSeeder(defaults_path=yml)
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-
 # ===================================================================
 # ModuleSeeder
 # ===================================================================
@@ -789,15 +706,11 @@ class TestRunAllSeeders:
                 "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
                 new_callable=AsyncMock,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-            ),
         ):
             result = await run_all_seeders(factory)
 
         assert result == [], "All seeders succeeded → no failures"
-        assert len(sessions) == 6, "Each seeder gets its own session"
+        assert len(sessions) == 5, "Each seeder gets its own session"
         for i, s in enumerate(sessions):
             s.commit.assert_awaited_once(), f"Session {i} must commit exactly once"
 
@@ -826,9 +739,6 @@ class TestRunAllSeeders:
         def _track_budget(*a: object, **kw: object) -> None:
             call_order.append("archive_budget")
 
-        def _track_auth(*a: object, **kw: object) -> None:
-            call_order.append("auth")
-
         with (
             patch(
                 "silvasonic.controller.seeder.ConfigSeeder.seed",
@@ -855,11 +765,6 @@ class TestRunAllSeeders:
                 new_callable=AsyncMock,
                 side_effect=_track_budget,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-                side_effect=_track_auth,
-            ),
         ):
             await run_all_seeders(factory)
 
@@ -869,7 +774,6 @@ class TestRunAllSeeders:
             "modules",
             "cloud_sync",
             "archive_budget",
-            "auth",
         ]
 
     async def test_single_seeder_failure_does_not_block_others(self) -> None:
@@ -902,15 +806,11 @@ class TestRunAllSeeders:
                 "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
                 new_callable=AsyncMock,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-            ),
         ):
             result = await run_all_seeders(factory)
 
         assert result == ["config"], "Only the failed seeder should be in the list"
-        assert len(sessions) == 6, "All 6 seeders attempted (each gets a session)"
+        assert len(sessions) == 5, "All 5 seeders attempted (each gets a session)"
 
         # First session (config) should have been rolled back
         sessions[0].rollback.assert_awaited_once()

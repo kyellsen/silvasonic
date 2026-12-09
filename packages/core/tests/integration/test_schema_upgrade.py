@@ -71,6 +71,15 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
                 # SQLite's json_set writes the object compact, keys in place
                 row["value"] = json.dumps({**value, "thread_count": 4}, separators=(",", ":"))
                 row["revision"] += 1  # the trigger counts the update
+    if version < 3:
+        for row in rows["users"]:
+            row.setdefault("role", "viewer")
+            row.setdefault("display_name", None)
+            row.setdefault("language", None)
+            row.setdefault("totp_enabled", 0)
+            row.setdefault("last_login_at", None)
+        for table in ("sessions", "api_tokens", "auth_throttle", "audit_log"):
+            rows.setdefault(table, [])
     return rows
 
 

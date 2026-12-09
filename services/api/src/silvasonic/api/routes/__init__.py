@@ -4,6 +4,8 @@ from fastapi import APIRouter
 from silvasonic.api.deps import API_PREFIX
 from silvasonic.api.routes import (
     alerts,
+    audit_log,
+    auth,
     detections,
     logs,
     meta,
@@ -13,16 +15,21 @@ from silvasonic.api.routes import (
     network,
     recordings,
     settings,
+    setup,
     species,
     station,
     stats,
     storage,
     sync,
+    users,
 )
 
 router = APIRouter(prefix=API_PREFIX)
 for _module in (
     meta,
+    setup,
+    auth,
+    users,
     station,
     microphones,
     microphone_profiles,
@@ -36,6 +43,7 @@ for _module in (
     settings,
     network,
     alerts,
+    audit_log,
     logs,
 ):
     router.include_router(_module.router)

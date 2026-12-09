@@ -83,9 +83,12 @@ async def _api(
     assert app.state.network_helper.path == socket
     # Short timeouts: the station's 10 s and 20 s would only slow the tests.
     app.state.network_helper = NetworkHelper(socket, timeout_s=0.5, scan_timeout_s=1.0)
+    headers = await Station(writer).bearer_headers("admin")
     transport = httpx.ASGITransport(app=app)
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://station", headers=headers
+        ) as http:
             yield http
     finally:
         await reader.dispose()

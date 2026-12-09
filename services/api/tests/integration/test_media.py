@@ -180,6 +180,7 @@ async def test_stream_holds_no_database_connection(
 ) -> None:
     """A file still being sent (a paused player) holds no snapshot and no pooled connection."""
     rec = await stored_recording(station, workspace)
+    auth_headers = await station.bearer_headers("viewer")
     write_wav(workspace / "recorder" / str(rec.processed_path), seconds=2.0)  # several chunks
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
     settings = ApiSettings(
@@ -215,7 +216,10 @@ async def test_stream_holds_no_database_connection(
         "path": f"/api/v1/recordings/{rec.id}/audio",
         "raw_path": f"/api/v1/recordings/{rec.id}/audio".encode(),
         "query_string": b"",
-        "headers": [(b"host", b"station")],
+        "headers": [
+            (b"host", b"station"),
+            (b"authorization", auth_headers["Authorization"].encode("ascii")),
+        ],
         "client": ("127.0.0.1", 1),
         "server": ("station", 80),
         "root_path": "",

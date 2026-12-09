@@ -40,10 +40,10 @@ def workspace(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-async def client(
+async def anon_client(
     station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
 ) -> AsyncIterator[httpx.AsyncClient]:
-    """The API on the test's database, read-only, as in the container."""
+    """Unauthenticated API client on a fresh test database (no users seeded)."""
     reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
     settings = ApiSettings(
         API_STORAGE_PATH=tmp_path,
@@ -51,8 +51,30 @@ async def client(
         API_ANALYZER_WORKSPACES_PATH=workspace,
         API_ANALYSIS_REFRESH_S=0,
     )
-    app = create_app(settings, engine=reader, status_source=status)
+    app = create_app(settings, engine=reader, status_source=status, auth_writer=station.engine)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        yield http
+    await reader.dispose()
+
+
+@pytest.fixture
+async def client(
+    station: Station, status: StaticStatus, workspace: Path, tmp_path: Path
+) -> AsyncIterator[httpx.AsyncClient]:
+    """The API on the test's database, read-only, authenticated as an admin token."""
+    headers = await station.bearer_headers("admin")
+    reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+    settings = ApiSettings(
+        API_STORAGE_PATH=tmp_path,
+        API_RECORDINGS_PATH=workspace / "recorder",
+        API_ANALYZER_WORKSPACES_PATH=workspace,
+        API_ANALYSIS_REFRESH_S=0,
+    )
+    app = create_app(settings, engine=reader, status_source=status, auth_writer=station.engine)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield http
     await reader.dispose()

@@ -42,10 +42,9 @@ recording:
   # Maximum number of microphones recording at the same time
   max_microphones: 5
 
-# --- Default Admin Credentials (section: "auth") ---
-auth:
-  default_username: "admin"
-  default_password: "1234"  # MUST be changed in production!
+# --- Authentication (ADR-0034) ---
+# Stations ship without default credentials. The first administrator account is
+# created via POST /api/v1/setup using the unit's unique setup code.
 
 # --- Storage Retention & Indexing (section: "storage", v0.5.0) ---
 storage:

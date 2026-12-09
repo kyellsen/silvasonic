@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import (
     VARY_ON_LANGUAGE,
     MediaSession,
@@ -51,7 +52,7 @@ from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import ColumnElement, Integer, Select, func, literal_column, select, type_coerce
 
-router = APIRouter(tags=["Detections"])
+router = APIRouter(tags=["Detections"], dependencies=[Depends(require_role("viewer"))])
 
 DetectionSort = Literal["-started_at", "started_at", "-confidence"]
 

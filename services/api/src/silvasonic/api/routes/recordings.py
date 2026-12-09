@@ -7,9 +7,10 @@ from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 import structlog
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import MediaSession, Renderer, Session, Settings, recording_audio_url
 from silvasonic.api.media import IMMUTABLE, file_response, media_unavailable, resolve
 from silvasonic.api.spectrogram import etag
@@ -51,7 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
 
-router = APIRouter(tags=["Recordings"])
+router = APIRouter(tags=["Recordings"], dependencies=[Depends(require_role("viewer"))])
 
 RecordingSort = Literal["started_at", "-started_at", "-deleted_at"]
 StreamKind = Literal["processed", "raw"]

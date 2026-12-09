@@ -13,8 +13,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from silvasonic.api.auth_crypto import generate_api_token
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.core.database.models import (
+    ApiToken,
     Detection,
     Microphone,
     MicrophoneProfile,
@@ -23,6 +25,7 @@ from silvasonic.core.database.models import (
     SettingsSection,
     Species,
     Upload,
+    User,
 )
 from silvasonic.core.database.rollups import store_detections
 from silvasonic.core.heartbeat import HeartbeatPayload
@@ -66,6 +69,38 @@ class Station:
     async def modules(self, **enabled: bool) -> None:
         """Write ``modules`` rows, e.g. ``birdnet=True``."""
         await self.add(*(Module(id=name, enabled=on) for name, on in enabled.items()))
+
+    async def bearer_headers(
+        self, role: str = "admin", *, username: str | None = None
+    ) -> dict[str, str]:
+        """Insert a user and Bearer API token for integration tests; return ``Authorization``."""
+        user_id = uuid7()
+        name = username or f"test-{role}-{next(_serial)}"
+        raw_token, prefix, token_hash = generate_api_token()
+        async with AsyncSession(self.engine, expire_on_commit=False) as session:
+            session.add(
+                User(
+                    id=user_id,
+                    username=name,
+                    password_hash="test-fixture-not-a-login-hash",
+                    active=True,
+                    role=role,
+                )
+            )
+            await session.flush()
+            session.add(
+                ApiToken(
+                    id=uuid7(),
+                    name=f"test-token-{name}",
+                    token_hash=token_hash,
+                    token_prefix=prefix,
+                    owner_type="user",
+                    user_id=user_id,
+                    role=role,
+                )
+            )
+            await session.commit()
+        return {"Authorization": f"Bearer {raw_token}"}
 
 
 def microphone(**values: Any) -> Microphone:

@@ -45,9 +45,10 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 from pydantic import ValidationError
 from silvasonic.api.activity import activity_of
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import LiveStatus, Session
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.routes.microphone_profiles import log_unreadable, profile_document
@@ -135,7 +136,11 @@ async def _microphones(
     return [_item(row, heartbeats) for row in (await session.execute(statement)).all()]
 
 
-@router.get("/microphones", response_model=v1.Page[v1.Microphone])
+@router.get(
+    "/microphones",
+    response_model=v1.Page[v1.Microphone],
+    dependencies=[Depends(require_role("viewer"))],
+)
 async def list_microphones(
     session: Session,
     heartbeats: LiveStatus,
@@ -170,7 +175,11 @@ def etag_of(microphone: Microphone | v1.Microphone) -> str:
     return f'"{digest[:20]}"'
 
 
-@router.get("/microphones/{microphone_id}", response_model=v1.Microphone)
+@router.get(
+    "/microphones/{microphone_id}",
+    response_model=v1.Microphone,
+    dependencies=[Depends(require_role("viewer"))],
+)
 async def get_microphone(
     session: Session, heartbeats: LiveStatus, microphone_id: uuid.UUID, response: Response
 ) -> v1.Microphone:
@@ -265,7 +274,11 @@ async def _judged(
     return changes
 
 
-@router.patch("/microphones/{microphone_id}", response_model=v1.Microphone)
+@router.patch(
+    "/microphones/{microphone_id}",
+    response_model=v1.Microphone,
+    dependencies=[Depends(require_role("operator"))],
+)
 async def update_microphone(
     update: v1.MicrophoneUpdate,
     writers: Writers,

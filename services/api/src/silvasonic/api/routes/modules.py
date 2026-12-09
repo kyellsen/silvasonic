@@ -12,7 +12,8 @@ nothing until the disk reached its panic threshold.
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import Host, LiveStatus, Outcomes, Session, Settings
 from silvasonic.api.modules import analyzer_activity, category_of, module_state
 from silvasonic.api.routes.station import StationReading, read_station
@@ -88,7 +89,9 @@ async def has_target(session: AsyncSession) -> bool:
     return bool((await sync_settings(session)).remote_type)
 
 
-@router.get("/modules", response_model=v1.Page[v1.Module])
+@router.get(
+    "/modules", response_model=v1.Page[v1.Module], dependencies=[Depends(require_role("viewer"))]
+)
 async def list_modules(
     session: Session,
     settings: Settings,
@@ -103,7 +106,9 @@ async def list_modules(
     return v1.Page[v1.Module](items=views(modules, reading, heartbeats, now), next_cursor=None)
 
 
-@router.get("/modules/{module_id}", response_model=v1.Module)
+@router.get(
+    "/modules/{module_id}", response_model=v1.Module, dependencies=[Depends(require_role("viewer"))]
+)
 async def get_module(
     module_id: str,
     session: Session,
@@ -121,7 +126,11 @@ async def get_module(
     return view
 
 
-@router.patch("/modules/{module_id}", response_model=v1.Module)
+@router.patch(
+    "/modules/{module_id}",
+    response_model=v1.Module,
+    dependencies=[Depends(require_role("operator"))],
+)
 async def update_module(
     module_id: str,
     update: v1.ModuleUpdate,

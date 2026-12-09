@@ -19,6 +19,7 @@ import httpx
 import pytest
 import structlog
 import yaml
+from silvasonic.api.auth import Principal, authenticate
 from silvasonic.api.deps import get_session
 from silvasonic.core.database import session as database_session
 from silvasonic.core.database.models import Microphone
@@ -49,9 +50,12 @@ async def writable(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """The API with writes on, on a station with two profiles."""
     await station.add(profile(SLUG), profile(OTHER_SLUG))
+    headers = await station.bearer_headers("admin")
     app, engines = _app(status, workspace, tmp_path)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://station", headers=headers
+    ) as http:
         yield http
     for engine in engines:
         await engine.dispose()
@@ -247,6 +251,9 @@ class TestUpdateMicrophone:
             yield  # pragma: no cover - makes this a generator dependency
 
         app.dependency_overrides[get_session] = broken
+        app.dependency_overrides[authenticate] = lambda: Principal(
+            kind="token", role="admin", owner_type="user"
+        )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
             response = await _patch(http, mic.id, {"name": "Hecke"}, "*")
@@ -621,9 +628,12 @@ class TestRefused:
         """Another writer holding the database past the busy timeout: 503, nothing logged."""
         monkeypatch.setattr(database_session, "BUSY_TIMEOUT_MS", 200)
         mic = await _added(station)
+        headers = await station.bearer_headers("admin")
         app, engines = _app(status, workspace, tmp_path)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://station") as http:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://station", headers=headers
+        ) as http:
             etag = (await http.get(_url(mic.id))).headers["etag"]
             holder = sqlite3.connect(tmp_path / "silvasonic.db", isolation_level=None)
             holder.execute("BEGIN IMMEDIATE")

@@ -14,8 +14,9 @@ from datetime import datetime
 from pathlib import PurePath
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import Response
+from silvasonic.api.auth import require_role
 from silvasonic.api.deps import VARY_ON_LANGUAGE, MediaSession, Session, Settings, species_image_url
 from silvasonic.api.localization import (
     language_candidates,
@@ -61,7 +62,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-router = APIRouter(tags=["Species"])
+router = APIRouter(tags=["Species"], dependencies=[Depends(require_role("viewer"))])
 
 SpeciesSort = Literal[
     "-detection_count", "detection_count", "-last_detected_at", "-first_detected_at", "name"
