@@ -126,6 +126,7 @@ nav:
       - Service Blueprint: development/service_blueprint.md
       - Testing Guide: development/testing.md
       - Release Checklist: development/release_checklist.md
+      - "OWASP ASVS L1 Auth Review": security/asvs_l1_auth_review.md
       - "Prior-Art Survey 2026-11": development/research/prior_art_2026_11.md
       - "BSG-BAT Model Check 2026-12": development/research/bsg_bat_check_2026_12.md
   - User Stories:
