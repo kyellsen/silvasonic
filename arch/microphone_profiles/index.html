@@ -18,7 +18,7 @@
         <link rel="prev" href="../port_allocation/">
       
       
-        <link rel="next" href="../lifecycle-configuration/">
+        <link rel="next" href="../lite_station/">
       
       
         
@@ -648,10 +648,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#tested-hardware" class="md-nav__link">
+  <a href="#seeded-profiles-verification-status-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tested Hardware
+        Seeded Profiles &amp; Verification Status (AS-IS)
       
     </span>
   </a>
@@ -684,6 +684,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lite_station/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lite Station (Pi Zero 2 W)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -4193,10 +4221,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#tested-hardware" class="md-nav__link">
+  <a href="#seeded-profiles-verification-status-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Tested Hardware
+        Seeded Profiles &amp; Verification Status (AS-IS)
       
     </span>
   </a>
@@ -4256,7 +4284,7 @@
 - Microphone FK: <a href="https://github.com/kyellsen/silvasonic/blob/main/packages/core/src/silvasonic/core/database/models/system.py"><code>system.py</code></a> — <code>microphones.profile_slug → microphone_profiles.slug</code></p>
 <hr />
 <h2 id="yaml-profile-format">YAML Profile Format<a class="headerlink" href="#yaml-profile-format" title="Permanent link">&para;</a></h2>
-<p>System profiles are maintained as YAML files in <code>services/controller/config/profiles/</code> and seeded into the database by the Controller's <code>ProfileBootstrapper</code> on every startup (see <a href="../../adr/0016-hybrid-yaml-db-profiles/">ADR-0016</a>).</p>
+<p>System profiles are maintained as YAML files in <code>config/profiles/</code> and seeded into the database by the Controller's <code>ProfileBootstrapper</code> on every startup (see <a href="../../adr/0016-hybrid-yaml-db-profiles/">ADR-0016</a>).</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nn">---</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nt">schema_version</span><span class="p">:</span><span class="w"> </span><span class="s">"2.0"</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nt">slug</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ultramic_384_evo</span><span class="w">               </span><span class="c1"># Unique identifier (primary key)</span>
@@ -4422,7 +4450,7 @@ and the 1-second latency is imperceptible for the use case. See <a href="../../a
 <tr>
 <td><strong>System Profile creation</strong></td>
 <td>Developer</td>
-<td>Adds YAML file to <code>services/controller/config/profiles/</code></td>
+<td>Adds YAML file to <code>config/profiles/</code></td>
 </tr>
 <tr>
 <td><strong>Seed into DB</strong></td>
@@ -4447,13 +4475,15 @@ and the 1-second latency is imperceptible for the use case. See <a href="../../a
 </tbody>
 </table>
 <hr />
-<h2 id="tested-hardware">Tested Hardware<a class="headerlink" href="#tested-hardware" title="Permanent link">&para;</a></h2>
+<h2 id="seeded-profiles-verification-status-as-is">Seeded Profiles &amp; Verification Status (AS-IS)<a class="headerlink" href="#seeded-profiles-verification-status-as-is" title="Permanent link">&para;</a></h2>
+<p>Profiles live in <code>config/profiles/</code> and are seeded at Controller startup. Only devices marked <strong>Bench-tested</strong> have been verified against real hardware and <code>/proc/asound/cardX/stream0</code>; all others remain unverified until first attach.</p>
 <table>
 <thead>
 <tr>
-<th>Microphone</th>
+<th>Microphone / Interface</th>
 <th>Profile Slug</th>
 <th>USB VID:PID</th>
+<th>Match Score</th>
 <th>Native Sample Rate</th>
 <th>Status</th>
 </tr>
@@ -4463,13 +4493,79 @@ and the 1-second latency is imperceptible for the use case. See <a href="../../a
 <td>Dodotronic Ultramic 384 EVO</td>
 <td><code>ultramic_384_evo</code></td>
 <td><code>0869:0389</code></td>
-<td>384 kHz</td>
-<td>✅ Profile exists</td>
+<td>100</td>
+<td>384 kHz (1 ch, S16LE)</td>
+<td>✅ Bench-tested</td>
+</tr>
+<tr>
+<td>RØDE NT-USB</td>
+<td><code>rode_nt_usb</code></td>
+<td><code>19f7:0003</code></td>
+<td>100</td>
+<td>48 kHz (2 ch, S16LE)</td>
+<td>✅ Bench-tested</td>
+</tr>
+<tr>
+<td>Dodotronic Ultramic 250K</td>
+<td><code>ultramic_250k</code></td>
+<td><code>0869:0306</code></td>
+<td>100</td>
+<td>250 kHz (1 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>Dodotronic Ultramic 192K / EVO</td>
+<td><code>ultramic_192k</code></td>
+<td><code>0869:0308</code></td>
+<td>100</td>
+<td>192 kHz (1 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>AudioMoth USB Microphone</td>
+<td><code>audiomoth_usb</code></td>
+<td><code>16d0:06f3</code></td>
+<td>100</td>
+<td>384 kHz (1 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>Pettersson M500-384</td>
+<td><code>pettersson_m500</code></td>
+<td><code>287d:0250</code></td>
+<td>100</td>
+<td>384 kHz (1 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>Behringer U-Phoria (generic)</td>
+<td><code>behringer_uphoria</code></td>
+<td><code>1397:*</code> (ALSA <code>"UMC"</code>)</td>
+<td>50</td>
+<td>48 kHz (2 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>Focusrite Scarlett (generic)</td>
+<td><code>focusrite_scarlett</code></td>
+<td><code>1235:*</code> (ALSA <code>"Scarlett"</code>)</td>
+<td>50</td>
+<td>48 kHz (2 ch, S16LE)</td>
+<td>⏳ Seeded (untested)</td>
+</tr>
+<tr>
+<td>Generic USB Microphone</td>
+<td><code>generic_usb</code></td>
+<td><em>(fallback)</em></td>
+<td>0</td>
+<td>48 kHz (1 ch, S16LE)</td>
+<td>✅ Fallback active</td>
 </tr>
 </tbody>
 </table>
 <blockquote>
-<p><strong>Note:</strong> A <code>generic_usb</code> fallback profile (48 kHz, 1 ch, S16LE) will be added in v0.4.0 to support unknown microphones out-of-the-box. Additional vendor profiles will be added as hardware is tested.</p>
+<p>[!NOTE]
+<strong>Adding new USB audio interfaces / 24-bit devices:</strong> Always inspect <code>cat /proc/asound/cardX/stream0</code> on the real hardware before adding a Score-100 profile. Many 24-bit UAC2 interfaces (e.g., RØDE AI-Micro, Behringer UMC202HD, Focusrite Scarlett) expose <code>S24_3LE</code> or fixed stereo capture on <code>hw:N,0</code>, whereas the Recorder currently maps only <code>S16LE</code>, <code>S24LE</code> (<code>s32</code>), and <code>S32LE</code>. Cheap generic USB adapters (e.g., C-Media / UGREEN / Boya) share chip VID:PIDs across unrelated devices and stay on <code>generic_usb</code>.</p>
 </blockquote>
 <hr />
 <h2 id="pydantic-schema">Pydantic Schema<a class="headerlink" href="#pydantic-schema" title="Permanent link">&para;</a></h2>
