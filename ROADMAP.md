@@ -37,6 +37,7 @@
 | v1.2.0     | Weather — Environmental data correlation                                                                                                                                                                                                                                  | ⏳ Planned     |
 | v1.4.0     | Metadata Export — Daily Parquet snapshot of recordings, detections, weather to cloud (Cloud-Sync extension, analytics-optimized)                                                                                                                                             | ⏳ Planned     |
 | v1.5.0     | Metered Uplinks — what a station uploads over LTE or satellite, by data tier and connection class (ADR-0038)                                                                                                                                                              | ⏳ Planned     |
+| v1.6.0     | Lite Station — capture-only 48 kHz avian satellite on Raspberry Pi Zero 2 W using the native systemd units (v0.13.0) without local inference, buffering to SD and forwarding segments to a local LAN hub ([Lite Station](https://github.com/kyellsen/silvasonic/blob/main/docs/arch/lite_station.md)) | ⏳ Planned     |
 
 > **Status column:** `✅ Current` is the released version, `🔨 In Progress` a milestone being built for one of the next releases, `🧩 Begun` a later milestone with work already in the tree, `⏳ Planned` one without.
 >
