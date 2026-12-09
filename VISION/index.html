@@ -2815,6 +2815,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2935,6 +2963,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4570,7 +4626,7 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 </tr>
 <tr>
 <td><strong>gateway</strong></td>
-<td>Caddy Reverse Proxy handling HTTPS and authentication</td>
+<td>Caddy Reverse Proxy handling HTTPS termination and internal routing (authentication moves from Gateway basic auth to the API in ADR-0034)</td>
 <td>Critical</td>
 <td>✅ AS-IS</td>
 </tr>
@@ -4594,7 +4650,7 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 </tr>
 <tr>
 <td><strong>tailscale</strong></td>
-<td>Provides secure, zero-config remote access and VPN mesh networking</td>
+<td>Optional owner-controlled remote access (direct SSH, live audio, raw data) — never required for fleet reporting or updates (ADR-0035, ADR-0044)</td>
 <td>Life Support / Optional</td>
 <td>⏳ Planned</td>
 </tr>
@@ -4619,9 +4675,9 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <tbody>
 <tr>
 <td><strong>recorder</strong></td>
-<td>Critical path. Managed directly by Controller via Profile Injection (No DB Access). Captures audio via FFmpeg subprocess (ADR-0024), writes dual-stream output (Raw Native &amp; Processed 48kHz) to the local disk. 🔮 Will send a live Opus stream to Icecast</td>
+<td>Critical path. <strong>AS-IS:</strong> Managed directly by Controller via Profile Injection (No DB Access). Captures audio via FFmpeg subprocess (ADR-0024), writes dual-stream output (Raw Native &amp; Processed 48kHz) to the local disk. <strong>TO-BE (pulled forward, <code>ADR-0051</code>):</strong> native Rust Recorder binary (<code>crates/silvasonic-recorder</code>) run as a udev-started systemd template unit (<code>OOMScoreAdjust=-999</code>), capturing via <code>alsa-rs</code> into a 25 s <code>rtrb</code> RAM ring buffer with <code>libsoxr</code> 48 kHz resampling and direct <code>libFLAC</code> encoding (replacing FFmpeg in Recorder and Processor; Python+FFmpeg remains fallback until the Pi 5 soak passes). 🔮 Will send a live Opus stream to Icecast</td>
 <td>Critical</td>
-<td>✅ AS-IS</td>
+<td>✅ AS-IS / 🔨 Rust TO-BE</td>
 </tr>
 </tbody>
 </table>
@@ -4641,10 +4697,10 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <hr />
 <h2 id="deployment-fleet-management">Deployment &amp; Fleet Management<a class="headerlink" href="#deployment-fleet-management" title="Permanent link">&para;</a></h2>
 <p><strong>AS-IS (Fleet Stage 1, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>):</strong> A station can report to one <strong>fleet server</strong>. Its <code>fleet-agent</code> reads the station through the Station API and pushes a status report once a minute; nothing flows from the server to a station, and a station without a fleet server runs nothing extra. The fleet server keeps the last report, a thin history and the daily detection counts, raises an alarm when a station falls silent or a microphone stops recording, and shows the fleet in the <strong>Console</strong>, the Station app facing a fleet server. It is built as an image from this repository, with a deployment template (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/deployment/fleet_server.md">Fleet Server</a>) and runs on a machine of the operator's, a home machine as a Podman Quadlet or a rented VM. Its Console is read from the operator's tailnet only. The state of the work is in the <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md">milestone</a>.</p>
-<p><strong>TO-BE:</strong> A second stage collects results centrally; audio goes from a station straight to its storage target, and the fleet server carries metadata only (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0038-connection-classes-and-upload-path.md">ADR-0038</a>). Silvasonic supports two deployment models:</p>
+<p><strong>TO-BE:</strong> A second stage collects results centrally on a hosted VM (<code>fleet.silvasonic.de</code>) with OIDC authentication and multi-organisation tenancy (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0050-fleet-platform-identity-and-tenancy.md">ADR-0050</a>); audio goes from a station straight to its storage target, and the fleet server carries metadata only (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0038-connection-classes-and-upload-path.md">ADR-0038</a>). Stations operate behind residential routers or CGNAT using two decoupled <strong>outbound HTTPS</strong> models without any VPN lock-in:</p>
 <ol>
-<li><strong>Single Node:</strong> Manual provisioning via local installer scripts.</li>
-<li><strong>Fleet Mode:</strong> "Zero-Touch" provisioning using a bootstrap image. The device connects to a VPN management network upon boot and pulls its configuration via <strong>Ansible</strong>.</li>
+<li><strong>Autonomous Station (Single Node):</strong> Flashed from a CI-built read-only A/B OS image (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>) and managed locally through the Station API (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0034-authentication-and-authorization.md">ADR-0034</a>). Pulls signed RAUC updates over HTTPS from <code>updates.silvasonic.de</code> (<code>auto</code> default, user opt-out) — works completely independently of any fleet server or VPN.</li>
+<li><strong>Fleet Mode:</strong> Stations push status and (in Stage 2) metadata over outbound HTTPS with device-bound <code>sft_</code> tokens to a fleet server (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0050-fleet-platform-identity-and-tenancy.md">ADR-0050</a>) and pull signed A/B updates via their assigned rollout channel (<code>beta</code> / <code>stable</code>). Tailscale stays strictly optional for direct owner maintenance and live audio (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0035-https-and-certificates.md">ADR-0035</a>).</li>
 <li><strong>Lite / Satellite Mode (TO-BE):</strong> Low-power 48 kHz avian capture-only nodes (Raspberry Pi Zero 2 W) that run the native station recorder and Store &amp; Forward uploader without local analysis workers, forwarding segments to a central LAN hub — see <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/arch/lite_station.md">Lite Station</a>.</li>
 </ol>
 <hr />

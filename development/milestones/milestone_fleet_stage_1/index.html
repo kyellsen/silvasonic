@@ -2530,6 +2530,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2650,6 +2678,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4768,7 +4824,7 @@
 <h1 id="milestone-fleet-stage-1-overview-and-alarm">Milestone: Fleet Stage 1 — Overview and Alarm<a class="headerlink" href="#milestone-fleet-stage-1-overview-and-alarm" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.</p>
-<p><strong>Status:</strong> 🧩 Begun — Phases 1 to 5 are built and tested: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and <code>deploy/fleet/</code> is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06: the server goes onto <code>brain</code> as a Podman Quadlet, and the Console is reached from the tailnet only. Its other open questions run on their recommendations until Kyell decides them. Checked against <code>dev</code> at <code>f1266e5f</code> on 2026-12-06; the evidence of each ticked item is in brackets</p>
+<p><strong>Status:</strong> 🧩 Begun — Phases 1 to 5 are built and tested: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and <code>deploy/fleet/</code> is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b, decided on 2026-12-09) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06 (server on <code>brain</code> as a Podman Quadlet, Console from the tailnet only) and updated on 2026-12-09 (critical alerts forwarded, alarm channel <code>ntfy</code> + e-mail; outside watcher stays open). Public Hetzner VM with OIDC login and tenancy belongs to Stage 2 (<a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>). Checked against <code>dev</code> at <code>f1266e5f</code> on 2026-12-06; the evidence of each ticked item is in brackets</p>
 <p><strong>References:</strong> <a href="../../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../../../api/#fleet-api">Fleet API contract</a>, <a href="../../../services/fleet/">Fleet server</a>, <a href="../../../services/fleet_agent/">Fleet-Agent</a>, <a href="../../../deployment/fleet_server/">Fleet Server Deployment</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> n/a</p>
 </blockquote>
@@ -4908,7 +4964,7 @@
 </ul>
 <hr />
 <h2 id="phase-6b-the-stations-critical-alerts-after-phase-5">Phase 6b: The Station's Critical Alerts (after Phase 5)<a class="headerlink" href="#phase-6b-the-stations-critical-alerts-after-phase-5" title="Permanent link">&para;</a></h2>
-<p><strong>Goal:</strong> A station's own critical alert reaches a person as the fleet's own alerts do. Proposed by the roadmap session in ADR-0047 §2.6; the ADR is accepted, but this point is still Kyell's to decide (§4).</p>
+<p><strong>Goal:</strong> A station's own critical alert reaches a person as the fleet's own alerts do. Decided yes by Kyell on 2026-12-09 (ADR-0047 §4); ready for implementation.</p>
 <p><strong>AS-IS (2026-12-06):</strong> nothing of it is built. Its precondition is met: the Station API serves <code>GET /alerts</code> on <code>dev</code> (<code>services/api/src/silvasonic/api/routes/alerts.py</code>). The report carries counts of the server's own alerts only (<code>AlertCounts</code>), and the Fleet-Agent does not read the station's.</p>
 <h3 id="tasks_6">Tasks<a class="headerlink" href="#tasks_6" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4950,15 +5006,14 @@
 <p>The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-06:</p>
 <p><strong>Code</strong></p>
 <ul>
-<li>The station's own critical alerts in the report (Phase 6b), once Kyell decides ADR-0047 §2.6. A full disk or a lost clock alarms only through it; the silence alarm does not need it.</li>
+<li>The station's own critical alerts in the report (Phase 6b, <strong>decided yes</strong> by Kyell on 2026-12-09). A full disk or a lost clock alarms only through it; the silence alarm does not need it.</li>
 <li>The Console's views (Phase 6, in the Station app's work). They do not block the run: messages are sent, and <code>GET /api/v1/stations</code> answers as JSON.</li>
 </ul>
 <p><strong>Operation (Kyell's decisions)</strong></p>
 <ul>
-<li>The open questions of ADR-0047 §4: the alarm channel, the station's critical alerts and the outside watcher; the rest runs on its recommendations.</li>
+<li><strong>Decided on 2026-12-09 (ADR-0047 §4):</strong> station critical alerts are forwarded (Phase 6b) and the alarm channel is <strong><code>ntfy</code> (push) + e-mail</strong> as Apprise URLs in the server's environment, outside every repository. Still open: the outside watcher of <code>GET /api/v1/health</code> on <code>brain</code>; the remaining tuning values run on their recommendations.</li>
 <li>The server on <code>brain</code> as a Podman Quadlet (decided on 2026-12-06), set up by the provisioning of that machine, outside this repository: its tailnet name, a backup of the database outside the house, an outside watcher of <code>GET /health</code> (<a href="../../../deployment/fleet_server/#2-what-the-server-has-to-provide">Fleet Server Deployment §2</a>).</li>
-<li>Access to the listener for reading and administration: the tailnet only (decided on 2026-12-06). It gets no public address, since it has no login of its own.</li>
-<li>One message channel that reaches Kyell, as an Apprise URL in the server's environment, outside every repository.</li>
+<li>Access to the listener for reading and administration: the tailnet only (decided on 2026-12-06). It gets no public address, since it has no login of its own. Moving to a public Hetzner VM is Stage 2 and gated on <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a> plus all 7 blockers in <a href="../../../deployment/fleet_server/#before-the-server-goes-to-a-public-address">Fleet Server Deployment §2</a>.</li>
 <li>A station token per station, created on the server, and <code>SILVASONIC_FLEET_URL</code> with the token on both stations with the <code>fleet</code> profile.</li>
 <li>The desk check with the two stations (Phase 7), which needs the approval for hardware work.</li>
 </ul>
@@ -4978,19 +5033,19 @@
 </tr>
 <tr>
 <td>Results, clips or audio on the fleet server</td>
-<td>Fleet stage 2</td>
+<td>Fleet Stage 2</td>
 </tr>
 <tr>
-<td>Sessions, accounts and roles on the fleet server</td>
-<td>With ADR-0034</td>
+<td>Public Hetzner VM, OIDC login ("Arbo-ID"), three extensible roles &amp; multi-organisation tenancy</td>
+<td>Fleet Stage 2 (<a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>) + 7 blockers in <code>fleet_server.md</code></td>
 </tr>
 <tr>
 <td>Reminders, acknowledging an alert, the history of reports as an API</td>
 <td>Reserved in the contract (<code>planned</code>)</td>
 </tr>
 <tr>
-<td>Changing a station from the Console, other users</td>
-<td>After v1.0</td>
+<td>Changing a station from the Console, remote config with canary/fallback</td>
+<td>Fleet Stage 2 (after v1.0, ADR-0044 §2.5)</td>
 </tr>
 </tbody>
 </table>

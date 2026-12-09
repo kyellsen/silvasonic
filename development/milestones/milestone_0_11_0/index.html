@@ -2530,6 +2530,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2650,6 +2678,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4599,7 +4655,8 @@
 <h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Form-based editing of settings, validated by the API (Settings shows the station's settings read-only, 2e548615; the API serves <code>GET /settings</code> only)</li>
-<li>[ ] User management for administrators: invite, role, revoke (ADR-0034) (not started; the API serves no <code>/users</code> route yet)</li>
+<li>[ ] User and token management for administrators: create, role (<code>viewer</code> / <code>operator</code> / <code>admin</code>, German UI: <em>Nur Lesen</em> / <em>Lesen &amp; Schreiben</em> / <em>Admin</em>), revoke (ADR-0034) (not started; the API serves no <code>/users</code> route yet)</li>
+<li>[ ] Update settings UI (coordinated with v0.14.0 / <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>): mode (<code>auto</code> default / <code>notify</code> / <code>manual</code>), reboot window, offline <code>.raucb</code> upload, update audit log and one-click rollback to previous slot</li>
 </ul>
 <hr />
 <h2 id="phase-5-recordings-audio">Phase 5: Recordings &amp; Audio<a class="headerlink" href="#phase-5-recordings-audio" title="Permanent link">&para;</a></h2>

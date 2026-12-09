@@ -2532,6 +2532,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2776,10 +2804,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-by-kyell-on-2026-12-06" class="md-nav__link">
+  <a href="#decided-by-kyell-2026-12-06-2026-12-09" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided by Kyell on 2026-12-06
+        Decided by Kyell (2026-12-06 &amp; 2026-12-09)
       
     </span>
   </a>
@@ -2865,6 +2893,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4294,10 +4350,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-by-kyell-on-2026-12-06" class="md-nav__link">
+  <a href="#decided-by-kyell-2026-12-06-2026-12-09" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided by Kyell on 2026-12-06
+        Decided by Kyell (2026-12-06 &amp; 2026-12-09)
       
     </span>
   </a>
@@ -4353,7 +4409,7 @@
 
 <h1 id="adr-0047-fleet-stage-1-stations-report-their-status">ADR-0047: Fleet Stage 1 — Stations Report Their Status<a class="headerlink" href="#adr-0047-fleet-stage-1-stations-report-their-status" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06,</strong> with the Console reachable from the tailnet only and the server on <code>brain</code> as a Podman Quadlet (§4); the other questions of §4 and the station's critical alerts (§2.6) stay open • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server</p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06</strong> (Console from tailnet only, server on <code>brain</code> as Podman Quadlet); <strong>updated 2026-12-09</strong> (station critical alerts forwarded as Phase 6b, alarm channel <code>ntfy</code> + e-mail; outside watcher remains open) • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server • <strong>Stage 2 public fleet identity &amp; tenancy:</strong> <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>From 2027-01-01 two stations run continuously at one house, and the year of data counts from that day. A station that stops recording, fills its disk or loses its clock has to be noticed within the hour, not at the next look. Today nothing outside a station knows how it is doing: <a href="../0032-api-first-station-contract/">ADR-0032</a> and <a href="../0036-svelte-spa-frontend/">ADR-0036</a> reserve a place for a fleet server and its Console, and nothing of either exists.</p>
@@ -4521,7 +4577,7 @@
 <li><strong>One message when an alarm is raised and one when it is resolved.</strong> The second says how long it lasted and, from <code>dropped_count</code> and the uptime, whether the station kept running. A report is judged when it arrives, so the second message follows the station's return within seconds.</li>
 <li><strong>The alerts are the record of what was disturbed when.</strong> Every raise is a row of its own and stays after it is resolved, with what ended it and how long it lasted. A station keeps no history of its own alerts.</li>
 <li><strong>The server's own outage is not a station's silence.</strong> After a start it waits one full silence period before it judges anyone. An alarm raised before the restart holds through that wait: the restart neither ends it nor tells it a second time.</li>
-<li><strong>Proposed by the roadmap session, for Kyell to accept: a station's own critical alerts are sent too.</strong> A report carries the station's alerts (§2.1). For each one whose <code>severity</code> is <code>critical</code> the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as the last step of stage 1, after the Fleet-Agent. A condition is recognised across reports by <code>alert_id</code> (station, code, subject) of <code>silvasonic.core.schemas.alerts</code>; the row the server keeps has its own id, as every occurrence does.</li>
+<li><strong>Station critical alerts are forwarded (decided by Kyell on 2026-12-09).</strong> A report carries the station's alerts (§2.1). For each one whose <code>severity</code> is <code>critical</code> the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as Phase 6b of stage 1, after the Fleet-Agent. A condition is recognised across reports by <code>alert_id</code> (station, code, subject) of <code>silvasonic.core.schemas.alerts</code>; the row the server keeps has its own id, as every occurrence does.</li>
 <li><strong>Everything else is shown, not sent:</strong> an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station <code>degraded</code> in the Console. Stage 1 sends no message for them. The same holds for a microphone that has never written a segment: there is no time to measure its silence from, so its recording state shows and no alarm is raised.</li>
 <li><strong>Channel.</strong> Messages leave through one interface whose channels are configured, not coded: Apprise (BSD-2-Clause, pure Python), where a channel is one URL. A message counts as sent when one channel took it. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.</li>
 <li><strong>A server that is down raises no alarm.</strong> Something outside the server's machine has to poll <code>GET /api/v1/health</code>. For a server on a VM, Home Assistant on the house's <code>brain</code> is at hand: the house watches the server, the server watches the house. For a server on <code>brain</code> itself, the place chosen in §2.7, the watcher stands outside the house; which one is open (§4).</li>
@@ -4679,31 +4735,45 @@
 </li>
 <li><strong>Not in this stage:</strong> results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain (<a href="../0035-https-and-certificates/">ADR-0035</a>); repeated reminders and acknowledging an alert.</li>
 </ul>
-<h3 id="decided-by-kyell-on-2026-12-06">Decided by Kyell on 2026-12-06<a class="headerlink" href="#decided-by-kyell-on-2026-12-06" title="Permanent link">&para;</a></h3>
+<h3 id="decided-by-kyell-2026-12-06-2026-12-09">Decided by Kyell (2026-12-06 &amp; 2026-12-09)<a class="headerlink" href="#decided-by-kyell-2026-12-06-2026-12-09" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
 <th>Question</th>
 <th>Decision</th>
+<th>Date</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>This ADR</td>
 <td>Accepted</td>
+<td>2026-12-06</td>
 </tr>
 <tr>
 <td>Access to the Console in stage 1</td>
 <td>The second listener from the tailnet only, with no public address; the public listener is the server's one path for stations</td>
+<td>2026-12-06</td>
 </tr>
 <tr>
-<td>Where the server runs</td>
-<td>On <code>brain</code>, as a Podman Quadlet</td>
+<td>Where the server runs in stage 1</td>
+<td>On <code>brain</code>, as a Podman Quadlet (public Hetzner VM deferred to Stage 2 / <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>)</td>
+<td>2026-12-06</td>
+</tr>
+<tr>
+<td>A station's own critical alerts are sent (§2.6)</td>
+<td>Yes, built as Phase 6b of the milestone</td>
+<td>2026-12-09</td>
+</tr>
+<tr>
+<td>Alarm channel</td>
+<td><code>ntfy</code> for push, e-mail as the second channel</td>
+<td>2026-12-09</td>
 </tr>
 </tbody>
 </table>
 <h3 id="open-kyell-decides">Open: Kyell decides<a class="headerlink" href="#open-kyell-decides" title="Permanent link">&para;</a></h3>
-<p>Until he does, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; the critical alerts are not built, no channel is configured and no watcher stands.</p>
+<p>Until he does, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; no outside watcher stands yet.</p>
 <table>
 <thead>
 <tr>
@@ -4714,18 +4784,8 @@
 </thead>
 <tbody>
 <tr>
-<td>A station's own critical alerts are sent (§2.6)</td>
-<td>yes, built as Phase 6b of the milestone</td>
-<td>shown in the Console only</td>
-</tr>
-<tr>
-<td>Alarm channel</td>
-<td>ntfy for push, e-mail as the second channel</td>
-<td>one of the two alone; the others of §3</td>
-</tr>
-<tr>
 <td>The outside watcher of the server on <code>brain</code> (§2.6)</td>
-<td>not proposed yet</td>
+<td>external healthcheck / uptime monitor polling <code>GET /api/v1/health</code></td>
 <td>—</td>
 </tr>
 <tr>

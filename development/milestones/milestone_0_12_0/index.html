@@ -2530,6 +2530,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2650,6 +2678,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4269,12 +4325,13 @@
 <blockquote>
 <p><strong>Target:</strong> v0.12.0 — HTTPS on every hostname, and remote access to the station through Tailscale</p>
 <p><strong>Status:</strong> ⏳ Planned</p>
-<p><strong>References:</strong> <a href="../../../adr/0035-https-and-certificates/">ADR-0035</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../services/tailscale/">Tailscale spec</a>, <a href="../../../arch/port_allocation/">Port Allocation</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
+<p><strong>References:</strong> <a href="../../../adr/0035-https-and-certificates/">ADR-0035</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>, <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>, <a href="../../../services/tailscale/">Tailscale spec</a>, <a href="../../../arch/port_allocation/">Port Allocation</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/gateway/">Gateway Stories</a></p>
 </blockquote>
 <hr />
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p>Since v0.8.1 only the Gateway listens on the network, and since v0.10.0 the API authenticates every request. This milestone encrypts that path and opens a second one: the same interface, reachable from a phone or laptop anywhere through the owner's tailnet. Tailscale was planned for v1.5.0; it moves here because v1.0.0 must be usable remotely, and because ADR-0035 takes the station's trusted certificate from it. No public tunnel: a device that records audio stays off the public internet (ADR-0035).</p>
+<p>Since v0.8.1 only the Gateway listens on the network, and since v0.10.0 the API authenticates every request. This milestone encrypts that path and opens an <strong>optional</strong> second one: direct owner access to the station from a phone or laptop anywhere through the owner's own tailnet (for live audio, local raw data and maintenance SSH). Tailscale is strictly optional and <strong>never</strong> required for fleet reporting or A/B updates (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>, <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>). No public tunnel: a device that records audio stays off the public internet (ADR-0035).</p>
+<p><strong>Execution order:</strong> this milestone runs <strong>after v0.13.0 (native systemd units)</strong> and <strong>v0.14.0 (A/B rollout)</strong> while keeping its number so links stay stable. Because stations no longer run containers after v0.13.0, Caddy and Tailscale are set up once natively on the host with their state persisted on the <code>data</code> partition.</p>
 <h3 id="prerequisites">Prerequisites<a class="headerlink" href="#prerequisites" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -4292,6 +4349,10 @@
 <td><strong>v0.11.0</strong></td>
 <td>Web-Interface</td>
 </tr>
+<tr>
+<td><strong>v0.13.0</strong></td>
+<td>Native systemd units on the host (no station containers left)</td>
+</tr>
 </tbody>
 </table>
 <hr />
@@ -4299,7 +4360,7 @@
 <h3 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Accept or reject ADR-0035</li>
-<li>[ ] Decide how Tailscale runs on the station: on the host or in a container (an ADR, or an amendment to ADR-0035)</li>
+<li>[x] Where Tailscale and Caddy run on the station: natively on the host with persistent state on the <code>data</code> partition (settled by the container-free station decision of 2026-12-07 / v0.13.0 and <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>)</li>
 </ul>
 <hr />
 <h2 id="phase-2-https-adr-0035">Phase 2: HTTPS (ADR-0035)<a class="headerlink" href="#phase-2-https-adr-0035" title="Permanent link">&para;</a></h2>
@@ -4308,17 +4369,17 @@
 <ul>
 <li>[ ] The station's own certificate authority for LAN names (<code>silvasonic.local</code>, IP address)</li>
 <li>[ ] Installing the station's authority on a client is documented</li>
-<li>[ ] HTTP answers with a redirect only</li>
+<li>[ ] HTTP answers with a redirect only; remove the plain-HTTP session-cookie fallback of ADR-0034 §5.3 once every hostname serves HTTPS</li>
 </ul>
 <hr />
 <h2 id="phase-3-tailscale">Phase 3: Tailscale<a class="headerlink" href="#phase-3-tailscale" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> The station is reachable at <code>&lt;station&gt;.&lt;tailnet&gt;.ts.net</code> with a publicly trusted certificate.</p>
 <h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[ ] Tailscale on the station, joined to the owner's tailnet at installation</li>
-<li>[ ] Caddy obtains the certificate from the Tailscale daemon (<code>TS_PERMIT_CERT_UID</code> for the rootless user)</li>
+<li>[ ] Optional Tailscale join on the host (<code>tailscaled</code> state persisted on the <code>data</code> partition), configured by the owner at or after installation</li>
+<li>[ ] Native Caddy obtains the certificate from the local Tailscale daemon (<code>TS_PERMIT_CERT_UID</code> for the unprivileged Caddy service user)</li>
 <li>[ ] Station names that do not identify owner or location (they appear in Certificate Transparency logs)</li>
-<li>[ ] The station keeps recording and stays usable on the LAN while Tailscale is down</li>
+<li>[ ] The station keeps recording, updating (ADR-0044), reporting to its fleet (ADR-0047) and staying usable on the LAN while Tailscale is absent or down</li>
 </ul>
 <hr />
 <h2 id="out-of-scope-deferred">Out of Scope (Deferred)<a class="headerlink" href="#out-of-scope-deferred" title="Permanent link">&para;</a></h2>
