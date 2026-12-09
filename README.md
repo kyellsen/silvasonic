@@ -139,6 +139,8 @@ Here are the most common daily commands:
 | `just check` (`c`)      | Static analysis & unit tests (fast check)                      |
 | `just verify` (`v`)     | Code quality & integration tests                               |
 | `just ci`               | Full CI pipeline (Lint → Type → Unit → Int → System → E2E)     |
+| `just pr`               | Push feature branch, open/reuse PR to `main` with auto-merge   |
+| `just deploy-dev <svc>` | Fast arm64 single-service deploy to desk test Pi (0 s gap)     |
 | `just docs`             | Start MkDocs live server (`localhost:8085`)                    |
 | `just nuke`             | Full reset (delete containers, volumes, `.venv`, and images)   |
 
