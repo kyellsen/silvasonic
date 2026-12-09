@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Runs Silvasonic's fast Podman-free check (static analysis + all unit tests)
+# before branch pushes, and skips pure tag pushes (refs/tags/*).
+#
+# Versioned here instead of in .git/hooks so it survives a fresh clone;
+# 'just install-hooks' points core.hooksPath at this directory.
+#
+# Git passes pushed refs on stdin as:
+#   <local ref> <local object name> <remote ref> <remote object name>
+# Pushing a release tag points at an already verified commit, so tag-only
+# pushes skip the check. Branch pushes (or empty stdin) run `just check`.
+# Full integration, system, smoke, and E2E suites are enforced by GitHub
+# Actions on every PR before merge (and remain available via `just v` / `just ci`).
+#
+# The PATH line is appended after /usr/bin so Homebrew tools are found in
+# non-login shells without shadowing system python3.
+set -euo pipefail
+export PATH="$PATH:/home/linuxbrew/.linuxbrew/bin"
+
+cd "$(git rev-parse --show-toplevel)"
+
+has_refs=false
+non_tag=false
+while read -r local_ref _local_sha remote_ref _remote_sha; do
+    [ -z "${local_ref:-}" ] && continue
+    has_refs=true
+    if [[ "${remote_ref:-}" != refs/tags/* && "$local_ref" != refs/tags/* ]]; then
+        non_tag=true
+        break
+    fi
+done
+
+if [ "$has_refs" = true ] && [ "$non_tag" = false ]; then
+    echo "Skipping check for tag-only push."
+    exit 0
+fi
+
+# Clear Git hook environment variables so child git commands (e.g. unit tests
+# creating temporary repositories in linked worktrees) do not inherit the outer
+# repo's GIT_DIR.
+for _git_var in "${!GIT_@}"; do
+    unset "$_git_var"
+done
+
+exec just check

@@ -1,28 +1,31 @@
-"""Unit tests for the slimmed Git hooks (.pre-commit-config.yaml and helper scripts).
+"""Unit tests for the versioned Git hooks (``scripts/git-hooks/``) and helper scripts.
 
 Verifies:
-- pre-commit runs fast static checks (``just check --static``) instead of the
-  full unit-test suite, plus a web static check scoped to ``^web/``.
-- pre-push skips ``just check`` on tag-only pushes (``refs/tags/...``) and runs it
-  on branch pushes.
+- ``scripts/git-hooks/{commit-msg,pre-commit,pre-push}`` exist and are executable,
+  and legacy ``.pre-commit-config.yaml`` is removed.
+- ``commit-msg`` enforces Conventional Commits 1.0.0 rules.
+- ``pre-commit`` runs ``just fix`` on staged Python files, ``just check --static``,
+  and ``scripts/web_check.py`` only when ``web/`` files are staged.
+- ``pre-push`` skips ``just check`` on tag-only pushes (``refs/tags/...``) via Git
+  stdin, and runs ``just check`` on branch pushes or empty stdin.
 - ``just check`` (without ``--static``) keeps running unit tests as documented.
 """
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import check as check_script
-import pre_push
 import pytest
 import web_check
-import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
-_PRE_COMMIT_CONFIG = _ROOT / ".pre-commit-config.yaml"
+_HOOKS_DIR = _ROOT / "scripts" / "git-hooks"
 
 
 def _done(
@@ -31,25 +34,242 @@ def _done(
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _clean_git_env(stub_bin: Path | None = None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` without inherited ``GIT_*`` hook variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if stub_bin is not None:
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    return env
+
+
+def _init_stub_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create a minimal Git repo with a stub ``just`` binary on a private PATH.
+
+    Returns ``(repo_dir, stub_bin_dir, log_file)``. Every invocation of ``just``
+    records its arguments to ``log_file`` and exits 0.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = _clean_git_env()
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    log_file = tmp_path / "just.log"
+    stub_just = stub_bin / "just"
+    stub_just.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{log_file}"\n',
+        encoding="utf-8",
+    )
+    stub_just.chmod(0o755)
+    return repo, stub_bin, log_file
+
+
 @pytest.mark.unit
-class TestPreCommitConfig:
-    """Hook definitions in .pre-commit-config.yaml."""
+class TestVersionedGitHooksLayout:
+    """Versioned hooks in ``scripts/git-hooks/`` replace ``.pre-commit-config.yaml``."""
 
-    def test_pre_commit_runs_static_checks_and_scoped_web_check(self) -> None:
-        config = yaml.safe_load(_PRE_COMMIT_CONFIG.read_text(encoding="utf-8"))
-        hooks = {hook["id"]: hook for hook in config["repos"][0]["hooks"]}
+    def test_hooks_exist_and_are_executable(self) -> None:
+        assert not (_ROOT / ".pre-commit-config.yaml").exists()
+        for name in ("commit-msg", "pre-commit", "pre-push"):
+            hook = _HOOKS_DIR / name
+            assert hook.is_file(), f"missing hook: {hook}"
+            mode = hook.stat().st_mode
+            assert mode & stat.S_IXUSR, f"hook is not executable: {hook}"
 
-        assert hooks["check-local"]["entry"] == "just check --static"
-        assert hooks["check-local"]["stages"] == ["pre-commit"]
 
-        assert hooks["web-check-local"]["entry"] == "python3 scripts/web_check.py"
-        assert hooks["web-check-local"]["files"] == "^web/"
-        assert hooks["web-check-local"]["stages"] == ["pre-commit"]
-        assert (_ROOT / "scripts" / "web_check.py").is_file()
+@pytest.mark.unit
+class TestCommitMsgHook:
+    """``scripts/git-hooks/commit-msg`` enforces Conventional Commits 1.0.0."""
 
-        assert hooks["verify-local"]["entry"] == "python3 scripts/pre_push.py"
-        assert hooks["verify-local"]["stages"] == ["pre-push"]
-        assert (_ROOT / "scripts" / "pre_push.py").is_file()
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "feat: add zizmor workflow audit\n",
+            "fix(api): handle empty query string\n",
+            "refactor(config)!: drop legacy env var\n\nBody explaining the change.\n",
+            "Merge branch 'main' into feat/x\n",
+            'Revert "feat: add foo"\n',
+            "fixup! feat: add foo\n",
+            "# comment line\nchore(hooks): wire core.hooksPath\n",
+        ],
+    )
+    def test_accepts_valid_messages(self, tmp_path: Path, message: str) -> None:
+        msg_file = tmp_path / "COMMIT_EDITMSG"
+        msg_file.write_text(message, encoding="utf-8")
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "commit-msg"), str(msg_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    @pytest.mark.parametrize(
+        ("message", "expected_error"),
+        [
+            ("update readme\n", "does not start with"),
+            ("refactor!(config): wrong bang placement\n", "belongs AFTER the scope"),
+            ("feat: " + "a" * 100 + "\n", "the limit is 100"),
+            ("fix: trailing period.\n", "ends with a full stop"),
+            ("feat: Capitalized subject\n", "starts with a capital letter"),
+            ("feat: missing blank line\nsecond line\nthird line\n", "no blank line"),
+        ],
+    )
+    def test_rejects_invalid_messages(
+        self, tmp_path: Path, message: str, expected_error: str
+    ) -> None:
+        msg_file = tmp_path / "COMMIT_EDITMSG"
+        msg_file.write_text(message, encoding="utf-8")
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "commit-msg"), str(msg_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert expected_error in result.stdout
+
+
+@pytest.mark.unit
+class TestPrePushHook:
+    """``scripts/git-hooks/pre-push`` skips tag-only pushes and runs ``just check`` otherwise."""
+
+    @pytest.mark.parametrize(
+        "stdin",
+        [
+            "refs/tags/v0.9.3 abc123 refs/tags/v0.9.3 0000000\n",
+            (
+                "refs/tags/v0.9.3-rc.1 abc123 refs/tags/v0.9.3-rc.1 0000000\n"
+                "refs/tags/v0.9.3 def456 refs/tags/v0.9.3 0000000\n"
+            ),
+            "(delete) 0000000 refs/tags/v0.9.3 abc123\n",
+        ],
+    )
+    def test_skips_check_on_tag_only_push(self, tmp_path: Path, stdin: str) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        env = _clean_git_env(stub_bin)
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Skipping check for tag-only push" in result.stdout
+        assert not log_file.exists()
+
+    @pytest.mark.parametrize(
+        "stdin",
+        [
+            "refs/heads/feat/x abc123 refs/heads/feat/x def456\n",
+            (
+                "refs/tags/v0.9.3 abc123 refs/tags/v0.9.3 0000000\n"
+                "refs/heads/main abc123 refs/heads/main def456\n"
+            ),
+            "",
+        ],
+    )
+    def test_runs_just_check_on_branch_or_empty_push(self, tmp_path: Path, stdin: str) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        env = _clean_git_env(stub_bin)
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check"]
+
+    def test_clears_inherited_git_dir_before_just_check(self, tmp_path: Path) -> None:
+        """``pre-push`` must unset ``GIT_DIR`` so child git commands never touch the outer repo."""
+        repo, stub_bin, _log_file = _init_stub_repo(tmp_path)
+        marker = tmp_path / "git_dir_seen"
+        stub_just = stub_bin / "just"
+        stub_just.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s" "${{GIT_DIR:-UNSET}}" > "{marker}"\n',
+            encoding="utf-8",
+        )
+        stub_just.chmod(0o755)
+        env = _clean_git_env(stub_bin)
+        env["GIT_DIR"] = str(repo / ".git")
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input="refs/heads/feat/x abc123 refs/heads/feat/x def456\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert marker.read_text(encoding="utf-8") == "UNSET"
+
+
+@pytest.mark.unit
+class TestPreCommitHook:
+    """``scripts/git-hooks/pre-commit`` runs fix, static check, and scoped web check."""
+
+    def test_runs_fix_on_staged_python_and_static_check(self, tmp_path: Path) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        (repo / "sample.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "sample.py"], cwd=repo, env=_clean_git_env(), check=True)
+        env = _clean_git_env(stub_bin)
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-commit")],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == [
+            "fix sample.py",
+            "check --static",
+        ]
+
+    def test_runs_web_check_only_when_web_files_are_staged(self, tmp_path: Path) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        (repo / "scripts").mkdir()
+        web_marker = tmp_path / "web_checked"
+        (repo / "scripts" / "web_check.py").write_text(
+            f'from pathlib import Path\nPath("{web_marker}").write_text("ok")\n',
+            encoding="utf-8",
+        )
+        (repo / "web").mkdir()
+        (repo / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        subprocess.run(["git", "add", "web/app.ts"], cwd=repo, env=_clean_git_env(), check=True)
+        env = _clean_git_env(stub_bin)
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-commit")],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check --static"]
+        assert web_marker.read_text(encoding="utf-8") == "ok"
 
 
 @pytest.mark.unit
@@ -71,6 +291,7 @@ class TestCheckStaticMode:
             check_script.main()
 
         assert "Ruff Lint" in captured
+        assert "Workflow Audit" in captured
         assert "ty" in captured
         assert "Unit Tests" not in captured
         assert "Integration Tests" not in captured
@@ -99,51 +320,6 @@ class TestCheckStaticMode:
             pytest.raises(SystemExit, match="2"),
         ):
             check_script.main()
-
-
-@pytest.mark.unit
-class TestPrePushTagSkip:
-    """``scripts/pre_push.py`` skips ``just check`` only for tag pushes."""
-
-    @pytest.mark.parametrize(
-        "env",
-        [
-            {"PRE_COMMIT_REMOTE_BRANCH": "refs/tags/v0.9.3-rc.1"},
-            {"PRE_COMMIT_LOCAL_BRANCH": "refs/tags/v0.9.3"},
-            {
-                "PRE_COMMIT_LOCAL_BRANCH": "refs/tags/v1.0.0",
-                "PRE_COMMIT_REMOTE_BRANCH": "refs/tags/v1.0.0",
-            },
-        ],
-    )
-    def test_skips_check_on_tag_push(
-        self,
-        env: dict[str, str],
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        monkeypatch.delenv("PRE_COMMIT_REMOTE_BRANCH", raising=False)
-        monkeypatch.delenv("PRE_COMMIT_LOCAL_BRANCH", raising=False)
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-
-        with patch.object(pre_push.subprocess, "run") as run:
-            pre_push.main()
-
-        run.assert_not_called()
-        assert "Skipping check for tag push" in capsys.readouterr().out
-
-    def test_runs_just_check_on_branch_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/feat/x")
-        monkeypatch.setenv("PRE_COMMIT_REMOTE_BRANCH", "refs/heads/feat/x")
-
-        with (
-            patch.object(pre_push.subprocess, "run", return_value=_done(0)) as run,
-            pytest.raises(SystemExit, match="0"),
-        ):
-            pre_push.main()
-
-        run.assert_called_once_with(["just", "check"], cwd=pre_push.PROJECT_ROOT, check=False)
 
 
 @pytest.mark.unit

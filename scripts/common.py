@@ -278,12 +278,35 @@ def _git_rev_parse(*args: str) -> list[str] | None:
     return result.stdout.splitlines()
 
 
+def _git_config_get(key: str) -> str | None:
+    """Return the trimmed value of ``git config --get <key>``, or ``None`` if unset."""
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", key],
+            cwd=_PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    return result.stdout.strip() or None
+
+
 def git_hooks_dir() -> Path | None:
     """Return the directory Git runs this checkout's hooks from.
 
-    Git is asked rather than ``.git/hooks`` assumed: in a linked worktree
-    ``.git`` is a file, and the hooks are those of the main checkout.
+    Checks ``core.hooksPath`` first (used for versioned ``scripts/git-hooks``),
+    then falls back to ``git rev-parse --git-path hooks`` so linked worktrees
+    resolve to the main checkout's hooks directory.
     """
+    hooks_path = _git_config_get("core.hooksPath")
+    if hooks_path:
+        path = Path(hooks_path)
+        return path if path.is_absolute() else _PROJECT_ROOT / path
+
     lines = _git_rev_parse("--git-path", "hooks")
     if not lines:
         return None

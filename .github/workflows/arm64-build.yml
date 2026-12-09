@@ -1,9 +1,9 @@
 name: arm64 image build
 
-# DRAFT: builds every image `just ci` builds, natively on arm64, the
-# architecture of the stations (Raspberry Pi 5). It runs no test, pushes no
-# image and reads no secret. It is not a required status check on `main`:
-# a red run here blocks no PR merge and is a report to the roadmap.
+# Builds every station image natively on arm64 (the architecture of Raspberry Pi 5
+# stations) and publishes the station services to GHCR so Pi deploys can pull
+# pre-built arm64 images instead of emulating builds under QEMU. It runs no tests
+# and never runs on pull requests; it is not a required status check on `main`.
 # tests/unit/test_arm64_build_workflow.py keeps it that way.
 
 on:
@@ -12,8 +12,7 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 # A newer push makes an older build of the same ref moot.
 concurrency:
@@ -23,6 +22,9 @@ concurrency:
 jobs:
   build:
     name: Build all images (arm64)
+    permissions:
+      contents: read
+      packages: write
     # Native arm64, no emulation: free for public repositories like the
     # x86 runners.
     runs-on: ubuntu-24.04-arm
@@ -32,7 +34,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system tools
         run: |
@@ -49,10 +53,11 @@ jobs:
             | sudo bash -s -- --tag 1.59.0 --to /usr/local/bin
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "latest"
-          enable-cache: true
+          # Cache disabled: this workflow triggers on release tags (v*).
+          enable-cache: false
 
       - name: Configure Rootless Podman
         run: |
@@ -90,3 +95,50 @@ jobs:
 
       - name: Show the images and their architecture
         run: podman images --filter "label=org.silvasonic.build=arm64-${{ github.sha }}" --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+
+      - name: Push native arm64 station images to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OWNER="${REPO_OWNER,,}"
+          echo "$TOKEN" | podman login ghcr.io -u "$ACTOR" --password-stdin
+
+          # Station services only (fleet server has its own fleet-image.yml).
+          SERVICES=(
+            controller
+            database-migrate
+            processor
+            api
+            gateway
+            fleet-agent
+            recorder
+            birdnet
+            bats
+          )
+
+          for svc in "${SERVICES[@]}"; do
+            local_img="localhost/silvasonic_${svc}:latest"
+            if ! podman image exists "$local_img"; then
+              echo "Skipping ${svc}: ${local_img} not built"
+              continue
+            fi
+
+            base="ghcr.io/${OWNER}/silvasonic-${svc}"
+            tags=("sha-${GITHUB_SHA}-arm64")
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              tags+=("main-arm64")
+            elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              tags+=("${GITHUB_REF_NAME}-arm64")
+            fi
+
+            for tag in "${tags[@]}"; do
+              podman tag "$local_img" "${base}:${tag}"
+              podman push "${base}:${tag}"
+            done
+          done

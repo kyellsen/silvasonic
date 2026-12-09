@@ -86,7 +86,7 @@ just ci              # Full CI pipeline (> 4m):
 ```
 
 > [!NOTE]
-> The Git `pre-commit` hook runs `just fix`, `just check --static` (fast static analysis, ~2–5 s), and — only when files under `web/` are staged — Biome lint + `svelte-check` (`scripts/web_check.py`). The `pre-push` hook (`scripts/pre_push.py`) runs `just check` (~25 s, Podman-free) on branch pushes and skips pure tag pushes (`refs/tags/...`); GitHub Actions enforces the full integration, system, smoke, and E2E suites on every PR before auto-merge. `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check --static`, and — only when files under `web/` are staged — Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check`, ~25 s, Podman-free, on branch pushes; skips tag-only pushes `refs/tags/...`). GitHub Actions enforces the full integration, system, smoke, and E2E suites on every PR before auto-merge. `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
 
 ### When to Run What
 
