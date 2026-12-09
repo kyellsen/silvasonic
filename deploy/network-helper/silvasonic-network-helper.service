@@ -1,0 +1,47 @@
+[Unit]
+Description=Silvasonic Network Helper Daemon (ADR-0048)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-network-setup-wifi.md
+After=NetworkManager.service dbus.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+RuntimeDirectory=silvasonic
+RuntimeDirectoryMode=0755
+StateDirectory=silvasonic/network-helper
+StateDirectoryMode=0700
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET=/run/silvasonic/network-helper.sock
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET_MODE=0660
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic
+Environment=SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic/network-helper/last_trial.json
+Environment=SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S=90
+
+ExecStart=/usr/bin/env python3 -m silvasonic.network_helper
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Resource Limits & QoS (ADR-0020 / ADR-0048 §2.2):
+# Expendable helper — high OOMScoreAdjust ensures the kernel drops this daemon
+# long before any Recorder container (-999).
+MemoryHigh=96M
+MemoryMax=128M
+CPUQuota=25%
+OOMScoreAdjust=900
+
+# Host hardening (keeps system D-Bus, /run/silvasonic, and state dir accessible)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target
