@@ -166,7 +166,7 @@ class TestPasswordPolicy:
             validate_password_policy("a" * 250 + "bcdefgh")
         assert exc.value.status == 422
 
-    @pytest.mark.parametrize("weak", sorted(list(COMMON_PASSWORDS)[:8]))
+    @pytest.mark.parametrize("weak", sorted(COMMON_PASSWORDS)[:8])
     def test_common_passwords_refused(self, weak: str) -> None:
         """Common and leaked passwords are refused regardless of case."""
         with pytest.raises(ApiError) as exc:

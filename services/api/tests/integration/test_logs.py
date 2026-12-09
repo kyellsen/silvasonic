@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from jsonschema import Draft202012Validator
 from redis.asyncio import Redis
 from silvasonic.api.app import create_app
+from silvasonic.api.auth import Principal, authenticate
 from silvasonic.api.logs import HEARTBEAT_COMMENT, STREAM_OPENING, LogHub
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.logs import LOGS_CHANNEL
@@ -170,9 +171,13 @@ async def hub(redis_container: RedisContainer) -> AsyncIterator[LogHub]:
 @pytest.fixture
 def app(hub: LogHub, tmp_path: Path) -> FastAPI:
     """The API with the hub, without a lifespan."""
-    return create_app(
+    application = create_app(
         engine=create_station_engine(tmp_path / "unused.db", read_only=True), log_hub=hub
     )
+    application.dependency_overrides[authenticate] = lambda: Principal(
+        kind="token", role="operator", owner_type="user"
+    )
+    return application
 
 
 async def get(app: FastAPI, path: str, **params: Any) -> httpx.Response:

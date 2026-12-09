@@ -21,6 +21,7 @@ import pytest
 import structlog
 from silvasonic.api import logs as logs_module
 from silvasonic.api.app import create_app
+from silvasonic.api.auth import Principal, authenticate
 from silvasonic.api.logs import (
     END,
     HEARTBEAT,
@@ -711,6 +712,9 @@ async def api(
     hub, pubsub = running
     app = create_app(
         engine=create_station_engine(tmp_path / "unused.db", read_only=True), log_hub=hub
+    )
+    app.dependency_overrides[authenticate] = lambda: Principal(
+        kind="token", role="operator", owner_type="user"
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://station") as client:
