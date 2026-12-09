@@ -15,6 +15,12 @@
   vars:
     # Any commit, branch or tag of the control checkout.
     silvasonic_ref: HEAD
+    # Where station images come from: 'local' builds arm64 under QEMU on the
+    # control machine and streams them via SSH; 'ghcr' pulls pre-built native
+    # arm64 images directly on the station from GitHub Container Registry.
+    silvasonic_image_source: local
+    silvasonic_ghcr_owner: kyellsen
+    silvasonic_ghcr_tag: "sha-{{ silvasonic_commit }}-arm64"
     # The play's environment is templated for the fact gathering too, before
     # any fact exists; the defaults keep that one task from failing.
     silvasonic_home: "{{ ansible_facts['user_dir'] | default('') }}"
@@ -93,6 +99,14 @@
           alpha-2, as in inventory.example.yml), or set silvasonic_wifi: false.
       when: silvasonic_wifi | bool
       tags: [wifi]
+
+    - name: Refuse an unknown image source
+      ansible.builtin.assert:
+        that:
+          - silvasonic_image_source in ['local', 'ghcr']
+        fail_msg: >-
+          silvasonic_image_source must be 'local' or 'ghcr', got
+          {{ silvasonic_image_source | to_json }}.
 
     # The last task counts the audio the Recorders lost from here on.
     - name: Note when the rollout began
@@ -489,13 +503,17 @@
           - --no-trunc
           - --format
           - "{{ '{{' }}.Id{{ '}}' }}"
-      when: silvasonic_missing_services | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_missing_services | length > 0
       register: silvasonic_station_image_ids
       changed_when: false
       check_mode: false
 
     - name: Build missing images and inspect their content digests
-      when: silvasonic_missing_services | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_missing_services | length > 0
       delegate_to: localhost
       environment:
         PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
@@ -540,7 +558,9 @@
           changed_when: false
 
     - name: Partition missing images into unchanged and changed digests
-      when: silvasonic_missing_services | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_missing_services | length > 0
       vars:
         silvasonic_station_ids: "{{ silvasonic_station_image_ids.stdout_lines | map('trim') | list }}"
       ansible.builtin.set_fact:
@@ -573,7 +593,9 @@
       loop: "{{ silvasonic_unchanged_images | default([]) }}"
       loop_control:
         label: "{{ item.service }} ({{ item.id[:12] }})"
-      when: silvasonic_unchanged_images | default([]) | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_unchanged_images | default([]) | length > 0
       changed_when: true
 
     # One changed image at a time, through RAM, with a pause until the
@@ -598,14 +620,18 @@
       loop: "{{ silvasonic_changed_images | default([]) }}"
       loop_control:
         label: "{{ item.service }} ({{ item.id[:12] }})"
-      when: silvasonic_changed_images | default([]) | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_changed_images | default([]) | length > 0
       register: silvasonic_transfer
       changed_when: true
 
     # How long the station's disk took to settle after each transferred image,
     # plus which unchanged images were skipped by digest.
     - name: Show how each load went
-      when: silvasonic_missing_services | length > 0
+      when:
+        - silvasonic_image_source == 'local'
+        - silvasonic_missing_services | length > 0
       ansible.builtin.debug:
         msg: >-
           {{ (['Skipped (unchanged digest): '
@@ -617,6 +643,41 @@
              + (silvasonic_transfer.results | default([])
                 | selectattr('stderr_lines', 'defined')
                 | map(attribute='stderr_lines') | flatten) }}
+
+    # Pull pre-built native arm64 images directly on the station from GHCR,
+    # one at a time at idle I/O and CPU priority so running Recorders stay
+    # unaffected, then tag each with the commit tag the rest of the play uses.
+    - name: Pull missing native arm64 images from GHCR on the station
+      when:
+        - silvasonic_image_source == 'ghcr'
+        - silvasonic_missing_services | length > 0
+      block:
+        - name: Pull each missing arm64 image from GHCR at idle priority
+          ansible.builtin.command:
+            argv:
+              - ionice
+              - -c
+              - "3"
+              - nice
+              - -n
+              - "19"
+              - podman
+              - pull
+              - --platform
+              - linux/arm64
+              - "ghcr.io/{{ silvasonic_ghcr_owner | lower }}/silvasonic-{{ item }}:{{ silvasonic_ghcr_tag }}"
+          loop: "{{ silvasonic_missing_services }}"
+          changed_when: true
+
+        - name: Tag each pulled GHCR image with the commit tag
+          ansible.builtin.command:
+            argv:
+              - podman
+              - tag
+              - "ghcr.io/{{ silvasonic_ghcr_owner | lower }}/silvasonic-{{ item }}:{{ silvasonic_ghcr_tag }}"
+              - "localhost/{{ silvasonic_project }}_{{ item }}:{{ silvasonic_commit }}"
+          loop: "{{ silvasonic_missing_services }}"
+          changed_when: true
 
     # --- Database -----------------------------------------------------------
 
