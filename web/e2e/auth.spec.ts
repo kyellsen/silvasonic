@@ -1,0 +1,438 @@
+// Station authentication, first-run setup, role-aware gating, account
+// security (password, sessions, API tokens), users CRUD, and audit log
+// (ADR-0034).
+import { expect, type Page, test } from "@playwright/test";
+import { onPhone, playBack, recorded, type Schemas } from "./api.ts";
+
+const ADMIN_USER: Schemas["User"] = {
+  id: "00000000-0000-4000-8000-000000000010",
+  username: "alice",
+  display_name: "Alice Admin",
+  role: "admin",
+  active: true,
+  language: "en",
+  totp_enabled: false,
+  created_at: "2026-12-01T10:00:00Z",
+  last_login_at: "2026-12-09T09:00:00Z",
+};
+
+const VIEWER_USER: Schemas["User"] = {
+  id: "00000000-0000-4000-8000-000000000011",
+  username: "bob",
+  display_name: "Bob Viewer",
+  role: "viewer",
+  active: true,
+  language: "de",
+  totp_enabled: false,
+  created_at: "2026-12-02T10:00:00Z",
+  last_login_at: null,
+};
+
+function makeSession(
+  user: Schemas["User"],
+  id = "00000000-0000-4000-8000-000000000100",
+): Schemas["Session"] {
+  return {
+    id,
+    user,
+    auth_method: "password",
+    created_at: "2026-12-09T09:00:00Z",
+    last_used_at: "2026-12-09T11:30:00Z",
+    expires_at: "2026-12-23T09:00:00Z",
+    current: true,
+    client: { user_agent: "Firefox 132 on Linux", ip: "192.168.178.42" },
+  };
+}
+
+function problemJson(status: number, code: string, title: string) {
+  return {
+    status,
+    contentType: "application/problem+json",
+    body: JSON.stringify({
+      type: `https://docs.silvasonic.de/api/problems#${code}`,
+      title,
+      status,
+      code,
+    }),
+  };
+}
+
+async function setupAuthPlayback(
+  page: Page,
+  options: {
+    setupRequired?: boolean;
+    session?: Schemas["Session"] | null;
+    writesEnabled?: boolean;
+  } = {},
+) {
+  let setupRequired = options.setupRequired ?? false;
+  let currentSession: Schemas["Session"] | null = options.session ?? null;
+
+  await playBack(page);
+
+  await page.route("**/api/v1/info", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...recorded.info,
+        setup_required: setupRequired,
+        auth_methods: ["password"],
+        writes_enabled: options.writesEnabled ?? true,
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/session", async (route) => {
+    if (!currentSession) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(currentSession),
+    });
+  });
+
+  return {
+    setSetupRequired(value: boolean) {
+      setupRequired = value;
+    },
+    setSession(value: Schemas["Session"] | null) {
+      currentSession = value;
+    },
+  };
+}
+
+test("first-run setup wizard claims a fresh station with CSRF header", async ({ page }) => {
+  const state = await setupAuthPlayback(page, { setupRequired: true, session: null });
+  let csrfHeader: string | null = null;
+  let postedBody: Record<string, unknown> | null = null;
+
+  await page.route("**/api/v1/setup", async (route) => {
+    csrfHeader = route.request().headers()["x-silvasonic-csrf"] ?? null;
+    postedBody = route.request().postDataJSON() as Record<string, unknown>;
+    const session = makeSession(ADMIN_USER);
+    state.setSetupRequired(false);
+    state.setSession(session);
+    await route.fulfill({
+      status: 201,
+      contentType: "application/json",
+      body: JSON.stringify(session),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/setup$/);
+  await expect(page.getByTestId("setup-form")).toBeVisible();
+
+  await page.getByTestId("setup-code").fill("ABCD-1234-EFGH-5678");
+  await page.getByTestId("setup-username").fill("alice");
+  await page.getByTestId("setup-password").fill("short");
+  await page.getByTestId("setup-confirm-password").fill("short");
+  await page.getByTestId("setup-submit").click();
+  await expect(page.getByTestId("setup-password-error")).toBeVisible();
+
+  await page.getByTestId("setup-password").fill("correct-horse-battery");
+  await page.getByTestId("setup-confirm-password").fill("correct-horse-battery");
+  await page.getByTestId("setup-station-name").fill("Meadow North");
+  await page.getByTestId("setup-submit").click();
+
+  await expect(page).toHaveURL(/\/$/);
+  expect(csrfHeader).toBe("1");
+  expect(postedBody).toEqual({
+    setup_code: "ABCD-1234-EFGH-5678",
+    admin: { username: "alice", password: "correct-horse-battery" },
+    station: { name: "Meadow North" },
+  });
+});
+
+test("unauthenticated browser redirects calmly to login and signs in and out", async ({
+  page,
+}, testInfo) => {
+  const state = await setupAuthPlayback(page, { session: null });
+  let loginCsrf: string | null = null;
+  let logoutCsrf: string | null = null;
+
+  await page.route("**/api/v1/auth/login", async (route) => {
+    loginCsrf = route.request().headers()["x-silvasonic-csrf"] ?? null;
+    const body = route.request().postDataJSON() as { username: string; password: string };
+    if (body.password !== "correct-horse-battery") {
+      await route.fulfill(problemJson(401, "invalid_credentials", "Invalid credentials"));
+      return;
+    }
+    const session = makeSession(ADMIN_USER);
+    state.setSession(session);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(session),
+    });
+  });
+
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    logoutCsrf = route.request().headers()["x-silvasonic-csrf"] ?? null;
+    state.setSession(null);
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/settings");
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
+
+  await page.getByTestId("login-username").fill("alice");
+  await page.getByTestId("login-password").fill("wrong-password");
+  await page.getByTestId("login-submit").click();
+  await expect(page.getByTestId("login-error")).toBeVisible();
+
+  await page.getByTestId("login-password").fill("correct-horse-battery");
+  await page.getByTestId("login-submit").click();
+  await expect(page).toHaveURL(/\/settings$/);
+  expect(loginCsrf).toBe("1");
+
+  if (!onPhone(testInfo.project.name)) {
+    await page.getByTestId("account-menu-trigger").click();
+    await expect(page.getByTestId("account-menu-role")).toContainText("Admin");
+    await page.getByTestId("account-menu-logout").click();
+    await expect(page).toHaveURL(/\/login$/);
+    expect(logoutCsrf).toBe("1");
+  }
+});
+
+test("viewer role hides admin navigation and locks station settings", async ({
+  page,
+}, testInfo) => {
+  await setupAuthPlayback(page, { session: makeSession(VIEWER_USER), writesEnabled: true });
+
+  await page.goto("/settings");
+  await expect(page.getByTestId("station-locked")).toBeVisible();
+  await expect(page.getByTestId("station-save")).toHaveCount(0);
+
+  if (!onPhone(testInfo.project.name)) {
+    await expect(page.getByTestId("menu").getByRole("link", { name: "Users" })).toHaveCount(0);
+    await expect(page.getByTestId("menu").getByRole("link", { name: "Audit log" })).toHaveCount(0);
+    await expect(page.getByTestId("menu").getByRole("link", { name: "Account" })).toBeVisible();
+  }
+});
+
+test("account security manages password, active sessions, and API tokens", async ({ page }) => {
+  const current = makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000100");
+  const other: Schemas["Session"] = {
+    ...makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000101"),
+    current: false,
+    client: { user_agent: "Safari on iOS", ip: "192.168.178.99" },
+  };
+  let sessions: Schemas["Session"][] = [current, other];
+  let tokens: Schemas["ApiToken"][] = [];
+
+  await setupAuthPlayback(page, { session: current });
+
+  await page.route("**/api/v1/auth/password", async (route) => {
+    sessions = [current];
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.route("**/api/v1/auth/sessions", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: sessions, next_cursor: null }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/sessions/*", async (route) => {
+    const id = route.request().url().split("/").pop();
+    sessions = sessions.filter((s) => s.id !== id);
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.route("**/api/v1/auth/tokens**", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: tokens, next_cursor: null }),
+      });
+      return;
+    }
+    if (method === "POST") {
+      const body = route.request().postDataJSON() as Schemas["ApiTokenCreate"];
+      const created: Schemas["ApiTokenCreated"] = {
+        id: "00000000-0000-4000-8000-000000000201",
+        name: body.name,
+        role: body.role,
+        token_prefix: "sst_9a4c",
+        owner_id: ADMIN_USER.id,
+        created_at: "2026-12-09T12:00:00Z",
+        expires_at: body.expires_at ?? null,
+        last_used_at: null,
+        token: "sst_9a4c_super_secret_token_value_123456",
+      };
+      tokens = [created];
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify(created),
+      });
+      return;
+    }
+    if (method === "DELETE") {
+      const id = route.request().url().split("/").pop();
+      tokens = tokens.filter((t) => t.id !== id);
+      await route.fulfill({ status: 204 });
+    }
+  });
+
+  await page.goto("/account");
+  await expect(page.getByTestId("session-row")).toHaveCount(2);
+
+  // Revoke secondary session
+  await page.getByTestId("session-row").nth(1).getByTestId("session-revoke").click();
+  await expect(page.getByTestId("session-row")).toHaveCount(1);
+
+  // Change password
+  await page.getByTestId("password-current").fill("old-password-123");
+  await page.getByTestId("password-new").fill("brand-new-password-456");
+  await page.getByTestId("password-confirm").fill("brand-new-password-456");
+  await page.getByTestId("password-submit").click();
+  await expect(page.getByTestId("password-notice")).toContainText("Password changed");
+
+  // Create read-only API token and see one-time secret banner
+  await page.getByTestId("token-name-input").fill("Home Assistant");
+  await page.getByTestId("token-readonly-checkbox").check();
+  await page.getByTestId("token-create-submit").click();
+  await expect(page.getByTestId("token-secret")).toHaveText(
+    "sst_9a4c_super_secret_token_value_123456",
+  );
+  await expect(page.getByTestId("token-row")).toHaveCount(1);
+
+  // Revoke token
+  await page.getByTestId("token-revoke").click();
+  await expect(page.getByTestId("tokens-none")).toBeVisible();
+});
+
+test("admin manages users and views filtered audit log", async ({ page }) => {
+  let usersList: Schemas["User"][] = [ADMIN_USER, VIEWER_USER];
+
+  await setupAuthPlayback(page, { session: makeSession(ADMIN_USER) });
+
+  await page.route("**/api/v1/users", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: usersList, next_cursor: null }),
+      });
+      return;
+    }
+    if (route.request().method() === "POST") {
+      const body = route.request().postDataJSON() as Schemas["UserCreate"];
+      const created: Schemas["User"] = {
+        id: "00000000-0000-4000-8000-000000000012",
+        username: body.username,
+        display_name: body.display_name ?? null,
+        role: body.role,
+        active: true,
+        language: body.language ?? null,
+        totp_enabled: false,
+        created_at: "2026-12-09T12:00:00Z",
+        last_login_at: null,
+      };
+      usersList = [...usersList, created];
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify(created),
+      });
+    }
+  });
+
+  await page.route("**/api/v1/users/*", async (route) => {
+    const id = route.request().url().split("/").pop();
+    if (route.request().method() === "PATCH") {
+      if (id === ADMIN_USER.id) {
+        await route.fulfill(problemJson(409, "conflict", "Cannot demote the last active admin"));
+        return;
+      }
+      const patch = route.request().postDataJSON() as Schemas["UserUpdate"];
+      usersList = usersList.map((u) => (u.id === id ? { ...u, ...patch } : u));
+      const updated = usersList.find((u) => u.id === id);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(updated),
+      });
+      return;
+    }
+    if (route.request().method() === "DELETE") {
+      usersList = usersList.filter((u) => u.id !== id);
+      await route.fulfill({ status: 204 });
+    }
+  });
+
+  const auditItems: Schemas["AuditEntry"][] = [
+    {
+      id: "00000000-0000-4000-8000-000000000301",
+      time: "2026-12-09T11:55:00Z",
+      actor: { type: "user", id: ADMIN_USER.id, name: "alice" },
+      action: "user.created",
+      target: { type: "user", id: "00000000-0000-4000-8000-000000000012" },
+      outcome: "success",
+      client_ip: "192.168.178.42",
+      changes: { role: "operator" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000302",
+      time: "2026-12-09T11:50:00Z",
+      actor: { type: "user", id: null, name: "unknown" },
+      action: "auth.login_failed",
+      target: null,
+      outcome: "failed",
+      client_ip: "192.168.178.88",
+      changes: null,
+    },
+  ];
+
+  await page.route("**/api/v1/audit-log**", async (route) => {
+    const url = new URL(route.request().url());
+    const actionPrefix = url.searchParams.get("action") ?? "";
+    const filtered = actionPrefix
+      ? auditItems.filter((item) => item.action.startsWith(actionPrefix))
+      : auditItems;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: filtered, next_cursor: null }),
+    });
+  });
+
+  // Users CRUD
+  await page.goto("/users");
+  await expect(page.getByTestId("user-row")).toHaveCount(2);
+
+  await page.getByTestId("user-create-username").fill("carol");
+  await page.getByTestId("user-create-role").selectOption("operator");
+  await page.getByTestId("user-create-password").fill("carol-strong-pass-123");
+  await page.getByTestId("user-create-submit").click();
+  await expect(page.getByTestId("user-row")).toHaveCount(3);
+
+  // Edit bob's role to operator
+  await page.getByTestId("user-edit-bob").click();
+  await page.getByTestId("user-edit-role").selectOption("operator");
+  await page.getByTestId("user-edit-save").click();
+  await expect(page.getByTestId("users-notice")).toContainText("bob");
+
+  // Delete carol with confirmation dialog
+  await page.getByTestId("user-delete-carol").click();
+  await page.getByRole("button", { name: "Delete account" }).click();
+  await expect(page.getByTestId("user-row")).toHaveCount(2);
+
+  // Audit Log viewer & filter
+  await page.goto("/audit-log");
+  await expect(page.getByTestId("audit-row")).toHaveCount(2);
+  await page.getByTestId("audit-filter-action").fill("user.");
+  await page.getByTestId("audit-filter-apply").click();
+  await expect(page.getByTestId("audit-row")).toHaveCount(1);
+  await expect(page.getByTestId("audit-row").first()).toContainText("user.created");
+});
