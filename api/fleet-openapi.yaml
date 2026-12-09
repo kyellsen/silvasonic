@@ -403,6 +403,10 @@ components:
         detection_timeline:
           anyOf: [{$ref: 'openapi.yaml#/components/schemas/DetectionTimeline'}, {type: 'null'}]
           description: '`GET /stats/detections/timeline` with `bucket=day`: today and the seven days before, in the station''s time zone'
+        alerts:
+          type: [array, 'null']
+          items: {$ref: 'openapi.yaml#/components/schemas/Alert'}
+          description: '`GET /alerts`, the active conditions the station itself found. Optional; stations predating it omit the field or send `null`.'
         dropped_count:
           type: integer
           minimum: 0
@@ -617,3 +621,4 @@ components:
           items:
             - {start: '2026-12-31T00:00:00Z', detection_count: 412, species_count: 19}
             - {start: '2027-01-01T00:00:00Z', detection_count: 37, species_count: 6}
+        alerts: []
