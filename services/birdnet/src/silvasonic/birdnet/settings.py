@@ -23,3 +23,7 @@ class BirdnetEnvSettings(BaseSettings):
 
     # Path to Recorder workspace (mounted read-only from Controller)
     RECORDINGS_DIR: str = "/data/recorder"
+
+    # The model the Controller chose with the worker's memory limit
+    # (SILVASONIC_BIRDNET_MODEL); unset, the ``model`` setting decides.
+    BIRDNET_MODEL: str | None = None

@@ -102,9 +102,12 @@ class TestThePins:
     def test_a_stalled_download_fails_the_build_instead_of_hanging_it(self) -> None:
         containerfile = (SERVICE / "Containerfile").read_text(encoding="utf-8")
 
-        (curl,) = re.findall(r"curl -[^\n]*", containerfile)
-        for flag in ("--connect-timeout", "--max-time", "--retry-all-errors"):
-            assert flag in curl
+        curls = re.findall(r"curl -[^\n]*", containerfile)
+        assert curls
+        for curl in curls:
+            assert "--connect-timeout" in curl
+            assert "--retry-all-errors" in curl
+            assert "--max-time" in curl or "--speed-limit" in curl
 
     def test_the_image_carries_their_licence_and_attribution(self) -> None:
         containerfile = (SERVICE / "Containerfile").read_text(encoding="utf-8")
