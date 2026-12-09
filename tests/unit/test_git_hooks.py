@@ -34,6 +34,14 @@ def _done(
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _clean_git_env(stub_bin: Path | None = None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` without inherited ``GIT_*`` hook variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if stub_bin is not None:
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    return env
+
+
 def _init_stub_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     """Create a minimal Git repo with a stub ``just`` binary on a private PATH.
 
@@ -42,9 +50,10 @@ def _init_stub_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     """
     repo = tmp_path / "repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    git_env = _clean_git_env()
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
 
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
@@ -143,7 +152,7 @@ class TestPrePushHook:
     )
     def test_skips_check_on_tag_only_push(self, tmp_path: Path, stdin: str) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+        env = _clean_git_env(stub_bin)
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
@@ -171,7 +180,7 @@ class TestPrePushHook:
     )
     def test_runs_just_check_on_branch_or_empty_push(self, tmp_path: Path, stdin: str) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+        env = _clean_git_env(stub_bin)
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
@@ -185,6 +194,31 @@ class TestPrePushHook:
         assert result.returncode == 0, result.stdout + result.stderr
         assert log_file.read_text(encoding="utf-8").splitlines() == ["check"]
 
+    def test_clears_inherited_git_dir_before_just_check(self, tmp_path: Path) -> None:
+        """``pre-push`` must unset ``GIT_DIR`` so child git commands never touch the outer repo."""
+        repo, stub_bin, _log_file = _init_stub_repo(tmp_path)
+        marker = tmp_path / "git_dir_seen"
+        stub_just = stub_bin / "just"
+        stub_just.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s" "${{GIT_DIR:-UNSET}}" > "{marker}"\n',
+            encoding="utf-8",
+        )
+        stub_just.chmod(0o755)
+        env = _clean_git_env(stub_bin)
+        env["GIT_DIR"] = str(repo / ".git")
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input="refs/heads/feat/x abc123 refs/heads/feat/x def456\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert marker.read_text(encoding="utf-8") == "UNSET"
+
 
 @pytest.mark.unit
 class TestPreCommitHook:
@@ -193,8 +227,8 @@ class TestPreCommitHook:
     def test_runs_fix_on_staged_python_and_static_check(self, tmp_path: Path) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
         (repo / "sample.py").write_text("x = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "sample.py"], cwd=repo, check=True)
-        env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+        subprocess.run(["git", "add", "sample.py"], cwd=repo, env=_clean_git_env(), check=True)
+        env = _clean_git_env(stub_bin)
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-commit")],
@@ -220,8 +254,8 @@ class TestPreCommitHook:
         )
         (repo / "web").mkdir()
         (repo / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
-        subprocess.run(["git", "add", "web/app.ts"], cwd=repo, check=True)
-        env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+        subprocess.run(["git", "add", "web/app.ts"], cwd=repo, env=_clean_git_env(), check=True)
+        env = _clean_git_env(stub_bin)
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-commit")],

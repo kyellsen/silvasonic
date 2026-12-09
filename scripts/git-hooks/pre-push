@@ -35,4 +35,11 @@ if [ "$has_refs" = true ] && [ "$non_tag" = false ]; then
     exit 0
 fi
 
+# Clear Git hook environment variables so child git commands (e.g. unit tests
+# creating temporary repositories in linked worktrees) do not inherit the outer
+# repo's GIT_DIR.
+for _git_var in "${!GIT_@}"; do
+    unset "$_git_var"
+done
+
 exec just check
