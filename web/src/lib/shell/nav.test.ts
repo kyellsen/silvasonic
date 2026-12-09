@@ -66,4 +66,33 @@ describe("navigation (web_interface_shell.md §8)", () => {
     const menu = NAV_GROUPS.flatMap((group) => group.entries).filter((e) => !tabs.has(e.path));
     expect(new Set(MORE_ENTRIES.map((e) => e.id))).toEqual(new Set(menu.map((e) => e.id)));
   });
+
+  it("gates auth and admin entries by the signed-in role", () => {
+    const operate = NAV_GROUPS[1]?.entries ?? [];
+    expect(visible(operate, () => false, null).map((e) => e.id)).toEqual([
+      "station",
+      "settings",
+      "info",
+    ]);
+    expect(visible(operate, () => false, "viewer").map((e) => e.id)).toEqual([
+      "station",
+      "settings",
+      "account",
+      "info",
+    ]);
+    expect(visible(operate, () => false, "operator").map((e) => e.id)).toEqual([
+      "station",
+      "settings",
+      "account",
+      "info",
+    ]);
+    expect(visible(operate, () => false, "admin").map((e) => e.id)).toEqual([
+      "station",
+      "settings",
+      "account",
+      "users",
+      "audit-log",
+      "info",
+    ]);
+  });
 });
