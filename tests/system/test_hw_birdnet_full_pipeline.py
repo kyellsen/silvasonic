@@ -40,7 +40,7 @@ from ._system_helpers import (
     seed_test_microphones,
     wait_for_db_rows,
     wait_for_detection,
-    wait_for_wavs,
+    wait_for_segments,
 )
 
 
@@ -148,7 +148,8 @@ class TestHardwareBirdNETFullPipeline:
                     "processing": {"gain_db": 0.0},
                     "audio": {
                         "sample_rate_hz": mic.sample_rate_hz,
-                        "channels": 1,
+                        "channels": mic.channels,
+                        "capture_channels": mic.capture_channels,
                         "sample_format": "S16LE",
                     },
                 }
@@ -200,8 +201,8 @@ class TestHardwareBirdNETFullPipeline:
                 stderr=subprocess.DEVNULL,
             )
 
-            # Wait to accumulate some WAVs generated from physical capture (6-9 seconds)
-            wait_for_wavs(recorder_workspace / "data" / "processed", min_count=2, timeout=20)
+            # Wait to accumulate segments generated from physical capture (6-9 seconds)
+            wait_for_segments(recorder_workspace / "data" / "processed", min_count=2, timeout=20)
 
             # Stop the Recorder & playback
             mgr.stop(recorder_name, timeout=5)
