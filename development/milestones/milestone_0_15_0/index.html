@@ -4445,8 +4445,9 @@
 <h2 id="carried-over-from-v090">Carried over from v0.9.0<a class="headerlink" href="#carried-over-from-v090" title="Permanent link">&para;</a></h2>
 <p>The bird model's tasks that <a href="../milestone_0_9_0/#moved-to-later-milestones">v0.9.0</a> left open. They share ADR-0046 and the measurement beside running Recorders with the bat worker. What is built is recorded in <a href="../milestone_0_9_0/#phase-5-analysis-models-adr-0046">v0.9.0, Phase 5</a>.</p>
 <ul>
-<li>[ ] The BirdNET image installs from <code>uv.lock</code> and fetches the BirdNET+ V3.0 files against the pins in <code>silvasonic.birdnet.models</code>; the default model moves to V3.0</li>
-<li>[ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU), both V3.0 builds, also for the station with 4 GB RAM; the result sets the default model and the worker's limits (ADR-0020). The 12K FP32 build peaked at 700 MB on x86_64, above the worker's 512 MB</li>
+<li>[x] The BirdNET image installs from <code>uv.lock</code> and fetches the BirdNET+ V3.0 files (12K FP32 and FP16, BNL) against the pins in <code>silvasonic.birdnet.models</code> (stage 1, 2026-12-07). The <code>model</code> setting takes every model or <code>auto</code>; the Controller chooses the model and the worker's memory limit together, from estimated limits, and the worker steps down a chain 12K, 12K FP16, BNL, V2.4 (ADR-0046 §5, ADR-0020 §2.1)</li>
+<li>[ ] The default model moves to V3.0 (stage 2), once the measurement below has replaced the estimated limits</li>
+<li>[ ] Measure V3.0 against V2.4 on the Raspberry Pi 5 beside a running Recorder (real-time factor, peak memory, CPU), 12K FP32, 12K FP16 and BNL, also for the station with 4 GB RAM; the result sets the default model and the worker's limits (ADR-0020). Script and evaluation: <code>scripts/measure_birdnet_models.py</code>. On x86_64 the 12K build peaked at 647 MiB in FP32 and 663 in FP16 (2026-12-07)</li>
 <li>[ ] Species categories from the model's taxonomy instead of comparing the two halves of a label (bug hunt X-09); moot for a model that states the group per class, as V3.0 does</li>
 </ul>
 <hr />
