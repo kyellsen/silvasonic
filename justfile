@@ -23,6 +23,25 @@ alias s := setup
 setup:
     @{{ BOOTSTRAP_PYTHON }} scripts/setup.py
 
+# Wire the versioned git hooks into this clone (setup does it too)
+install-hooks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want=scripts/git-hooks
+    have=$(git config --get core.hooksPath || true)
+    if [ "$have" = "$want" ]; then echo "✅ core.hooksPath → $want (already)"; exit 0; fi
+    if [ -n "$have" ] && [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
+      echo "❌ core.hooksPath is '$have' in the config this worktree shares with the main checkout -- change it there, not from a worktree"
+      exit 1
+    fi
+    git config core.hooksPath "$want"
+    echo "✅ core.hooksPath → $want"
+
+# Remove the git hooks from this clone
+uninstall-hooks:
+    git config --unset core.hooksPath || true
+    @echo "✅ core.hooksPath unset"
+
 # ==============================================================================
 # CONTAINER LIFECYCLE (Podman)
 # ==============================================================================

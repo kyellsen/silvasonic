@@ -8,7 +8,6 @@
 .env.example
 .gitignore
 .cursorrules
-.pre-commit-config.yaml
 .node-version
 .python-version
 pyproject.toml
