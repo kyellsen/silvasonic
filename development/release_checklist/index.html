@@ -3458,6 +3458,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#rollout-stages-4-stage-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rollout Stages (4-Stage Model)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0-release-type-quality-gates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3519,15 +3530,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-commit-push-candidate-tag" class="md-nav__link">
+  <a href="#3-commit-pr-candidate-tag" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Commit, Push &amp; Candidate Tag
+        3. Commit, PR &amp; Candidate Tag
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="3. Commit, Push &amp; Candidate Tag">
+    <nav class="md-nav" aria-label="3. Commit, PR &amp; Candidate Tag">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -3542,10 +3553,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#push" class="md-nav__link">
+  <a href="#pull-request-auto-merge-to-main" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Push
+        Pull Request &amp; Auto-Merge to main
       
     </span>
   </a>
@@ -3553,10 +3564,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#candidate-tag" class="md-nav__link">
+  <a href="#candidate-tag-stage-2" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Candidate Tag
+        Candidate Tag (Stage 2)
       
     </span>
   </a>
@@ -3569,10 +3580,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-station-run-final-tag" class="md-nav__link">
+  <a href="#4-station-run-final-tag-stage-3" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Station Run &amp; Final Tag
+        4. Station Run &amp; Final Tag (Stage 3)
       
     </span>
   </a>
@@ -4105,6 +4116,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#rollout-stages-4-stage-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rollout Stages (4-Stage Model)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0-release-type-quality-gates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4166,15 +4188,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-commit-push-candidate-tag" class="md-nav__link">
+  <a href="#3-commit-pr-candidate-tag" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Commit, Push &amp; Candidate Tag
+        3. Commit, PR &amp; Candidate Tag
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="3. Commit, Push &amp; Candidate Tag">
+    <nav class="md-nav" aria-label="3. Commit, PR &amp; Candidate Tag">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -4189,10 +4211,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#push" class="md-nav__link">
+  <a href="#pull-request-auto-merge-to-main" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Push
+        Pull Request &amp; Auto-Merge to main
       
     </span>
   </a>
@@ -4200,10 +4222,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#candidate-tag" class="md-nav__link">
+  <a href="#candidate-tag-stage-2" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Candidate Tag
+        Candidate Tag (Stage 2)
       
     </span>
   </a>
@@ -4216,10 +4238,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-station-run-final-tag" class="md-nav__link">
+  <a href="#4-station-run-final-tag-stage-3" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Station Run &amp; Final Tag
+        4. Station Run &amp; Final Tag (Stage 3)
       
     </span>
   </a>
@@ -4259,10 +4281,49 @@
 
 <h1 id="release-checklist">Release Checklist<a class="headerlink" href="#release-checklist" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (Mandatory) · <strong>Scope:</strong> Release Tagging &amp; Quality Gates</p>
+<p><strong>Status:</strong> Normative (Mandatory) · <strong>Scope:</strong> Release Tagging, Rollout Stages &amp; Quality Gates</p>
 </blockquote>
 <p>Step-by-step guide for tagging a new Silvasonic release.</p>
-<p>A release closes the milestone in progress (<a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a>). It is cut on <code>dev</code>, reaches <code>main</code> through the auto-merge workflow, and gets its final tag only after it has run on a station.</p>
+<p>A release closes the milestone in progress (<a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a>). The repository uses a <strong>single long-lived branch (<code>main</code>)</strong> protected by pull requests and GitHub-native auto-merge. Every release lands on <code>main</code> through a pull request with green required checks, gets a release-candidate tag (<code>vX.Y.Z-rc.1</code>) on that green <code>main</code> commit, and receives its final tag (<code>vX.Y.Z</code>) on the <strong>same commit</strong> only after a passing station run.</p>
+<h2 id="rollout-stages-4-stage-model">Rollout Stages (4-Stage Model)<a class="headerlink" href="#rollout-stages-4-stage-model" title="Permanent link">&para;</a></h2>
+<p>Changes move through four stages, from local iteration to fleet-wide promotion without rebuilding verified artifacts:</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Target</th>
+<th>Mechanism</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Stage 0</strong></td>
+<td>Local workstation (feature worktree)</td>
+<td>Local development (<code>just check</code>, <code>just v</code>, <code>just ci</code>)</td>
+<td>Developer self-checks</td>
+</tr>
+<tr>
+<td><strong>Stage 1</strong></td>
+<td>Desk test Pi</td>
+<td>Direct rollout from laptop (<code>just deploy-dev &lt;service&gt;</code> or <code>deploy/prototype/station.yml</code>)</td>
+<td>No GitHub / release gate; 0 s recording gap for single-service deploys</td>
+</tr>
+<tr>
+<td><strong>Stage 2</strong></td>
+<td>Own continuous-operation Pis</td>
+<td>Green <code>main</code> commit tagged <code>vX.Y.Z-rc.1</code> (future: <code>beta</code> channel)</td>
+<td>PR + green CI (<code>Full Pipeline (ci)</code> + <code>Station app (web gate)</code>), then station run (§4)</td>
+</tr>
+<tr>
+<td><strong>Stage 3</strong></td>
+<td>All users / fleet</td>
+<td>Final tag <code>vX.Y.Z</code> on the same commit (future: <code>stable</code> channel promotion without rebuild)</td>
+<td>Passing Stage 2 station run (§4)</td>
+</tr>
+</tbody>
+</table>
+<hr />
 <h2 id="0-release-type-quality-gates">0. Release Type &amp; Quality Gates<a class="headerlink" href="#0-release-type-quality-gates" title="Permanent link">&para;</a></h2>
 <p>Every version bump <strong>must</strong> be classified as one of two types. The quality gates
 differ accordingly.</p>
@@ -4378,31 +4439,34 @@ This is strongly recommended but not enforced by <code>just ci</code>.</p>
 </blockquote>
 <p>If any check fails: <strong>Fix → Commit → Re-run <code>just ci</code></strong>.</p>
 <hr />
-<h2 id="3-commit-push-candidate-tag">3. Commit, Push &amp; Candidate Tag<a class="headerlink" href="#3-commit-push-candidate-tag" title="Permanent link">&para;</a></h2>
+<h2 id="3-commit-pr-candidate-tag">3. Commit, PR &amp; Candidate Tag<a class="headerlink" href="#3-commit-pr-candidate-tag" title="Permanent link">&para;</a></h2>
 <blockquote>
 <p><strong>🚨 AI DIRECTIVE:</strong> AI Agents <strong>MUST NEVER</strong> execute the <code>git commit</code>, <code>git tag</code> or <code>git push</code> of a release on their own. Without a delegation an agent formats these commands as a copy-pasteable block for the human to execute. An agent runs them itself only when Kyell has delegated the release to its session in chat. A delegation covers no force push and no moving or deleting of a tag.</p>
 </blockquote>
 <h3 id="release-commit">Release Commit<a class="headerlink" href="#release-commit" title="Permanent link">&para;</a></h3>
-<p>The release commit holds the files of §1 and nothing else. In a checkout that other sessions share, stage them by path, never with <code>git add -A</code>:</p>
+<p>Cut a dedicated branch from <code>origin/main</code> (e.g. <code>release/vX.Y.Z</code>). The release commit holds the files of §1 and nothing else. In a checkout that other sessions share, stage them by path, never with <code>git add -A</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>git<span class="w"> </span>status
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>git<span class="w"> </span>add<span class="w"> </span>--<span class="w"> </span>packages/core/src/silvasonic/core/__init__.py<span class="w"> </span>pyproject.toml<span class="w"> </span>uv.lock<span class="w"> </span>ROADMAP.md<span class="w"> </span>README.md<span class="w"> </span>docs/development/milestones/<span class="w"> </span>tests/system/test_database_migration_image.py
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>git<span class="w"> </span>diff<span class="w"> </span>--cached<span class="w"> </span>--stat
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>git<span class="w"> </span>commit<span class="w"> </span>-m<span class="w"> </span><span class="s2">"release: vX.Y.Z — Milestone-Name"</span>
 </code></pre></div>
-<h3 id="push">Push<a class="headerlink" href="#push" title="Permanent link">&para;</a></h3>
-<p>The release commit is pushed to <code>dev</code>. <code>main</code> is never pushed by hand: the workflow "Auto-Merge to Main" (<code>.github/workflows/auto_merge.yml</code>) fast-forwards it to the commit whose "Silvasonic CI" run passed.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>dev
+<h3 id="pull-request-auto-merge-to-main">Pull Request &amp; Auto-Merge to <code>main</code><a class="headerlink" href="#pull-request-auto-merge-to-main" title="Permanent link">&para;</a></h3>
+<p><code>main</code> is never pushed directly for regular releases: open a pull request with GitHub auto-merge enabled via <code>just pr</code>. GitHub merges the PR automatically once both required checks (<code>Full Pipeline (ci)</code> and <code>Station app (web gate)</code>) pass.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>just<span class="w"> </span>pr
 </code></pre></div>
-<p>Wait until the CI run of the release commit is green and <code>origin/main</code> points to it.</p>
-<h3 id="candidate-tag">Candidate Tag<a class="headerlink" href="#candidate-tag" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>tag<span class="w"> </span>-a<span class="w"> </span>vX.Y.Z-rc.1<span class="w"> </span>-m<span class="w"> </span><span class="s2">"vX.Y.Z-rc.1 — Milestone-Name, release candidate"</span><span class="w"> </span>&lt;release<span class="w"> </span>commit&gt;
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z-rc.1
+<p>Wait until the PR is merged into <code>main</code> and the post-merge checks on <code>origin/main</code> are green, then fetch <code>main</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>fetch<span class="w"> </span>origin<span class="w"> </span>main
+</code></pre></div>
+<h3 id="candidate-tag-stage-2">Candidate Tag (Stage 2)<a class="headerlink" href="#candidate-tag-stage-2" title="Permanent link">&para;</a></h3>
+<p>Tag the green release commit on <code>origin/main</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>git<span class="w"> </span>tag<span class="w"> </span>-a<span class="w"> </span>vX.Y.Z-rc.1<span class="w"> </span>-m<span class="w"> </span><span class="s2">"vX.Y.Z-rc.1 — Milestone-Name, release candidate"</span><span class="w"> </span>origin/main
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z-rc.1
 </code></pre></div>
 <blockquote>
 <p><strong>Important:</strong> Always use <strong>annotated tags</strong> (<code>-a</code>), never lightweight tags. Annotated tags include author, date, and message.</p>
 </blockquote>
 <hr />
-<h2 id="4-station-run-final-tag">4. Station Run &amp; Final Tag<a class="headerlink" href="#4-station-run-final-tag" title="Permanent link">&para;</a></h2>
+<h2 id="4-station-run-final-tag-stage-3">4. Station Run &amp; Final Tag (Stage 3)<a class="headerlink" href="#4-station-run-final-tag-stage-3" title="Permanent link">&para;</a></h2>
 <p>The candidate is rolled out to a station with real microphones, by its tag, and runs there for at least two hours beside running Recorders. It passes when:</p>
 <ul>
 <li>the migration step ends at the schema version the release expects, with its backup written where it migrated (a station already at that version has nothing to migrate and gets no backup);</li>
@@ -4410,16 +4474,16 @@ This is strongly recommended but not enforced by <code>just ci</code>.</p>
 <li>no Recorder restarted, and no audio is lost outside the stop gap of the rollout itself;</li>
 <li>the analysis backlog falls, and no service logs a locked database.</li>
 </ul>
-<p>A candidate that fails is fixed on <code>dev</code> with a new commit, and the next candidate is <code>vX.Y.Z-rc.2</code>. A candidate that passes gets the final tag, on the same commit; its message names the CI run and the figures of the station run:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>git<span class="w"> </span>tag<span class="w"> </span>-a<span class="w"> </span>vX.Y.Z<span class="w"> </span>-m<span class="w"> </span><span class="s2">"vX.Y.Z — Milestone-Name"</span><span class="w"> </span>&lt;release<span class="w"> </span>commit&gt;
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z
+<p>A candidate that fails is fixed via a follow-up PR merged into <code>main</code>, and the next candidate is <code>vX.Y.Z-rc.2</code> on that new green <code>main</code> commit. A candidate that passes gets the final tag on the <strong>same commit</strong>; its message names the CI run and the figures of the station run:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>git<span class="w"> </span>tag<span class="w"> </span>-a<span class="w"> </span>vX.Y.Z<span class="w"> </span>-m<span class="w"> </span><span class="s2">"vX.Y.Z — Milestone-Name"</span><span class="w"> </span>vX.Y.Z-rc.1^<span class="o">{}</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z
 </code></pre></div>
 <p>A pushed tag is never moved or deleted.</p>
 <hr />
 <h2 id="5-post-release">5. Post-Release<a class="headerlink" href="#5-post-release" title="Permanent link">&para;</a></h2>
 <ul>
 <li>[ ] The milestone document records the station run, if the final tag's message does not say enough</li>
-<li>[ ] Branches merged into <code>dev</code> and their worktrees are removed</li>
+<li>[ ] Feature and release branches merged into <code>main</code> and their worktrees are removed</li>
 <li>[ ] Optionally create a GitHub Release (recommended from v1.0.0 onwards with CHANGELOG)</li>
 </ul>
 

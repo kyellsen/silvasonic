@@ -70,7 +70,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#adr-0043-python-314-until-ai-edge-litert-ships-for-315" class="md-skip">
+        <a href="#adr-0043-python-314-until-ai-edge-litert-and-onnxruntime-ship-for-315" class="md-skip">
           Skip to content
         </a>
       
@@ -2590,6 +2590,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-update-2026-12-09-onnxruntime-as-second-cp315-blocker" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Update (2026-12-09): onnxruntime as second cp315 blocker
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -4081,6 +4092,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-update-2026-12-09-onnxruntime-as-second-cp315-blocker" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Update (2026-12-09): onnxruntime as second cp315 blocker
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -4101,9 +4123,9 @@
   
 
 
-<h1 id="adr-0043-python-314-until-ai-edge-litert-ships-for-315">ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15<a class="headerlink" href="#adr-0043-python-314-until-ai-edge-litert-ships-for-315" title="Permanent link">&para;</a></h1>
+<h1 id="adr-0043-python-314-until-ai-edge-litert-and-onnxruntime-ship-for-315">ADR-0043: Python 3.14, until ai-edge-litert and onnxruntime ship for 3.15<a class="headerlink" href="#adr-0043-python-314-until-ai-edge-litert-and-onnxruntime-ship-for-315" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-11-15 • <strong>Updated:</strong> 2026-12-05, base images on Debian trixie (§5)</p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-11-15 • <strong>Updated:</strong> 2026-12-09, onnxruntime as second cp315 blocker and weekly watcher (§6)</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The workspace pinned Python 3.13 (<code>requires-python = "&gt;=3.13, &lt;3.14"</code>, <code>.python-version</code>, <code>python:3.13-slim-bookworm</code> in every Containerfile). The house rule for Kyell's repositories is Python 3.15 everywhere, 3.14 only where a dependency ships no 3.15 wheel, and nothing below 3.14.</p>
@@ -4174,6 +4196,13 @@
 <li><strong>FFmpeg:</strong> the Recorder's segments are checked in its image by <code>tests/system/test_recorder_segment_integrity.py</code>, not by the integration tests, which run the host's FFmpeg. For ALSA input, 7.1.6 lists only <code>-channels</code>, as 5.1.9 did; <code>-ch_layout</code> alone fails there.</li>
 <li><strong>Raspberry Pi:</strong> every image builds for <code>linux/arm64</code> from wheels; nothing is compiled in the image.</li>
 </ul>
+<h2 id="6-update-2026-12-09-onnxruntime-as-second-cp315-blocker">6. Update (2026-12-09): onnxruntime as second cp315 blocker<a class="headerlink" href="#6-update-2026-12-09-onnxruntime-as-second-cp315-blocker" title="Permanent link">&para;</a></h2>
+<p>With the Bats inference worker (<code>services/bats</code>) and BirdNET V3.0 (<code>services/birdnet</code>), <code>onnxruntime</code> (locked at 1.32.0) is now a second <code>cp315</code> blocker alongside <code>ai-edge-litert</code> (2.4.1):</p>
+<ul>
+<li>Both <code>ai-edge-litert</code> 2.4.1 and <code>onnxruntime</code> 1.32.0 ship <code>cp314</code> glibc Linux wheels for <code>x86_64</code> and <code>aarch64</code> and no <code>cp315</code> wheels yet (verified against PyPI on 2026-12-09).</li>
+<li>All other 13 <code>cp314</code>-specific Linux packages currently in <code>uv.lock</code> (<code>cffi</code>, <code>greenlet</code>, <code>hiredis</code>, <code>httptools</code>, <code>markupsafe</code>, <code>ml-dtypes</code>, <code>msgpack</code>, <code>numpy</code>, <code>pydantic-core</code>, <code>pyyaml</code>, <code>regex</code>, <code>rpds-py</code>, <code>uvloop</code>) already publish <code>cp315</code> wheels for both <code>linux_x86_64</code> and <code>linux_aarch64</code>.</li>
+</ul>
+<p>The weekly workflow <a href="https://github.com/kyellsen/silvasonic/blob/main/.github/workflows/python-315-watch.yml"><code>.github/workflows/python-315-watch.yml</code></a> (<code>scripts/python315_watch.py</code>) dynamically inspects all <code>cp314</code>-specific Linux packages in <code>uv.lock</code> against PyPI for both <code>linux_x86_64</code> and <code>linux_aarch64</code> <code>cp315</code> wheels. Once every blocker clears (and while <code>.python-version</code> is still <code>&lt; 3.15</code>), it opens a single GitHub issue (<code>Python 3.15 wheels available — supersede ADR-0043</code>) with the upgrade checklist.</p>
 
 
 
