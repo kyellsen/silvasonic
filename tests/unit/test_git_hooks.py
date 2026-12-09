@@ -52,7 +52,9 @@ def _init_stub_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     repo.mkdir()
     git_env = _clean_git_env()
     subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True
+    )
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
 
     stub_bin = tmp_path / "bin"
