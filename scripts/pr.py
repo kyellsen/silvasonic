@@ -26,11 +26,11 @@ from common import print_error, print_header, print_step, print_success, print_w
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
 
-#: Mapping from CLI merge strategy flag name to `gh repo view --json` field.
+#: Mapping from CLI merge strategy flag name to GitHub REST API repository field.
 MERGE_STRATEGY_FIELDS: tuple[tuple[str, str], ...] = (
-    ("merge", "mergeCommitAllowed"),
-    ("squash", "squashMergeAllowed"),
-    ("rebase", "rebaseMergeAllowed"),
+    ("merge", "allow_merge_commit"),
+    ("squash", "allow_squash_merge"),
+    ("rebase", "allow_rebase_merge"),
 )
 
 
@@ -104,13 +104,13 @@ def choose_merge_strategy(settings: RepoMergeSettings, requested: str | None) ->
 
 
 def parse_repo_merge_settings(raw_json: str) -> RepoMergeSettings:
-    """Parse JSON returned by ``gh repo view --json ...``."""
+    """Parse JSON returned by ``gh api repos/{owner}/{repo}``."""
     data: dict[str, Any] = json.loads(raw_json)
     return RepoMergeSettings(
-        auto_merge_allowed=bool(data.get("autoMergeAllowed", False)),
-        merge_commit_allowed=bool(data.get("mergeCommitAllowed", False)),
-        squash_merge_allowed=bool(data.get("squashMergeAllowed", False)),
-        rebase_merge_allowed=bool(data.get("rebaseMergeAllowed", False)),
+        auto_merge_allowed=bool(data.get("allow_auto_merge", False)),
+        merge_commit_allowed=bool(data.get("allow_merge_commit", False)),
+        squash_merge_allowed=bool(data.get("allow_squash_merge", False)),
+        rebase_merge_allowed=bool(data.get("allow_rebase_merge", False)),
     )
 
 
@@ -301,8 +301,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     print_step("Checking repository merge settings...")
-    fields = "autoMergeAllowed,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
-    repo_res = _run([gh, "repo", "view", "--json", fields])
+    repo_res = _run([gh, "api", "repos/{owner}/{repo}"])
     if repo_res.returncode != 0:
         print_error(f"Failed to query repository settings: {repo_res.stderr.strip()}")
         sys.exit(repo_res.returncode or 1)

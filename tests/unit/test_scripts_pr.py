@@ -125,10 +125,10 @@ class TestPrFlow:
     def test_pushes_creates_pr_and_enables_auto_merge(self) -> None:
         repo_json = json.dumps(
             {
-                "autoMergeAllowed": True,
-                "mergeCommitAllowed": True,
-                "squashMergeAllowed": True,
-                "rebaseMergeAllowed": True,
+                "allow_auto_merge": True,
+                "allow_merge_commit": True,
+                "allow_squash_merge": True,
+                "allow_rebase_merge": True,
             }
         )
         calls: list[list[str]] = []
@@ -149,7 +149,7 @@ class TestPrFlow:
                 return _done(0, stdout="[]")
             if cmd[:3] == ["/usr/bin/gh", "pr", "create"]:
                 return _done(0, stdout="https://github.com/kyellsen/silvasonic/pull/42\n")
-            if cmd[:3] == ["/usr/bin/gh", "repo", "view"]:
+            if cmd[:3] == ["/usr/bin/gh", "api", "repos/{owner}/{repo}"]:
                 return _done(0, stdout=repo_json)
             if cmd[:3] == ["/usr/bin/gh", "pr", "merge"]:
                 return _done(0)
@@ -194,10 +194,10 @@ class TestPrFlow:
         )
         repo_json = json.dumps(
             {
-                "autoMergeAllowed": True,
-                "mergeCommitAllowed": False,
-                "squashMergeAllowed": True,
-                "rebaseMergeAllowed": False,
+                "allow_auto_merge": True,
+                "allow_merge_commit": False,
+                "allow_squash_merge": True,
+                "allow_rebase_merge": False,
             }
         )
         calls: list[list[str]] = []
@@ -216,7 +216,7 @@ class TestPrFlow:
                 return _done(0)
             if cmd[:3] == ["/usr/bin/gh", "pr", "list"]:
                 return _done(0, stdout=existing_pr)
-            if cmd[:3] == ["/usr/bin/gh", "repo", "view"]:
+            if cmd[:3] == ["/usr/bin/gh", "api", "repos/{owner}/{repo}"]:
                 return _done(0, stdout=repo_json)
             if cmd[:3] == ["/usr/bin/gh", "pr", "merge"]:
                 return _done(0)
@@ -243,10 +243,10 @@ class TestPrFlow:
     ) -> None:
         repo_json = json.dumps(
             {
-                "autoMergeAllowed": False,
-                "mergeCommitAllowed": True,
-                "squashMergeAllowed": True,
-                "rebaseMergeAllowed": True,
+                "allow_auto_merge": False,
+                "allow_merge_commit": True,
+                "allow_squash_merge": True,
+                "allow_rebase_merge": True,
             }
         )
         existing_pr = json.dumps(
@@ -273,7 +273,7 @@ class TestPrFlow:
                 return _done(0)
             if cmd[:3] == ["/usr/bin/gh", "pr", "list"]:
                 return _done(0, stdout=existing_pr)
-            if cmd[:3] == ["/usr/bin/gh", "repo", "view"]:
+            if cmd[:3] == ["/usr/bin/gh", "api", "repos/{owner}/{repo}"]:
                 return _done(0, stdout=repo_json)
             raise AssertionError(f"unexpected command: {cmd}")
 
