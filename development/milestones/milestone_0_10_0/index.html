@@ -2530,6 +2530,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
@@ -2650,6 +2678,34 @@
     
   
     ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
   
 
     
@@ -4446,7 +4502,7 @@
 <h1 id="milestone-v0100-station-api">Milestone v0.10.0 — Station API<a class="headerlink" href="#milestone-v0100-station-api" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles</p>
-<p><strong>Status:</strong> 🔨 In Progress — the <code>api</code> service serves 45 of the contract's 94 operations, nine writes among them behind <code>SILVASONIC_API_WRITES_ENABLED</code>; the eight network operations (ADR-0048) answer <code>503</code> until the network helper exists; service control is done; authentication (ADR-0034) is not decided yet; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after <code>PATCH /settings/{section}</code> was built; the counts include it, <code>PATCH /microphones/{microphone_id}</code>, <code>PATCH /station</code> and the network operations added that day</p>
+<p><strong>Status:</strong> 🔨 In Progress — the <code>api</code> service serves 45 of the contract's 94 operations, nine writes among them behind <code>SILVASONIC_API_WRITES_ENABLED</code>; the eight network operations (ADR-0048) answer <code>503</code> until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is open; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after <code>PATCH /settings/{section}</code> was built; the counts include it, <code>PATCH /microphones/{microphone_id}</code>, <code>PATCH /station</code> and the network operations added that day</p>
 <p><strong>References:</strong> <a href="../../../adr/0032-api-first-station-contract/">ADR-0032</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../adr/0017-service-state-management/">ADR-0017</a>, <a href="../../../adr/0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../../../adr/0022-live-log-streaming/">ADR-0022</a>, <a href="../../../api/">Station API contract</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/api/">API Stories</a></p>
 </blockquote>
@@ -4474,7 +4530,7 @@
 <h3 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[x] Accept or reject ADR-0032 (API-first station contract); accepted on 2026-12-02</li>
-<li>[ ] Accept or reject ADR-0034 (authentication and authorization) <em>(still <code>Proposed</code>; nothing of Phase 3 can start before it)</em></li>
+<li>[x] Accept or reject ADR-0034 (authentication and authorization) <em>(accepted on 2026-12-09 with three extensible roles <code>viewer</code>/<code>operator</code>/<code>admin</code> and Arbosphere-aligned hardening; Phase 3 open)</em></li>
 <li>[x] ADR-0041: service status and logs without Redis <em>(decided by Kyell on 2026-12-06 in two stages, ADR-0041 §5: the status with this milestone, amending ADR-0017 and ADR-0019; the logs with v0.13.0, amending ADR-0022)</em></li>
 </ul>
 <hr />
@@ -4493,9 +4549,10 @@
 <h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
 <p>None of this phase is built. The contract defines the operations (<code>/setup</code>, nine under <code>/auth</code>, five under <code>/users</code>), the service serves none of them. The Controller's <code>AuthSeeder</code> still writes <code>admin</code> with <code>1234</code> from <code>config/defaults.yml</code> (bcrypt-hashed), and the Gateway guards every path with <code>basic_auth</code>. The one write route is off unless <code>SILVASONIC_API_WRITES_ENABLED</code> is set, and then it is guarded by that basic auth alone.</p>
 <ul>
-<li>[ ] Server-side sessions in a cookie for browsers, revocable API tokens for everything else</li>
-<li>[ ] Three roles, enforced per endpoint</li>
-<li>[ ] First-run setup creates the first administrator; the seeded user with password <code>1234</code> (<code>config/defaults.yml</code>) is removed</li>
+<li>[ ] Server-side sessions in a cookie (<code>__Host-</code> on HTTPS) for browsers, revocable <code>sst_</code> API tokens (with optional <code>read_only</code> scope and expiry) for scripts and the station-owned <code>fleet-agent</code> token in tmpfs</li>
+<li>[ ] Three roles enforced declaratively per endpoint (<code>viewer</code> / <code>operator</code> / <code>admin</code> via <code>x-required-role</code>, extensible by design; confirmed by Kyell on 2026-12-09)</li>
+<li>[ ] Hardening aligned with Arbosphere FT-03: sliding-window login throttling with <code>silvasonic_device</code> cookie, <code>session_required</code> on user/role/password writes, dummy Argon2id check against account enumeration, <code>Cache-Control: no-store</code>, static crypto guard test and written OWASP ASVS 4.0 L1 V2/V3 review</li>
+<li>[ ] First-run setup (<code>setup_code</code>) creates the first administrator; the seeded user with password <code>1234</code> (<code>config/defaults.yml</code>) is removed</li>
 <li>[ ] Retire the Gateway's basic auth once the API authenticates</li>
 </ul>
 <hr />
@@ -4524,7 +4581,7 @@
 <h2 id="not-in-dev-yet-2026-12-06">Not in <code>dev</code> yet (2026-12-06)<a class="headerlink" href="#not-in-dev-yet-2026-12-06" title="Permanent link">&para;</a></h2>
 <p><strong>Needed before a station can be operated without the Gateway's basic auth:</strong></p>
 <ul>
-<li>ADR-0034 accepted.</li>
+<li>~~ADR-0034 accepted~~ (accepted on 2026-12-09).</li>
 <li><code>POST /setup</code>: the first administrator at first run, and the seeded <code>admin</code>/<code>1234</code> removed.</li>
 <li>Sessions: <code>POST /auth/login</code>, <code>POST /auth/logout</code>, <code>GET /auth/session</code>, <code>GET /auth/sessions</code>, <code>DELETE /auth/sessions/{id}</code>, <code>PUT /auth/password</code>.</li>
 <li>Revocable API tokens: <code>GET</code>/<code>POST /auth/tokens</code>, <code>DELETE /auth/tokens/{id}</code>.</li>
@@ -4579,8 +4636,8 @@
 <td>v0.12.0</td>
 </tr>
 <tr>
-<td>Fleet server consuming the API</td>
-<td>post-v1.0.0</td>
+<td>Fleet server consuming the API / public OIDC auth</td>
+<td>post-v1.0.0 (<a href="../../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>)</td>
 </tr>
 <tr>
 <td>Logs from journald instead of <code>podman logs</code></td>

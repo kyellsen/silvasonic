@@ -197,6 +197,10 @@
          <lastmod>2026-12-09</lastmod>
     </url>
     <url>
+         <loc>https://docs.silvasonic.de/adr/0044-rollout-and-updates/</loc>
+         <lastmod>2026-12-09</lastmod>
+    </url>
+    <url>
          <loc>https://docs.silvasonic.de/adr/0045-rust-signal-kernels/</loc>
          <lastmod>2026-12-09</lastmod>
     </url>
@@ -214,6 +218,10 @@
     </url>
     <url>
          <loc>https://docs.silvasonic.de/adr/0049-reference-hardware-media-and-platforms/</loc>
+         <lastmod>2026-12-09</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/adr/0050-fleet-platform-identity-and-tenancy/</loc>
          <lastmod>2026-12-09</lastmod>
     </url>
     <url>
