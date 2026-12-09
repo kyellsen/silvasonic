@@ -102,6 +102,8 @@
 - [Milestone v0.8.0](development/milestones/milestone_0_8_0.md) — BirdNET (On-device Avian Inference)
 - [Milestone v0.8.1](development/milestones/milestone_0_8_1.md) — Field Hardening (patch release)
 - [Milestone v0.9.0](development/milestones/milestone_0_9_0.md) — Station Data Foundation: naming, SQLite, migrations
+- [Milestone v0.9.1](development/milestones/milestone_0_9_1.md) — Station Fixes
+- [Milestone v0.9.2](development/milestones/milestone_0_9_2.md) — Pictures and Names
 - [Milestone v0.10.0](development/milestones/milestone_0_10_0.md) — Station API: contract, authentication, roles
 - [Milestone v0.11.0](development/milestones/milestone_0_11_0.md) — Web-Interface: Svelte single-page app
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: HTTPS, Tailscale
