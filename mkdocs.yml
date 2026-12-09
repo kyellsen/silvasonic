@@ -17,15 +17,18 @@ nav:
   - Agents: AGENTS.md
   - Vision: VISION.md
   - Roadmap: ROADMAP.md
+  - Documentation Structure: STRUCTURE.md
   - Architecture:
       - Filesystem Governance: arch/filesystem_governance.md
       - "Messaging Patterns & Protocols": arch/messaging_patterns.md
       - Port Allocation: arch/port_allocation.md
       - Microphone Profiles: arch/microphone_profiles.md
+      - "Lifecycle & Configuration": arch/lifecycle-configuration.md
       - Station API: api/index.md
   - Services:
       - Controller Service: services/controller.md
       - Database Service: services/database.md
+      - DB-Viewer Service: services/db_viewer.md
       - Recorder Service: services/recorder.md
       - Redis Service: services/redis.md
       - Processor Service: services/processor.md
@@ -70,6 +73,13 @@ nav:
       - "ADR-0022: Live Log Streaming": adr/0022-live-log-streaming.md
       - "ADR-0023: Configuration Management": adr/0023-configuration-management.md
       - "ADR-0024: FFmpeg Audio Engine": adr/0024-ffmpeg-audio-engine.md
+      - "ADR-0025: Recordings Standard Table": adr/0025-recordings-standard-table.md
+      - "ADR-0026: TimescaleDB Edge Analytics": adr/0026-timescaledb-edge-analytics.md
+      - "ADR-0027: BirdNET Inference Engine": adr/0027-birdnet-inference-engine.md
+      - "ADR-0029: System Worker Orchestration": adr/0029-system-worker-orchestration.md
+      - "ADR-0030: Database Runtime Resilience": adr/0030-database-resilience.md
+      - "ADR-0030: Logging Cadence & Stats": adr/0030-logging-cadence-and-stats.md
+      - "ADR-0031: Runtime Tuning Snapshot Refresh": adr/0031-runtime-tuning-snapshot-refresh.md
       - "ADR-0032: API-First Station Contract": adr/0032-api-first-station-contract.md
       - "ADR-0033: Unified Naming and Global Identifiers": adr/0033-unified-naming-and-global-identifiers.md
       - "ADR-0034: Authentication and Authorization": adr/0034-authentication-and-authorization.md
@@ -98,6 +108,8 @@ nav:
       - "Milestone v0.8.0": development/milestones/milestone_0_8_0.md
       - "Milestone v0.8.1": development/milestones/milestone_0_8_1.md
       - "Milestone v0.9.0": development/milestones/milestone_0_9_0.md
+      - "Milestone v0.9.1": development/milestones/milestone_0_9_1.md
+      - "Milestone v0.9.2": development/milestones/milestone_0_9_2.md
       - "Milestone v0.10.0": development/milestones/milestone_0_10_0.md
       - "Milestone v0.11.0": development/milestones/milestone_0_11_0.md
       - "Milestone v0.12.0": development/milestones/milestone_0_12_0.md
@@ -107,6 +119,7 @@ nav:
       - "Milestone v1.0.0": development/milestones/milestone_1_0_0.md
       - "Milestone Fleet Stage 1": development/milestones/milestone_fleet_stage_1.md
       - Milestone Template: development/milestones/_template.md
+      - Commit Message Guidelines: development/commit.md
       - Service Blueprint: development/service_blueprint.md
       - Testing Guide: development/testing.md
       - Release Checklist: development/release_checklist.md

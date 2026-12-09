@@ -47,7 +47,7 @@ Podman Engine → Tier 2 Containers (sibling containers on host)
 ```
 
 > [!NOTE]
-> **Amended 2026-12-06 (AS-IS):** the Controller creates a container and then starts it, never with podman-py's `containers.run()`, which pulls an image it does not find: a station must never pull. A missing image fails the start at once. See the [Controller README](../../services/controller/README.md), *When Podman does not answer*.
+> **Amended 2026-12-06 (AS-IS):** the Controller creates a container and then starts it, never with podman-py's `containers.run()`, which pulls an image it does not find: a station must never pull. A missing image fails the start at once. See the [Controller README](https://github.com/kyellsen/silvasonic/blob/main/services/controller/README.md), *When Podman does not answer*.
 
 ### 2.2. Ownership & Reconciliation via Labels
 
@@ -65,7 +65,7 @@ Tier 2 containers join the **same custom network** as Tier 1 services (`SILVASON
 *   **Priority:** Data Capture Integrity > Clean Shutdown. A Recorder must never be interrupted by a Controller restart.
 
 > [!NOTE]
-> **Amended 2026-12-06 (AS-IS):** the Recorders keep `on-failure` with 5 retries. The analysis workers have the restart policy `no`: the reconciler is the only one that restarts them, and it holds back a worker that keeps ending soon after its start (start backoff). Measured on 2026-12-06, Podman restarted an ended container five times at once before the reconciler first saw it gone, so a hold followed a series of six runs, and a worker whose runs last about 20 s or more would never have been held. The price: while the Controller is down, a worker that ends stays down. See the [Controller README](../../services/controller/README.md), *Who restarts a container that ends*.
+> **Amended 2026-12-06 (AS-IS):** the Recorders keep `on-failure` with 5 retries. The analysis workers have the restart policy `no`: the reconciler is the only one that restarts them, and it holds back a worker that keeps ending soon after its start (start backoff). Measured on 2026-12-06, Podman restarted an ended container five times at once before the reconciler first saw it gone, so a hold followed a series of six runs, and a worker whose runs last about 20 s or more would never have been held. The price: while the Controller is down, a worker that ends stays down. See the [Controller README](https://github.com/kyellsen/silvasonic/blob/main/services/controller/README.md), *Who restarts a container that ends*.
 
 ### 2.5. Resource Limits & QoS
 

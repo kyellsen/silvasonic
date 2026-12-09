@@ -2,7 +2,7 @@
 
 > **Status:** Accepted • **Date:** 2026-11-25 (accepted by Kyell on 2026-12-02) • **Amends:** [ADR-0023](0023-configuration-management.md), [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0037](0037-sqlite-station-database.md)
 
-> **Built** in v0.9.0 Phase 4 (2026-12-05). How the schema is changed and migrated today is in [`services/database/README.md`](../../services/database/README.md#schema-management); §1 below describes the state before.
+> **Built** in v0.9.0 Phase 4 (2026-12-05). How the schema is changed and migrated today is in [`services/database/README.md`](https://github.com/kyellsen/silvasonic/blob/main/services/database/README.md#schema-management); §1 below describes the state before.
 
 ## 1. Context & Problem
 
