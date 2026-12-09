@@ -80,3 +80,16 @@ class TestCiWorkflowMainOnly:
 
         assert jobs["ci"]["name"] == "Full Pipeline (ci)"
         assert jobs["web"]["name"] == "Station app (web gate)"
+        assert jobs["ci"]["needs"] == "changes"
+        assert jobs["web"]["needs"] == "changes"
+
+    def test_docs_only_fast_path_is_ruleset_safe_and_excludes_openapi(self) -> None:
+        workflow = _load(_CI_WORKFLOW)
+        triggers = _triggers(workflow)
+
+        assert "paths-ignore" not in triggers["pull_request"]
+        changes = workflow["jobs"]["changes"]
+        assert "docs_only" in changes["outputs"]
+        detect_script = "\n".join(step.get("run", "") for step in changes["steps"])
+        assert "docs/api/" in detect_script
+        assert "ya?ml" in detect_script
