@@ -97,6 +97,16 @@ verify *targets:
 ci:
     @{{ BOOTSTRAP_PYTHON }} scripts/ci.py
 
+# 🔀 Push feature branch, open (or reuse) PR against main, and enable auto-merge
+[positional-arguments]
+pr *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/pr.py "$@"
+
+# ⚡ Fast single-service arm64 deploy to the desk test Pi (0 s recording gap)
+[positional-arguments]
+deploy-dev *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/deploy_dev.py "$@"
+
 # ==============================================================================
 # TESTING
 # ==============================================================================

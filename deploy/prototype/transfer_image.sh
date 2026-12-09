@@ -45,9 +45,12 @@
 #                                (default: 65536)
 #   SILVASONIC_SETTLE_TIMEOUT_S  longest wait for that; past it the script
 #                                says so on stderr and goes on (default: 300)
+#   SILVASONIC_FORCE_TRANSFER    set to 1 to skip the content-digest check and
+#                                always save, stream and load the archive
 #
-# Exit codes: 0 loaded, 2 usage, 3 the station cannot hold the archive in
-# RAM, anything else from podman or ssh.
+# Exit codes: 0 loaded (or skipped because the station already holds the same
+# image digest), 2 usage, 3 the station cannot hold the archive in RAM,
+# anything else from podman or ssh.
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ -z "${SILVASONIC_WORK_DIR:-}" ]; then
@@ -80,6 +83,26 @@ on_station() {
         bash -c "$1"
     fi
 }
+
+# Content-based digest check: Podman's 64-hex image ID is invariant across
+# docker-archive save/load. If the station already holds this exact image ID
+# under an earlier tag or commit, retag it there and skip saving, streaming,
+# loading and waiting for dirty pages.
+if [ "${SILVASONIC_FORCE_TRANSFER:-0}" != "1" ]; then
+    # Word splitting is wanted: the podman command carries its own arguments.
+    # shellcheck disable=SC2086
+    image_id=$($save_podman image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)
+    image_id=${image_id#sha256:}
+    case "$image_id" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+            if on_station "$load_podman image exists '$image_id'" 2>/dev/null; then
+                on_station "$load_podman tag '$image_id' '$image'"
+                echo "$image: unchanged digest (${image_id:0:12}), skipped transfer"
+                exit 0
+            fi
+            ;;
+    esac
+fi
 
 name=$(printf '%s' "$image" | tr -c 'A-Za-z0-9._-' '_')
 archive=$SILVASONIC_WORK_DIR/$name.tar
