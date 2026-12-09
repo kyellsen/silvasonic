@@ -9,6 +9,7 @@
 import { onMount } from "svelte";
 import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
@@ -49,7 +50,7 @@ let issues = $state<Issues>({});
 let notice = $state<Notice | null>(null);
 let sending = $state(false);
 
-let writable = $derived(station.info.data?.writes_enabled === true);
+let writable = $derived(auth.can("admin"));
 let zones = $derived(zonesFor(base?.timezone ?? null, browserZones()));
 let reading = $derived(base ? changeOf(base, draft) : null);
 /** Whether the form differs from the station as typed: Discard has something to undo. */
