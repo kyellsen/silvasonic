@@ -189,10 +189,19 @@ class TestGitHooksLocation:
         answers = _main_checkout(tmp_path, hooks=True)
         with (
             patch("common._PROJECT_ROOT", tmp_path),
+            patch("common._git_config_get", return_value=None),
             patch("common._git_rev_parse", side_effect=_git_answers(answers)),
         ):
             assert git_hooks_dir() == tmp_path / ".git" / "hooks"
             assert is_linked_worktree() is False
+
+    def test_configured_hooks_path_takes_precedence(self, tmp_path: Path) -> None:
+        """``core.hooksPath`` resolves relative to the project root."""
+        with (
+            patch("common._PROJECT_ROOT", tmp_path),
+            patch("common._git_config_get", return_value="scripts/git-hooks"),
+        ):
+            assert git_hooks_dir() == tmp_path / "scripts" / "git-hooks"
 
     def test_linked_worktree(self, tmp_path: Path) -> None:
         """A linked worktree uses the main checkout's hooks and is recognised."""
@@ -200,6 +209,7 @@ class TestGitHooksLocation:
         answers = _linked_worktree(main, worktree, hooks=True)
         with (
             patch("common._PROJECT_ROOT", worktree),
+            patch("common._git_config_get", return_value=None),
             patch("common._git_rev_parse", side_effect=_git_answers(answers)),
         ):
             assert git_hooks_dir() == main / ".git" / "hooks"
@@ -259,6 +269,7 @@ class TestEnsureInitializedHooks:
         done = subprocess.CompletedProcess(args=[], returncode=0)
         with (
             patch("common._PROJECT_ROOT", root),
+            patch("common._git_config_get", return_value=None),
             patch("common._git_rev_parse", side_effect=_git_answers(answers)),
             patch("common.subprocess.run", return_value=done) as setup,
         ):

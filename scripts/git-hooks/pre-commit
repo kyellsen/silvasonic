@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs Silvasonic's fast static quality gate before every commit.
+#
+# Versioned here instead of in .git/hooks so it survives a fresh clone;
+# 'just install-hooks' points core.hooksPath at this directory.
+#
+# Steps:
+#   1. Auto-fix staged Python files via `just fix`
+#   2. Static analysis via `just check --static` (~2-5 s, no pytest)
+#   3. Web static checks (Biome + svelte-check) when files under web/ are staged
+#
+# The PATH line is not optional on this machine: Git runs hooks from a
+# non-login shell, and uv, node and pnpm live under Homebrew. It is appended
+# after /usr/bin, never before, so Homebrew's python3 never shadows system python3.
+set -euo pipefail
+export PATH="$PATH:/home/linuxbrew/.linuxbrew/bin"
+
+cd "$(git rev-parse --show-toplevel)"
+
+mapfile -t py_files < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py' '*.pyi')
+if [ "${#py_files[@]}" -gt 0 ]; then
+    just fix "${py_files[@]}"
+fi
+
+just check --static
+
+if git diff --cached --name-only --diff-filter=ACMR -- 'web/' | grep -q .; then
+    python3 scripts/web_check.py
+fi

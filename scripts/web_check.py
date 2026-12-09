@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fast static web check (Biome lint + Svelte typecheck) for pre-commit.
 
-Invoked by ``.pre-commit-config.yaml`` only when files under ``web/`` are
+Invoked by ``scripts/git-hooks/pre-commit`` only when files under ``web/`` are
 staged. Keeps commits touching ``web/`` fast without running unit/E2E tests.
 
 Strictly relies on the Python Standard Library (no .venv required).
