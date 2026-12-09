@@ -1,10 +1,9 @@
-"""The docs deploy workflow publishes main to GitHub Pages after Auto-Merge to Main.
+"""The docs deploy workflow publishes main to GitHub Pages on documentation pushes.
 
-``.github/workflows/auto_merge.yml`` fast-forwards ``dev`` into ``main`` with the
-default ``GITHUB_TOKEN``, which does not fire ``on: push`` workflows. So
-``.github/workflows/docs-deploy.yml`` also listens to ``workflow_run`` on
-``Auto-Merge to Main`` and guards that path with a ``git diff`` against the
-commit last deployed to ``gh-pages``. These tests read the workflow files.
+Pull requests merge into ``main`` via GitHub's native merge/auto-merge, which
+fires ``on: push`` directly. ``.github/workflows/docs-deploy.yml`` therefore
+relies on the native ``paths:`` filter and ``workflow_dispatch`` without any
+``workflow_run`` or ``gh-pages`` diff workaround.
 """
 
 from __future__ import annotations
@@ -18,6 +17,16 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
 _WORKFLOW = _WORKFLOWS / "docs-deploy.yml"
+
+_EXPECTED_PATHS = [
+    "docs/**",
+    "mkdocs.yml",
+    "README.md",
+    "VISION.md",
+    "ROADMAP.md",
+    "AGENTS.md",
+    ".github/workflows/docs-deploy.yml",
+]
 
 
 def _load(path: Path) -> dict[Any, Any]:
@@ -33,51 +42,31 @@ def _triggers(document: dict[Any, Any]) -> dict[str, Any]:
 
 @pytest.mark.unit
 class TestDocsDeployWorkflow:
-    def test_triggers_on_main_push_auto_merge_and_dispatch(self) -> None:
+    def test_triggers_on_main_push_with_paths_and_dispatch_only(self) -> None:
         triggers = _triggers(_load(_WORKFLOW))
-        auto_merge_name = _load(_WORKFLOWS / "auto_merge.yml")["name"]
 
-        assert sorted(triggers) == ["push", "workflow_dispatch", "workflow_run"]
+        assert sorted(triggers) == ["push", "workflow_dispatch"]
         assert triggers["push"]["branches"] == ["main"]
-        assert triggers["workflow_run"] == {
-            "workflows": [auto_merge_name],
-            "types": ["completed"],
-            "branches": ["main"],
-        }
+        assert triggers["push"]["paths"] == _EXPECTED_PATHS
 
-    def test_runs_after_successful_auto_merge_only(self) -> None:
+    def test_has_no_auto_merge_workaround_left(self) -> None:
+        raw = _WORKFLOW.read_text(encoding="utf-8")
         deploy = _load(_WORKFLOW)["jobs"]["deploy"]
-        condition = str(deploy["if"])
 
-        assert "github.event_name != 'workflow_run'" in condition
-        assert "github.event.workflow_run.conclusion == 'success'" in condition
+        assert not (_WORKFLOWS / "auto_merge.yml").exists()
+        assert "workflow_run" not in raw
+        assert "Auto-Merge" not in raw
+        assert "origin/gh-pages" not in raw
+        assert "if" not in deploy
 
-    def test_checks_out_main_with_full_history(self) -> None:
+    def test_checks_out_full_history_and_deploys_with_mkdocs(self) -> None:
         steps = _load(_WORKFLOW)["jobs"]["deploy"]["steps"]
         checkout = next(step for step in steps if "checkout" in step.get("uses", ""))
+        commands = [step.get("run", "") for step in steps]
 
-        assert checkout["with"]["ref"] == "main"
         assert checkout["with"]["fetch-depth"] == 0
-
-    def test_workflow_run_diff_covers_every_push_path(self) -> None:
-        workflow = _load(_WORKFLOW)
-        push_paths: list[str] = _triggers(workflow)["push"]["paths"]
-        steps = workflow["jobs"]["deploy"]["steps"]
-        check_step = next(step for step in steps if step.get("id") == "changes")
-        script = str(check_step["run"])
-
-        assert 'if [ "$EVENT_NAME" != "workflow_run" ]' in script
-        assert "origin/gh-pages" in script
-        for pattern in push_paths:
-            expected_pathspec = "docs/" if pattern == "docs/**" else pattern
-            assert expected_pathspec in script, expected_pathspec
-
-        build_steps = [
-            step for step in steps if step.get("name") != "Checkout main" and step is not check_step
-        ]
-        assert build_steps
-        for step in build_steps:
-            assert "steps.changes.outputs.should_deploy == 'true'" in str(step.get("if", ""))
+        assert "uv sync --frozen" in commands
+        assert "uv run mkdocs gh-deploy --force" in commands
 
     def test_has_minimal_permissions_concurrency_and_timeout(self) -> None:
         workflow = _load(_WORKFLOW)
