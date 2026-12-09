@@ -2,6 +2,9 @@ import logging
 import os
 import tomllib
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,9 +14,11 @@ from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from silvasonic.core.database import get_db
+from silvasonic.core.database import create_station_engine
+from silvasonic.core.settings import DatabaseSettings
+from silvasonic.db_viewer.sql_guard import ReadOnlyQueryError, validate_read_only_sql
 from sqlalchemy import CursorResult, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 TABLES = [
     "recordings",
@@ -49,6 +54,48 @@ except Exception as e:
     logger.warning(f"Could not load version from pyproject.toml: {e}")
     _app_version = "unknown"
 
+
+@lru_cache(maxsize=1)
+def _get_read_only_engine() -> AsyncEngine:
+    """Create the read-only station database engine lazily on first use."""
+    settings = DatabaseSettings()
+    return create_station_engine(
+        settings.SILVASONIC_DB_PATH,
+        echo=os.getenv("SILVASONIC_SQL_ECHO", "False").lower() == "true",
+        read_only=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Create the read-only async session factory lazily on first use."""
+    return async_sessionmaker(
+        bind=_get_read_only_engine(),
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+
+async def get_db() -> AsyncGenerator[AsyncSession]:
+    """FastAPI dependency yielding a strictly read-only database session."""
+    async with _get_session_factory()() as session:
+        yield session
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    """Dispose the read-only database engine cleanly on shutdown."""
+    try:
+        yield
+    finally:
+        if _get_read_only_engine.cache_info().currsize:
+            await _get_read_only_engine().dispose()
+        _get_read_only_engine.cache_clear()
+        _get_session_factory.cache_clear()
+
+
 # Initialize FastAPI App
 root_path = os.getenv("SILVASONIC_API_ROOT_PATH", "")
 app = FastAPI(
@@ -56,6 +103,7 @@ app = FastAPI(
     description="Read-only diagnostic view for the Silvasonic Database",
     version=_app_version,
     root_path=root_path,
+    lifespan=lifespan,
 )
 
 
@@ -255,23 +303,35 @@ async def execute_query(
     query: str = Form(...),
     db: AsyncSession = Depends(get_db),
 ) -> HTMLResponse:
-    """Execute custom SQL and return the results snippet."""
+    """Execute a read-only custom SQL query and return the results snippet."""
     if not query.strip():
         return HTMLResponse(
             content="<div class='alert alert-warning'>Empty query</div>", status_code=400
         )
 
     try:
-        sql_text = text(query)
-        result = await db.execute(sql_text)
-        await db.commit()
+        validated_query = validate_read_only_sql(query)
+    except ReadOnlyQueryError as e:
+        logger.warning("Rejected non-read-only SQL query: %s", e)
+        return templates.TemplateResponse(
+            request=request,
+            name="query_results.html",
+            context={
+                "success": False,
+                "error": str(e),
+            },
+            status_code=403,
+        )
 
+    try:
+        sql_text = text(validated_query)
+        result = await db.execute(sql_text)
         cursor = cast(CursorResult[Any], result)
 
-        # If the result returns rows (e.g. SELECT)
         if cursor.returns_rows:
             rows = cursor.mappings().all()
             columns = list(cursor.keys()) if cursor.keys() else []
+            await db.rollback()
             return templates.TemplateResponse(
                 request=request,
                 name="query_results.html",
@@ -282,18 +342,17 @@ async def execute_query(
                     "rows": rows,
                 },
             )
-        else:
-            # For UPDATE, INSERT, DELETE
-            rowcount = cursor.rowcount
-            return templates.TemplateResponse(
-                request=request,
-                name="query_results.html",
-                context={
-                    "success": True,
-                    "returns_rows": False,
-                    "rowcount": rowcount,
-                },
-            )
+
+        await db.rollback()
+        return templates.TemplateResponse(
+            request=request,
+            name="query_results.html",
+            context={
+                "success": True,
+                "returns_rows": False,
+                "rowcount": 0,
+            },
+        )
 
     except Exception as e:
         logger.error(f"Error executing custom query: {e}")
@@ -305,6 +364,7 @@ async def execute_query(
                 "success": False,
                 "error": str(e),
             },
+            status_code=400,
         )
 
 
