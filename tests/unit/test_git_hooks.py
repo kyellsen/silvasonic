@@ -3,7 +3,7 @@
 Verifies:
 - pre-commit runs fast static checks (``just check --static``) instead of the
   full unit-test suite, plus a web static check scoped to ``^web/``.
-- pre-push skips ``just v`` on tag-only pushes (``refs/tags/...``) and runs it
+- pre-push skips ``just check`` on tag-only pushes (``refs/tags/...``) and runs it
   on branch pushes.
 - ``just check`` (without ``--static``) keeps running unit tests as documented.
 """
@@ -103,7 +103,7 @@ class TestCheckStaticMode:
 
 @pytest.mark.unit
 class TestPrePushTagSkip:
-    """``scripts/pre_push.py`` skips ``just v`` only for tag pushes."""
+    """``scripts/pre_push.py`` skips ``just check`` only for tag pushes."""
 
     @pytest.mark.parametrize(
         "env",
@@ -116,7 +116,7 @@ class TestPrePushTagSkip:
             },
         ],
     )
-    def test_skips_verify_on_tag_push(
+    def test_skips_check_on_tag_push(
         self,
         env: dict[str, str],
         monkeypatch: pytest.MonkeyPatch,
@@ -131,9 +131,9 @@ class TestPrePushTagSkip:
             pre_push.main()
 
         run.assert_not_called()
-        assert "Skipping verify for tag push" in capsys.readouterr().out
+        assert "Skipping check for tag push" in capsys.readouterr().out
 
-    def test_runs_just_v_on_branch_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_runs_just_check_on_branch_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/feat/x")
         monkeypatch.setenv("PRE_COMMIT_REMOTE_BRANCH", "refs/heads/feat/x")
 
@@ -143,7 +143,7 @@ class TestPrePushTagSkip:
         ):
             pre_push.main()
 
-        run.assert_called_once_with(["just", "v"], cwd=pre_push.PROJECT_ROOT, check=False)
+        run.assert_called_once_with(["just", "check"], cwd=pre_push.PROJECT_ROOT, check=False)
 
 
 @pytest.mark.unit

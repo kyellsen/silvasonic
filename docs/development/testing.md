@@ -75,26 +75,26 @@ just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
 ### Quality Gates
 
 ```bash
-just c               # Fast dev check:
+just c               # Fast dev check (~25s, run by pre-push on branch pushes):
                      #   Lock + Ruff + Type-ignore + Tiers + Release + ty + Unit Tests
 just c --static      # Static checks only (~2–5s, run by the pre-commit hook)
-just v               # Verify for push:
-                     #   Fast Check + DB-Integration Tests (run by pre-push on branch pushes)
+just v               # Manual local verification:
+                     #   Fast Check + DB-Integration Tests (Podman / Testcontainers)
 just ci              # Full CI pipeline (> 4m):
                      #   Lock → Audit → Lint → Type → Web → Unit → Int
                      #   → Containerfile → Build → Recorder Image → System → Smoke → E2E
 ```
 
 > [!NOTE]
-> The Git `pre-commit` hook runs `just fix`, `just check --static` (fast static analysis, ~2–5 s), and — only when files under `web/` are staged — Biome lint + `svelte-check` (`scripts/web_check.py`). The `pre-push` hook (`scripts/pre_push.py`) runs `just v` on branch pushes and skips pure tag pushes (`refs/tags/...`). `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
+> The Git `pre-commit` hook runs `just fix`, `just check --static` (fast static analysis, ~2–5 s), and — only when files under `web/` are staged — Biome lint + `svelte-check` (`scripts/web_check.py`). The `pre-push` hook (`scripts/pre_push.py`) runs `just check` (~25 s, Podman-free) on branch pushes and skips pure tag pushes (`refs/tags/...`); GitHub Actions enforces the full integration, system, smoke, and E2E suites on every PR before auto-merge. `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
 
 ### When to Run What
 
 | Situation              | Command            | What it covers                                  |
 | ---------------------- | ------------------ | ----------------------------------------------- |
 | During development     | `just test`        | Unit + Integration (quick feedback)             |
-| Before every commit    | `just c`           | Lint, types, unit tests (no containers)         |
-| Before push / PR       | `just v`           | Code Quality + Integration Tests                |
+| Before every push / PR | `just c`           | Lint, types, unit tests (no containers; pre-push) |
+| Local DB/Redis check   | `just v`           | Code Quality + Integration Tests (Podman)       |
 | Thorough test run      | `just test-all`    | All test suites except hardware                 |
 | Verify Full CI         | `just ci`          | Full 12-stage pipeline incl. build              |
 | Before release         | `just ci`          | All automated gates (see Release Checklist)     |
