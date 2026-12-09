@@ -135,3 +135,25 @@ class TestReportsReachTheFleet:
         [station] = await setup.stations()
         assert station["report"]["storage"] is None
         assert station["state"] != "silent"
+
+    async def test_station_alerts_arrive_in_the_report(
+        self, setup: Setup, station_api: StationApi
+    ) -> None:
+        alert = {
+            "id": "0193a000-0000-7000-8000-0000000000ff",
+            "code": "storage.critical",
+            "severity": "critical",
+            "state": "active",
+            "subject": None,
+            "params": {"used_percent": 91.0},
+            "raised_at": "2027-01-01T06:25:00Z",
+            "acknowledged_at": None,
+            "acknowledged_by": None,
+            "resolved_at": None,
+        }
+        station_api.documents["alerts"] = [alert]
+
+        await setup.turn()
+
+        [station] = await setup.stations()
+        assert station["report"]["alerts"] == [alert]

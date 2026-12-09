@@ -1,0 +1,406 @@
+<script lang="ts">
+// Console › Station detail (ADR-0047 §2.7, Phase 6): full status, microphones,
+// storage, daily detection timeline, station alerts, and station tokens.
+import { onMount } from "svelte";
+import { call } from "#lib/api/client.ts";
+import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
+import { Query, type QueryState } from "#lib/api/query.svelte.ts";
+import Chart from "#lib/charts/Chart.svelte";
+import type { ChartOption } from "#lib/charts/echarts.ts";
+import EmptyState from "#lib/components/EmptyState.svelte";
+import Facts from "#lib/components/Facts.svelte";
+import Panel from "#lib/components/Panel.svelte";
+import QueryView from "#lib/components/QueryView.svelte";
+import StateDot from "#lib/components/StateDot.svelte";
+import {
+  detectionsToday,
+  formatClockSummary,
+  microphoneNameIn,
+  stateTone,
+  zoneOf,
+} from "#lib/fleet/stations.ts";
+import TokensPanel from "#lib/fleet/TokensPanel.svelte";
+import { fleetWords } from "#lib/fleet/words.ts";
+import { formatBytes } from "#lib/format/bytes.ts";
+import { formatDuration } from "#lib/format/duration.ts";
+import { formatNumber, formatPercent } from "#lib/format/number.ts";
+import { formatDateTime, formatDay, formatRelative } from "#lib/format/time.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import {
+  recordingStateLabel,
+  recordingTone,
+  reportedLabel,
+  stationStateLabel,
+} from "#lib/labels.ts";
+import { m } from "#lib/paraglide/messages.js";
+import AlertList from "#lib/shell/AlertList.svelte";
+import { REFRESH_MS } from "#lib/shell/station.svelte.ts";
+import { cleanupForecast } from "#lib/station/forecast.ts";
+import StorageCard from "#lib/station/StorageCard.svelte";
+import { page } from "$app/state";
+
+const ALERT_LIMIT = 100;
+const TOKEN_LIMIT = 100;
+
+let stationId = $derived(page.params.station_id ?? "");
+
+const stationQuery = new Query<FleetSchemas["FleetStation"]>({ within: REFRESH_MS });
+const timelineQuery = new Query<FleetSchemas["DetectionTimeline"]>({ within: REFRESH_MS });
+const alertsQuery = new Query<FleetSchemas["FleetAlertPage"]>({ within: REFRESH_MS });
+const tokensQuery = new Query<FleetSchemas["StationTokenPage"]>({ within: REFRESH_MS });
+
+let now = $state(new Date());
+const words = fleetWords();
+
+function loadTokens(id: string): void {
+  if (!id) return;
+  void tokensQuery.refresh((signal) =>
+    call(fleetApi.GET("/station-tokens", { params: { query: { limit: TOKEN_LIMIT } }, signal })),
+  );
+}
+
+function load(id: string): void {
+  if (!id) return;
+  now = new Date();
+  void stationQuery.refresh((signal) =>
+    call(fleetApi.GET("/stations/{station_id}", { params: { path: { station_id: id } }, signal })),
+  );
+  void timelineQuery.refresh((signal) =>
+    call(
+      fleetApi.GET("/stations/{station_id}/stats/detections/timeline", {
+        params: { path: { station_id: id }, query: { bucket: "day" } },
+        signal,
+      }),
+    ),
+  );
+  void alertsQuery.refresh((signal) =>
+    call(
+      fleetApi.GET("/alerts", {
+        params: { query: { station_id: [id], limit: ALERT_LIMIT } },
+        signal,
+      }),
+    ),
+  );
+  loadTokens(id);
+}
+
+function reread(): void {
+  if (document.visibilityState === "visible") load(stationId);
+}
+
+onMount(() => {
+  load(stationId);
+  const timer = setInterval(reread, REFRESH_MS);
+  document.addEventListener("visibilitychange", reread);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", reread);
+    stationQuery.abort();
+    timelineQuery.abort();
+    alertsQuery.abort();
+    tokensQuery.abort();
+  };
+});
+
+let currentStation = $derived(stationQuery.data);
+let zone = $derived(currentStation ? (zoneOf(currentStation) ?? "UTC") : "UTC");
+
+function timelineOption(
+  items: FleetSchemas["DetectionTimeline"]["items"],
+  tz: string,
+): ChartOption {
+  return {
+    animation: false,
+    grid: { left: 4, right: 8, top: 12, bottom: 4, containLabel: true },
+    tooltip: { trigger: "item" },
+    xAxis: {
+      type: "category",
+      data: items.map((item) => formatDay(new Date(item.start), i18n.locale, tz)),
+      axisTick: { alignWithLabel: true },
+    },
+    yAxis: { type: "value", minInterval: 1 },
+    series: [
+      {
+        type: "bar",
+        name: m.overview_detections(),
+        data: items.map((item) => item.detection_count),
+        barMaxWidth: 28,
+        emphasis: { focus: "self" },
+      },
+    ],
+  };
+}
+
+function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas["Storage"]> {
+  return { kind: "ok", data: storage };
+}
+</script>
+
+<svelte:head>
+  <title>
+    {i18n.locale &&
+      `${currentStation ? currentStation.name : m.fleet_stations_title()} · Silvasonic ${m.console_name()}`}
+  </title>
+</svelte:head>
+
+<div class="mb-4">
+  <a
+    href="/stations"
+    class="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+    data-testid="fleet-back"
+  >
+    ← {m.fleet_back_to_stations()}
+  </a>
+</div>
+
+{#if stationQuery.state.kind === "problem" && stationQuery.state.problem.status === 404}
+  <EmptyState
+    kind="empty"
+    title={m.fleet_station_not_found_title()}
+    text={m.fleet_station_not_found_text()}
+  />
+{:else}
+  <QueryView state={stationQuery.state} lines={6} {...words}>
+    {#snippet children(station, stale)}
+      {@const report = station.report}
+      {@const silent = station.state === "silent"}
+      {@const past = stale !== null}
+      {@const knownStationZone = zoneOf(station)}
+      {@const clockText = formatClockSummary(station, i18n.locale)}
+      {@const today = detectionsToday(station, now)}
+      {@const forecast =
+        report.storage?.retention_level === "normal" &&
+        report.storage.days_until_cleanup !== null &&
+        report.storage.days_until_cleanup !== undefined
+          ? cleanupForecast(
+              report.storage.days_until_cleanup,
+              report.storage.thresholds.warning_percent,
+              i18n.locale,
+            )
+          : null}
+      {@const resources = report.status?.resources ?? null}
+
+      <div class="space-y-4" data-testid="fleet-station-detail" data-state={station.state}>
+        <header class="flex items-start gap-3">
+          <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2.5" />
+          <div class="min-w-0 flex-1">
+            <h1 class="truncate text-[1.75rem] leading-tight font-semibold">{station.name}</h1>
+            <p class="text-sm text-muted-foreground">
+              {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}:
+              {formatRelative(new Date(station.last_report_at), now, i18n.locale)}
+            </p>
+          </div>
+        </header>
+
+        {#if silent && station.silent_since}
+          <p
+            class="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger-text"
+            data-testid="fleet-detail-silent"
+          >
+            {knownStationZone === null
+              ? m.fleet_silent_since_utc({
+                  time: formatDateTime(new Date(station.silent_since), i18n.locale, "UTC"),
+                })
+              : m.fleet_silent_since({
+                  time: formatDateTime(
+                    new Date(station.silent_since),
+                    i18n.locale,
+                    knownStationZone,
+                  ),
+                  zone: knownStationZone,
+                })}
+          </p>
+        {/if}
+
+        <div class="grid gap-4 lg:grid-cols-2">
+          <Panel title={m.fleet_station_status_title()} follows="now">
+            <div data-testid="fleet-detail-status">
+              <Facts
+                rows={[
+                  {
+                    term: m.fleet_last_contact(),
+                    value: formatDateTime(new Date(station.last_report_at), i18n.locale, zone),
+                  },
+                  {
+                    term: m.fleet_first_contact(),
+                    value: formatDateTime(new Date(station.first_report_at), i18n.locale, zone),
+                  },
+                  { term: m.fleet_clock(), value: clockText },
+                  {
+                    term: m.fleet_detections_today(),
+                    value: today
+                      ? m.fleet_detections_today_count({
+                          detections: formatNumber(today.detections, i18n.locale),
+                          species: formatNumber(today.species, i18n.locale),
+                        })
+                      : null,
+                  },
+                  {
+                    term: m.diagnostics_uptime(),
+                    value:
+                      report.status?.uptime_s !== undefined && report.status?.uptime_s !== null
+                        ? formatDuration(report.status.uptime_s, i18n.locale)
+                        : null,
+                  },
+                  {
+                    term: m.status_upload(),
+                    value:
+                      report.status?.sync?.pending_count !== undefined &&
+                      report.status?.sync?.pending_count !== null
+                        ? m.status_upload_pending({ count: report.status.sync.pending_count })
+                        : null,
+                  },
+                  {
+                    term: m.diagnostics_cpu(),
+                    value:
+                      resources?.cpu_percent !== undefined && resources?.cpu_percent !== null
+                        ? formatPercent(resources.cpu_percent, i18n.locale)
+                        : null,
+                  },
+                  {
+                    term: m.diagnostics_memory(),
+                    value:
+                      resources?.memory_used_bytes !== undefined &&
+                      resources?.memory_used_bytes !== null &&
+                      resources?.memory_total_bytes !== undefined &&
+                      resources?.memory_total_bytes !== null
+                        ? `${formatBytes(resources.memory_used_bytes, i18n.locale)} / ${formatBytes(resources.memory_total_bytes, i18n.locale)}`
+                        : null,
+                  },
+                  {
+                    term: m.diagnostics_temperature(),
+                    value:
+                      resources?.temperature_c !== undefined && resources?.temperature_c !== null
+                        ? `${formatNumber(resources.temperature_c, i18n.locale, 1)} °C`
+                        : null,
+                  },
+                  { term: m.identity_software(), value: report.station.software.version },
+                  { term: m.identity_hardware(), value: report.station.hardware?.model ?? null },
+                  { term: m.identity_timezone(), value: report.station.timezone },
+                ]}
+              />
+            </div>
+          </Panel>
+
+          <Panel title={m.status_microphones()} follows="now">
+            <div data-testid="fleet-detail-microphones">
+              {#if report.microphones && report.microphones.length > 0}
+                <ul class="divide-y text-sm">
+                  {#each report.microphones as microphone (microphone.id)}
+                    {@const activity = microphone.recording}
+                    <li class="flex flex-wrap items-center gap-2 py-2.5">
+                      <StateDot
+                        tone={silent || past || activity.state === "unknown"
+                          ? "unknown"
+                          : recordingTone(activity)}
+                      />
+                      <div class="min-w-0 flex-1">
+                        <p class="truncate font-medium">{microphone.name}</p>
+                        {#if microphone.model}
+                          <p class="truncate text-xs text-muted-foreground">{microphone.model}</p>
+                        {/if}
+                      </div>
+                      <span class="shrink-0 text-muted-foreground">
+                        {reportedLabel(recordingStateLabel(activity.state), silent || past)}{#if activity.last_segment_at}{" · "}{formatRelative(
+                            new Date(activity.last_segment_at),
+                            now,
+                            i18n.locale,
+                          )}{/if}
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
+              {:else if report.microphones === null}
+                <p class="text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
+              {:else}
+                <p class="text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
+              {/if}
+            </div>
+          </Panel>
+        </div>
+
+        <div class="grid gap-4 lg:grid-cols-2">
+          <div data-testid="fleet-detail-storage">
+            {#if report.storage}
+              <StorageCard
+                state={storageState(report.storage)}
+                archived={report.storage.held_for_archive_bytes > 0}
+              />
+              {#if forecast}
+                <p class="mt-2 px-1 text-sm text-muted-foreground">
+                  {m.storage_forecast()}: {forecast}
+                </p>
+              {/if}
+            {:else}
+              <Panel title={m.storage_usage()} follows="now">
+                <p class="text-sm text-muted-foreground">{m.fleet_storage_unreported()}</p>
+              </Panel>
+            {/if}
+          </div>
+
+          <Panel title={m.fleet_timeline_title()} follows="now">
+            <div data-testid="fleet-detail-timeline">
+              <QueryView state={timelineQuery.state} lines={4} {...words}>
+                {#snippet children(timeline)}
+                  {#if timeline.items.length === 0}
+                    <p class="text-sm text-muted-foreground">{m.fleet_timeline_none()}</p>
+                  {:else}
+                    <Chart
+                      option={timelineOption(timeline.items, zone)}
+                      label={m.fleet_timeline_title()}
+                      height={200}
+                    />
+                    <ul class="mt-3 divide-y text-sm" data-testid="fleet-timeline-days">
+                      {#each timeline.items.toReversed() as day (day.start)}
+                        <li class="flex items-baseline justify-between gap-4 py-1.5">
+                          <span class="text-muted-foreground">
+                            {formatDay(new Date(day.start), i18n.locale, zone)}
+                          </span>
+                          <span class="num">
+                            {m.fleet_timeline_detections({
+                              count: formatNumber(day.detection_count, i18n.locale),
+                            })} · {m.fleet_timeline_species({
+                              count: formatNumber(day.species_count, i18n.locale),
+                            })}
+                          </span>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                {/snippet}
+              </QueryView>
+            </div>
+          </Panel>
+        </div>
+
+        <Panel title={m.fleet_station_alerts_title()} follows="now">
+          <div data-testid="fleet-detail-alerts">
+            <QueryView state={alertsQuery.state} lines={2} {...words}>
+              {#snippet children(page)}
+                {#if page.items.length === 0}
+                  <p class="text-sm text-muted-foreground" data-testid="fleet-detail-alerts-none">
+                    {m.notifications_none()}
+                  </p>
+                {:else}
+                  <AlertList
+                    alerts={page.items}
+                    {now}
+                    microphoneName={(id) => microphoneNameIn([station], id)}
+                  />
+                {/if}
+              {/snippet}
+            </QueryView>
+          </div>
+        </Panel>
+
+        <TokensPanel
+          stationId={station.id}
+          stationName={station.name}
+          tokens={tokensQuery.state}
+          {now}
+          onchange={() => loadTokens(station.id)}
+        />
+      </div>
+    {/snippet}
+  </QueryView>
+{/if}

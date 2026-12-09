@@ -6,7 +6,7 @@ from typing import Any
 
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.core.ids import uuid7
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, Text, Uuid
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, Text, Uuid, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -97,6 +97,15 @@ class Alert(Base):
     """A condition the server found, from when it was raised to when it resolved."""
 
     __tablename__ = "alerts"
+    __table_args__ = (
+        Index(
+            "alerts_active_source",
+            "station_id",
+            "source_alert_id",
+            unique=True,
+            sqlite_where=text("resolved_at IS NULL AND source_alert_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     station_id: Mapped[uuid.UUID] = mapped_column(
@@ -114,3 +123,6 @@ class Alert(Base):
     #: When the message for the raise, and for the resolve, left; ``None`` until then.
     raise_notified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     resolve_notified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    #: The station's own ``Alert.id`` (UUIDv5) for a station-reported alert;
+    #: ``None`` for alerts the fleet server judges itself.
+    source_alert_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
