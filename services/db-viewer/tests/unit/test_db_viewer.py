@@ -10,8 +10,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from silvasonic.core.database import create_station_engine, get_db
-from silvasonic.db_viewer.__main__ import TABLES, app
+from silvasonic.core.database import create_station_engine
+from silvasonic.db_viewer.__main__ import TABLES, app, get_db
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -78,7 +78,7 @@ async def client(recordings_db: Path) -> AsyncGenerator[httpx.AsyncClient]:
 @pytest.fixture
 async def station_client(tmp_path: Path) -> AsyncGenerator[httpx.AsyncClient]:
     """Serve the app against an empty database with the real station schema."""
-    async with _serve(create_station_engine(tmp_path / "silvasonic.db")) as ac:
+    async with _serve(create_station_engine(tmp_path / "silvasonic.db", read_only=True)) as ac:
         yield ac
 
 
@@ -128,3 +128,48 @@ class TestStationSchema:
 
         assert response.status_code == 200
         assert "No data found" in response.text
+
+
+@pytest.mark.unit
+class TestReadOnlyQueryEndpoint:
+    """The custom SQL endpoint permits read-only queries and rejects mutations."""
+
+    async def test_select_succeeds(self, client: httpx.AsyncClient) -> None:
+        response = await client.post(
+            "/query/execute",
+            data={"query": "SELECT label FROM recordings ORDER BY id ASC LIMIT 2"},
+        )
+
+        assert response.status_code == 200
+        assert "row-001" in response.text
+        assert "row-002" in response.text
+
+    async def test_explain_succeeds(self, client: httpx.AsyncClient) -> None:
+        response = await client.post(
+            "/query/execute",
+            data={"query": "EXPLAIN QUERY PLAN SELECT * FROM recordings"},
+        )
+
+        assert response.status_code == 200
+        assert "SCAN" in response.text
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "INSERT INTO recordings (label, rank) VALUES ('bad', 0)",
+            "UPDATE recordings SET label = 'bad'",
+            "DELETE FROM recordings",
+            "DROP TABLE recordings",
+            "ALTER TABLE recordings ADD COLUMN bad TEXT",
+            "CREATE TABLE bad (id INTEGER)",
+            "ATTACH DATABASE ':memory:' AS extra",
+            "PRAGMA query_only = OFF",
+        ],
+    )
+    async def test_mutating_query_rejected_with_403(
+        self, client: httpx.AsyncClient, query: str
+    ) -> None:
+        response = await client.post("/query/execute", data={"query": query})
+
+        assert response.status_code == 403
+        assert "Read-only mode" in response.text
