@@ -27,7 +27,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from common import ensure_initialized
+from common import configure_podman_env, ensure_initialized
 from memory_cap import run_capped
 from pipeline import run_pipeline
 from test import cmd_unit
@@ -250,6 +250,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
     """Run a pytest command, parse JUnit XML for skipped tests, return skip count."""
     import xml.etree.ElementTree as ET
 
+    configure_podman_env()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():
