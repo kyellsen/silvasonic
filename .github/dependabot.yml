@@ -1,0 +1,24 @@
+# Dependabot proposes the next release of the actions in .github/workflows
+# once a week, all of them in one pull request.
+#
+# The cooldown holds a release back for a week: a bad or hijacked release is
+# mostly found and yanked within days. It applies to version updates only: a
+# security update, where Dependabot opens one, is not held back by it.
+version: 2
+
+updates:
+  # The actions in .github/workflows, pinned by commit with the release in a
+  # comment; Dependabot moves both. The tool versions the workflow pins
+  # itself (just, hadolint, ansible-lint) are not actions, so it leaves them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]

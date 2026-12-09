@@ -383,3 +383,42 @@ class TestReleaseConsistency:
         monkeypatch.setattr(check, "PROJECT_ROOT", _release(tmp_path, version="0.3.0"))
         with pytest.raises(SystemExit, match="1"):
             check.check_release_consistency()
+
+
+@pytest.mark.unit
+class TestWorkflowAuditStage:
+    """The Workflow Audit stage runs zizmor offline over ``.github/``."""
+
+    def test_included_in_static_stages(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``--static`` includes Workflow Audit and runs zizmor offline."""
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            *,
+            always_run_stages: set[str],
+            **_kwargs: object,
+        ) -> bool:
+            captured["stages"] = dict(all_stages)
+            captured["always_run"] = always_run_stages
+            return True
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--static"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=fake_pipeline),
+        ):
+            check.main()
+
+        stages = captured["stages"]
+        assert isinstance(stages, dict)
+        assert "Workflow Audit" in stages
+        assert "Workflow Audit" in check.ALWAYS_RUN_STAGES
+
+        done = subprocess.CompletedProcess(args=[], returncode=0)
+        with patch("check.subprocess.run", return_value=done) as run:
+            stages["Workflow Audit"]()
+        run.assert_called_once_with(
+            ["uv", "run", "zizmor", "--offline", "--quiet", ".github/"],
+            cwd=check.PROJECT_ROOT,
+        )
