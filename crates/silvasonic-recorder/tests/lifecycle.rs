@@ -3426,6 +3426,10 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
         v.ok && v.errors.is_empty(),
         "R7: verify must pass after restart rescue: {v:#?}"
     );
+    assert_eq!(
+        v.unjournaled_files, 0,
+        "F4/R7: rescued segments from a run that wrote no journal line must be journaled on restart: {v:#?}"
+    );
 }
 
 #[test]
@@ -4189,5 +4193,166 @@ fn f2_blocked_rescue_sync_still_records_pings_watchdog_and_exits_on_sigterm() {
         exit_status.code(),
         Some(0),
         "F2/R7: SIGTERM during blocked rescue sync must exit 0 (took {sig_elapsed:?})"
+    );
+}
+
+#[test]
+fn f4_rescued_orphan_from_prior_run_behind_later_journaled_run_gets_journaled() {
+    use silvasonic_recorder::contracts::{
+        OutputFormatKind, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
+    };
+    use silvasonic_recorder::durable::{init_workspace, set_target_xattr};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use silvasonic_recorder::journal::append_journal_entry;
+    use silvasonic_recorder::sha256::sha256_file;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F400";
+    let serial = "00000000F400";
+    create_fake_usb_card(&sysfs, 0, "1-6.4", "0869", "0389", Some(serial));
+
+    let ws_name = "f4-rescued-run-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+    let sr = 48_000u32;
+
+    // Seed:
+    //  1) An older run `aaaa0001` whose seq 0 was never promoted (e.g. failed fsync before
+    //     a same-workspace reload) and still sits in `.buffer/raw/`.
+    let stem_r1 = "2026-12-09T10-00-00Z_1s_aaaa0001_00000000";
+    let orphan_r1 = ws.join(".buffer/raw/aaaa0001_00000000.part.flac");
+    {
+        let tags = [
+            ("SILVASONIC_RUN_ID", "aaaa0001"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2026-12-09T10:00:00Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&orphan_r1, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        let samples: Vec<i32> = (0..sr as usize)
+            .map(|i| ((i % 2000) as i32) - 1000)
+            .collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+        let _ = set_target_xattr(&orphan_r1, &format!("{stem_r1}.flac"));
+    }
+
+    //  2) A later reloaded run `bbbb0002` that DID write a journal line so `last_run_id`
+    //     in the newest journal is `bbbb0002`, hiding `aaaa0001` from last-run-only completion.
+    let stem_r2 = "2026-12-09T10-00-05Z_1s_bbbb0002_00000000";
+    let p_r2 = ws.join(format!("data/raw/{stem_r2}.flac"));
+    {
+        let tags = [
+            ("SILVASONIC_RUN_ID", "bbbb0002"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2026-12-09T10:00:05Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&p_r2, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        let samples: Vec<i32> = (0..sr as usize)
+            .map(|i| ((i % 3000) as i32) - 1500)
+            .collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_r2.to_string(),
+            run_id: "bbbb0002".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T10:00:05Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: format!("{stem_r2}.flac"),
+                    sample_rate_hz: sr,
+                    channels: 1,
+                    frames: sr as u64,
+                    size_bytes: fs::metadata(&p_r2).unwrap().len(),
+                    sha256: sha256_file(&p_r2).unwrap(),
+                },
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    //  3) An unrelated older unjournaled file `cccc0003` already in `data/raw/` that was NOT
+    //     rescued by this start — must NOT be backfilled (preserves D-1 bound).
+    let stem_legacy = "2026-12-08T09-00-00Z_1s_cccc0003_00000000";
+    let p_legacy = ws.join(format!("data/raw/{stem_legacy}.flac"));
+    {
+        let tags = [
+            ("SILVASONIC_RUN_ID", "cccc0003"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2026-12-08T09:00:00Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&p_legacy, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        let samples: Vec<i32> = (0..sr as usize)
+            .map(|i| ((i % 1000) as i32) - 500)
+            .collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let out = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+        .output()
+        .expect("spawn F4 binary");
+    assert!(
+        out.status.success(),
+        "F4 binary failed: status={:?}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        ws.join(format!("data/raw/{stem_r1}.flac")).is_file(),
+        "F4: orphan from aaaa0001 must be rescued into data/raw/"
+    );
+    let j_2026_12_09 = fs::read_to_string(ws.join("journal/segments-2026-12-09.jsonl")).unwrap();
+    assert!(
+        j_2026_12_09.contains(stem_r1),
+        "F4: rescued orphan {stem_r1} from prior run behind later run bbbb0002 must receive a journal line:\n{j_2026_12_09}"
+    );
+    assert!(
+        !ws.join("journal/segments-2026-12-08.jsonl").exists(),
+        "F4/D-1: unrelated unrescued legacy file cccc0003 must NOT be backfilled into journal"
+    );
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(v.ok && v.errors.is_empty(), "F4: verify must pass: {v:#?}");
+    // Only the 1 intentionally unrescued legacy file `cccc0003` may remain unjournaled.
+    assert_eq!(
+        v.unjournaled_files, 1,
+        "F4: only the 1 unrescued legacy file should be unjournaled (got {v:#?})"
     );
 }
