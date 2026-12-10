@@ -33,7 +33,7 @@ Fetch and verify a green CI commit's release tarball into `.tmp/releases/`:
 python3 scripts/fetch_release.py <commit> --arch arm64
 ```
 
-`scripts/fetch_release.py` refuses any CI run that is not `completed`/`success` and any ambiguous short commit prefix, and verifies `manifest.json` (including required fields and allowed artefact kinds), commit identity, and every artefact's size and SHA-256 digest before placing the tarball in `.tmp/releases/`.
+`scripts/fetch_release.py` refuses any CI run that is not `completed`/`success` and any ambiguous short commit prefix, and verifies `manifest.json` (including required fields and allowed artefact kinds), commit identity, and every artefact's size and SHA-256 digest before placing the tarball in `.tmp/releases/`. Station rollouts always fetch green `main` commits; on pull requests, CI builds the tested PR merge tree while naming the workflow artefact after the PR head SHA (`gh run list --json headSha`).
 
 ---
 
