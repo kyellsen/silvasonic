@@ -639,13 +639,14 @@ class TestLockedDatabaseAtRegistration:
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """No fallback, no hold: the same model is registered once the database answers."""
         service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_registration.side_effect = [LOCKED, None]
 
-        sleep = loop_sleep(service)
+        # Wait #1 is the registration retry; wait #2 (the idle poll) ends the loop
+        wait = loop_wait(service, shutdown_after=2)
         with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
             await service.run()
 
@@ -656,14 +657,17 @@ class TestLockedDatabaseAtRegistration:
             BIRDNET_PLUS_V3_0_10K_BNL,
             BIRDNET_PLUS_V3_0_10K_BNL,
         ]
-        assert sleep.await_args_list[0].args[0] == service.env_settings.DB_RETRY_INTERVAL_S
+        assert wait.await_args_list[0].args == (
+            service._shutdown_event,
+            service.env_settings.DB_RETRY_INTERVAL_S,
+        )
 
     async def test_a_switch_is_not_failed_by_a_locked_database(
         self,
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """The new model is registered after the wait and runs; nothing is marked failed."""
         old, new = MagicMock(name="v24"), MagicMock(name="bnl")
@@ -671,26 +675,28 @@ class TestLockedDatabaseAtRegistration:
         model_registration.side_effect = [None, LOCKED, None]
 
         # The second recording's claim ends the loop; the wait must not
-        sleep = loop_sleep(service, shutdown_after=2)
+        wait = loop_wait(service, shutdown_after=2)
         process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
 
         assert [c.args[2] for c in process.call_args_list] == [old, new]
         assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
         assert service.failed_model is None
-        sleep.assert_awaited_once_with(service.env_settings.DB_RETRY_INTERVAL_S)
+        wait.assert_awaited_once_with(
+            service._shutdown_event, service.env_settings.DB_RETRY_INTERVAL_S
+        )
 
     async def test_a_fault_of_the_code_is_not_retried(
         self,
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """A TypeError is no locked database: the model counts as failed, V2.4 runs."""
         service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_registration.side_effect = [TypeError("model_row() got 3 arguments"), None]
 
-        loop_sleep(service)
+        loop_wait(service)
         with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
             await service.run()
 

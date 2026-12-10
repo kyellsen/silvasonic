@@ -2,17 +2,47 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import ExitStack, asynccontextmanager
 from typing import NoReturn
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from silvasonic.test_utils.loops import loop_sleep as loop_sleep
+from silvasonic.core.service import SilvaService
+from silvasonic.test_utils.loops import LOOP_BUDGET, LoopBudgetExceeded
 from silvasonic.test_utils.loops import stop_soon as stop_soon
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@pytest.fixture
+def loop_wait() -> Iterator[Callable[..., AsyncMock]]:
+    """Replace ``wait_or_shutdown`` in ``birdnet.service`` and end the loop after N waits."""
+    with ExitStack() as stack:
+
+        def install(service: SilvaService, shutdown_after: int = 1) -> AsyncMock:
+            calls = 0
+
+            async def wait(shutdown_event: asyncio.Event, _delay_s: float) -> bool:
+                nonlocal calls
+                calls += 1
+                if calls >= shutdown_after:
+                    service._shutdown_event.set()
+                if calls > LOOP_BUDGET:
+                    raise LoopBudgetExceeded(f"{calls} waits, the loop does not end")
+                return shutdown_event.is_set()
+
+            mock: AsyncMock = stack.enter_context(
+                patch(
+                    "silvasonic.birdnet.service.wait_or_shutdown",
+                    new=AsyncMock(side_effect=wait),
+                )
+            )
+            return mock
+
+        yield install
 
 
 @pytest.fixture(autouse=True)
