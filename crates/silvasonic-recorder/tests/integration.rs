@@ -1435,3 +1435,228 @@ fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
         );
     }
 }
+
+fn parse_unit_directives(content: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('[')
+        {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            map.entry(k.trim().to_string())
+                .or_default()
+                .push(v.trim().to_string());
+        }
+    }
+    map
+}
+
+fn parse_systemd_seconds(val: &str) -> u64 {
+    if let Some(s) = val.strip_suffix('s') {
+        s.parse::<u64>().expect("valid seconds")
+    } else if let Some(m) = val.strip_suffix("min") {
+        m.parse::<u64>().expect("valid minutes") * 60
+    } else {
+        val.parse::<u64>().expect("valid integer seconds")
+    }
+}
+
+#[test]
+fn r4_systemd_unit_enforces_adr0020_limits_watchdog_timing_and_verifies() {
+    let unit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/recorder/silvasonic-recorder@.service");
+    let content = std::fs::read_to_string(&unit_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", unit_path.display()));
+    let dirs = parse_unit_directives(&content);
+
+    // ADR-0020 resource limits & QoS for the Recorder
+    assert_eq!(
+        dirs.get("OOMScoreAdjust")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("-999"),
+        "ADR-0020 requires OOMScoreAdjust=-999 for the Recorder"
+    );
+    assert_eq!(
+        dirs.get("MemoryMax")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("256M"),
+        "ADR-0020 requires MemoryMax=256M for the Recorder"
+    );
+    assert!(
+        dirs.contains_key("MemoryLow") || dirs.contains_key("MemoryMin"),
+        "unit must protect Recorder working set with MemoryLow or MemoryMin"
+    );
+    assert_eq!(
+        dirs.get("CPUWeight")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("1000"),
+        "unit must set high CPUWeight=1000"
+    );
+    assert_eq!(
+        dirs.get("CPUQuota")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("100%"),
+        "ADR-0020 sets Recorder CPU limit to 1.0 core (CPUQuota=100%)"
+    );
+
+    // TimeoutStopSec must exceed full 25 s ring drain + fsync margin
+    let stop_sec = dirs
+        .get("TimeoutStopSec")
+        .and_then(|v| v.last())
+        .map(|s| parse_systemd_seconds(s))
+        .expect("TimeoutStopSec must be set");
+    assert!(
+        stop_sec >= 45,
+        "TimeoutStopSec ({stop_sec}s) must cover draining a 25s ring + fsync cleanly"
+    );
+
+    // Watchdog timing must strictly exceed the full default internal restart back-off sequence
+    // (2 + 4 + 8 + 16 = 30 s for max_restarts=5, base_backoff_s=2.0).
+    let cfg = RecorderConfig::default();
+    let full_backoff_s: f64 = (0..cfg.watchdog_max_restarts.saturating_sub(1))
+        .map(|i| cfg.watchdog_base_backoff_s * 2.0f64.powi(i.min(8) as i32))
+        .sum();
+    let watchdog_sec = dirs
+        .get("WatchdogSec")
+        .and_then(|v| v.last())
+        .map(|s| parse_systemd_seconds(s))
+        .expect("WatchdogSec must be set");
+    assert!(
+        (watchdog_sec as f64) >= full_backoff_s * 2.0,
+        "WatchdogSec ({watchdog_sec}s) must comfortably exceed full back-off ({full_backoff_s}s)"
+    );
+
+    // Host hardening and localhost-only health bind
+    assert_eq!(
+        dirs.get("ProtectClock")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("no")
+    );
+    assert_eq!(
+        dirs.get("MemoryDenyWriteExecute")
+            .and_then(|v| v.last())
+            .map(String::as_str),
+        Some("yes")
+    );
+    assert!(
+        dirs.contains_key("RestrictAddressFamilies"),
+        "unit must restrict address families"
+    );
+    assert!(
+        dirs.contains_key("SystemCallFilter"),
+        "unit must declare SystemCallFilter"
+    );
+    let env_entries = dirs.get("Environment").cloned().unwrap_or_default();
+    assert!(
+        env_entries
+            .iter()
+            .any(|e| e == "SILVASONIC_RECORDER_HOST=127.0.0.1"),
+        "host unit must bind health server to 127.0.0.1, envs={env_entries:?}"
+    );
+
+    // Run `systemd-analyze verify` when the tool is installed on the host.
+    if Command::new("systemd-analyze")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let root = tempfile::tempdir().expect("temp root for systemd-analyze");
+        let unit_dir = root.path().join("etc/systemd/system");
+        let bin_dir = root.path().join("usr/local/bin");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stub_bin = bin_dir.join("silvasonic-recorder");
+        std::fs::write(&stub_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::copy(&unit_path, unit_dir.join("silvasonic-recorder@.service")).unwrap();
+
+        let out = Command::new("systemd-analyze")
+            .arg(format!("--root={}", root.path().display()))
+            .args(["verify", "silvasonic-recorder@test.service"])
+            .output()
+            .expect("run systemd-analyze verify");
+        assert!(
+            out.status.success(),
+            "systemd-analyze verify failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn r4_watchdog_is_fed_by_capture_loop_before_any_segment_promotion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let notify_sock_path = dir.path().join("systemd-notify.sock");
+    let notify_recv = UnixDatagram::bind(&notify_sock_path).expect("bind notify socket");
+    notify_recv.set_nonblocking(true).unwrap();
+
+    // 30 s segment duration -> zero segments will be promoted during a 2.5 s run,
+    // yet capture liveness must already feed WATCHDOG=1 according to WATCHDOG_USEC!
+    let child = Command::new(bin_path())
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("NOTIFY_SOCKET", &notify_sock_path)
+        .env("WATCHDOG_USEC", "1500000") // 1.5 s -> ping every ~0.5 s
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":30}}"#,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn recorder");
+
+    thread::sleep(Duration::from_millis(2_200));
+
+    // Confirm no segment was promoted yet while watchdog pings were expected.
+    let promoted_before_stop = std::fs::read_dir(dir.path().join("data/raw"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(
+        promoted_before_stop, 0,
+        "test requires 0 promotions during the first 2.2s of a 30s segment"
+    );
+
+    let mut before_stop_msgs = Vec::new();
+    let mut buf = [0u8; 128];
+    while let Ok(n) = notify_recv.recv(&mut buf) {
+        before_stop_msgs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait child");
+    assert!(
+        output.status.success(),
+        "expected clean exit 0 on SIGTERM: {:?}",
+        output.status
+    );
+
+    let watchdog_pings = before_stop_msgs
+        .iter()
+        .filter(|m| m.as_str() == "WATCHDOG=1")
+        .count();
+    assert!(
+        watchdog_pings >= 2,
+        "capture-loop liveness must feed WATCHDOG=1 before any promotion (got {watchdog_pings}, msgs={before_stop_msgs:?})"
+    );
+}
