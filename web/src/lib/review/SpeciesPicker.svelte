@@ -32,6 +32,7 @@ let items = $state<Schemas["Species"][]>([]);
 let loading = $state(false);
 let error = $state<string | null>(null);
 let activeIndex = $state(-1);
+let listboxEl = $state<HTMLDivElement | null>(null);
 let controller: AbortController | null = null;
 
 async function fetchSpecies(search: string, locale: string): Promise<void> {
@@ -54,7 +55,7 @@ async function fetchSpecies(search: string, locale: string): Promise<void> {
       signal: current.signal,
     }),
   );
-  if (controller !== current) return;
+  if (current.signal.aborted || controller !== current) return;
   loading = false;
   if (result.kind === "ok") {
     items = result.data.items;
@@ -87,15 +88,31 @@ function pick(species: Schemas["Species"]): void {
   onpick?.(species);
 }
 
+function scrollActiveIntoView(): void {
+  const active = activeIndex >= 0 ? items[activeIndex] : undefined;
+  if (!active || !listboxEl) return;
+  const option = listboxEl.querySelector(`[data-species-id="${CSS.escape(active.id)}"]`);
+  if (!(option instanceof HTMLElement)) return;
+  const top = option.offsetTop;
+  const bottom = top + option.offsetHeight;
+  if (top < listboxEl.scrollTop) {
+    listboxEl.scrollTop = top;
+  } else if (bottom > listboxEl.scrollTop + listboxEl.clientHeight) {
+    listboxEl.scrollTop = bottom - listboxEl.clientHeight;
+  }
+}
+
 function handleKeydown(event: KeyboardEvent): void {
   if (event.key === "ArrowDown") {
     if (items.length === 0) return;
     event.preventDefault();
     activeIndex = (activeIndex + 1) % items.length;
+    scrollActiveIntoView();
   } else if (event.key === "ArrowUp") {
     if (items.length === 0) return;
     event.preventDefault();
     activeIndex = activeIndex <= 0 ? items.length - 1 : activeIndex - 1;
+    scrollActiveIntoView();
   } else if (event.key === "Enter") {
     const active = activeIndex >= 0 ? items[activeIndex] : undefined;
     if (!active) return;
@@ -108,6 +125,7 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
+let listboxOpen = $derived(!error && items.length > 0);
 let activeOptionId = $derived.by(() => {
   const active = activeIndex >= 0 ? items[activeIndex] : undefined;
   return active ? `species-opt-${active.id}` : undefined;
@@ -125,9 +143,9 @@ let activeOptionId = $derived.by(() => {
       <input
         type="search"
         role="combobox"
-        aria-expanded="true"
-        aria-controls={listId}
-        aria-activedescendant={activeOptionId}
+        aria-expanded={listboxOpen}
+        aria-controls={listboxOpen ? listId : undefined}
+        aria-activedescendant={listboxOpen ? activeOptionId : undefined}
         aria-autocomplete="list"
         placeholder={m.review_species_placeholder()}
         value={query}
@@ -150,10 +168,11 @@ let activeOptionId = $derived.by(() => {
     </p>
   {:else}
     <div
+      bind:this={listboxEl}
       id={listId}
       role="listbox"
       aria-label={m.review_species_label()}
-      class="max-h-52 divide-y overflow-y-auto rounded-md border border-border bg-background"
+      class="relative max-h-52 divide-y overflow-y-auto rounded-md border border-border bg-background"
       data-testid="review-species-options"
     >
       {#each items as species, index (species.id)}
