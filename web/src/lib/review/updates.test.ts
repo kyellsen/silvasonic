@@ -1,0 +1,151 @@
+import { render } from "svelte/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api, type Schemas } from "#lib/api/client.ts";
+
+vi.mock("$app/state", () => ({
+  page: { url: new URL("http://localhost/?range=season") },
+}));
+
+import DetectionRow from "#lib/components/DetectionRow.svelte";
+import DetectionDetails from "#lib/inspector/DetectionDetails.svelte";
+import { rememberSpecies, resolveSpeciesName } from "./updates.svelte.ts";
+
+function detectionOf(
+  overrides: Pick<Schemas["Detection"], "species_id" | "common_name" | "scientific_name">,
+): Schemas["Detection"] {
+  return {
+    id: "01a2474c-8612-7001-b141-d70eea16cea9",
+    recording_id: "01a24749-582f-7f63-b000-e1958140dca4",
+    microphone_id: "01a24748-a3ed-7e11-8048-b9c8d01814e4",
+    analyzer: "birdnet",
+    started_at: "2026-05-06T11:49:30.500000Z",
+    ended_at: "2026-05-06T11:49:33.500000Z",
+    offset_s: 0,
+    confidence: 0.75,
+    clock_synced: true,
+    clip_url: null,
+    model_version: "v3.0",
+    details: {},
+    review: {
+      state: "unreviewed",
+      corrected_species_id: null,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    },
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("species name resolution and detection display", () => {
+  it("renders a sound class detection upright in row and details even when the name cache is empty", () => {
+    const detection = detectionOf({
+      species_id: "engine-uncached",
+      common_name: "Engine",
+      scientific_name: "Engine",
+    });
+    const row = render(DetectionRow, { props: { detection } }).body;
+    expect(row).toContain(">Engine</span>");
+    expect(row).not.toContain('class="italic">Engine</span>');
+
+    const details = render(DetectionDetails, { props: { detection } }).body;
+    expect(details).toContain(">Engine</h3>");
+    expect(details).not.toMatch(/<h3[^>]*\bitalic\b[^>]*>Engine<\/h3>/);
+  });
+
+  it("renders a scientific-only biological species in italics once its category is cached, while sound classes stay upright", () => {
+    rememberSpecies(
+      [
+        {
+          id: "gryllus-cached",
+          common_name: "Gryllus campestris",
+          scientific_name: "Gryllus campestris",
+          category: "insect",
+        },
+        {
+          id: "engine-cached",
+          common_name: "Engine",
+          scientific_name: "Engine",
+          category: "environment",
+        },
+      ],
+      "en",
+    );
+
+    const insect = detectionOf({
+      species_id: "gryllus-cached",
+      common_name: "Gryllus campestris",
+      scientific_name: "Gryllus campestris",
+    });
+    expect(render(DetectionRow, { props: { detection: insect } }).body).toContain(
+      'class="italic">Gryllus campestris</span>',
+    );
+    expect(render(DetectionDetails, { props: { detection: insect } }).body).toMatch(
+      /<h3[^>]*\bitalic\b[^>]*>Gryllus campestris<\/h3>/,
+    );
+
+    const sound = detectionOf({
+      species_id: "engine-cached",
+      common_name: "Engine",
+      scientific_name: "Engine",
+    });
+    expect(render(DetectionRow, { props: { detection: sound } }).body).not.toContain(
+      'class="italic">Engine</span>',
+    );
+    expect(render(DetectionDetails, { props: { detection: sound } }).body).not.toMatch(
+      /<h3[^>]*\bitalic\b[^>]*>Engine<\/h3>/,
+    );
+  });
+
+  it("deduplicates concurrent resolveSpeciesName calls and keeps the request alive if one waiter aborts", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let fetchAborted = false;
+    const spy = vi.spyOn(api, "GET").mockImplementation((async (
+      _path: unknown,
+      init?: { signal?: AbortSignal },
+    ) => {
+      const signal = init?.signal;
+      let thisAborted = false;
+      signal?.addEventListener("abort", () => {
+        thisAborted = true;
+        fetchAborted = true;
+      });
+      await gate;
+      if (thisAborted) throw new DOMException("Aborted", "AbortError");
+      return {
+        data: {
+          id: "dedupe-engine",
+          common_name: "Engine",
+          scientific_name: "Engine",
+          category: "environment",
+        } as Schemas["Species"],
+        response: new Response(null, { status: 200 }),
+      };
+    }) as typeof api.GET);
+
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+    const first = resolveSpeciesName("dedupe-engine", "en", firstController.signal);
+    const second = resolveSpeciesName("dedupe-engine", "en", secondController.signal);
+
+    firstController.abort();
+    release();
+
+    expect(await first).toBeNull();
+    expect(await second).toEqual({
+      id: "dedupe-engine",
+      common_name: "Engine",
+      scientific_name: "Engine",
+      category: "environment",
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(fetchAborted).toBe(false);
+  });
+});
