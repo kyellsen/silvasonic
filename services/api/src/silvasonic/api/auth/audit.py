@@ -7,19 +7,27 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.core.database.models.auth import AuditLog
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: Substrings of field names that must never be persisted in ``audit_log.changes``.
+#: Extra auth-specific key substrings beyond :func:`silvasonic.api.redaction.is_secret_key`.
 _SECRET_KEYS = ("password", "secret", "token", "setup_code", "hash")
 
-#: Exact boolean/integer counter keys allowed through despite matching ``_SECRET_KEYS``.
+#: Exact boolean/integer counter keys allowed through despite matching secret-key rules.
 _SAFE_METADATA_KEYS = frozenset({"tokens_revoked", "sessions_revoked", "password_reset"})
 
 
+def _is_audit_secret_key(key: str) -> bool:
+    lowered = key.lower()
+    return is_secret_key(key) or any(marker in lowered for marker in _SECRET_KEYS)
+
+
 def _sanitize_value(value: Any) -> Any:
+    if is_encrypted(value):
+        return "[redacted]"
     if isinstance(value, dict):
         return sanitize_changes(value)
     if isinstance(value, list):
@@ -30,14 +38,14 @@ def _sanitize_value(value: Any) -> Any:
 
 
 def sanitize_changes(changes: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a copy of *changes* with every secret-named key redacted recursively."""
+    """Return a copy of *changes* with secret keys and ``enc:`` values redacted recursively."""
     if changes is None:
         return None
     sanitized: dict[str, Any] = {}
     for key, value in changes.items():
         if key in _SAFE_METADATA_KEYS and isinstance(value, bool | int):
             sanitized[key] = value
-        elif any(marker in key.lower() for marker in _SECRET_KEYS):
+        elif _is_audit_secret_key(key):
             sanitized[key] = "[redacted]"
         else:
             sanitized[key] = _sanitize_value(value)
