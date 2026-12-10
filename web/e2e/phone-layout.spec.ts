@@ -39,10 +39,16 @@ async function auditTouchTargets(page: Page, minPx = MIN_HIT_PX): Promise<string
       ) {
         continue;
       }
-      if (el.classList.contains("sr-only")) continue;
+      const srOnly = el.classList.contains("sr-only");
+      const labelledInput =
+        el instanceof HTMLInputElement &&
+        (el.type === "checkbox" || el.type === "radio") &&
+        el.labels !== null &&
+        el.labels.length > 0;
+      if (srOnly && !labelledInput) continue;
 
       const rect = el.getBoundingClientRect();
-      if (rect.width <= 2 && rect.height <= 2) continue;
+      if (!labelledInput && rect.width <= 2 && rect.height <= 2) continue;
 
       // Links inside running text are exempt.
       if (el.tagName === "A" && style.display === "inline" && el.parentElement) {
@@ -54,31 +60,35 @@ async function auditTouchTargets(page: Page, minPx = MIN_HIT_PX): Promise<string
         if (siblingText.length > 0) continue;
       }
 
-      let effW = rect.width;
-      let effH = rect.height;
+      let effW = srOnly ? 0 : rect.width;
+      let effH = srOnly ? 0 : rect.height;
 
       // Include expanded hit area from ::before / ::after pseudo-elements.
-      for (const pseudo of ["::after", "::before"] as const) {
-        const ps = getComputedStyle(el, pseudo);
-        if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
-          const pw = Number.parseFloat(ps.width);
-          const ph = Number.parseFloat(ps.height);
-          if (!Number.isNaN(pw) && pw > effW) effW = pw;
-          if (!Number.isNaN(ph) && ph > effH) effH = ph;
+      if (!srOnly) {
+        for (const pseudo of ["::after", "::before"] as const) {
+          const ps = getComputedStyle(el, pseudo);
+          if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
+            const pw = Number.parseFloat(ps.width);
+            const ph = Number.parseFloat(ps.height);
+            if (!Number.isNaN(pw) && pw > effW) effW = pw;
+            if (!Number.isNaN(ph) && ph > effH) effH = ph;
+          }
         }
       }
 
       // Checkboxes and radios wrapped in a visible <label> share the label's hit area.
-      if (
-        el instanceof HTMLInputElement &&
-        (el.type === "checkbox" || el.type === "radio") &&
-        el.labels
-      ) {
+      if (labelledInput && el.labels) {
+        let visibleLabel = false;
         for (const label of el.labels) {
+          const ls = getComputedStyle(label);
+          if (ls.display === "none" || ls.visibility === "hidden") continue;
           const lr = label.getBoundingClientRect();
+          if (lr.width <= 0 || lr.height <= 0) continue;
+          visibleLabel = true;
           if (lr.width > effW) effW = lr.width;
           if (lr.height > effH) effH = lr.height;
         }
+        if (srOnly && !visibleLabel) continue;
       }
 
       if (effW < threshold || effH < threshold) {
@@ -86,9 +96,14 @@ async function auditTouchTargets(page: Page, minPx = MIN_HIT_PX): Promise<string
         const role = el.getAttribute("role");
         const testid = el.getAttribute("data-testid");
         const labelledBy = el.getAttribute("aria-labelledby");
+        const labelText =
+          labelledInput && el.labels
+            ? [...el.labels].map((label) => label.textContent ?? "").join(" ")
+            : "";
         const name = (
           el.getAttribute("aria-label") ||
           (labelledBy ? (document.getElementById(labelledBy)?.textContent ?? "") : "") ||
+          labelText ||
           el.textContent ||
           ""
         )
@@ -495,7 +510,8 @@ test.describe("phone layout invariants (de)", () => {
         return Math.round(grid?.parentElement?.scrollLeft ?? -1);
       });
 
-    expect(await readScrollLeft()).toBeGreaterThan(0);
+    const initialScroll = await readScrollLeft();
+    expect(initialScroll).toBeGreaterThan(0);
 
     // User scrolls left to inspect morning hours; 30 s station refresh must not yank it back.
     await page.evaluate(() => {
@@ -539,22 +555,55 @@ test.describe("phone layout invariants (de)", () => {
       0,
     );
 
-    // Switching to another time range still applies initial scroll for the new range.
+    // Switching to another time range in-place (without remounting CoverageCard)
+    // still applies initial scroll for the new range and again when switching back.
     await page.unroute("**/api/v1/microphones*");
-    await page.route("**/api/v1/stats/recordings/coverage*", (route) =>
-      route.fulfill({
+    await page.route("**/api/v1/stats/recordings/coverage*", (route) => {
+      const url = new URL(route.request().url());
+      const body =
+        url.searchParams.get("bucket") === "day"
+          ? recorded.coverage.season
+          : recorded.coverage.today;
+      return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(recorded.coverage.season),
-      }),
-    );
-    await page.goto("/timeline?range=season");
-    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+        body: JSON.stringify(body),
+      });
+    });
+
+    await page.getByTestId("range-chip").click();
+    await expect(page.getByTestId("range-panel")).toBeVisible();
+    await page.getByTestId("range-panel").getByRole("radio").last().click();
+    await expect(page).toHaveURL(/range=season/);
+    await expect(
+      page
+        .getByTestId("coverage-grid")
+        .locator('[data-testid="coverage-row"]')
+        .first()
+        .locator("button"),
+    ).toHaveCount(280);
+    await settleLayout(page);
+    const seasonScroll = await readScrollLeft();
+    expect(
+      seasonScroll,
+      "In-place switch to season should position initial scroll at its newest end",
+    ).toBeGreaterThan(initialScroll);
+
+    await page.getByTestId("range-chip").click();
+    await expect(page.getByTestId("range-panel")).toBeVisible();
+    await page.getByTestId("range-panel").getByRole("radio").first().click();
+    await expect(
+      page
+        .getByTestId("coverage-grid")
+        .locator('[data-testid="coverage-row"]')
+        .first()
+        .locator("button"),
+    ).toHaveCount(24);
     await settleLayout(page);
     expect(
       await readScrollLeft(),
-      "Switching to a new range should position initial scroll at its newest end",
-    ).toBeGreaterThan(0);
+      "In-place switch back to today should restore initial scroll on the current hour",
+    ).toBe(initialScroll);
   });
 
   test("T-3: desktop long-range timeline renders no phone scroll-fade overlays", async ({
@@ -974,12 +1023,38 @@ test.describe("phone layout invariants (en dark)", () => {
     await expect(page.getByTestId("coverage-grid")).toBeVisible();
     await settleLayout(page);
 
-    const isDark = await page.evaluate(
-      () =>
-        document.documentElement.classList.contains("dark") ||
-        matchMedia("(prefers-color-scheme: dark)").matches,
-    );
-    expect(isDark).toBe(true);
+    const darkSurface = await page.evaluate(() => {
+      const sampleLuminance = (color: string): number => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return 1;
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r = 255, g = 255, b = 255] = ctx.getImageData(0, 0, 1, 1).data;
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      };
+      const bodyBg = getComputedStyle(document.body).backgroundColor;
+      const card = document
+        .querySelector<HTMLElement>('[data-testid="coverage-grid"]')
+        ?.closest("section");
+      const cardBg = card ? getComputedStyle(card).backgroundColor : bodyBg;
+      return {
+        bodyBg,
+        cardBg,
+        bodyLum: sampleLuminance(bodyBg),
+        cardLum: sampleLuminance(cardBg),
+      };
+    });
+    expect(
+      darkSurface.bodyLum,
+      `Expected dark computed body surface (${darkSurface.bodyBg})`,
+    ).toBeLessThan(0.25);
+    expect(
+      darkSurface.cardLum,
+      `Expected dark computed card surface (${darkSurface.cardBg})`,
+    ).toBeLessThan(0.3);
 
     if (phone) {
       const cov = await page.evaluate(() => {
