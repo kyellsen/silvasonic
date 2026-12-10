@@ -441,12 +441,22 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
             {someSelected}
             running={bulkRunning}
             progress={bulkProgress}
-            notice={bulkNotice}
             ontoggleall={toggleSelectAll}
             onconfirm={() => requestBulk("confirm")}
             onreject={() => requestBulk("reject")}
             onclear={clearSelection}
           />
+        {/if}
+        {#if bulkNotice}
+          <p
+            class="mb-3 text-sm {bulkNotice.tone === 'error'
+              ? 'text-danger-text'
+              : 'text-muted-foreground'}"
+            role={bulkNotice.tone === "error" ? "alert" : "status"}
+            data-testid="bulk-review-status"
+          >
+            {bulkNotice.text}
+          </p>
         {/if}
         <ul
           class="-mx-2 divide-y transition-opacity aria-busy:opacity-60"

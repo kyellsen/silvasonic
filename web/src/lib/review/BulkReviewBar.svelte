@@ -20,7 +20,6 @@ let {
   someSelected,
   running,
   progress,
-  notice,
   ontoggleall,
   onconfirm,
   onreject,
@@ -32,7 +31,6 @@ let {
   someSelected: boolean;
   running: boolean;
   progress: BulkProgress | null;
-  notice: BulkNotice | null;
   ontoggleall: () => void;
   onconfirm: () => void;
   onreject: () => void;
@@ -118,16 +116,6 @@ $effect(() => {
       data-testid="bulk-review-progress"
     >
       {m.review_bulk_progress({ done: String(progress.done), total: String(progress.total) })}
-    </p>
-  {/if}
-
-  {#if notice}
-    <p
-      class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
-      role={notice.tone === "error" ? "alert" : "status"}
-      data-testid="bulk-review-status"
-    >
-      {notice.text}
     </p>
   {/if}
 </div>
