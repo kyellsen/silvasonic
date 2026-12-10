@@ -188,9 +188,16 @@ class EnrichmentTask:
         return cls(analyzers=analyzers, poll_interval_s=poll_interval_s)
 
     @property
-    def pending(self) -> tuple[QueueKey, ...]:
-        """The queued labels (or ``(analyzer, label)`` pairs in multi-analyzer mode)."""
-        return tuple(self._pending)
+    def pending(self) -> tuple[str, ...]:
+        """The queued labels, in order."""
+        return tuple(key[1] if isinstance(key, tuple) else key for key in self._pending)
+
+    @property
+    def pending_items(self) -> tuple[tuple[str, str], ...]:
+        """The queued ``(analyzer, label)`` pairs, in order."""
+        return tuple(
+            key if isinstance(key, tuple) else (self._analyzer or "", key) for key in self._pending
+        )
 
     @property
     def running(self) -> bool:
