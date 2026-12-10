@@ -1595,4 +1595,112 @@ mod tests {
             .expect("promote after recovery");
         assert!(out5.durable, "must recover to durable once disk answers");
     }
+
+    #[test]
+    fn f6_second_collision_preserves_both_and_failed_collision_move_keeps_original() {
+        use crate::ffi_flac::FlacEncoder;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        let target_name = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000003.flac";
+        fs::write(data_raw.join(target_name), b"original-segment").unwrap();
+
+        let write_tagged_flac = |path: &Path, sample_val: i32| {
+            let tags = [
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                ("SILVASONIC_SEQ", "3"),
+                ("SILVASONIC_STARTED_AT", "2025-12-09T20:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ];
+            let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 4_096, &tags).unwrap();
+            enc.write_interleaved(&vec![sample_val; 4_096]).unwrap();
+            enc.finish().unwrap();
+        };
+
+        // First colliding orphan -> preserved as `.collision`
+        let part = buf_raw.join("1a2b3c4d_00000003.part.flac");
+        write_tagged_flac(&part, 1111);
+        let first_bytes = fs::read(&part).unwrap();
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        // Second colliding orphan with the exact same `.part.flac` filename ->
+        // must be saved under a distinct `.collision` name, NEVER overwriting the first!
+        write_tagged_flac(&part, 2222);
+        let second_bytes = fs::read(&part).unwrap();
+        assert_ne!(first_bytes, second_bytes);
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        let collision_files: Vec<PathBuf> = fs::read_dir(&buf_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().ends_with(".collision"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            collision_files.len(),
+            2,
+            "both colliding orphans must survive with distinct names, got {collision_files:?}"
+        );
+        let contents: Vec<Vec<u8>> = collision_files
+            .iter()
+            .map(|p| fs::read(p).unwrap())
+            .collect();
+        assert!(
+            contents.contains(&first_bytes),
+            "first collision audio (1111) was overwritten!"
+        );
+        assert!(
+            contents.contains(&second_bytes),
+            "second collision audio (2222) was lost!"
+        );
+
+        // Failed collision move must NOT delete `orig_path`:
+        let existing_dst = "2025-12-09T20-00-10Z_10s_1a2b3c4d_00000004.flac";
+        fs::write(data_raw.join(existing_dst), b"already-there").unwrap();
+        let src_tmp = buf_raw.join("reencoded_0004.tmp");
+        fs::write(&src_tmp, b"reencoded-audio").unwrap();
+        let orig = buf_raw.join("1a2b3c4d_00000004.part.flac");
+        fs::write(&orig, b"precious-original-audio").unwrap();
+        // Blocking the `.collision` path with a directory makes `fs::rename(file, dir)` fail
+        // with EISDIR on the old code, which then still unlinked `orig`!
+        let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
+        fs::create_dir_all(&blocker_dir).unwrap();
+        promote_or_preserve_collision(
+            &src_tmp,
+            &orig,
+            &data_raw,
+            "raw",
+            "1a2b3c4d_00000004.part.flac",
+            existing_dst,
+            true,
+        );
+        // Either `src_tmp` was saved safely under a unique `.collision` name (e.g. `.1.collision`)
+        // OR `orig` itself survived untouched — audio must NEVER vanish!
+        let saved_other_collision = fs::read_dir(&buf_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .any(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .map(|n| {
+                            let s = n.to_string_lossy();
+                            s.starts_with("1a2b3c4d_00000004.part.flac.")
+                                && s.ends_with(".collision")
+                        })
+                        .unwrap_or(false)
+            });
+        assert!(
+            orig.is_file() || saved_other_collision,
+            "audio vanished when .collision path was blocked!"
+        );
+    }
 }
