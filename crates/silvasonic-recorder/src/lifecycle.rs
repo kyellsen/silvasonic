@@ -17,7 +17,9 @@ use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
     EXIT_WRITE_FAILED,
 };
-use crate::health::{collect_proc_only_resources, sd_notify, ResourceCollector};
+use crate::health::{
+    collect_proc_only_resources, sd_notify, sd_watchdog_ping_interval, ResourceCollector,
+};
 use crate::journal::{complete_last_run_journal_counted, JournalOpenCounts};
 use crate::logging;
 use crate::pipeline::{run_pipeline_session_with_opened, OnCaptureStarted, PipelineOutcome};
@@ -40,7 +42,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const STANDBY_WATCHDOG_USEC: u64 = 60_000_000;
-const STANDBY_WATCHDOG_PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Arguments for `silvasonic-recorder run`.
 #[derive(Debug, Clone)]
@@ -310,6 +311,8 @@ pub fn run_lifecycle_with_hooks(
     };
 
     let poll_interval = Duration::from_millis(opts.test_opts.poll_interval_ms);
+    let standby_wd_ping_interval = sd_watchdog_ping_interval();
+    let standby_sleep = poll_interval.min(standby_wd_ping_interval);
     let (sysfs_root, strict_alsa_sysfs) = match &opts.test_opts.sysfs_root {
         Some(p) => (p.clone(), true),
         None => (PathBuf::from("/sys"), !opts.test_opts.mock_source),
@@ -339,7 +342,7 @@ pub fn run_lifecycle_with_hooks(
                 sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
                 in_standby_wd = true;
             }
-            if last_standby_wd_ping.elapsed() >= STANDBY_WATCHDOG_PING_INTERVAL {
+            if last_standby_wd_ping.elapsed() >= standby_wd_ping_interval {
                 sd_notify("WATCHDOG=1");
                 last_standby_wd_ping = Instant::now();
             }
@@ -360,7 +363,7 @@ pub fn run_lifecycle_with_hooks(
                         &resources,
                         false,
                     );
-                    sleep_interruptible(poll_interval, &global_stop);
+                    sleep_interruptible(standby_sleep, &global_stop);
                     continue;
                 }
                 ConfigPoll::Rejected { error } => {
@@ -373,7 +376,7 @@ pub fn run_lifecycle_with_hooks(
                         &resources,
                         false,
                     );
-                    sleep_interruptible(poll_interval, &global_stop);
+                    sleep_interruptible(standby_sleep, &global_stop);
                     continue;
                 }
                 ConfigPoll::Valid { hash, doc } => (false, hash, doc),
@@ -402,7 +405,7 @@ pub fn run_lifecycle_with_hooks(
                     &resources,
                     false,
                 );
-                sleep_interruptible(poll_interval, &global_stop);
+                sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
         };
@@ -426,7 +429,7 @@ pub fn run_lifecycle_with_hooks(
                     &resources,
                     false,
                 );
-                sleep_interruptible(poll_interval, &global_stop);
+                sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
         };
@@ -464,7 +467,7 @@ pub fn run_lifecycle_with_hooks(
                     &resources,
                     false,
                 );
-                sleep_interruptible(poll_interval, &global_stop);
+                sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
             Err(CaptureError::DeviceRemoved(msg)) => {
@@ -482,7 +485,7 @@ pub fn run_lifecycle_with_hooks(
                     &resources,
                     false,
                 );
-                sleep_interruptible(poll_interval, &global_stop);
+                sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
             Err(CaptureError::Fatal(msg)) => {

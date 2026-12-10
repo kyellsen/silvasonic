@@ -60,7 +60,8 @@ pub fn watchdog_ping_interval_for(watchdog_timeout: Duration) -> Duration {
 }
 
 /// Recommended `WATCHDOG=1` ping interval derived from systemd's `WATCHDOG_USEC`
-/// (`WATCHDOG_USEC / 3`, bounded to `[200ms, 10s]`; defaults to `500ms` when unset).
+/// (`WATCHDOG_USEC / 3`, bounded to `[200ms, 10s]`; defaults to `10s` when unset, matching
+/// the 60 s standby watchdog timeout).
 pub fn sd_watchdog_ping_interval() -> Duration {
     match env::var("WATCHDOG_USEC")
         .ok()
@@ -68,7 +69,7 @@ pub fn sd_watchdog_ping_interval() -> Duration {
         .filter(|&us| us > 0)
     {
         Some(usec) => watchdog_ping_interval_for(Duration::from_micros(usec)),
-        None => Duration::from_millis(500),
+        None => Duration::from_secs(10),
     }
 }
 
