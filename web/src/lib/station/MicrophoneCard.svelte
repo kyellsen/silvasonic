@@ -55,11 +55,11 @@ let facts = $derived(
   onclick={onselect}
   data-testid="microphone-card"
 >
-  <span class="flex items-start gap-3">
+  <span class="flex w-full min-w-0 items-start gap-3">
     <span class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted">
       <Mic class="size-5 text-muted-foreground" aria-hidden="true" />
     </span>
-    <span class="min-w-0 flex-1">
+    <span class="w-0 min-w-0 flex-1">
       <span class="block truncate text-base font-semibold">{microphone.name}</span>
       <span class="num block truncate text-sm text-muted-foreground">{facts.join(" · ")}</span>
     </span>
