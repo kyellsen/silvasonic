@@ -82,6 +82,13 @@
     min-height: 2.75rem;
   }
 
+  /* Horizontal nav-strip links (e.g. Discover groups/tabs, Station tabs) keep
+     at least a 44 px tap width on coarse pointers. */
+  nav > a[href]:not(.sr-only) {
+    min-width: 2.75rem;
+    justify-content: center;
+  }
+
   /* Switches and segmented radios keep their visual track while expanding the tap hit box. */
   [role="switch"],
   [role="radio"] {
