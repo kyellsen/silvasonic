@@ -332,11 +332,23 @@ class TestPasswordPolicy:
         assert exc.value.errors is not None
         assert exc.value.errors[0].code == "password_too_weak"
 
-    def test_repeated_single_char_refused(self) -> None:
-        """Trivial single-character repetition is refused."""
+    @pytest.mark.parametrize(
+        "repeated",
+        [
+            "a" * 16,
+            " " + "a" * 16 + " ",
+            "a" * 15 + "A",
+            " " * 16,
+        ],
+    )
+    def test_repeated_single_char_refused(self, repeated: str) -> None:
+        """Trivial single-character repetition is refused even if padded or mixed-case."""
         with pytest.raises(ApiError) as exc:
-            crypto.validate_password_policy("a" * 16)
+            crypto.validate_password_policy(repeated)
         assert exc.value.status == 422
+        assert exc.value.code == "validation_failed"
+        assert exc.value.errors is not None
+        assert exc.value.errors[0].code == "password_too_weak"
 
     def test_password_matching_username_refused(self) -> None:
         """A password identical to the username is refused."""
