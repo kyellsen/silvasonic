@@ -299,7 +299,8 @@ test("the station detail page shows status, microphones, storage, timeline, aler
   await expect(page.getByTestId("fleet-detail-microphones")).toContainText(
     recorded.microphones.items[0]?.name ?? "",
   );
-  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Storage usage");
+  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Usage");
+  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Retention level");
   await expect(page.getByTestId("fleet-timeline-days")).toContainText("47 detections");
   await expect(page.getByTestId("fleet-detail-alerts")).toBeVisible();
 

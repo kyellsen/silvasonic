@@ -50,6 +50,7 @@ const alertsQuery = new Query<FleetSchemas["FleetAlertPage"]>({ within: REFRESH_
 const tokensQuery = new Query<FleetSchemas["StationTokenPage"]>({ within: REFRESH_MS });
 
 let now = $state(new Date());
+let stationNotFound = $state(false);
 const words = fleetWords();
 
 function loadTokens(id: string): void {
@@ -62,9 +63,18 @@ function loadTokens(id: string): void {
 function load(id: string): void {
   if (!id) return;
   now = new Date();
-  void stationQuery.refresh((signal) =>
-    call(fleetApi.GET("/stations/{station_id}", { params: { path: { station_id: id } }, signal })),
-  );
+  void stationQuery.refresh(async (signal) => {
+    const result = await call(
+      fleetApi.GET("/stations/{station_id}", { params: { path: { station_id: id } }, signal }),
+    );
+    if (!signal.aborted && id === stationId) {
+      stationNotFound =
+        result.kind === "problem" &&
+        result.problem.status === 404 &&
+        result.problem.code !== "module_unavailable";
+    }
+    return result;
+  });
   void timelineQuery.refresh((signal) =>
     call(
       fleetApi.GET("/stations/{station_id}/stats/detections/timeline", {
@@ -87,6 +97,7 @@ function load(id: string): void {
 $effect(() => {
   const id = stationId;
   if (!id) return;
+  stationNotFound = false;
   untrack(() => load(id));
   const reread = (): void => {
     if (document.visibilityState === "visible") load(id);
@@ -154,7 +165,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
   </a>
 </div>
 
-{#if stationQuery.state.kind === "problem" && stationQuery.state.problem.status === 404}
+{#if stationNotFound && stationQuery.state.kind === "unavailable"}
   <EmptyState
     kind="empty"
     title={m.fleet_station_not_found_title()}
