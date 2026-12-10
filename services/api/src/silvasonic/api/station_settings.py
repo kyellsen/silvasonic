@@ -54,23 +54,22 @@ def validate_station_update(
     pointer_prefix: str = "",
 ) -> v1.StationUpdate:
     """Validate a station merge patch with the exact rules of ``PATCH /station``."""
-    raw: dict[str, Any]
     if isinstance(update, v1.StationUpdate):
-        raw = update.model_dump(include=update.model_fields_set)
+        validated = update
     else:
-        raw = dict(update)
-
-    try:
-        validated = v1.StationUpdate.model_validate(raw)
-    except ValidationError as exc:
-        prefix = tuple(part for part in pointer_prefix.strip("/").split("/") if part)
-        prefixed = [{**err, "loc": ("body", *prefix, *err.get("loc", ()))} for err in exc.errors()]
-        raise ApiError(
-            422,
-            "validation_failed",
-            "The request has an invalid parameter.",
-            errors=field_errors(prefixed),
-        ) from exc
+        try:
+            validated = v1.StationUpdate.model_validate(dict(update))
+        except ValidationError as exc:
+            prefix = tuple(part for part in pointer_prefix.strip("/").split("/") if part)
+            prefixed = [
+                {**err, "loc": ("body", *prefix, *err.get("loc", ()))} for err in exc.errors()
+            ]
+            raise ApiError(
+                422,
+                "validation_failed",
+                "The request has an invalid parameter.",
+                errors=field_errors(prefixed),
+            ) from exc
 
     if "language" in validated.model_fields_set and validated.language != STATION_LANGUAGE:
         raise invalid_parameter(
@@ -102,6 +101,8 @@ async def apply_station_update(
     update: v1.StationUpdate | Mapping[str, Any],
     *,
     row: SettingsSection | None = None,
+    stored: StationSettings | None = None,
+    validated: bool = False,
     create_if_missing: bool = False,
     now: datetime | None = None,
     pointer_prefix: str = "",
@@ -110,15 +111,22 @@ async def apply_station_update(
 
     Returns ``(stored_before, changes)``.  When ``row`` already exists and no
     field changes, the row is left untouched so its ``revision`` does not move.
+    Callers that already validated *update* (``validated=True``) or already
+    decoded *row* via :func:`settings_of` (*stored*) avoid duplicate validation
+    and duplicate ``api.station_settings_invalid`` warnings (L-6).
     """
-    validated = validate_station_update(update, pointer_prefix=pointer_prefix)
+    checked = (
+        update
+        if validated and isinstance(update, v1.StationUpdate)
+        else validate_station_update(update, pointer_prefix=pointer_prefix)
+    )
     target = row if row is not None else await session.get(SettingsSection, "station")
     if target is None:
         if not create_if_missing:
             raise LookupError("Station settings section does not exist.")
-        stored = StationSettings(id=uuid7())
-        changes = station_update_changes(validated, stored)
-        base = stored.model_dump(mode="json")
+        created = StationSettings(id=uuid7())
+        changes = station_update_changes(checked, created)
+        base = created.model_dump(mode="json")
         session.add(
             SettingsSection(
                 section="station",
@@ -126,19 +134,19 @@ async def apply_station_update(
                 updated_at=now or datetime.now(UTC),
             )
         )
-        return stored, changes
+        return created, changes
 
-    stored = settings_of(target.value)
-    changes = station_update_changes(validated, stored)
+    current = stored if stored is not None else settings_of(target.value)
+    changes = station_update_changes(checked, current)
     updates: dict[str, Any] = dict(changes)
-    if create_if_missing and stored.id is None:
+    if create_if_missing and current.id is None:
         updates["id"] = str(uuid7())
     if updates:
         # A new dict: the JSON column notices assignment, not mutation.
         target.value = {**target.value, **updates}
         if now is not None:
             target.updated_at = now
-    return stored, changes
+    return current, changes
 
 
 async def station_settings(session: AsyncSession) -> StationSettings:
