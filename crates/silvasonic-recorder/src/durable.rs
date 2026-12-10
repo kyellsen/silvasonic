@@ -1867,4 +1867,33 @@ mod tests {
         );
         assert_eq!(fs::read(quarantined[0].path()).unwrap(), vec![0u8; 4096]);
     }
+
+    #[test]
+    fn c5_wav_orphan_without_xattr_is_marked_unsynced() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        let part = buf_raw.join("1a2b3c4d_00000005.part.wav");
+        let mut wav =
+            crate::wav::WavWriter::create(&part, 48_000, 1, crate::config::SampleFormat::S16LE)
+                .unwrap();
+        wav.write_interleaved(&vec![100i32; 48_000]).unwrap();
+        wav.finish().unwrap();
+
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        let promoted: Vec<String> = fs::read_dir(&data_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(promoted.len(), 1, "expected 1 rescued wav: {promoted:?}");
+        assert!(
+            promoted[0].ends_with("_unsynced.wav"),
+            "WAV orphan without xattr has unknown clock sync at capture time and must carry _unsynced, got {}",
+            promoted[0]
+        );
+    }
 }
