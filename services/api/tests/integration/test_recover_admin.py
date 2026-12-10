@@ -28,7 +28,7 @@ from silvasonic.api.auth.tokens import (
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.system import User
-from silvasonic.core.database.schema import migrate, migrations
+from silvasonic.core.database.schema import SCHEMA_VERSION, migrate, migrations
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy.engine.base import RootTransaction
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -608,6 +608,102 @@ class TestRecoverAdminLockAndSchemaGuards:
         )
         assert rc == recover_admin.EXIT_FAILED
         assert not (tmp_path / "setup.code").exists()
+
+    @pytest.mark.parametrize(
+        ("label", "pragma_sql"),
+        [
+            ("user_version_ahead", f"PRAGMA user_version = {SCHEMA_VERSION + 1}"),
+            ("user_version_behind_with_head_tables", f"PRAGMA user_version = {SCHEMA_VERSION - 1}"),
+            ("foreign_application_id", "PRAGMA application_id = 123456789"),
+        ],
+    )
+    async def test_both_modes_refuse_wrong_user_version_or_foreign_application_id(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        label: str,
+        pragma_sql: str,
+    ) -> None:
+        """Both recovery modes refuse schema/identity mismatches even when head tables exist."""
+        # 1. Mode 1 (issue-setup-code): full head schema with zero admins, then tamper PRAGMA.
+        issue_db = tmp_path / f"{label}_issue.db"
+        con = sqlite3.connect(issue_db, isolation_level=None)
+        try:
+            con.execute("PRAGMA journal_mode = WAL").fetchall()
+            migrate(con)
+            con.execute(pragma_sql)
+        finally:
+            con.close()
+
+        code_path = tmp_path / f"{label}_setup.code"
+        rc_issue = recover_admin.main(
+            [
+                "--database",
+                str(issue_db),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ]
+        )
+        assert rc_issue == recover_admin.EXIT_FAILED, label
+        assert "Refused:" in capsys.readouterr().err
+        assert not code_path.exists()
+        assert list(tmp_path.glob(".setup-code.*")) == []
+        con = sqlite3.connect(issue_db)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+        finally:
+            con.close()
+
+        # 2. Mode 2 (reset-password): full head schema with admin/session/token, then tamper PRAGMA.
+        reset_db = tmp_path / f"{label}_reset.db"
+        engine = create_station_engine(reset_db)
+        writers = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            admin = await _add_user(writers, username="alice", password="old-alice-pass-1234")
+            orig_hash = admin.password_hash
+            async with write(writers) as db:
+                create_session(db, admin, now=T0)
+                create_personal_token(db, admin, name="cli", role="admin", now=T0)
+        finally:
+            await engine.dispose()
+
+        con = sqlite3.connect(reset_db, isolation_level=None)
+        try:
+            con.execute(pragma_sql)
+        finally:
+            con.close()
+
+        monkeypatch.setattr("sys.stdin", io.StringIO("new-recovered-admin-pass-2026\n"))
+        rc_reset = recover_admin.main(
+            [
+                "--database",
+                str(reset_db),
+                "reset-password",
+                "--username",
+                "alice",
+                "--password-stdin",
+            ]
+        )
+        assert rc_reset == recover_admin.EXIT_FAILED, label
+        assert "Refused:" in capsys.readouterr().err
+        con = sqlite3.connect(reset_db)
+        try:
+            stored_hash = con.execute(
+                "SELECT password_hash FROM users WHERE username = 'alice'"
+            ).fetchone()[0]
+            assert stored_hash == orig_hash
+            assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+            assert (
+                con.execute("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL").fetchone()[
+                    0
+                ]
+                == 1
+            )
+            assert con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+        finally:
+            con.close()
 
     @pytest.mark.parametrize("bad_timeout", ["nan", "inf", "-inf"])
     def test_non_finite_lock_timeout_exits_with_usage_error(
