@@ -241,6 +241,23 @@ describe("the group switch from /stats/categories (R1)", () => {
     expect(categoryValidation(FIVE_CATEGORIES, "amphibian")).toBe("unvalidated");
     expect(categoryValidation(FIVE_CATEGORIES, "bat")).toBeNull();
   });
+
+  it("offers only entries that survive groupOf(withGroup(...))", () => {
+    const withUnknown: Schemas["CategoryStats"][] = [
+      ...FIVE_CATEGORIES,
+      {
+        category: "mollusk" as Schemas["SpeciesCategory"],
+        record_type: "species",
+        detection_count: 2,
+        species_count: 1,
+        validation: "unvalidated",
+      },
+    ];
+    const built = groupSwitchEntries(withUnknown, "all");
+    for (const entry of [...built.species, ...built.soundClasses]) {
+      expect(groupOf(withGroup(new URLSearchParams(), entry.group))).toBe(entry.group);
+    }
+  });
 });
 
 describe("the group across the tabs (R2 & R3)", () => {
