@@ -405,4 +405,40 @@ mod tests {
         drop(prod);
         assert!(cons.is_abandoned());
     }
+
+    #[test]
+    fn rev2_f2_pending_gap_samples_includes_unflushed_ring_overflow() {
+        let sr = 48_000usize;
+        let (mut prod, mut cons) = create_sample_ring_with_stride(SampleFormat::S16LE, sr, 1);
+        // Fill the 1 s ring completely (0 drops)
+        assert_eq!(prod.push_i16(&vec![1i16; sr]), 0);
+        assert_eq!(cons.pending_gap_samples(), 0);
+
+        // Overflow 3 s (144_000 samples) while the consumer is stalled — no post-gap push yet.
+        for _ in 0..3 {
+            assert_eq!(prod.push_i16(&vec![2i16; sr]), sr);
+        }
+        assert_eq!(
+            cons.pending_gap_samples(),
+            (3 * sr) as u64,
+            "unflushed pending_overflow must be visible in pending_gap_samples() immediately"
+        );
+
+        // Consumer frees space and producer pushes post-gap audio, flushing pending_overflow
+        // into the gap queue. pending_gap_samples() must stay exact (no drop to 0, no double-count).
+        let mut scratch = Vec::new();
+        assert_eq!(cons.pop_into_i32(&mut scratch, 1024, 1), 1024);
+        assert_eq!(prod.push_i16(&vec![3i16; 1024]), 0);
+        assert_eq!(
+            cons.pending_gap_samples(),
+            (3 * sr) as u64,
+            "flushing pending_overflow into gaps queue must neither drop nor double-count lag"
+        );
+
+        let gap = cons.pop_gap().expect("overflow GapEvent must be emitted");
+        assert_eq!(gap.kind, GapKind::RingOverflow);
+        assert_eq!(gap.lost_samples, (3 * sr) as u64);
+        cons.ack_gap_processed(gap.lost_samples);
+        assert_eq!(cons.pending_gap_samples(), 0);
+    }
 }

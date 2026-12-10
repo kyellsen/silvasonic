@@ -1968,3 +1968,106 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         "orphan buffer parts must remain bounded to <= max_restarts (2), got {leftover_parts}"
     );
 }
+
+#[test]
+fn rev2_f2_ring_overflow_keeps_pre_gap_timestamps_accurate_and_monotonic() {
+    // Real-time 3 s ring, 1 s segments, 6 s write stall on seg 0 promotion (~3 s overflow).
+    // Pre-gap segments still sitting in the ring (seq 1, 2, 3) must keep their true capture
+    // timestamps (+1 s, +2 s, +3 s from seg 0) instead of shifting forward by +3 s and
+    // colliding with / jumping backward on the post-gap segment.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let sr = 48_000u32;
+    let cfg = RecorderConfig {
+        workspace: dir.path().to_path_buf(),
+        mock_source: true,
+        fast_mock: false,
+        sample_rate_hz: sr,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        raw_enabled: true,
+        processed_enabled: false,
+        segment_duration_s: 1,
+        ring_buffer_s: 3,
+        inject_write_delay_ms: 6_000,
+        watchdog_stall_timeout_s: 30.0,
+        oneshot_segments: Some(8),
+        redis_url: None,
+        ..Default::default()
+    };
+
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline completes");
+
+    let parse_ts_and_seq = |path: &Path| -> (i64, u64) {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let stem = name.strip_suffix(".flac").unwrap();
+        let core = stem.strip_suffix("_unsynced").unwrap_or(stem);
+        let parts: Vec<&str> = core.split('_').collect();
+        assert_eq!(parts.len(), 4, "unexpected segment name: {name}");
+        let mut stamp_bytes = parts[0].as_bytes().to_vec();
+        stamp_bytes[13] = b':';
+        stamp_bytes[16] = b':';
+        let rfc = String::from_utf8(stamp_bytes).unwrap();
+        let unix_s = silvasonic_recorder::clock::parse_rfc3339_unix_secs(&rfc)
+            .unwrap_or_else(|| panic!("invalid stamp in {name}"));
+        let seq: u64 = parts[3].parse().unwrap();
+        (unix_s, seq)
+    };
+
+    let mut entries: Vec<(u64, i64, std::path::PathBuf)> =
+        std::fs::read_dir(dir.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                let (ts, seq) = parse_ts_and_seq(&p);
+                (seq, ts, p)
+            })
+            .collect();
+    entries.sort_by_key(|(seq, _, _)| *seq);
+
+    assert!(
+        entries.len() >= 4,
+        "expected >= 4 segments across 3 s ring + 6 s stall, got {entries:?}"
+    );
+    let short = stats.short_segments_json();
+    assert!(
+        short["raw"]["count"].as_u64().unwrap_or(0) >= 1,
+        "expected ring overflow short segment during 6 s stall on 3 s ring, got {short}"
+    );
+
+    // Every segment timestamp must be strictly monotonically increasing with sequence order
+    // (no backward jump and no duplicate filename timestamp across the overflow gap).
+    for win in entries.windows(2) {
+        let (seq_a, ts_a, ref pa) = win[0];
+        let (seq_b, ts_b, ref pb) = win[1];
+        assert!(
+            ts_b > ts_a,
+            "timestamp regressed or collided across seq {seq_a} -> {seq_b}: {ts_a} ({}) -> {ts_b} ({})",
+            pa.display(),
+            pb.display()
+        );
+    }
+
+    // Check pre-gap contiguous segments (seg 0 -> seg 1 -> seg 2): seg 1 and seg 2 were
+    // captured right after seg 0 (before the 3 s overflow gap) and must NOT be mis-stamped
+    // forward into the future by the overflow duration.
+    let ts0 = entries[0].1;
+    let ts1 = entries[1].1;
+    let ts2 = entries[2].1;
+    assert!(
+        (ts1 - ts0 - 1).abs() <= 1,
+        "pre-gap seq 1 mis-timestamped relative to seq 0: ts0={ts0}, ts1={ts1} (diff={}s, expected ~1s); entries={entries:?}",
+        ts1 - ts0
+    );
+    assert!(
+        (ts2 - ts0 - 2).abs() <= 1,
+        "pre-gap seq 2 mis-timestamped relative to seq 0: ts0={ts0}, ts2={ts2} (diff={}s, expected ~2s); entries={entries:?}",
+        ts2 - ts0
+    );
+}
