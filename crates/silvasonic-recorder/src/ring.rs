@@ -3,12 +3,14 @@
 //! Uses `i16` storage for `S16LE` (19.2 MB for 25 s @ 384 kHz mono) and `i32`
 //! for `S24LE`/`S32LE`. Zero heap allocations occur after `new()`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, RingBuffer};
+use serde_json::json;
 
 use crate::config::SampleFormat;
+use crate::logging;
 
 /// Reason for a discontinuity in the audio sample stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,20 +38,38 @@ const GAP_QUEUE_CAPACITY: usize = 4096;
 #[derive(Debug, Default)]
 pub struct RingMetrics {
     pub capacity_samples: usize,
+    pub stride: usize,
     pub dropped_samples: AtomicU64,
     pub pushed_samples: AtomicU64,
     pub pending_gap_samples: AtomicU64,
     pub dropped_gap_markers: AtomicU64,
+    drop_tail_gap_present: AtomicBool,
+    drop_tail_gap_at_sample: AtomicU64,
+    drop_tail_gap_lost_samples: AtomicU64,
+    drop_tail_gap_kind: AtomicU8,
+    consumer_dropped: AtomicBool,
+    undelivered_gap_warnings: AtomicU64,
 }
 
 impl RingMetrics {
     pub fn new(capacity_samples: usize) -> Arc<Self> {
+        Self::with_stride(capacity_samples, 1)
+    }
+
+    pub fn with_stride(capacity_samples: usize, stride: usize) -> Arc<Self> {
         Arc::new(Self {
             capacity_samples,
+            stride: stride.max(1),
             dropped_samples: AtomicU64::new(0),
             pushed_samples: AtomicU64::new(0),
             pending_gap_samples: AtomicU64::new(0),
             dropped_gap_markers: AtomicU64::new(0),
+            drop_tail_gap_present: AtomicBool::new(false),
+            drop_tail_gap_at_sample: AtomicU64::new(0),
+            drop_tail_gap_lost_samples: AtomicU64::new(0),
+            drop_tail_gap_kind: AtomicU8::new(0),
+            consumer_dropped: AtomicBool::new(false),
+            undelivered_gap_warnings: AtomicU64::new(0),
         })
     }
 }
@@ -101,7 +121,7 @@ pub fn create_sample_ring_with_stride(
     let stride = stride.max(1);
     let raw_cap = capacity_samples.max(4096);
     let cap = (raw_cap / stride).max(1) * stride;
-    let metrics = RingMetrics::new(cap);
+    let metrics = RingMetrics::with_stride(cap, stride);
     let (gap_p, gap_c) = RingBuffer::<GapEvent>::new(GAP_QUEUE_CAPACITY);
     let (prod_s, cons_s) = match format {
         SampleFormat::S16LE => {
@@ -307,11 +327,95 @@ impl SampleProducer {
     }
 }
 
+fn log_undelivered_coalesced_gap(metrics: &RingMetrics, ev: GapEvent) {
+    let stride = metrics.stride.max(1) as u64;
+    let lost_frames = ev.lost_samples / stride;
+    metrics
+        .undelivered_gap_warnings
+        .fetch_add(1, Ordering::Relaxed);
+    logging::warning(
+        "ring.coalesced_gap_undelivered",
+        &[
+            ("at_sample", json!(ev.at_sample)),
+            ("lost_samples", json!(ev.lost_samples)),
+            ("lost_frames", json!(lost_frames)),
+            (
+                "kind",
+                json!(match ev.kind {
+                    GapKind::RingOverflow => "ring_overflow",
+                    GapKind::AlsaXrun => "alsa_xrun",
+                }),
+            ),
+        ],
+    );
+}
+
+fn load_drop_tail_gap(metrics: &RingMetrics) -> GapEvent {
+    let at_sample = metrics.drop_tail_gap_at_sample.load(Ordering::Relaxed);
+    let lost_samples = metrics.drop_tail_gap_lost_samples.load(Ordering::Relaxed);
+    let kind = match metrics.drop_tail_gap_kind.load(Ordering::Relaxed) {
+        1 => GapKind::AlsaXrun,
+        _ => GapKind::RingOverflow,
+    };
+    GapEvent {
+        at_sample,
+        lost_samples,
+        kind,
+    }
+}
+
 impl Drop for SampleProducer {
     fn drop(&mut self) {
         // Flush any trailing overflow or coalesced gap marker before `self.samples` drops.
         self.flush_pending_overflow();
         self.try_flush_coalesced();
+        // L-2: if the gap queue is still full on drop, hand the coalesced gap to the
+        // consumer via shared atomics; if the consumer is already gone, log a warning
+        // with the exact frame/sample count so it is never lost silently.
+        if let Some(ev) = self.coalesced_gap.take() {
+            if self.metrics.consumer_dropped.load(Ordering::SeqCst) || self.gaps.is_abandoned() {
+                log_undelivered_coalesced_gap(&self.metrics, ev);
+            } else {
+                self.metrics
+                    .drop_tail_gap_at_sample
+                    .store(ev.at_sample, Ordering::Relaxed);
+                self.metrics
+                    .drop_tail_gap_lost_samples
+                    .store(ev.lost_samples, Ordering::Relaxed);
+                self.metrics.drop_tail_gap_kind.store(
+                    match ev.kind {
+                        GapKind::RingOverflow => 0,
+                        GapKind::AlsaXrun => 1,
+                    },
+                    Ordering::Relaxed,
+                );
+                self.metrics
+                    .drop_tail_gap_present
+                    .store(true, Ordering::SeqCst);
+                if self.metrics.consumer_dropped.load(Ordering::SeqCst)
+                    && self
+                        .metrics
+                        .drop_tail_gap_present
+                        .swap(false, Ordering::SeqCst)
+                {
+                    log_undelivered_coalesced_gap(&self.metrics, ev);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SampleConsumer {
+    fn drop(&mut self) {
+        self.metrics.consumer_dropped.store(true, Ordering::SeqCst);
+        if self
+            .metrics
+            .drop_tail_gap_present
+            .swap(false, Ordering::SeqCst)
+        {
+            let ev = load_drop_tail_gap(&self.metrics);
+            log_undelivered_coalesced_gap(&self.metrics, ev);
+        }
     }
 }
 
@@ -355,7 +459,17 @@ impl SampleConsumer {
     }
 
     pub fn pop_gap(&mut self) -> Option<GapEvent> {
-        self.gaps.pop().ok()
+        if let Ok(ev) = self.gaps.pop() {
+            return Some(ev);
+        }
+        if self
+            .metrics
+            .drop_tail_gap_present
+            .swap(false, Ordering::SeqCst)
+        {
+            return Some(load_drop_tail_gap(&self.metrics));
+        }
+        None
     }
 
     pub fn ack_gap_processed(&self, lost_samples: u64) {
@@ -542,5 +656,79 @@ mod tests {
         );
         cons.ack_gap_processed(combined.lost_samples);
         assert_eq!(cons.pending_gap_samples(), 0);
+    }
+
+    #[test]
+    fn l2_coalesced_gap_on_full_queue_drop_is_delivered_to_consumer_not_lost() {
+        let (mut prod, mut cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 2);
+
+        // Fill the gap queue completely (4096 slots), then coalesce 5 more gaps (5 * 200 = 1000 samples).
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod.record_xrun(20);
+        }
+        for _ in 0..5 {
+            prod.record_xrun(200);
+        }
+        assert_eq!(cons.dropped_gap_markers(), 5);
+
+        // Drop producer while the gap queue is STILL full!
+        drop(prod);
+        assert!(cons.is_abandoned());
+
+        // Consumer draining all gaps must still receive the 1000 coalesced samples (not silently lost).
+        let mut total_lost = 0u64;
+        let mut count = 0usize;
+        while let Some(ev) = cons.pop_gap() {
+            total_lost += ev.lost_samples;
+            cons.ack_gap_processed(ev.lost_samples);
+            count += 1;
+        }
+        assert_eq!(
+            count,
+            GAP_QUEUE_CAPACITY + 1,
+            "consumer must receive all queued gaps plus the producer's drop-tail coalesced gap"
+        );
+        assert_eq!(
+            total_lost,
+            (GAP_QUEUE_CAPACITY as u64) * 20 + 1_000,
+            "coalesced lost samples must never be lost silently on producer drop"
+        );
+        assert_eq!(cons.pending_gap_samples(), 0);
+        assert_eq!(
+            cons.metrics
+                .undelivered_gap_warnings
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // Case 2: Consumer already dropped before producer drops -> warning logged with frame count.
+        let (mut prod2, cons2) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 2);
+        let metrics2 = Arc::clone(&cons2.metrics);
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod2.record_xrun(20);
+        }
+        prod2.record_xrun(400);
+        drop(cons2);
+        drop(prod2);
+        assert_eq!(
+            metrics2.undelivered_gap_warnings.load(Ordering::Relaxed),
+            1,
+            "coalesced gap on drop with consumer already gone must emit a warning"
+        );
+
+        // Case 3: Producer drops first, then consumer drops without draining -> warning logged.
+        let (mut prod3, cons3) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 2);
+        let metrics3 = Arc::clone(&cons3.metrics);
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod3.record_xrun(20);
+        }
+        prod3.record_xrun(600);
+        drop(prod3);
+        drop(cons3);
+        assert_eq!(
+            metrics3.undelivered_gap_warnings.load(Ordering::Relaxed),
+            1,
+            "undrained drop-tail coalesced gap must emit a warning when consumer drops"
+        );
     }
 }
