@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import stat
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -196,6 +199,36 @@ class TestRecoverAdminIssueSetupCode:
         assert rc == recover_admin.EXIT_FAILED
         assert not code_path.exists()
         assert "active administrator" in capsys.readouterr().err.lower()
+
+    async def test_issue_setup_code_subprocess_stdout_has_no_structlog_line(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Real subprocess invocation keeps structlog lines off stdout (F1)."""
+        db_path, _, _ = db_pair
+        code_path = tmp_path / "sub_recover.code"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "silvasonic.api.recover_admin",
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        assert proc.returncode == recover_admin.EXIT_OK, proc.stderr
+        stored = code_path.read_text(encoding="utf-8").strip()
+        assert "auth.setup_code_created" not in proc.stdout
+        assert proc.stdout.splitlines()[-1].strip() == stored
+        assert stored not in proc.stderr
 
 
 @pytest.mark.integration

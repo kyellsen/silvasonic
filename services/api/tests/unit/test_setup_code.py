@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -97,3 +100,20 @@ class TestSetupCodeGenerationAndFile:
         assert exit_idempotent == setup_code_cli.EXIT_OK
         assert out not in capsys.readouterr().out
         assert target.read_text(encoding="utf-8").strip() == out
+
+    def test_cli_subprocess_stdout_contains_only_the_setup_code(self, tmp_path: Path) -> None:
+        """Real CLI execution emits only the setup code on stdout, never structlog lines (F1)."""
+        target = tmp_path / "subprocess_setup.code"
+        proc = subprocess.run(
+            [sys.executable, "-m", "silvasonic.api.setup_code", "--path", str(target)],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        assert proc.returncode == setup_code_cli.EXIT_OK, proc.stderr
+        stored = target.read_text(encoding="utf-8").strip()
+        assert proc.stdout.strip() == stored
+        assert "\n" not in proc.stdout.strip()
+        assert "auth.setup_code_created" not in proc.stdout
+        assert stored not in proc.stderr
