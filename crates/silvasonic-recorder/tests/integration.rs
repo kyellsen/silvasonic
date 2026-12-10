@@ -1882,3 +1882,89 @@ fn r5_flac_finish_reports_rlimit_fsize_failure_instead_of_promoting_truncated_fi
         "init_stream finish must surface the real OS write error (EFBIG), got:\n{stdout}"
     );
 }
+
+#[test]
+fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+    let proc_dir = dir.path().join("data/processed");
+    std::fs::set_permissions(&proc_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 555 data/processed");
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestoreDirMode(proc_dir.clone());
+
+    let mut child = Command::new(bin_path())
+        .args(["--fast-mock"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "2")
+        .env("SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", "0.05")
+        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn silvasonic-recorder");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let exited = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+    }
+
+    let status = exited.unwrap_or_else(|| {
+        panic!(
+            "binary hung in infinite watchdog restart loop on read-only data/processed\nstdout:\n{stdout}"
+        )
+    });
+    assert!(
+        !status.success(),
+        "binary must exit non-zero when data/processed is unwritable: {status:?}\nstdout:\n{stdout}"
+    );
+    let failed_events = stdout
+        .matches("\"event\":\"watchdog.pipeline_failed\"")
+        .count();
+    let giving_up_events = stdout.matches("\"event\":\"watchdog.giving_up\"").count();
+    assert_eq!(
+        failed_events, 2,
+        "expected exactly 2 watchdog.pipeline_failed events, got {failed_events}\nstdout:\n{stdout}"
+    );
+    assert_eq!(
+        giving_up_events, 1,
+        "expected watchdog.giving_up event, got {giving_up_events}\nstdout:\n{stdout}"
+    );
+    let leftover_parts = std::fs::read_dir(dir.path().join(".buffer/processed"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert!(
+        leftover_parts <= 2,
+        "orphan buffer parts must remain bounded to <= max_restarts (2), got {leftover_parts}"
+    );
+}
