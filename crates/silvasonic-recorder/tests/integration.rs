@@ -2356,7 +2356,7 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
         .parse()
         .expect("SILVASONIC_RESCUED_REPLACED_FRAMES must be integer frames");
     assert!(
-        replaced_frames >= 100_000 && replaced_frames <= 240_000,
+        (100_000..=240_000).contains(&replaced_frames),
         "expected ~180_224 replaced frames for 64 KiB hole, got {replaced_frames}"
     );
     // Verify the zeroed region in decoded audio matches the reported replaced frame count.

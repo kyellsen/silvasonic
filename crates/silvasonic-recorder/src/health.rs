@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::clock::{is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, STALL_LATENCY_MARGIN_S};
+use crate::durable::RescueReport;
 use crate::logging;
 use crate::stats::RecordingStats;
 
@@ -94,6 +95,9 @@ pub struct HealthState {
     watchdog_restarts: AtomicU32,
     watchdog_giving_up: AtomicBool,
     watchdog_last_failure: Mutex<Option<String>>,
+    rescued_damaged_segments: AtomicU64,
+    rescued_replaced_frames: AtomicU64,
+    rescued_replaced_ms: AtomicU64,
     meta_cfg: RecorderMetaConfig,
 }
 
@@ -144,6 +148,9 @@ impl HealthState {
             watchdog_restarts: AtomicU32::new(0),
             watchdog_giving_up: AtomicBool::new(false),
             watchdog_last_failure: Mutex::new(None),
+            rescued_damaged_segments: AtomicU64::new(0),
+            rescued_replaced_frames: AtomicU64::new(0),
+            rescued_replaced_ms: AtomicU64::new(0),
             meta_cfg,
         })
     }
@@ -296,6 +303,16 @@ impl HealthState {
         self.ring_overruns.store(dropped_samples, Ordering::Relaxed);
     }
 
+    /// Accumulate damaged-rescue statistics from startup or restart orphan rescue (C-1).
+    pub fn record_rescue_report(&self, report: &RescueReport) {
+        self.rescued_damaged_segments
+            .fetch_add(report.rescued_damaged_segments, Ordering::Relaxed);
+        self.rescued_replaced_frames
+            .fetch_add(report.rescued_replaced_frames, Ordering::Relaxed);
+        self.rescued_replaced_ms
+            .fetch_add(report.rescued_replaced_ms, Ordering::Relaxed);
+    }
+
     pub fn is_healthy(&self) -> bool {
         self.effective_status_at(self.elapsed_ms()).0
     }
@@ -403,6 +420,20 @@ impl HealthState {
         recording_meta.insert("ring_overruns".to_string(), json!(ring_overruns));
         recording_meta.insert("ring_fill_pct".to_string(), json!(fill_pct));
         recording_meta.insert("short_segments".to_string(), stats.short_segments_json());
+        let rescued_damaged_segments = self.rescued_damaged_segments.load(Ordering::Relaxed);
+        let rescued_replaced_frames = self.rescued_replaced_frames.load(Ordering::Relaxed);
+        let rescued_replaced_s =
+            ((self.rescued_replaced_ms.load(Ordering::Relaxed) as f64 / 1000.0) * 1000.0).round()
+                / 1000.0;
+        recording_meta.insert(
+            "rescued_damaged_segments".to_string(),
+            json!(rescued_damaged_segments),
+        );
+        recording_meta.insert(
+            "rescued_replaced_frames".to_string(),
+            json!(rescued_replaced_frames),
+        );
+        recording_meta.insert("rescued_replaced_s".to_string(), json!(rescued_replaced_s));
 
         let activity = if healthy { details.as_str() } else { "error" };
         let health_val = json!({
