@@ -129,7 +129,7 @@ export function groupSwitchEntries(
   const seen = new Set<string>();
 
   for (const item of categories) {
-    if (seen.has(item.category)) continue;
+    if (!isSpeciesCategory(item.category) || seen.has(item.category)) continue;
     seen.add(item.category);
     const entry: GroupEntry = {
       group: item.category,
