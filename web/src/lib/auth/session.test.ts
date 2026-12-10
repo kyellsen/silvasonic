@@ -68,6 +68,7 @@ describe("auth session check recovery", () => {
     auth.expired = false;
     auth.expiredOnWrite = false;
     auth.checkError = null;
+    auth.logoutError = null;
   });
 
   afterEach(() => {
@@ -276,22 +277,25 @@ describe("auth session check recovery", () => {
   it("keeps the session when logout fails with 5xx or unreachable, and clears it on success", async () => {
     auth.setSession(SESSION);
     vi.spyOn(api, "POST").mockResolvedValueOnce(problemResponse(500, "internal_error") as never);
-    await auth.logout();
+    expect(await auth.logout()).toBe(false);
     expect(auth.status).toBe("authenticated");
     expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.logoutError?.kind).toBe("problem");
 
     vi.spyOn(api, "POST").mockRejectedValueOnce(new TypeError("network down"));
-    await auth.logout();
+    expect(await auth.logout()).toBe(false);
     expect(auth.status).toBe("authenticated");
     expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.logoutError).toEqual({ kind: "unreachable" });
 
     vi.spyOn(api, "POST").mockResolvedValueOnce({
       data: undefined,
       error: undefined,
       response: new Response(null, { status: 204 }),
     } as never);
-    await auth.logout();
+    expect(await auth.logout()).toBe(true);
     expect(auth.status).toBe("unauthenticated");
     expect(auth.session).toBeNull();
+    expect(auth.logoutError).toBeNull();
   });
 });

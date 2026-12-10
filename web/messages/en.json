@@ -81,6 +81,7 @@
   "auth_login_signing_in": "Signing in…",
   "auth_login_subtitle": "Enter your station credentials to continue.",
   "auth_logout": "Sign out",
+  "auth_logout_failed": "Sign-out failed. You are still signed in on this device.",
   "auth_method_oidc": "SSO",
   "auth_method_passkey": "Passkey",
   "auth_method_password": "Password",

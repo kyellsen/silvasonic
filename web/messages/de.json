@@ -81,6 +81,7 @@
   "auth_login_signing_in": "Wird angemeldet…",
   "auth_login_subtitle": "Gib deine Stationszugangsdaten ein, um fortzufahren.",
   "auth_logout": "Abmelden",
+  "auth_logout_failed": "Abmelden fehlgeschlagen. Du bist auf diesem Gerät weiterhin angemeldet.",
   "auth_method_oidc": "SSO",
   "auth_method_passkey": "Passkey",
   "auth_method_password": "Passwort",
