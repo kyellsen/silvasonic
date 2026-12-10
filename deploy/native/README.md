@@ -64,8 +64,8 @@ Single-file Python 3.11+ standard-library script run on the station as the stati
 2. `window_segments_and_journal`: over `--window` seconds (default `120`), every enabled stream gained segments; exact 1:1 match between daily UTC `journal/segments-YYYY-MM-DD.jsonl` lines and audio files with exact size and SHA-256; wall time matches recorded frames divided by sample rate plus `frames_lost_before` within one segment length (and consecutive segments match within contiguity tolerance across UTC midnight and recorded gaps).
 3. `recorder_verify`: `silvasonic-recorder verify --config <file>` passes on the window's files.
 4. `stability_and_memory`: `start_count` and `NRestarts` unchanged during the window, no OOM kill, `MemoryCurrent < MemoryHigh`.
-5. `indexed`: every journal line older than `--index-grace` seconds (default `600`) has a `recordings` row, queried from `<data-root>/database/silvasonic.db` opened strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`; optional `--api-url` override available).
-6. `--fault sigkill`: kills `MainPID` once and verifies restart plus rescued open segment and journal line within `RestartUSec + 10 s`, and the first post-restart segment's recorded gap (`frames_lost_before > 0`) within `segment_duration_s + 10 s` after reactivation.
+5. `indexed`: every journal line older than `--index-grace` seconds (default `600`) has a `recordings` row, queried from `<data-root>/database/silvasonic.db` opened strictly read-only as the database file's owner (`?mode=ro` + `PRAGMA query_only = ON`, delegated via `runuser` if the caller is not the owner so a root process never opens the WAL database; optional `--api-url` override available).
+6. `--fault sigkill`: kills `MainPID` once and verifies restart within `RestartUSec + 10 s`, then checks from the journal that (1) the segment open at the kill was rescued with a journal line and verified files (size and SHA-256), (2) the next journal line starts a new `run_id` with `sequence == 0` (keeping `frames_lost_before == 0` per `segment-journal` v1.0.0; no check requires `frames_lost_before > 0` at a run start), and (3) the cross-run audio gap from the end of the killed run's rescued segment (`started_at + frames / sample_rate_hz`) to `started_at` of the new run's first line is strictly positive, reported as `cross_run_gap_s`, and below `RestartUSec + 10 s`.
 7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (open segment finalised to journal and `standby`/`no_config`, then `recording` after atomic restore) within `5 s` (overrideable via `--fault-timeout`), always restoring the original file.
 8. `--soak HOURS`: repeats checks 1–5 on a 5-minute cadence (subtracting round window time from `--soak-interval` and tracking restarts across inter-round sleeps), emitting per-round results and cumulative `totals` (`segments`, `frames_lost`, `restarts`).
 
@@ -144,7 +144,7 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
      check --microphone <instance-id> --config /tmp/<instance-id>.json
    ```
 
-   If `check` exits `6` (`api_auth_required: true`), switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below.
+   If `check` exits `6` (`api_auth_required: true`), it still prints every check it could decide (`flac_support`, `free_space`, `station_env`, with `microphones_recording` marked undecided and naming the reason); switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below. Read-only fallback queries against `silvasonic.db` always execute as the database file's owner via `runuser` (never as `root`).
 
 4. **Switch one microphone forward to the native Recorder:**
 
