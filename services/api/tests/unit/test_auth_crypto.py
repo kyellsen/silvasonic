@@ -136,6 +136,105 @@ class TestArgon2NonBlockingAndSerialized:
         assert await crypto.verify_password(other_hash, password) is False
         assert crypto.needs_rehash(other_hash) is True
 
+    async def test_cancelled_verifications_never_stack_work_or_occupy_default_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancelled callers neither queue abandoned hashes nor use default-pool threads (C-2)."""
+        hashed = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$aGFzaA"
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        calls = 0
+        worker_threads: set[str] = set()
+
+        class GatedHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                nonlocal active, max_active, calls
+                with state_lock:
+                    calls += 1
+                    call_num = calls
+                    active += 1
+                    max_active = max(max_active, active)
+                    worker_threads.add(threading.current_thread().name)
+                try:
+                    if call_num == 1:
+                        first_entered.set()
+                        assert release_first.wait(timeout=5.0)
+                    return True
+                finally:
+                    with state_lock:
+                        active -= 1
+
+        monkeypatch.setattr(crypto, "_hasher", GatedHasher)
+
+        first_task = asyncio.create_task(crypto.verify_password(hashed, "fake-cancel-pass-2026"))
+        deadline = time.perf_counter() + 5.0
+        while not first_entered.is_set():
+            assert time.perf_counter() < deadline
+            await asyncio.sleep(0.002)
+
+        # Cancel the in-flight verification, then launch and cancel 5 more while it runs.
+        first_task.cancel()
+        await asyncio.sleep(0.005)
+        queued_tasks: list[asyncio.Task[bool]] = []
+        for _ in range(5):
+            task = asyncio.create_task(crypto.verify_password(hashed, "fake-cancel-pass-2026"))
+            await asyncio.sleep(0.002)
+            task.cancel()
+            queued_tasks.append(task)
+        await asyncio.sleep(0.005)
+
+        # Default asyncio thread pool must remain distinct and responsive while Argon2 is busy.
+        default_pool_thread = await asyncio.to_thread(lambda: threading.current_thread().name)
+        assert default_pool_thread not in worker_threads
+
+        # Release the single in-flight worker and run one legitimate follow-up verification.
+        release_first.set()
+        assert await crypto.verify_password(hashed, "fake-cancel-pass-2026") is True
+        await asyncio.gather(first_task, *queued_tasks, return_exceptions=True)
+
+        assert max_active == 1
+        assert len(worker_threads) == 1
+        assert not any(name.startswith("asyncio_") for name in worker_threads)
+        # Only the 1 in-flight cancelled call + 1 legitimate call may have run (never 7).
+        assert calls == 2
+
+    async def test_real_argon2_cancellation_keeps_single_worker_and_fast_followup(self) -> None:
+        """Direct port of cancel.py: 6 cancelled verifies spawn 0 default-pool threads (C-2)."""
+        hashed = await crypto.hash_password("fake-cancel-pass-2026")
+        t_base = time.perf_counter()
+        assert await crypto.verify_password(hashed, "fake-cancel-pass-2026") is True
+        single_s = max(time.perf_counter() - t_base, 0.01)
+
+        default_before = {th.name for th in threading.enumerate() if th.name.startswith("asyncio_")}
+        tasks: list[asyncio.Task[bool]] = []
+        for _ in range(6):
+            task = asyncio.create_task(crypto.verify_password(hashed, "fake-cancel-pass-2026"))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            tasks.append(task)
+        await asyncio.sleep(0.02)
+
+        default_after = {th.name for th in threading.enumerate() if th.name.startswith("asyncio_")}
+        argon2_threads = [
+            th.name for th in threading.enumerate() if th.name.startswith("silvasonic-argon2")
+        ]
+        assert default_after - default_before == set()
+        assert len(argon2_threads) == 1
+
+        t0 = time.perf_counter()
+        assert await crypto.verify_password(hashed, "fake-cancel-pass-2026") is True
+        followup_s = time.perf_counter() - t0
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Follow-up waits for at most the 1 in-flight hash plus its own hash (not 6 stacked).
+        assert followup_s < max(0.35, single_s * 4.5), (
+            f"Follow-up verify took {followup_s * 1000:.0f} ms after 6 cancellations "
+            f"(single verify {single_s * 1000:.0f} ms)"
+        )
+
     def test_token_generators_and_constant_time_equal(self) -> None:
         """Session and API tokens carry 256-bit entropy and SHA-256 hex digests."""
         raw_s, hash_s = crypto.generate_session_token()
