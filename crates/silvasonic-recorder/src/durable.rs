@@ -2756,4 +2756,206 @@ mod tests {
             expected_data_bytes
         );
     }
+
+    struct EioAtOffsetReader {
+        file: File,
+        pos: u64,
+        fail_at: u64,
+    }
+
+    impl Read for EioAtOffsetReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            let max_ok = (self.fail_at - self.pos) as usize;
+            let capped = buf.len().min(max_ok);
+            let n = self.file.read(&mut buf[..capped])?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for EioAtOffsetReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let p = self.file.seek(pos)?;
+            self.pos = p;
+            Ok(p)
+        }
+    }
+
+    #[test]
+    fn h1_read_error_during_rescue_or_pending_sync_preserves_source_and_reports_io_error() {
+        use crate::ffi_flac::{FlacEncoder, ReadSeek};
+
+        let make_10s_flac = |path: &Path, zero_md5: bool| -> Vec<u8> {
+            let n = 480_000u64;
+            let v: Vec<i32> = (0..n)
+                .map(|i| ((i as f64 * 0.0576).sin() * 12_000.0) as i32 + 7)
+                .collect();
+            let mut enc = FlacEncoder::create(
+                path,
+                48_000,
+                1,
+                16,
+                5,
+                n,
+                &[
+                    ("SILVASONIC_STREAM", "raw"),
+                    ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                    ("SILVASONIC_SEQ", "0"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&v).unwrap();
+            enc.finish().unwrap();
+            let mut bytes = fs::read(path).unwrap();
+            if zero_md5 {
+                bytes[26..42].fill(0);
+                fs::write(path, &bytes).unwrap();
+            }
+            bytes
+        };
+
+        // Case 1: Persistent EIO in the middle of an unfinished `.part.flac` (offset 100_000).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig_bytes = make_10s_flac(&part, true);
+            assert!(orig_bytes.len() > 120_000);
+
+            let opener = |p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(EioAtOffsetReader {
+                    file: File::open(p)?,
+                    pos: 0,
+                    fail_at: 100_000,
+                }))
+            };
+            let report = rescue_orphans_with_opener(tmp.path(), Some(10), &opener);
+
+            assert_eq!(
+                fs::read(&part).expect("orphan must remain in .buffer/raw"),
+                orig_bytes,
+                "mid-file EIO must leave original orphan byte-for-byte untouched"
+            );
+            let data_files: Vec<_> = fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                data_files.is_empty(),
+                "mid-file EIO must NOT promote a truncated file into data/raw: {data_files:?}"
+            );
+            assert!(
+                !tmp.path().join("data/recovered").exists(),
+                "mid-file EIO must NOT quarantine orphan into data/recovered/"
+            );
+            assert_eq!(report.rescue_io_errors, 1);
+            assert_eq!(report.rescued_damaged_segments, 0);
+        }
+
+        // Case 2: Transient EIO in Pass 2 only (Pass 1 succeeds and plans 480_000 frames).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig_bytes = make_10s_flac(&part, true);
+
+            let opens = AtomicUsize::new(0);
+            let opener = move |p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+                let n = opens.fetch_add(1, Ordering::Relaxed);
+                // Open #0 = header parse, #1 = Pass 1 inspect, #2 = Pass 2 reencode -> EIO!
+                let fail_at = if n >= 2 { 100_000 } else { u64::MAX };
+                Ok(Box::new(EioAtOffsetReader {
+                    file: File::open(p)?,
+                    pos: 0,
+                    fail_at,
+                }))
+            };
+            let report = rescue_orphans_with_opener(tmp.path(), Some(10), &opener);
+
+            assert_eq!(
+                fs::read(&part).expect("orphan must remain after Pass 2 EIO"),
+                orig_bytes
+            );
+            assert!(fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .next()
+                .is_none());
+            assert_eq!(report.rescue_io_errors, 1);
+        }
+
+        // Case 3: EIO right at the first audio frame (offset 300) must NOT quarantine to recovered/.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig_bytes = make_10s_flac(&part, true);
+
+            let opener = |p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(EioAtOffsetReader {
+                    file: File::open(p)?,
+                    pos: 0,
+                    fail_at: 300,
+                }))
+            };
+            let report = rescue_orphans_with_opener(tmp.path(), Some(10), &opener);
+
+            assert_eq!(
+                fs::read(&part).expect("first-frame EIO must keep orphan in .buffer/raw"),
+                orig_bytes
+            );
+            assert!(fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .next()
+                .is_none());
+            assert!(
+                !tmp.path().join("data/recovered").exists(),
+                "first-frame EIO must NEVER move orphan to data/recovered/ (C-3 / H-1)"
+            );
+            assert_eq!(report.rescue_io_errors, 1);
+        }
+
+        // Case 4: EIO during pending-sync verification must NEVER replace files in data/raw/
+        //         with shorter copies and must retain their markers.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let data_raw = tmp.path().join("data/raw");
+            let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+
+            let name_valid = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000000.flac";
+            let name_unfin = "2026-12-10T10-00-10Z_10s_1a2b3c4d_00000001.flac";
+            let bytes_valid = make_10s_flac(&data_raw.join(name_valid), false);
+            let bytes_unfin = make_10s_flac(&data_raw.join(name_unfin), true);
+            fs::write(marker_dir.join(name_valid), b"").unwrap();
+            fs::write(marker_dir.join(name_unfin), b"").unwrap();
+
+            let opener = |p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(EioAtOffsetReader {
+                    file: File::open(p)?,
+                    pos: 0,
+                    fail_at: 100_000,
+                }))
+            };
+            let report = rescue_orphans_with_opener(tmp.path(), Some(10), &opener);
+
+            assert_eq!(
+                fs::read(data_raw.join(name_valid)).unwrap(),
+                bytes_valid,
+                "EIO during pending-sync check must NOT replace finished file in data/raw/"
+            );
+            assert_eq!(
+                fs::read(data_raw.join(name_unfin)).unwrap(),
+                bytes_unfin,
+                "EIO during pending-sync check must NOT replace zero-MD5 file in data/raw/"
+            );
+            assert_eq!(count_pending_sync_markers(tmp.path()), 2);
+            assert!(!tmp.path().join("data/recovered").exists());
+            assert_eq!(report.rescue_io_errors, 2);
+        }
+    }
 }
