@@ -239,7 +239,7 @@ class ServiceContext:
         self._redis = redis
         self._heartbeat = self._build_heartbeat(redis)
         await self._publish_initial_heartbeat()
-        self._heartbeat.start(self._resource_collector, initial_delay=self.heartbeat_interval)
+        self._heartbeat.start(self._resource_collector)
         if self.redis_url is not None and redis is None:
             try:
                 # No I/O here: the client connects on its first command.
@@ -259,7 +259,8 @@ class ServiceContext:
 
         # 5. systemd readiness and watchdog (ADR-0042 §2.4, §2.10) — no-ops
         #    when NOTIFY_SOCKET / WATCHDOG_USEC are absent.
-        sd_notify.ready()
+        if not sd_notify.ready() and os.environ.get(sd_notify.NOTIFY_SOCKET_ENV, "").strip():
+            logger.warning("sd_notify_ready_failed")
         self._start_watchdog_task()
 
         logger.info("service_infrastructure_ready", service=self.service_name)

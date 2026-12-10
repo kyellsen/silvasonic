@@ -257,10 +257,10 @@ class SilvaService:
 
     async def _setup(self) -> None:
         """Initialize all infrastructure via ServiceContext, then load config."""
-        await self._ctx.setup()
-
-        # Register meta provider after setup (heartbeat exists only after setup)
+        # Register meta provider before setup so the initial status file
+        # written before sd_notify READY=1 already carries service metadata.
         self._ctx.set_meta_provider(self.get_extra_meta)
+        await self._ctx.setup()
 
         # DB config loading — best-effort
         try:

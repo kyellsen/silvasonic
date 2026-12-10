@@ -190,17 +190,8 @@ class HeartbeatPublisher:
         except Exception as exc:
             logger.warning("heartbeat_publish_failed", error=str(exc))
 
-    async def _loop(
-        self,
-        resource_collector: ResourceCollectorProtocol,
-        *,
-        initial_delay: float = 0.0,
-    ) -> None:
+    async def _loop(self, resource_collector: ResourceCollectorProtocol) -> None:
         """Internal heartbeat loop."""
-        if initial_delay > 0:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=initial_delay)
-            self._wake.clear()
         while True:
             try:
                 resources = resource_collector.collect()
@@ -213,26 +204,16 @@ class HeartbeatPublisher:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
             self._wake.clear()
 
-    def start(
-        self,
-        resource_collector: ResourceCollectorProtocol,
-        *,
-        initial_delay: float = 0.0,
-    ) -> asyncio.Task[None]:
+    def start(self, resource_collector: ResourceCollectorProtocol) -> asyncio.Task[None]:
         """Start the heartbeat loop as a background async task.
 
         Args:
             resource_collector: A ``ResourceCollector`` instance.
-            initial_delay: Optional seconds to wait before the first loop
-                iteration (used when the caller already published an initial
-                heartbeat synchronously before starting the loop).
 
         Returns:
             The background asyncio.Task.
         """
-        self._task = asyncio.create_task(
-            self._loop(resource_collector, initial_delay=initial_delay)
-        )
+        self._task = asyncio.create_task(self._loop(resource_collector))
         return self._task
 
     async def stop(self) -> None:
