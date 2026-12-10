@@ -22,6 +22,9 @@ full lint+type feedback in a single pass.  If any fails the pipeline
 aborts before moving on to the test stages.
 """
 
+from __future__ import annotations
+
+import os
 import re
 import subprocess
 import sys
@@ -56,13 +59,47 @@ ALWAYS_RUN_STAGES: set[str] = {
 TYPE_IGNORE = re.compile(r"#\s*type:\s*ignore\b")
 
 
+def venv_tool_cmd(tool: str, *args: str) -> list[str]:
+    """Invoke ``tool`` directly from ``PROJECT_ROOT/.venv/bin`` when present, else ``uv run``.
+
+    Avoids spawning a fresh ``uv run`` wrapper per static check stage when the
+    project virtualenv already holds the tool binary.
+    """
+    candidate = PROJECT_ROOT / ".venv" / "bin" / tool
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return [str(candidate), *args]
+    return ["uv", "run", tool, *args]
+
+
+def _run_validation_cmd(cmd: list[str]) -> None:
+    """Run a validation subprocess and always print captured output on failure."""
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    if result.returncode == 0:
+        if stdout:
+            print(stdout, end="" if stdout.endswith("\n") else "\n")
+        if stderr:
+            print(stderr, end="" if stderr.endswith("\n") else "\n")
+        return
+
+    rendered = " ".join(cmd)
+    print(f"  ❌ Command failed (exit {result.returncode}): {rendered}")
+    if not stdout.strip() and not stderr.strip():
+        print("     (no output)")
+    else:
+        if stdout.strip():
+            print(stdout, end="" if stdout.endswith("\n") else "\n")
+        if stderr.strip():
+            print(stderr, end="" if stderr.endswith("\n") else "\n")
+    sys.exit(result.returncode)
+
+
 def make_cmd_runner(cmd: list[str]) -> Callable[[], None]:
     """Create a runner function for simple subprocess commands."""
 
     def runner() -> None:
-        result = subprocess.run(cmd, cwd=PROJECT_ROOT)
-        if result.returncode != 0:
-            sys.exit(result.returncode)
+        _run_validation_cmd(cmd)
 
     return runner
 
@@ -115,9 +152,7 @@ def check_test_tiers() -> None:
     newest syntax of the project's Python: it runs with that interpreter, not
     with the one that started this script (3.12 on the GitHub runner).
     """
-    result = subprocess.run(["uv", "run", "python", TIER_SCAN], cwd=PROJECT_ROOT)
-    if result.returncode != 0:
-        sys.exit(result.returncode)
+    _run_validation_cmd(venv_tool_cmd("python", TIER_SCAN))
 
 
 #: Where the release's version and the milestones' states are written (release_checklist.md §1).
@@ -302,16 +337,16 @@ def main() -> None:
 
     all_stages: list[tuple[str, Callable[[], int | None]]] = [
         ("Lock-File Check", make_cmd_runner(["uv", "lock", "--check"])),
-        ("Ruff Lint", make_cmd_runner(["uv", "run", "ruff", "check", *targets])),
+        ("Ruff Lint", make_cmd_runner(venv_tool_cmd("ruff", "check", *targets))),
         ("Type-ignore Syntax", check_type_ignores),
         ("Test Tiers", check_test_tiers),
         ("Release Consistency", check_release_consistency),
         (
             "Workflow Audit",
-            make_cmd_runner(["uv", "run", "zizmor", "--offline", "--quiet", ".github/"]),
+            make_cmd_runner(venv_tool_cmd("zizmor", "--offline", "--quiet", ".github/")),
         ),
         # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
-        ("ty", make_cmd_runner(["uv", "run", "ty", "check", *targets])),
+        ("ty", make_cmd_runner(venv_tool_cmd("ty", "check", *targets))),
     ]
 
     if not is_static:
