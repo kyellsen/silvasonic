@@ -19,8 +19,18 @@ _SECRET_KEYS = ("password", "secret", "token", "setup_code", "hash")
 _SAFE_METADATA_KEYS = frozenset({"tokens_revoked", "sessions_revoked", "password_reset"})
 
 
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return sanitize_changes(value)
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_value(item) for item in value)
+    return value
+
+
 def sanitize_changes(changes: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a copy of *changes* with every secret-named key redacted."""
+    """Return a copy of *changes* with every secret-named key redacted recursively."""
     if changes is None:
         return None
     sanitized: dict[str, Any] = {}
@@ -29,10 +39,8 @@ def sanitize_changes(changes: dict[str, Any] | None) -> dict[str, Any] | None:
             sanitized[key] = value
         elif any(marker in key.lower() for marker in _SECRET_KEYS):
             sanitized[key] = "[redacted]"
-        elif isinstance(value, dict):
-            sanitized[key] = sanitize_changes(value)
         else:
-            sanitized[key] = value
+            sanitized[key] = _sanitize_value(value)
     return sanitized
 
 
