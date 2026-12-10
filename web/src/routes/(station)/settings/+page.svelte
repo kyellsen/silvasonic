@@ -51,10 +51,16 @@ let zoneless = $derived(
 function updateSection(name: WritableSection, next: Record<string, unknown>): void {
   const current = settings.data;
   if (!current) return;
+  const { [name]: _fixed, ...remainingInvalid } = current.invalid_sections ?? {};
+  const updated: Schemas["Settings"] = {
+    ...current,
+    [name]: next,
+    invalid_sections: Object.keys(remainingInvalid).length > 0 ? remainingInvalid : undefined,
+  };
   void settings.load(() =>
     Promise.resolve({
       kind: "ok" as const,
-      data: { ...current, [name]: next } as Schemas["Settings"],
+      data: updated,
       response: new Response(),
     }),
   );
@@ -138,7 +144,7 @@ onMount(() => {
             <section data-section={section.name}>
               <div class="mb-1 flex items-center justify-between gap-2">
                 <h3 class="text-sm font-medium">{section.title}</h3>
-                {#if writable && !section.problem && isWritableSection(section.name) && editing !== section.name}
+                {#if writable && isWritableSection(section.name) && editing !== section.name}
                   {@const sectionName = section.name}
                   <button
                     type="button"
@@ -150,7 +156,15 @@ onMount(() => {
                   </button>
                 {/if}
               </div>
-              {#if section.problem}
+              {#if writable && isWritableSection(section.name) && editing === section.name}
+                {@const sectionName = section.name}
+                <SettingsSectionForm
+                  section={sectionName}
+                  {zoneless}
+                  onupdated={(next) => updateSection(sectionName, next)}
+                  onclose={() => (editing = null)}
+                />
+              {:else if section.problem}
                 <!-- No live region: the page reads this once, nothing arrives later. -->
                 <div class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm" data-testid="settings-invalid">
                   <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
@@ -160,14 +174,6 @@ onMount(() => {
                     <Facts rows={problemRows(section.name, section.problem)} />
                   </div>
                 </div>
-              {:else if writable && isWritableSection(section.name) && editing === section.name}
-                {@const sectionName = section.name}
-                <SettingsSectionForm
-                  section={sectionName}
-                  {zoneless}
-                  onupdated={(next) => updateSection(sectionName, next)}
-                  onclose={() => (editing = null)}
-                />
               {:else}
                 <Facts rows={section.rows} />
               {/if}

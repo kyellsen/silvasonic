@@ -12,6 +12,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { fleetProblemText, fleetWords } from "./words.ts";
 
@@ -34,6 +35,7 @@ const words = fleetWords();
 let newName = $state("");
 let creating = $state(false);
 let revokingId = $state<string | null>(null);
+let question = $state<Question | null>(null);
 let created = $state<FleetSchemas["StationTokenCreated"] | null>(null);
 let copied = $state(false);
 let actionError = $state<string | null>(null);
@@ -53,6 +55,7 @@ $effect(() => {
   created = null;
   copied = false;
   actionError = null;
+  question = null;
   clearCopyTimer();
   return () => clearCopyTimer();
 });
@@ -96,6 +99,16 @@ async function createToken(event: SubmitEvent): Promise<void> {
   } else {
     actionError = m.fleet_unreachable();
   }
+}
+
+function askRevoke(token: FleetSchemas["StationToken"]): void {
+  question = {
+    title: m.fleet_tokens_revoke_confirm_title({ name: token.name }),
+    text: [m.fleet_tokens_revoke_confirm_text({ name: token.name, station: stationName })],
+    action: m.fleet_tokens_revoke_confirm_action(),
+    destructive: true,
+    run: () => revokeToken(token.id),
+  };
 }
 
 async function revokeToken(tokenId: string): Promise<void> {
@@ -221,7 +234,7 @@ async function revokeToken(tokenId: string): Promise<void> {
                   variant="outline"
                   size="sm"
                   disabled={revokingId === token.id}
-                  onclick={() => revokeToken(token.id)}
+                  onclick={() => askRevoke(token)}
                   data-testid="fleet-token-revoke"
                 >
                   {revokingId === token.id ? m.fleet_tokens_revoking() : m.fleet_tokens_revoke()}
@@ -234,3 +247,5 @@ async function revokeToken(tokenId: string): Promise<void> {
     </QueryView>
   </div>
 </Panel>
+
+<ConfirmDialog bind:question />

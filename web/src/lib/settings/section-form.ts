@@ -169,6 +169,20 @@ export function draftOfSection(
   return draft;
 }
 
+/** Builds an empty draft for repairing a section whose `GET` answered `409 settings_invalid`. */
+export function emptyDraftOfSection(section: WritableSection): SectionDraft {
+  const draft: SectionDraft = {};
+  for (const spec of SECTION_FIELDS[section]) {
+    draft[spec.key] = spec.kind === "boolean" ? false : "";
+  }
+  return draft;
+}
+
+/** Whether a problem reports an invalid stored section (`409 settings_invalid`). */
+export function isSettingsInvalid(problem: Problem): boolean {
+  return problem.status === 409 && problem.code === "settings_invalid";
+}
+
 /** Whether any field in the draft differs from the base section values. */
 export function isDirtySection(
   section: WritableSection,
@@ -225,31 +239,60 @@ function parseField(
 }
 
 /**
- * Validates the draft and computes the minimal merge-patch body for
- * `PATCH /settings/{section}`. Only fields that differ from `base` are included.
+ * Validates only fields the user changed against the patch bounds and computes
+ * the minimal merge-patch body for `PATCH /settings/{section}`. Untouched
+ * fields keep their stored values even when those lie outside patch bounds.
  */
 export function patchOfSection(
   section: WritableSection,
   base: Record<string, unknown>,
   draft: SectionDraft,
 ): SectionReading {
+  const initial = draftOfSection(section, base);
+  const changedKeys = new Set<string>();
+  for (const spec of SECTION_FIELDS[section]) {
+    if (draft[spec.key] !== initial[spec.key]) changedKeys.add(spec.key);
+  }
+
+  const parseKeys = new Set(changedKeys);
+  const windowChanged =
+    section === "sync" && (changedKeys.has("window.start") || changedKeys.has("window.end"));
+  if (windowChanged) {
+    parseKeys.add("window.start");
+    parseKeys.add("window.end");
+  }
+
   const issues: SectionIssues = {};
   const parsed: Record<string, unknown> = {};
+  const effective: Record<string, unknown> = {};
 
   for (const spec of SECTION_FIELDS[section]) {
+    if (!parseKeys.has(spec.key)) {
+      effective[spec.key] = readPath(base, spec.key) ?? null;
+      continue;
+    }
     const result = parseField(spec, draft[spec.key]);
     if (!result.ok) {
       issues[spec.key] = result.code;
     } else {
       parsed[spec.key] = result.value;
+      effective[spec.key] = result.value;
     }
   }
 
-  // Cross-field rules
-  if (section === "storage") {
-    const warn = parsed.warning_percent;
-    const crit = parsed.critical_percent;
-    const emerg = parsed.emergency_percent;
+  // Cross-field rules (run only when a field in the group was changed)
+  if (
+    section === "storage" &&
+    (changedKeys.has("warning_percent") ||
+      changedKeys.has("critical_percent") ||
+      changedKeys.has("emergency_percent")) &&
+    !issues.warning_percent &&
+    !issues.critical_percent &&
+    !issues.emergency_percent
+  ) {
+    const warn = effective.warning_percent;
+    const crit = effective.critical_percent;
+    const emerg = effective.emergency_percent;
     if (
       typeof warn === "number" &&
       typeof crit === "number" &&
@@ -261,23 +304,28 @@ export function patchOfSection(
   }
 
   if (section === "sync") {
-    const start = parsed["window.start"];
-    const end = parsed["window.end"];
-    if (!issues["window.start"] && !issues["window.end"]) {
+    if (windowChanged && !issues["window.start"] && !issues["window.end"]) {
+      const start = effective["window.start"];
+      const end = effective["window.end"];
       if ((start === null) !== (end === null)) {
         issues.window = "window_half";
       } else if (typeof start === "string" && typeof end === "string" && start === end) {
         issues.window = "window_equal";
       }
     }
-    const budget = parsed["archive.budget_bytes"];
-    const bStart = parsed["archive.budget_start"];
-    const bEnd = parsed["archive.budget_end"];
+    const budgetChanged =
+      changedKeys.has("archive.budget_bytes") ||
+      changedKeys.has("archive.budget_start") ||
+      changedKeys.has("archive.budget_end");
     if (
+      budgetChanged &&
       !issues["archive.budget_bytes"] &&
       !issues["archive.budget_start"] &&
       !issues["archive.budget_end"]
     ) {
+      const budget = effective["archive.budget_bytes"];
+      const bStart = effective["archive.budget_start"];
+      const bEnd = effective["archive.budget_end"];
       if (budget !== null && (bStart === null || bEnd === null)) {
         issues.budget = "budget_dates";
       } else if (typeof bStart === "string" && typeof bEnd === "string" && bEnd < bStart) {
@@ -294,23 +342,28 @@ export function patchOfSection(
   const body: Record<string, unknown> = {};
 
   if (section === "sync") {
-    const baseBw = readPath(base, "bandwidth_limit_bytes_per_s") ?? null;
-    if (parsed.bandwidth_limit_bytes_per_s !== baseBw) {
-      body.bandwidth_limit_bytes_per_s = parsed.bandwidth_limit_bytes_per_s;
+    if (changedKeys.has("bandwidth_limit_bytes_per_s")) {
+      const baseBw = readPath(base, "bandwidth_limit_bytes_per_s") ?? null;
+      if (parsed.bandwidth_limit_bytes_per_s !== baseBw) {
+        body.bandwidth_limit_bytes_per_s = parsed.bandwidth_limit_bytes_per_s;
+      }
     }
 
-    const baseWinStart = readPath(base, "window.start") ?? null;
-    const baseWinEnd = readPath(base, "window.end") ?? null;
-    const nextStart = parsed["window.start"] as string | null;
-    const nextEnd = parsed["window.end"] as string | null;
-    if (nextStart !== baseWinStart || nextEnd !== baseWinEnd) {
-      body.window =
-        nextStart === null || nextEnd === null ? null : { start: nextStart, end: nextEnd };
+    if (windowChanged) {
+      const baseWinStart = readPath(base, "window.start") ?? null;
+      const baseWinEnd = readPath(base, "window.end") ?? null;
+      const nextStart = parsed["window.start"] as string | null;
+      const nextEnd = parsed["window.end"] as string | null;
+      if (nextStart !== baseWinStart || nextEnd !== baseWinEnd) {
+        body.window =
+          nextStart === null || nextEnd === null ? null : { start: nextStart, end: nextEnd };
+      }
     }
 
     const archivePatch: Record<string, unknown> = {};
     for (const sub of ["analysis_wait_h", "budget_bytes", "budget_start", "budget_end"] as const) {
       const fullKey = `archive.${sub}`;
+      if (!changedKeys.has(fullKey)) continue;
       const baseVal = readPath(base, fullKey) ?? null;
       if (parsed[fullKey] !== baseVal) {
         archivePatch[sub] = parsed[fullKey];
@@ -323,12 +376,129 @@ export function patchOfSection(
   }
 
   for (const spec of SECTION_FIELDS[section]) {
+    if (!changedKeys.has(spec.key)) continue;
     const baseVal = readPath(base, spec.key) ?? null;
     if (parsed[spec.key] !== baseVal) {
       body[spec.key] = parsed[spec.key];
     }
   }
 
+  return { kind: "change", body };
+}
+
+function isEmptyNonNullable(spec: FieldSpec, value: string | boolean | undefined): boolean {
+  return (
+    spec.kind !== "boolean" && !spec.nullable && typeof value === "string" && value.trim() === ""
+  );
+}
+
+/**
+ * Validates and builds a repair merge-patch for a section whose `GET` answered
+ * `409 settings_invalid` (so no stored values are known). Only fields in
+ * `touched` are validated and included in the patch body; reverting a
+ * non-nullable field back to empty (`""` / "Keep stored value") treats it as
+ * untouched again.
+ */
+export function repairPatchOfSection(
+  section: WritableSection,
+  draft: SectionDraft,
+  touched: ReadonlySet<string>,
+): SectionReading {
+  const effectiveTouched = new Set<string>();
+  for (const spec of SECTION_FIELDS[section]) {
+    if (touched.has(spec.key) && !isEmptyNonNullable(spec, draft[spec.key])) {
+      effectiveTouched.add(spec.key);
+    }
+  }
+
+  const parseKeys = new Set(effectiveTouched);
+  const windowTouched =
+    section === "sync" &&
+    (effectiveTouched.has("window.start") || effectiveTouched.has("window.end"));
+  if (windowTouched) {
+    parseKeys.add("window.start");
+    parseKeys.add("window.end");
+  }
+
+  const issues: SectionIssues = {};
+  const parsed: Record<string, unknown> = {};
+
+  for (const spec of SECTION_FIELDS[section]) {
+    if (!parseKeys.has(spec.key)) continue;
+    const result = parseField(spec, draft[spec.key]);
+    if (!result.ok) {
+      issues[spec.key] = result.code;
+    } else {
+      parsed[spec.key] = result.value;
+    }
+  }
+
+  if (
+    section === "storage" &&
+    !issues.warning_percent &&
+    !issues.critical_percent &&
+    !issues.emergency_percent
+  ) {
+    const warn = parsed.warning_percent;
+    const crit = parsed.critical_percent;
+    const emerg = parsed.emergency_percent;
+    const badOrder =
+      (typeof warn === "number" && typeof crit === "number" && !(warn < crit)) ||
+      (typeof crit === "number" && typeof emerg === "number" && !(crit < emerg)) ||
+      (typeof warn === "number" && typeof emerg === "number" && !(warn < emerg));
+    if (badOrder) issues.thresholds = "threshold_order";
+  }
+
+  if (section === "sync") {
+    if (windowTouched && !issues["window.start"] && !issues["window.end"]) {
+      const start = parsed["window.start"];
+      const end = parsed["window.end"];
+      if ((start === null) !== (end === null)) {
+        issues.window = "window_half";
+      } else if (typeof start === "string" && typeof end === "string" && start === end) {
+        issues.window = "window_equal";
+      }
+    }
+    if (
+      !issues["archive.budget_bytes"] &&
+      !issues["archive.budget_start"] &&
+      !issues["archive.budget_end"]
+    ) {
+      const bStart = parsed["archive.budget_start"];
+      const bEnd = parsed["archive.budget_end"];
+      if (typeof bStart === "string" && typeof bEnd === "string" && bEnd < bStart) {
+        issues.budget = "budget_order";
+      }
+    }
+  }
+
+  if (Object.keys(issues).length > 0) {
+    return { kind: "invalid", issues };
+  }
+
+  const body: Record<string, unknown> = {};
+  if (section === "sync") {
+    if (effectiveTouched.has("bandwidth_limit_bytes_per_s")) {
+      body.bandwidth_limit_bytes_per_s = parsed.bandwidth_limit_bytes_per_s;
+    }
+    if (windowTouched) {
+      const nextStart = parsed["window.start"] as string | null;
+      const nextEnd = parsed["window.end"] as string | null;
+      body.window =
+        nextStart === null || nextEnd === null ? null : { start: nextStart, end: nextEnd };
+    }
+    const archivePatch: Record<string, unknown> = {};
+    for (const sub of ["analysis_wait_h", "budget_bytes", "budget_start", "budget_end"] as const) {
+      const fullKey = `archive.${sub}`;
+      if (effectiveTouched.has(fullKey)) archivePatch[sub] = parsed[fullKey];
+    }
+    if (Object.keys(archivePatch).length > 0) body.archive = archivePatch;
+    return { kind: "change", body };
+  }
+
+  for (const spec of SECTION_FIELDS[section]) {
+    if (effectiveTouched.has(spec.key)) body[spec.key] = parsed[spec.key];
+  }
   return { kind: "change", body };
 }
 

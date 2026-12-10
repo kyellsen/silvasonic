@@ -11,8 +11,9 @@
 // that does not answer.
 import { Switch } from "bits-ui";
 import { onMount } from "svelte";
-import { api, call, type Schemas } from "#lib/api/client.ts";
+import { api, call, isSessionEnded, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -42,6 +43,7 @@ let writable = $derived(auth.can("operator"));
 let switching = $state<Record<string, boolean>>({});
 /** Per module, what the last switch came to where it did not go through. */
 let notice = $state<Record<string, string>>({});
+let sessionExpired = $state<Record<string, boolean>>({});
 
 /** How soon after a switch the list is read again, so `state` shows its move. */
 const FOLLOW_MS = 3000;
@@ -59,6 +61,7 @@ async function toggle(module: Schemas["Module"], enabled: boolean): Promise<void
   if (switching[module.id]) return;
   switching[module.id] = true;
   delete notice[module.id];
+  delete sessionExpired[module.id];
   const result = await call(
     api.PATCH("/modules/{module_id}", {
       params: { path: { module_id: module.id } },
@@ -72,6 +75,8 @@ async function toggle(module: Schemas["Module"], enabled: boolean): Promise<void
     setTimeout(() => load(), FOLLOW_MS);
   } else if (result.kind === "unreachable") {
     notice[module.id] = m.state_unreachable();
+  } else if (isSessionEnded(result.problem)) {
+    sessionExpired[module.id] = true;
   } else {
     const { code } = result.problem;
     // A station that stopped taking changes says so in `GET /info` too.
@@ -213,7 +218,9 @@ function facts(module: Schemas["Module"]) {
                   </span>
                 </div>
               {/if}
-              {#if notice[module.id]}
+              {#if sessionExpired[module.id]}
+                <div class="mt-2"><SessionExpiredNotice /></div>
+              {:else if notice[module.id]}
                 <p class="mt-1 text-sm text-muted-foreground" role="status" data-testid="module-notice">
                   {notice[module.id]}
                 </p>

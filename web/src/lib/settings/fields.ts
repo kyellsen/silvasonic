@@ -12,6 +12,7 @@
 //   date, a nested object as its own rows. Where `null`, `0` or `""` has a
 //   meaning of its own, the tables below say it.
 import type { Schemas } from "#lib/api/client.ts";
+import { type Problem, problemErrors } from "#lib/api/problem.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDays, formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatConfidence, formatPercent } from "#lib/format/number.ts";
@@ -250,9 +251,10 @@ export function settingsSections(
  * The rejected fields of an unreadable section, one row per field: what is
  * wrong with it, in the app's words for the code, else the station's detail.
  */
-export function problemRows(section: string, problem: Schemas["Problem"]): SettingRow[] {
+export function problemRows(section: string, problem: Schemas["Problem"] | Problem): SettingRow[] {
   const byField = new Map<string, string[]>();
-  for (const error of problem.errors ?? []) {
+  const errors = "extra" in problem ? problemErrors(problem) : (problem.errors ?? []);
+  for (const error of errors) {
     const reasons = byField.get(error.pointer) ?? [];
     reasons.push(messageByKey(`settings_error_${error.code}`) ?? error.detail ?? error.code);
     byField.set(error.pointer, reasons);

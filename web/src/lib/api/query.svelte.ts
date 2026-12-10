@@ -3,7 +3,14 @@
 // of these five and nothing else, so a missing endpoint is a state a person
 // can read, never a blank. Data a read again could not renew is kept, marked
 // `stale` with the time of the last good answer and why the renewal failed.
-import { type ApiResult, isTransient, isUnavailable, retryAfter } from "./client.ts";
+import {
+  type ApiResult,
+  isHoldingWriteDraft,
+  isSessionEnded,
+  isTransient,
+  isUnavailable,
+  retryAfter,
+} from "./client.ts";
 import type { Problem } from "./problem.ts";
 
 /**
@@ -116,6 +123,7 @@ export class Query<T> {
 
   async refresh(request: Request<T>): Promise<void> {
     if (this.pending) return;
+    if (this.state.kind === "ok" && isHoldingWriteDraft()) return;
     await this.#start(request, true);
   }
 
@@ -156,7 +164,13 @@ export class Query<T> {
       }, wait * 1000);
       if (this.state.kind === "ok") return;
     }
-    if (again && this.state.kind === "ok" && this.#okAt && keepsData(result)) {
+    if (
+      again &&
+      this.state.kind === "ok" &&
+      this.#okAt &&
+      (keepsData(result) ||
+        (result.kind === "problem" && isSessionEnded(result.problem) && isHoldingWriteDraft()))
+    ) {
       const reason =
         result.kind === "problem"
           ? { kind: "problem" as const, problem: result.problem }
