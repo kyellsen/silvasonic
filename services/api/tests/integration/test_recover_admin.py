@@ -19,7 +19,11 @@ import structlog.testing
 from silvasonic.api import recover_admin
 from silvasonic.api.auth.crypto import hash_password, verify_password
 from silvasonic.api.auth.sessions import create_session, verify_session
-from silvasonic.api.auth.setup import claim_station, normalize_setup_code
+from silvasonic.api.auth.setup import (
+    claim_station,
+    create_setup_code_file,
+    normalize_setup_code,
+)
 from silvasonic.api.auth.tokens import (
     create_personal_token,
     issue_fleet_agent_token,
@@ -30,6 +34,7 @@ from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SCHEMA_VERSION, migrate, migrations
 from silvasonic.core.database.session import BUSY_TIMEOUT_MS, create_station_engine
+from sqlalchemy import update
 from sqlalchemy.engine.base import RootTransaction
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1179,3 +1184,72 @@ class TestRecoverAdminLockAndSchemaGuards:
         )
         assert rc_schema == recover_admin.EXIT_FAILED
         assert not schema_parent.exists()
+
+    async def test_issue_setup_code_refuses_fresh_unspent_code_swapped_before_commit(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Step 3 re-reads setup_code_path instead of trusting Step 1's spent hash."""
+        db_path, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        spent_code = create_setup_code_file(code_path)
+
+        # Spend the setup code while keeping the file on disk (simulating a :ro mount).
+        real_unlink = Path.unlink
+
+        def _block_unlink(self: Path, missing_ok: bool = False) -> None:
+            if self == code_path:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _block_unlink)
+        try:
+            await claim_station(
+                writers,
+                setup_code=spent_code,
+                setup_code_path=code_path,
+                username="first-owner",
+                password="fake-first-owner-1234",
+                now=T0,
+            )
+        finally:
+            monkeypatch.setattr(Path, "unlink", real_unlink)
+
+        # Deactivate the admin so setup is required again while the spent file stays on disk.
+        async with write(writers) as db:
+            await db.execute(update(User).values(active=False))
+
+        # Between Step 1 (precondition probe) and Step 3 (commit), swap in a fresh unspent code.
+        external_fresh_code = recover_admin.generate_setup_code()
+        real_stage = recover_admin._stage_setup_code_file
+        swapped = False
+
+        def _stage_and_swap(path: Path, code: str) -> str:
+            nonlocal swapped
+            staged = real_stage(path, code)
+            if not swapped:
+                swapped = True
+                tmp_ext = tmp_path / "external_fresh.code"
+                tmp_ext.write_text(external_fresh_code + "\n", encoding="utf-8")
+                os.replace(tmp_ext, code_path)
+            return staged
+
+        monkeypatch.setattr(recover_admin, "_stage_setup_code_file", _stage_and_swap)
+
+        with pytest.raises(recover_admin.RecoveryError, match="already exists"):
+            recover_admin.recover_issue_setup_code(db_path, code_path, replace=False)
+
+        assert swapped is True
+        assert code_path.read_text(encoding="utf-8").strip() == external_fresh_code
+        assert list(tmp_path.glob(".setup-code.*")) == []
+
+        con = sqlite3.connect(db_path)
+        try:
+            rows = con.execute(
+                "SELECT id FROM audit_log WHERE action = 'auth.recovery_setup_code_issued'"
+            ).fetchall()
+        finally:
+            con.close()
+        assert rows == []
