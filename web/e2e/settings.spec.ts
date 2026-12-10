@@ -214,3 +214,126 @@ test("storage thresholds ask for confirmation on 409 would_delete_recordings and
   await dialog.getByTestId("confirm-action").click();
   await expect(form.getByTestId("settings-notice-storage")).toHaveText("Saved.");
 });
+
+test("untouched stored values outside patch bounds do not block saving another field", async ({
+  page,
+}) => {
+  const base = {
+    ...(recorded.settings.storage ?? {
+      warning_percent: 70,
+      critical_percent: 80,
+      emergency_percent: 90,
+      detection_max_age_days: null,
+      cleanup_interval_s: 60,
+      cleanup_batch_files: 50,
+      index_interval_s: 2,
+      detection_cleanup_batch_rows: 500,
+      wal_checkpoint_interval_s: 300,
+    }),
+    warning_percent: 40,
+    detection_max_age_days: 14,
+  };
+  let patchedBody: unknown = null;
+
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/settings": { ...recorded.settings, storage: base },
+  });
+  await page.route("**/api/v1/settings/storage", async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      patchedBody = req.postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { ETag: '"s2"' },
+        body: JSON.stringify({ ...base, ...(patchedBody as Record<string, unknown>) }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"s1"' },
+      body: JSON.stringify(base),
+    });
+  });
+
+  await page.goto("/settings");
+  await page.getByTestId("settings-edit-storage").click();
+  const form = page.getByTestId("settings-form-storage");
+  await form.getByTestId("settings-input-storage-emergency_percent").fill("92");
+  await form.getByTestId("settings-save-storage").click();
+
+  await expect(form.getByTestId("settings-notice-storage")).toHaveText("Saved.");
+  expect(patchedBody).toEqual({ emergency_percent: 92 });
+});
+
+test("a section answering 409 settings_invalid is editable and patches with the 409 ETag", async ({
+  page,
+}) => {
+  const { storage: _left, ...rest } = recorded.settings;
+  const repaired = {
+    warning_percent: 70,
+    critical_percent: 80,
+    emergency_percent: 90,
+    detection_max_age_days: null,
+    cleanup_interval_s: 60,
+    cleanup_batch_files: 50,
+    index_interval_s: 2,
+    detection_cleanup_batch_rows: 500,
+    wal_checkpoint_interval_s: 300,
+  };
+  const invalidProblem: Schemas["Problem"] = {
+    ...INVALID_STORAGE,
+    errors: [{ pointer: "/warning_percent", code: "out_of_range" }],
+  };
+  let patchIfMatch: string | null = null;
+  let patchBody: unknown = null;
+
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/settings": { ...rest, invalid_sections: { storage: invalidProblem } },
+  });
+  await page.route("**/api/v1/settings/storage", async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/problem+json",
+        headers: { ETag: '"invalid-etag-1"' },
+        body: JSON.stringify(invalidProblem),
+      });
+      return;
+    }
+    if (req.method() === "PATCH") {
+      patchIfMatch = req.headers()["if-match"] ?? null;
+      patchBody = req.postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { ETag: '"repaired-etag-2"' },
+        body: JSON.stringify(repaired),
+      });
+    }
+  });
+
+  await page.goto("/settings");
+  const section = page.locator('[data-section="storage"]');
+  await expect(section.getByTestId("settings-invalid")).toBeVisible();
+  await expect(section.getByTestId("settings-edit-storage")).toBeVisible();
+
+  await section.getByTestId("settings-edit-storage").click();
+  const form = section.getByTestId("settings-form-storage");
+  await expect(form).toBeVisible();
+  await form.getByTestId("settings-input-storage-warning_percent").fill("70");
+  await form.getByTestId("settings-save-storage").click();
+
+  await expect(form.getByTestId("settings-notice-storage")).toHaveText("Saved.");
+  expect(patchIfMatch).toBe('"invalid-etag-1"');
+  expect(patchBody).toEqual({ warning_percent: 70 });
+
+  await form.getByTestId("settings-close-storage").click();
+  await expect(section.getByTestId("settings-invalid")).toHaveCount(0);
+  await expect(section.getByText("Clean-up starts at")).toBeVisible();
+});
