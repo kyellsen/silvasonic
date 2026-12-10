@@ -9,7 +9,8 @@
 // `src/lib/paraglide/` so Vite/Paraglide cleanups do not erase the stamp).
 // A missing output, a changed input, or an output compiled from another tree
 // triggers a recompile. `--force` compiles regardless.
-import { compile } from "@inlang/paraglide-js";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { paraglideOptions } from "../paraglide.config.ts";
 import {
   inputDigest,
@@ -18,24 +19,42 @@ import {
   writeParaglideStamp,
 } from "./i18n-stamp.ts";
 
-const rootDir = process.cwd();
-const wantedInputs = inputDigest(rootDir);
-const stamp = readParaglideStamp(rootDir);
-const currentOutput = outputDigest(rootDir);
-
-if (
-  !process.argv.includes("--force") &&
-  stamp !== null &&
-  stamp.inputs === wantedInputs &&
-  currentOutput !== null &&
-  stamp.output === currentOutput
-) {
-  console.log("messages unchanged since the last compile");
-} else {
+async function defaultCompile() {
+  const { compile } = await import("@inlang/paraglide-js");
   await compile(paraglideOptions);
+}
+
+export async function compileIfNeeded({
+  rootDir = process.cwd(),
+  force = false,
+  compileFn = defaultCompile,
+  log = console.log,
+} = {}) {
+  const wantedInputs = inputDigest(rootDir);
+  const stamp = readParaglideStamp(rootDir);
+  const currentOutput = outputDigest(rootDir);
+
+  if (
+    !force &&
+    stamp !== null &&
+    stamp.inputs === wantedInputs &&
+    currentOutput !== null &&
+    stamp.output === currentOutput
+  ) {
+    log("messages unchanged since the last compile");
+    return { compiled: false };
+  }
+
+  await compileFn();
   const compiledOutput = outputDigest(rootDir);
   if (compiledOutput === null) {
     throw new Error(`Paraglide compile did not produce ${paraglideOptions.outdir}/messages.js`);
   }
   writeParaglideStamp(rootDir, wantedInputs, compiledOutput);
+  return { compiled: true };
+}
+
+const invokedPath = process.argv[1];
+if (invokedPath && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+  await compileIfNeeded({ force: process.argv.includes("--force") });
 }
