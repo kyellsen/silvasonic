@@ -271,6 +271,7 @@ class TestReviewDetection:
         """Per V-2, rejecting a detection does not alter the rollup statistics."""
         target, _, _, _ = await _seed_pair(station, workspace)
         before = (await writable.get("/api/v1/stats/summary")).json()
+        assert before["detection_count"] == 2
 
         response = await _patch(writable, target.id, {"review": {"state": "rejected"}})
         assert response.status_code == 200, response.text
