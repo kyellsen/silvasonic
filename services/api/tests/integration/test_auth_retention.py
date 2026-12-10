@@ -25,6 +25,7 @@ from silvasonic.api.auth.crypto import hash_password, hash_token
 from silvasonic.api.auth.retention import (
     AUDIT_LOG_MAX_AGE,
     AUDIT_LOG_MAX_ROWS,
+    DEFAULT_PRUNE_BATCH_PAUSE_S,
     DEFAULT_PRUNE_BATCH_SIZE,
     THROTTLE_RETENTION,
     prune_audit_log,
@@ -43,7 +44,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
 
-#: Stated upper bounds for pruning 100,000 audit rows (R7; measured ~0.55 s / ~6 ms max lock).
+#: Stated upper bounds for pruning 100,000 audit rows (R7; measured ~1.7-2.0 s / ~6-19 ms max
+#: lock across 50 batches of 2,000 rows with the 25 ms inter-batch pause).
 MAX_PRUNE_100K_TOTAL_S = 10.0
 MAX_PRUNE_100K_LOCK_HOLD_MS = 250.0
 
@@ -346,11 +348,13 @@ class TestAuditPruning100kScale:
             f"Single write transaction held SQLite lock for {max_hold_ms:.1f} ms "
             f"(bound {MAX_PRUNE_100K_LOCK_HOLD_MS:.1f} ms)"
         )
-        # Batches must leave a real multi-millisecond unlocked gap (not microsecond sleep(0))
-        # so external OS writers in SQLite's busy-handler backoff acquire the lock promptly (R2-F6).
+        # Batches must leave a real inter-batch unlocked gap >= 20 ms configured / >= 15 ms
+        # observed so external OS writers in SQLite's 1..25 ms busy-handler backoff wake inside
+        # the unlocked window rather than escalating to 50/100 ms retries (R2-F6, Finding 5).
+        assert DEFAULT_PRUNE_BATCH_PAUSE_S >= 0.020
         assert inter_batch_gaps_ms
         median_gap_ms = statistics.median(inter_batch_gaps_ms)
-        assert median_gap_ms >= 3.0, (
+        assert median_gap_ms >= 15.0, (
             f"Inter-batch unlocked gap was only {median_gap_ms:.2f} ms; external writers risk "
             "starvation in SQLite's exponential busy handler"
         )
