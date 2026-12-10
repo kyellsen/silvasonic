@@ -13,6 +13,7 @@ import ast
 import datetime as dt
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import platform
@@ -29,14 +30,23 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _ROOT / "scripts"
-_NATIVE = _ROOT / "deploy" / "native"
-_HANDOVER_SCRIPT = _NATIVE / "handover.py"
-for _p in (_SCRIPTS, _NATIVE):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+_HANDOVER_SCRIPT = _ROOT / "deploy" / "native" / "handover.py"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
 
 import build_release  # noqa: E402
-import handover  # noqa: E402
+
+
+def _load_handover_module() -> Any:
+    spec = importlib.util.spec_from_file_location("silvasonic_native_handover", _HANDOVER_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+handover = _load_handover_module()
 
 
 def _host_arch_token() -> str:
@@ -1176,13 +1186,14 @@ class TestNativeHandover:
         self, tmp_path: Path
     ) -> None:
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
-        # Initial container segment ends at now - 40s; while Steps 2-4 run, container promotes
-        # another 10 s segment ending at now - 25s; then native Recorder starts at `now` (25 s gap).
-        pre_stop_seg_start = now - dt.timedelta(seconds=35)
+        # Initial container segment (`base_time`) runs now-20s..now-10s; while Steps 2-4 run,
+        # container promotes another 10 s segment (now-10s..now); then native Recorder starts
+        # at now+25s (true gap = 25.0 s, whereas Step-1 snapshot yields 0.0 s!).
+        pre_stop_seg_start = now - dt.timedelta(seconds=10)
         h = _HandoverHarness(
             tmp_path,
             promote_container_seg_on_disable=pre_stop_seg_start,
-            native_start_time=now,
+            native_start_time=now + dt.timedelta(seconds=25),
         )
         try:
             code, out = h.run(
@@ -1210,9 +1221,11 @@ class TestNativeHandover:
         self, tmp_path: Path
     ) -> None:
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
-        native_first = now - dt.timedelta(seconds=35)
-        native_final = now - dt.timedelta(seconds=25)  # ends at now - 15s
-        container_first = now  # 15 s gap after native_final ends!
+        # Initial container segment ends at now-10s; native runs now..now+10s and finalises
+        # now+10s..now+20s on stop; container resumes at now+35s (true gap = 15.0 s).
+        native_first = now
+        native_final = now + dt.timedelta(seconds=10)  # ends at now + 20s
+        container_first = now + dt.timedelta(seconds=35)  # 15 s gap after native_final ends!
         h = _HandoverHarness(
             tmp_path,
             native_start_time=native_first,
@@ -1307,12 +1320,15 @@ class TestNativeHandover:
             assert out2["aborted_to_back"] is True
             sys_calls = [c for c in h2.read_calls() if c["tool"] == "systemctl"]
             start_ts = next(c["ts"] for c in sys_calls if c["args"][0] == "start")
-            stop_ts = next(c["ts"] for c in sys_calls if c["args"][0] == "stop")
-            step7_to_abort_s = stop_ts - start_ts
-            # Step 8 already took 0.6s after Step 7 wrote the native segment; Step 9 should wait
-            # ~0.05s (not another full 0.65s -> step7_to_abort_s would exceed 1.25s!).
-            assert step7_to_abort_s < 1.10, (
-                f"Step 9 restarted abort timer after Step 8: {step7_to_abort_s:.2f}s"
+            disabled_files = list((h2.data_root / "config" / "recorder").glob("*.disabled-*"))
+            assert len(disabled_files) == 1
+            abort_ts = disabled_files[0].stat().st_ctime
+            step7_to_abort_s = abort_ts - start_ts
+            # Step 8 took 0.6s after Step 7 wrote the native segment; Step 9 aborts
+            # ~0.05-0.15s later (after 0.55s, well under 1.10s; restarting a fresh 0.65s timer
+            # after Step 8 would exceed 1.25s!).
+            assert 0.55 <= step7_to_abort_s < 1.10, (
+                f"Step 9 abort timing off (expected 0.55..1.10s): {step7_to_abort_s:.2f}s"
             )
         finally:
             h2.close()
