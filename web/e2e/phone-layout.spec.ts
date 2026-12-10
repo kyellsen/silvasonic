@@ -291,6 +291,90 @@ test.describe("phone layout invariants (de)", () => {
     }
   });
 
+  test("T-3: phone timeline coverage preserves manual scroll across background polls and clock ticks", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone timeline scroll preservation check");
+    await playBack(
+      page,
+      {
+        ...reported,
+        "/stats/recordings/coverage": recorded.coverage.today,
+      },
+      { ticking: true },
+    );
+    await page.goto("/timeline");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    await settleLayout(page);
+
+    const readScrollLeft = () =>
+      page.evaluate(() => {
+        const grid = document.querySelector<HTMLElement>('[data-testid="coverage-grid"]');
+        return Math.round(grid?.parentElement?.scrollLeft ?? -1);
+      });
+
+    expect(await readScrollLeft()).toBeGreaterThan(0);
+
+    // User scrolls left to inspect morning hours; 30 s station refresh must not yank it back.
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(
+        '[data-testid="coverage-grid"]',
+      )?.parentElement;
+      if (scroller) scroller.scrollLeft = 0;
+    });
+    expect(await readScrollLeft()).toBe(0);
+
+    await page.clock.runFor(31_000);
+    await settleLayout(page);
+    expect(
+      await readScrollLeft(),
+      "30 s /microphones poll must not reset manual coverage scroll",
+    ).toBe(0);
+
+    // Freeze /microphones with 503 so only the 60 s range.tick() fires; scroll must still stay at 0.
+    await page.route("**/api/v1/microphones*", (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Service Unavailable",
+          status: 503,
+          code: "unavailable",
+        }),
+      }),
+    );
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(
+        '[data-testid="coverage-grid"]',
+      )?.parentElement;
+      if (scroller) scroller.scrollLeft = 0;
+    });
+
+    await page.clock.runFor(35_000);
+    await settleLayout(page);
+    expect(await readScrollLeft(), "60 s range.tick() must not reset manual coverage scroll").toBe(
+      0,
+    );
+
+    // Switching to another time range still applies initial scroll for the new range.
+    await page.unroute("**/api/v1/microphones*");
+    await page.route("**/api/v1/stats/recordings/coverage*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(recorded.coverage.season),
+      }),
+    );
+    await page.goto("/timeline?range=season");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    await settleLayout(page);
+    expect(
+      await readScrollLeft(),
+      "Switching to a new range should position initial scroll at its newest end",
+    ).toBeGreaterThan(0);
+  });
+
   test("T-4: RecordingDetails action buttons stack in narrow containers with no text overflow", async ({
     page,
   }) => {
