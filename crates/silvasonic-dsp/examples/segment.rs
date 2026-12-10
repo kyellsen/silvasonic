@@ -12,7 +12,7 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -38,6 +38,20 @@ struct WavFormat {
 
 fn read_exact_or_err<R: Read>(r: &mut R, buf: &mut [u8], ctx: &str) -> Result<(), String> {
     r.read_exact(buf).map_err(|e| format!("{ctx}: {e}"))
+}
+
+/// Fill `buf` from `r` until `buf` is full or EOF is reached, retrying on `EINTR`.
+pub fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0_usize;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 fn parse_fmt_chunk<R: Read + Seek>(r: &mut R, chunk_size: u32) -> Result<WavFormat, String> {
@@ -114,13 +128,13 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
     }
 
     let mut fmt: Option<WavFormat> = None;
-    let mut data_size: Option<u32> = None;
+    let mut data_chunk: Option<(u64, u32)> = None;
 
     loop {
         let mut hdr = [0_u8; 8];
         match reader.read_exact(&mut hdr) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(format!("read chunk header: {e}")),
         }
         let id = [hdr[0], hdr[1], hdr[2], hdr[3]];
@@ -129,10 +143,23 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
         match &id {
             b"fmt " => {
                 fmt = Some(parse_fmt_chunk(&mut reader, size)?);
+                if data_chunk.is_some() {
+                    break;
+                }
             }
             b"data" => {
-                data_size = Some(size);
-                break;
+                let offset = reader
+                    .stream_position()
+                    .map_err(|e| format!("tell data offset: {e}"))?;
+                data_chunk = Some((offset, size));
+                if fmt.is_some() {
+                    break;
+                }
+                // `data` appeared before `fmt `; skip past payload to locate `fmt `.
+                let skip = i64::from(size) + i64::from(size & 1);
+                reader
+                    .seek(SeekFrom::Current(skip))
+                    .map_err(|e| format!("skip data chunk while looking for fmt: {e}"))?;
             }
             _ => {
                 let skip = i64::from(size) + i64::from(size & 1);
@@ -144,8 +171,20 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
     }
 
     let fmt = fmt.ok_or_else(|| "WAV missing fmt chunk".to_string())?;
-    let data_bytes = data_size.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    let (data_offset, data_bytes) =
+        data_chunk.ok_or_else(|| "WAV missing data chunk".to_string())?;
     let bytes_per_frame = fmt.channels * usize::from(fmt.bits_per_sample / 8);
+
+    // Seek back to the start of PCM data when `fmt ` appeared after `data`.
+    if reader
+        .stream_position()
+        .map_err(|e| format!("tell {}: {e}", path.display()))?
+        != data_offset
+    {
+        reader
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|e| format!("seek data start: {e}"))?;
+    }
 
     // Clamp untrusted header `data_size` against the actual remaining bytes in the file so
     // truncated/power-cut headers (e.g. `data_size = 0xFFFF_FFFF`) never trigger huge allocations.
@@ -154,9 +193,6 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
         .metadata()
         .map_err(|e| format!("stat {}: {e}", path.display()))?
         .len();
-    let data_offset = reader
-        .stream_position()
-        .map_err(|e| format!("tell {}: {e}", path.display()))?;
     let actual_remaining = file_len.saturating_sub(data_offset);
     let clamped_bytes = u64::from(data_bytes).min(actual_remaining);
 
@@ -173,16 +209,8 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
     while remaining >= bytes_per_frame {
         let want_frames = (remaining / bytes_per_frame).min(buf_frames);
         let want_bytes = want_frames * bytes_per_frame;
-        let mut filled = 0_usize;
-        while filled < want_bytes {
-            let n = reader
-                .read(&mut raw_buf[filled..want_bytes])
-                .map_err(|e| format!("read PCM data: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
+        let filled = read_up_to(&mut reader, &mut raw_buf[..want_bytes])
+            .map_err(|e| format!("read PCM data: {e}"))?;
         let complete_frames = filled / bytes_per_frame;
         if complete_frames == 0 {
             break;
@@ -346,52 +374,60 @@ pub fn process_file(
     ))
 }
 
-fn main() -> ExitCode {
+pub fn run_cli<I, S, W, E>(args: I, out: &mut W, err: &mut E) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    W: Write,
+    E: Write,
+{
     let mut min_frequency_hz = DEFAULT_MIN_FREQUENCY_HZ;
     let mut threshold_db = DEFAULT_THRESHOLD_DB;
     let mut files: Vec<String> = Vec::new();
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
             "--min-frequency-hz" => {
-                let Some(val) = args.next() else {
-                    eprintln!("missing value for --min-frequency-hz");
+                let Some(val) = iter.next() else {
+                    let _ = writeln!(err, "missing value for --min-frequency-hz");
                     return ExitCode::FAILURE;
                 };
-                match val.parse::<f64>() {
+                match val.as_ref().parse::<f64>() {
                     Ok(v) if v.is_finite() => min_frequency_hz = v,
                     _ => {
-                        eprintln!("invalid --min-frequency-hz: {val}");
+                        let _ = writeln!(err, "invalid --min-frequency-hz: {}", val.as_ref());
                         return ExitCode::FAILURE;
                     }
                 }
             }
             "--threshold-db" => {
-                let Some(val) = args.next() else {
-                    eprintln!("missing value for --threshold-db");
+                let Some(val) = iter.next() else {
+                    let _ = writeln!(err, "missing value for --threshold-db");
                     return ExitCode::FAILURE;
                 };
-                match val.parse::<f64>() {
+                match val.as_ref().parse::<f64>() {
                     Ok(v) if v.is_finite() => threshold_db = v,
                     _ => {
-                        eprintln!("invalid --threshold-db: {val}");
+                        let _ = writeln!(err, "invalid --threshold-db: {}", val.as_ref());
                         return ExitCode::FAILURE;
                     }
                 }
             }
             "--help" | "-h" => {
-                eprintln!(
+                let _ = writeln!(
+                    err,
                     "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] <file.wav> [...]"
                 );
                 return ExitCode::SUCCESS;
             }
-            _ => files.push(arg),
+            other => files.push(other.to_string()),
         }
     }
 
     if files.is_empty() {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] <file.wav> [...]"
         );
         return ExitCode::FAILURE;
@@ -399,13 +435,23 @@ fn main() -> ExitCode {
 
     for path in &files {
         match process_file(path, min_frequency_hz, threshold_db) {
-            Ok(line) => println!("{line}"),
-            Err(err) => {
-                eprintln!("error processing {path}: {err}");
+            Ok(line) => {
+                if writeln!(out, "{line}").is_err() {
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(msg) => {
+                let _ = writeln!(err, "error processing {path}: {msg}");
                 return ExitCode::FAILURE;
             }
         }
     }
 
     ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_cli(env::args().skip(1), &mut stdout, &mut stderr)
 }
