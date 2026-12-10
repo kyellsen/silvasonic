@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,6 +107,76 @@ def _assert_list_matches_sources(actual: list[str], expected: set[str]) -> None:
     assert not extra, f"pipeline image list contains unreferenced image(s): {extra}"
 
 
+def _code_string_constants(source: str) -> list[str]:
+    """Return every string constant in ``source`` outside module, class and function docstrings."""
+    tree = ast.parse(source)
+    docstring_nodes: set[ast.Constant] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node,
+                ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+            )
+            and node.body
+        ):
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstring_nodes.add(first.value)
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node not in docstring_nodes
+    ]
+
+
+def _hardcoded_image_refs(source: str, refs: Sequence[str]) -> list[str]:
+    """Return every image ref from ``refs`` appearing in a non-docstring code string literal."""
+    code_strings = _code_string_constants(source)
+    return [ref for ref in refs if any(ref in literal for literal in code_strings)]
+
+
+def _write_minimal_pipeline_tree(root: Path, containerfile_body: str) -> None:
+    """Create a minimal synthetic repo tree suitable for ``pull_images.pipeline_images``."""
+    demo = root / "services" / "demo"
+    demo.mkdir(parents=True, exist_ok=True)
+    (demo / "Containerfile").write_text(containerfile_body, encoding="utf-8")
+
+    for rel, const_name, value in (
+        (
+            "packages/test-utils/src/silvasonic/test_utils/containers.py",
+            "REDIS_IMAGE",
+            '"ghcr.io/example/cache:1.0"\n',
+        ),
+        (
+            "services/processor/tests/integration/test_rclone_minio.py",
+            "MINIO_IMAGE",
+            '("cgr.dev/example/store"\n "@sha256:aaaa")\n',
+        ),
+        (
+            "services/processor/tests/integration/test_rclone_sftp.py",
+            "SFTP_IMAGE",
+            '"example/sftp@sha256:bbbb"\n',
+        ),
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{const_name} = {value}", encoding="utf-8")
+
+    pin = root / "web" / "scripts" / "e2e-container.mjs"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.write_text(
+        'const VERSION = "1.2.3";\n'
+        "const IMAGE = `mcr.microsoft.com/playwright:v${VERSION}-noble@sha256:cccc`;\n",
+        encoding="utf-8",
+    )
+
+
 @pytest.mark.unit
 class TestPullImagesStdlibOnly:
     """``scripts/pull_images.py`` runs on host system Python using only the standard library."""
@@ -122,9 +195,41 @@ class TestPullImagesStdlibOnly:
 
     def test_repeats_no_pinned_tag_or_digest_from_sources(self) -> None:
         source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
-        for ref in pull_images.pipeline_images(ROOT):
-            # Ignore documentation examples; no actual discovered full ref may be hardcoded.
-            assert ref not in source, f"hardcoded image reference found in pull_images.py: {ref}"
+        found = _hardcoded_image_refs(source, pull_images.pipeline_images(ROOT))
+        assert not found, f"hardcoded image reference(s) found in pull_images.py: {found}"
+
+    def test_hardcoded_image_guard_ignores_docstrings_and_catches_code_constants(self) -> None:
+        refs = ["docker.io/library/alpine:3", "ghcr.io/example/tool:1.0"]
+        prose_only = (
+            '"""Example: docker.io/library/alpine:3.21."""\n'
+            "class Helper:\n"
+            '    """Mentions ghcr.io/example/tool:1.0 in class prose."""\n'
+            "    def run(self) -> str:\n"
+            '        """Uses docker.io/library/alpine:3 in a method docstring."""\n'
+            '        return "ok"\n'
+            "async def async_helper() -> None:\n"
+            '    """Also names ghcr.io/example/tool:1.0."""\n'
+            "    pass\n"
+        )
+        assert _hardcoded_image_refs(prose_only, refs) == []
+
+        hardcoded_in_code = (
+            '"""Docstring with no image."""\n'
+            'DEFAULT = "docker.io/library/alpine:3"\n'
+            "def cmd() -> list[str]:\n"
+            '    return ["podman", "pull", "ghcr.io/example/tool:1.0"]\n'
+        )
+        assert _hardcoded_image_refs(hardcoded_in_code, refs) == refs
+
+    def test_hardcoded_image_guard_allows_alpine_3_in_containerfile_of_temporary_tree(
+        self, tmp_path: Path
+    ) -> None:
+        _write_minimal_pipeline_tree(tmp_path, "FROM docker.io/library/alpine:3\n")
+        refs = pull_images.pipeline_images(tmp_path)
+        assert "docker.io/library/alpine:3" in refs
+
+        source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
+        assert _hardcoded_image_refs(source, refs) == []
 
 
 @pytest.mark.unit
@@ -316,6 +421,216 @@ class TestPullBehavior:
         assert code == 0
         assert capsys.readouterr().err == ""
 
+    def test_timeout_once_then_success_exits_zero_after_two_attempts(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        image = "ghcr.io/example/stalled-once:1.0"
+        seen_timeouts: list[object] = []
+        pull_calls = 0
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal pull_calls
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                pull_calls += 1
+                timeout = kwargs.get("timeout")
+                seen_timeouts.append(timeout)
+                if pull_calls == 1:
+                    limit = timeout if isinstance(timeout, (int, float)) else 0
+                    raise subprocess.TimeoutExpired(cmd, limit)
+                return _done(cmd, 0)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        pauses: list[float] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(
+                ["--timeout", "120", "--retry-delays", "5,15", image],
+                sleep=pauses.append,
+            )
+
+        assert code == 0
+        assert pull_calls == 2
+        assert seen_timeouts == [120.0, 120.0]
+        assert pauses == [5.0]
+        captured = capsys.readouterr()
+        assert image in captured.out
+        assert "timed out after 120 s" in captured.out
+        assert captured.err == ""
+
+    def test_three_timeouts_exit_one_and_name_image(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        image = "ghcr.io/example/stalled-always:1.0"
+        seen_timeouts: list[object] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                timeout = kwargs.get("timeout")
+                seen_timeouts.append(timeout)
+                limit = timeout if isinstance(timeout, (int, float)) else 0
+                raise subprocess.TimeoutExpired(cmd, limit)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(["--retry-delays", "0,0", image])
+
+        assert code == 1
+        assert seen_timeouts == [600, 600, 600]
+        captured = capsys.readouterr()
+        assert captured.out.count("timed out after 600 s") == 3
+        assert image in captured.err
+
+    def test_stalled_real_subprocess_is_killed_and_retried(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        first_attempt = tmp_path / "attempt1"
+        second_attempt = tmp_path / "attempt2"
+        podman = bin_dir / "podman"
+        podman.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "exists" ]; then\n'
+            "    exit 1\n"
+            "fi\n"
+            f'if [ ! -f "{first_attempt}" ]; then\n'
+            f'    : > "{first_attempt}"\n'
+            "    exec sleep 30\n"
+            "fi\n"
+            f': > "{second_attempt}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        podman.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        image = "ghcr.io/example/real-stall:1.0"
+        started = time.monotonic()
+        code = pull_images.main(
+            ["--timeout", "0.5", "--heartbeat", "0", "--retry-delays", "0", image]
+        )
+        elapsed = time.monotonic() - started
+
+        assert code == 0
+        assert elapsed < 5.0
+        assert first_attempt.exists()
+        assert second_attempt.exists()
+        captured = capsys.readouterr()
+        assert "timed out after 0.5 s" in captured.out
+        assert captured.err == ""
+
+    def test_emits_progress_line_while_attempt_runs(self) -> None:
+        image = "ghcr.io/example/slow-layer:1.0"
+        release = threading.Event()
+        lines: list[str] = []
+        heartbeats: list[str] = []
+
+        def collect(line: str) -> None:
+            lines.append(line)
+            if "still pulling" in line:
+                heartbeats.append(line)
+                if len(heartbeats) >= 2:
+                    release.set()
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            assert release.wait(timeout=2.0), "expected periodic heartbeat lines while pull runs"
+            return _done(cmd, 0)
+
+        assert pull_images.DEFAULT_TIMEOUT_S == 600
+        assert pull_images.DEFAULT_HEARTBEAT_S == 30
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            result = pull_images.pull_image(
+                image,
+                timeout_s=10,
+                heartbeat_s=0.02,
+                retry_delays=(0.0,),
+                emit=collect,
+            )
+
+        assert result.ok is True
+        assert len(heartbeats) >= 2
+        assert all(image in line for line in heartbeats)
+        assert lines[-1].startswith(f"✓ {image}")
+
+    @pytest.mark.parametrize(
+        ("argv", "expected_error"),
+        [
+            (["--timeout", "0", "ghcr.io/example/a:1"], "--timeout must be > 0"),
+            (["--timeout", "-5", "ghcr.io/example/a:1"], "--timeout must be > 0"),
+            (["--heartbeat", "-1", "ghcr.io/example/a:1"], "--heartbeat must be >= 0"),
+        ],
+    )
+    def test_cli_rejects_invalid_timeout_or_heartbeat(
+        self,
+        argv: list[str],
+        expected_error: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            pull_images.main(argv)
+        assert exc_info.value.code == 2
+        assert expected_error in capsys.readouterr().err
+
+    def test_default_retry_pauses_and_parallel_workers_are_held(self) -> None:
+        assert pull_images.DEFAULT_RETRY_DELAYS
+        assert pull_images.DEFAULT_RETRY_DELAYS == (5.0, 15.0)
+        assert pull_images.DEFAULT_WORKERS > 1
+        assert pull_images.DEFAULT_WORKERS == 4
+
+        defaults = pull_images._build_parser().parse_args([])
+        assert defaults.retry_delays == (5.0, 15.0)
+        assert defaults.workers == 4
+
+        # Verify the default retry delays are used when not overridden.
+        attempts = 0
+
+        def fake_retry_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal attempts
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            attempts += 1
+            if attempts < 3:
+                return _done(cmd, 125, stderr="transient error")
+            return _done(cmd, 0)
+
+        pauses: list[float] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_retry_run):
+            result = pull_images.pull_image(
+                "ghcr.io/example/default-pauses:1.0",
+                sleep=pauses.append,
+                emit=lambda _line: None,
+            )
+        assert result.ok is True
+        assert pauses == [5.0, 15.0]
+
+        # Verify default workers pull more than one image concurrently.
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_parallel_run(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            barrier.wait()
+            return _done(cmd, 0)
+
+        with patch("pull_images.subprocess.run", side_effect=fake_parallel_run):
+            results = pull_images.pull_images(
+                ["ghcr.io/example/default-par-1:1.0", "ghcr.io/example/default-par-2:1.0"],
+                retry_delays=(0.0,),
+                emit=lambda _line: None,
+            )
+        assert all(r.ok for r in results)
+
 
 @pytest.mark.unit
 class TestPipelineImageDiscovery:
@@ -441,6 +756,15 @@ class TestPipelineImageDiscovery:
         assert exc_info.value.code == 2
 
 
+def _workflow_command_lines(run_block: str) -> list[str]:
+    """Return executable lines of a GitHub Actions ``run`` block without comments or blanks."""
+    return [
+        line.strip()
+        for line in run_block.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
 @pytest.mark.unit
 class TestCiWorkflowPullSteps:
     """Both pull steps of ``.github/workflows/ci.yml`` delegate to ``scripts/pull_images.py``."""
@@ -448,16 +772,24 @@ class TestCiWorkflowPullSteps:
     def test_pull_steps_use_pull_images_without_background_waits(self) -> None:
         workflow_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         workflow = yaml.safe_load(workflow_text)
-        steps = {
-            step["name"]: step["run"] for step in workflow["jobs"]["ci"]["steps"] if "run" in step
-        }
+        steps = {step["name"]: step for step in workflow["jobs"]["ci"]["steps"] if "name" in step}
 
         pre_pull = steps["Pre-pull Test Container Images"]
         browser_pull = steps["Pull the e2e browser image"]
 
-        assert "scripts/pull_images.py" in pre_pull
-        assert "--no-browser" in pre_pull
-        assert "scripts/pull_images.py" in browser_pull
-        assert "tests/e2e/_browser.py" in browser_pull
+        for step in (pre_pull, browser_pull):
+            assert step.get("continue-on-error") in (None, False)
+            assert "shell" not in step
+            assert "|| true" not in step["run"]
+            assert "set +e" not in step["run"]
+
+        assert _workflow_command_lines(pre_pull["run"]) == [
+            "python3 scripts/pull_images.py --no-browser"
+        ]
+        assert _workflow_command_lines(browser_pull["run"]) == [
+            "image=$(uv run python tests/e2e/_browser.py)",
+            'python3 scripts/pull_images.py "$image"',
+            'df -h "$HOME"',
+        ]
         assert "podman pull" not in workflow_text
         assert not re.search(r"^\s*wait\s*$", workflow_text, re.MULTILINE)
