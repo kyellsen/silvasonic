@@ -102,6 +102,8 @@ sudo nmcli --ask device wifi connect <network> ifname wlan0
 
 `--ask` asks for the password without echoing it. The profile is saved system-wide under `/etc/NetworkManager/system-connections/`, readable by root only, and connects after every boot without a login. The playbook's last lines say whether the radio is on, which country is set and whether a Wi-Fi profile exists and is connected, and repeat the command while there is none. Recording never depends on a network: a station without one records with the clock it kept.
 
+The host network helper daemon (`silvasonic-network-helper.service`, [ADR-0048](../../docs/adr/0048-network-setup-wifi.md)) is opt-in (`silvasonic_network_helper: false` by default) because it manages host network configuration via NetworkManager D-Bus. With the default `false` (or when downgrading to a ref that does not ship the unit), the playbook ensures any installed unit and drop-in directory are stopped, disabled, and removed, while leaving stations without it untouched; pass `-e silvasonic_network_helper=true` to install, enable, and manage it.
+
 ### Journal
 
 Raspberry Pi OS keeps the journal in RAM (`Storage=volatile`, a drop-in of the package `raspberrypi-sys-mods`), so after a power loss nothing logged before it is left, the containers' lines included: they log to journald. The playbook adds `/etc/systemd/journald.conf.d/60-silvasonic-persistent.conf`, which keeps the journal under `/var/log/journal/`, and restarts journald once so that the setting applies at once. The restart keeps the services' log streams and leaves the Recorders alone; on 2026-12-06 neither lost a sample across it.
