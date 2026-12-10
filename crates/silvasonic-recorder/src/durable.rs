@@ -909,6 +909,60 @@ pub fn rescue_orphans_with_duration(
     rescue_orphans_for_run(workspace, None, configured_segment_duration_s)
 }
 
+/// Ref-counted set of `run_id`s currently active in a workspace (live recording session
+/// and/or segments still queued or in-flight inside a workspace's [`DurableMover`] threads).
+///
+/// Orphan rescue queries this set so files and scratch files belonging to the running
+/// session or an earlier reloaded/unplugged session still queued in a mover are never
+/// touched (R4, F1).
+#[derive(Debug, Default)]
+pub struct ActiveRunSet {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl ActiveRunSet {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Pin `run_id` as active until the returned guard is dropped.
+    pub fn acquire(self: &Arc<Self>, run_id: impl Into<String>) -> ActiveRunGuard {
+        let run_id = run_id.into();
+        let mut g = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(run_id.clone()).or_insert(0) += 1;
+        ActiveRunGuard {
+            set: Arc::clone(self),
+            run_id,
+        }
+    }
+
+    pub fn contains(&self, run_id: &str) -> bool {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(run_id)
+    }
+}
+
+/// RAII guard keeping one reference to a `run_id` inside an [`ActiveRunSet`].
+pub struct ActiveRunGuard {
+    set: Arc<ActiveRunSet>,
+    run_id: String,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut g = self.set.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = g.get_mut(&self.run_id) {
+            if *count <= 1 {
+                g.remove(&self.run_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Like [`rescue_orphans_with_duration`], identifying orphans against `active_run_id`
 /// so files and scratch copies belonging to the running run are never touched (R4).
 pub fn rescue_orphans_for_run(
@@ -919,6 +973,26 @@ pub fn rescue_orphans_for_run(
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
+        None,
+        configured_segment_duration_s,
+        &open_file_reader,
+        &crate::clock::is_clock_synced,
+        &fsync_path,
+    )
+}
+
+/// Like [`rescue_orphans_for_run`], skipping every `run_id` currently live or queued in
+/// `active_runs` (F1).
+pub fn rescue_orphans_for_active_runs(
+    workspace: &Path,
+    active_run_id: Option<&str>,
+    active_runs: &ActiveRunSet,
+    configured_segment_duration_s: Option<u32>,
+) -> RescueReport {
+    rescue_orphans_with_hooks(
+        workspace,
+        active_run_id,
+        Some(active_runs),
         configured_segment_duration_s,
         &open_file_reader,
         &crate::clock::is_clock_synced,
@@ -936,6 +1010,7 @@ pub fn rescue_orphans_with_sync_fn(
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
+        None,
         configured_segment_duration_s,
         &open_file_reader,
         &crate::clock::is_clock_synced,
@@ -952,6 +1027,7 @@ pub(crate) fn rescue_orphans_with_opener(
     rescue_orphans_with_hooks(
         workspace,
         None,
+        None,
         configured_segment_duration_s,
         open_reader,
         &crate::clock::is_clock_synced,
@@ -959,9 +1035,19 @@ pub(crate) fn rescue_orphans_with_opener(
     )
 }
 
+fn is_run_protected(
+    run_id: &str,
+    active_run_id: Option<&str>,
+    active_runs: Option<&ActiveRunSet>,
+) -> bool {
+    active_run_id == Some(run_id) || active_runs.is_some_and(|set| set.contains(run_id))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rescue_orphans_with_hooks(
     workspace: &Path,
     active_run_id: Option<&str>,
+    active_runs: Option<&ActiveRunSet>,
     configured_segment_duration_s: Option<u32>,
     open_reader: &ReaderOpener,
     host_clock_synced: &dyn Fn() -> bool,
@@ -987,15 +1073,15 @@ fn rescue_orphans_with_hooks(
             .collect();
         paths.sort();
 
-        // Pass 1 (R4): at rescue start, delete stale scratch files belonging to another run id
-        // and never touch scratch files belonging to `active_run_id`.
+        // Pass 1 (R4, F1): at rescue start, delete stale scratch files belonging to another run id
+        // and never touch scratch files belonging to any protected run.
         let mut orphan_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for path in paths {
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             if let Some(scratch_run) = parse_scratch_tmp_run_id(&file_name) {
-                if active_run_id == Some(scratch_run) {
+                if is_run_protected(scratch_run, active_run_id, active_runs) {
                     continue;
                 }
                 match fs::remove_file(&path) {
@@ -1022,7 +1108,7 @@ fn rescue_orphans_with_hooks(
             orphan_paths.push(path);
         }
 
-        // Pass 2 (R4): rescue orphans whose run_id != active_run_id (and files without a parsable name).
+        // Pass 2 (R4, F1): rescue orphans whose run_id is not protected (and unparsable files).
         for (idx, path) in orphan_paths.into_iter().enumerate() {
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
@@ -1030,10 +1116,10 @@ fn rescue_orphans_with_hooks(
             if file_name.ends_with(".collision") {
                 continue;
             }
-            if let Some(active) = active_run_id {
-                if parse_buffer_run_seq(&file_name).is_some_and(|(run_id, _, _)| run_id == active) {
-                    continue;
-                }
+            if parse_buffer_run_seq(&file_name)
+                .is_some_and(|(run_id, _, _)| is_run_protected(&run_id, active_run_id, active_runs))
+            {
+                continue;
             }
             let meta_res = fs::metadata(&path);
             if is_confirmed_empty_file(&meta_res) {
@@ -1443,8 +1529,45 @@ pub enum MoverEvent {
 }
 
 enum MoverTask {
-    Promote(PromoteRequest),
-    Skip { seq: u64 },
+    Promote {
+        req: PromoteRequest,
+        on_complete: Option<MoverCallback>,
+        _run_guard: Option<ActiveRunGuard>,
+    },
+    Skip {
+        seq: u64,
+        on_complete: Option<MoverCallback>,
+    },
+}
+
+/// Cloneable enqueue handle to a persistent [`DurableMover`] owned across sessions (F1).
+#[derive(Clone)]
+pub struct MoverHandle {
+    shared: Arc<MoverShared>,
+}
+
+impl MoverHandle {
+    pub fn enqueue_with_callback(
+        &self,
+        req: PromoteRequest,
+        on_complete: Option<MoverCallback>,
+        run_guard: Option<ActiveRunGuard>,
+    ) {
+        let _ = set_target_xattr(&req.src, &req.final_name);
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.push_back(MoverTask::Promote {
+            req,
+            on_complete,
+            _run_guard: run_guard,
+        });
+        self.shared.work_cv.notify_one();
+    }
+
+    pub fn enqueue_skip_with_callback(&self, seq: u64, on_complete: Option<MoverCallback>) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.push_back(MoverTask::Skip { seq, on_complete });
+        self.shared.work_cv.notify_one();
+    }
 }
 
 struct MoverState {
@@ -1550,19 +1673,70 @@ impl DurableMover {
         })
     }
 
+    /// Clone a lightweight enqueue handle for sharing a persistent mover across sessions (F1).
+    pub fn handle(&self) -> MoverHandle {
+        MoverHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Hand a closed segment over to the mover thread without waiting for sync (R2).
     pub fn enqueue(&self, req: PromoteRequest) {
+        self.enqueue_with_callback(req, None, None);
+    }
+
+    /// Hand a closed segment over with a per-request completion callback and optional
+    /// [`ActiveRunGuard`] keeping its `run_id` protected from rescue until handled (R2, F1).
+    pub fn enqueue_with_callback(
+        &self,
+        req: PromoteRequest,
+        on_complete: Option<MoverCallback>,
+        run_guard: Option<ActiveRunGuard>,
+    ) {
         let _ = set_target_xattr(&req.src, &req.final_name);
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.push_back(MoverTask::Promote(req));
+        g.queue.push_back(MoverTask::Promote {
+            req,
+            on_complete,
+            _run_guard: run_guard,
+        });
         self.shared.work_cv.notify_one();
     }
 
     /// Enqueue an ordered skip marker for `seq` so dual-stream journal emission stays aligned.
     pub fn enqueue_skip(&self, seq: u64) {
+        self.enqueue_skip_with_callback(seq, None);
+    }
+
+    /// Enqueue an ordered skip marker routed to a per-session callback (F1).
+    pub fn enqueue_skip_with_callback(&self, seq: u64, on_complete: Option<MoverCallback>) {
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.push_back(MoverTask::Skip { seq });
+        g.queue.push_back(MoverTask::Skip { seq, on_complete });
         self.shared.work_cv.notify_one();
+    }
+
+    /// Whether the mover has no queued or in-flight work.
+    pub fn is_idle(&self) -> bool {
+        let g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        !g.worker_busy && g.queue.is_empty()
+    }
+
+    /// Request the worker thread to exit once its current queue drains without blocking.
+    pub fn begin_shutdown(&self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        self.shared.work_cv.notify_one();
+    }
+
+    /// If the mover is idle, join its worker thread and return `true`; otherwise return `false`.
+    pub fn try_join_if_idle(&mut self) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        true
     }
 
     /// Number of failed `fsync` calls recorded by this mover (R5).
@@ -1667,16 +1841,21 @@ fn mover_worker_loop(shared: Arc<MoverShared>) {
         };
 
         match task {
-            MoverTask::Skip { seq } => {
-                if let Some(ref cb) = shared.on_event {
+            MoverTask::Skip { seq, on_complete } => {
+                if let Some(cb) = on_complete.as_ref().or(shared.on_event.as_ref()) {
                     cb(MoverEvent::Skipped { seq });
                 }
             }
-            MoverTask::Promote(req) => {
+            MoverTask::Promote {
+                req,
+                on_complete,
+                _run_guard,
+            } => {
                 let event = run_sync_first_promote(&shared, req);
-                if let Some(ref cb) = shared.on_event {
+                if let Some(cb) = on_complete.as_ref().or(shared.on_event.as_ref()) {
                     cb(event);
                 }
+                drop(_run_guard);
             }
         }
     }
@@ -2389,6 +2568,7 @@ mod tests {
         rescue_orphans_with_hooks(
             tmp.path(),
             None,
+            None,
             Some(10),
             &open_file_reader,
             &simulated_synced_host,
@@ -2440,6 +2620,7 @@ mod tests {
         let simulated_unsynced_host = || false;
         rescue_orphans_with_hooks(
             tmp2.path(),
+            None,
             None,
             Some(10),
             &open_file_reader,
@@ -2909,6 +3090,7 @@ mod tests {
             let report = rescue_orphans_with_hooks(
                 tmp.path(),
                 None,
+                None,
                 Some(1),
                 &open_file_reader,
                 &|| true,
@@ -2948,6 +3130,7 @@ mod tests {
 
             let report = rescue_orphans_with_hooks(
                 tmp.path(),
+                None,
                 None,
                 Some(1),
                 &open_file_reader,

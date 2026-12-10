@@ -3139,13 +3139,15 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let global_stop_bg = Arc::clone(&stop);
+        let ws_a_check = cfg.workspace.clone();
         let handle = thread::spawn(move || {
             run_pipeline_session_with_options(
                 &cfg,
                 &status,
                 &stats,
                 &stop_bg,
-                None,
+                Some(&global_stop_bg),
                 None,
                 None,
                 None,
@@ -3167,6 +3169,21 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
         let outcome = handle.join().unwrap();
         let elapsed = t0.elapsed();
 
+        assert!(
+            fs::read_dir(ws_a_check.join("data/raw"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "R7: nothing unsynced may enter data/raw/ while fsync is blocked"
+        );
+        assert!(
+            fs::read_dir(ws_a_check.join(".buffer/raw"))
+                .unwrap()
+                .next()
+                .is_some(),
+            "R7: closed unpromoted segment must remain in .buffer/raw/ after bounded exit"
+        );
+
         // Release blocked mover thread so background thread terminates cleanly.
         {
             let (m, cv) = &*gate;
@@ -3178,12 +3195,11 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
             elapsed < Duration::from_millis(1200),
             "R7: in-process stop must complete within exit_deadline_ms=400ms, took {elapsed:?}"
         );
-        match outcome {
-            PipelineOutcome::WriteFailed(ref msg) if msg.contains("mover drain deadline") => {}
-            other => panic!(
-                "R7: writer thread itself must finish at exit_deadline_ms (reporting mover drain deadline, not writer timeout), got {other:?}"
-            ),
-        }
+        assert_eq!(
+            outcome,
+            PipelineOutcome::CleanStop,
+            "R7/F1: bounded drain with a blocked sync must return CleanStop (not WriteFailed)"
+        );
     }
 
     // -------------------------------------------------------------------------

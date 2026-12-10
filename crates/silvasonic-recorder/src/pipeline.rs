@@ -20,8 +20,8 @@ use crate::contracts::{
 };
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{
-    build_segment_filename, fsync_path, generate_run_id, set_target_xattr, DurableMover,
-    MoverEvent, PromoteRequest, RenameFn, SyncFn,
+    build_segment_filename, fsync_path, generate_run_id, set_target_xattr, ActiveRunSet,
+    DurableMover, MoverCallback, MoverEvent, MoverHandle, PromoteRequest, RenameFn, SyncFn,
 };
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, watchdog_ping_interval_for};
@@ -786,6 +786,189 @@ impl SegmentJournalAccumulator {
     }
 }
 
+/// Workspace-scoped movers and ordered journal writer that outlive individual recording
+/// sessions across config reloads and device unplug/replugs (F1, F3, F8).
+pub(crate) struct WorkspaceMovers {
+    active_runs: Arc<ActiveRunSet>,
+    raw_mover: Option<DurableMover>,
+    proc_mover: Option<DurableMover>,
+    journal_writer: JournalWriter,
+    session_fatals: Vec<Arc<SessionFatal>>,
+}
+
+pub(crate) type SessionFatalSlot = Arc<Mutex<Option<Arc<SessionFatal>>>>;
+
+/// `'static` handles cloned from [`WorkspaceMovers`] into one recording session's writer thread.
+pub(crate) struct SessionMoverHandles {
+    raw_mover: Option<MoverHandle>,
+    proc_mover: Option<MoverHandle>,
+    journal_writer: JournalWriterHandle,
+    active_runs: Arc<ActiveRunSet>,
+    session_fatal_slot: SessionFatalSlot,
+}
+
+impl WorkspaceMovers {
+    pub(crate) fn try_new() -> std::io::Result<Self> {
+        Ok(Self {
+            active_runs: ActiveRunSet::new(),
+            raw_mover: None,
+            proc_mover: None,
+            journal_writer: JournalWriter::try_new()?,
+            session_fatals: Vec::new(),
+        })
+    }
+
+    pub(crate) fn active_runs(&self) -> &Arc<ActiveRunSet> {
+        &self.active_runs
+    }
+
+    pub(crate) fn prepare_session(
+        &mut self,
+        raw_enabled: bool,
+        processed_enabled: bool,
+        sync_fn: SyncFn,
+    ) -> std::io::Result<(SessionMoverHandles, SessionFatalSlot)> {
+        let raw_mover = if raw_enabled {
+            if self.raw_mover.is_none() {
+                self.raw_mover = Some(DurableMover::try_with_hooks(
+                    "raw",
+                    Arc::clone(&sync_fn),
+                    None,
+                    None,
+                )?);
+            }
+            self.raw_mover.as_ref().map(DurableMover::handle)
+        } else {
+            None
+        };
+        let proc_mover = if processed_enabled {
+            if self.proc_mover.is_none() {
+                self.proc_mover = Some(DurableMover::try_with_hooks(
+                    "processed",
+                    sync_fn,
+                    None,
+                    None,
+                )?);
+            }
+            self.proc_mover.as_ref().map(DurableMover::handle)
+        } else {
+            None
+        };
+        let slot = Arc::new(Mutex::new(None));
+        Ok((
+            SessionMoverHandles {
+                raw_mover,
+                proc_mover,
+                journal_writer: self.journal_writer.handle(),
+                active_runs: Arc::clone(&self.active_runs),
+                session_fatal_slot: Arc::clone(&slot),
+            },
+            slot,
+        ))
+    }
+
+    pub(crate) fn register_session_fatal_slot(&mut self, slot: &SessionFatalSlot) {
+        if let Some(f) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.session_fatals.push(f);
+            // Keep only sessions that still have an error or the most recent few.
+            if self.session_fatals.len() > 16 {
+                let keep_from = self.session_fatals.len() - 16;
+                let mut i = 0;
+                self.session_fatals.retain(|sf| {
+                    let keep = i >= keep_from || sf.has_error();
+                    i += 1;
+                    keep
+                });
+            }
+        }
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.raw_mover.as_ref().is_none_or(DurableMover::is_idle)
+            && self.proc_mover.as_ref().is_none_or(DurableMover::is_idle)
+            && self.journal_writer.is_idle()
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        if let Some(ref m) = self.raw_mover {
+            m.begin_shutdown();
+        }
+        if let Some(ref m) = self.proc_mover {
+            m.begin_shutdown();
+        }
+        self.journal_writer.begin_shutdown();
+    }
+
+    pub(crate) fn try_join_if_idle(&mut self) -> bool {
+        let raw_ok = self
+            .raw_mover
+            .as_mut()
+            .is_none_or(DurableMover::try_join_if_idle);
+        let proc_ok = self
+            .proc_mover
+            .as_mut()
+            .is_none_or(DurableMover::try_join_if_idle);
+        let journal_ok = if raw_ok && proc_ok {
+            self.journal_writer.try_join_if_idle()
+        } else {
+            false
+        };
+        raw_ok && proc_ok && journal_ok
+    }
+
+    pub(crate) fn take_fatal_error(&self) -> Option<String> {
+        for sf in &self.session_fatals {
+            if let Some(err) = sf.take() {
+                return Some(err.message);
+            }
+        }
+        None
+    }
+}
+
+enum StreamMover {
+    Owned(DurableMover),
+    Shared {
+        handle: MoverHandle,
+        on_complete: MoverCallback,
+        active_runs: Arc<ActiveRunSet>,
+    },
+}
+
+impl StreamMover {
+    fn enqueue(&self, req: PromoteRequest, run_id: &str) {
+        match self {
+            Self::Owned(m) => m.enqueue(req),
+            Self::Shared {
+                handle,
+                on_complete,
+                active_runs,
+            } => {
+                let guard = active_runs.acquire(run_id);
+                handle.enqueue_with_callback(req, Some(Arc::clone(on_complete)), Some(guard));
+            }
+        }
+    }
+
+    fn enqueue_skip(&self, seq: u64) {
+        match self {
+            Self::Owned(m) => m.enqueue_skip(seq),
+            Self::Shared {
+                handle,
+                on_complete,
+                ..
+            } => handle.enqueue_skip_with_callback(seq, Some(Arc::clone(on_complete))),
+        }
+    }
+
+    fn finish_until(&mut self, deadline: Instant) -> bool {
+        match self {
+            Self::Owned(m) => m.finish_and_wait_until(deadline),
+            Self::Shared { .. } => true,
+        }
+    }
+}
+
 struct StreamWriter {
     stream_name: &'static str,
     sample_rate_hz: u32,
@@ -802,7 +985,7 @@ struct StreamWriter {
     open: Option<OpenSegment>,
     pending_frames_lost_before: u64,
     registry: Arc<Mutex<SegmentMetaRegistry>>,
-    mover: DurableMover,
+    mover: StreamMover,
     inject_write_delay_ms: u64,
     delay_injected: bool,
     injected_fault: Option<WriterFaultKind>,
@@ -826,6 +1009,7 @@ impl StreamWriter {
         inject_write_delay_ms: u64,
         injected_fault: Option<WriterFaultKind>,
         sync_fn: SyncFn,
+        shared_mover: Option<(MoverHandle, Arc<ActiveRunSet>)>,
         stats: Arc<RecordingStats>,
         status: Arc<StatusTracker>,
         journal_acc: Arc<Mutex<SegmentJournalAccumulator>>,
@@ -841,80 +1025,94 @@ impl StreamWriter {
             None
         };
         let mover_run_id = run_id.clone();
+        let on_complete: MoverCallback = Arc::new(move |ev| {
+            let ready = match ev {
+                MoverEvent::Promoted {
+                    seq,
+                    final_name,
+                    size_bytes,
+                    sync_s,
+                    ..
+                } => {
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                    stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
+                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                    acc.on_stream_resolved(
+                        stream_name,
+                        seq,
+                        StreamResolution::Promoted,
+                        &status,
+                        &session_fatal,
+                    )
+                }
+                MoverEvent::SyncFailed { seq, .. } => {
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                    status.inc_failed_syncs();
+                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                    acc.on_stream_resolved(
+                        stream_name,
+                        seq,
+                        StreamResolution::SyncFailed,
+                        &status,
+                        &session_fatal,
+                    )
+                }
+                MoverEvent::RenameFailed {
+                    seq,
+                    final_name,
+                    error,
+                    ..
+                } => {
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                    stats.record_error(stream_name, &final_name, &error);
+                    session_fatal.record(WriterError::stream(stream_name, error));
+                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                    acc.on_stream_resolved(
+                        stream_name,
+                        seq,
+                        StreamResolution::Fatal,
+                        &status,
+                        &session_fatal,
+                    )
+                }
+                MoverEvent::Skipped { seq } => {
+                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                    acc.on_stream_resolved(
+                        stream_name,
+                        seq,
+                        StreamResolution::Skipped,
+                        &status,
+                        &session_fatal,
+                    )
+                }
+            };
+            // Drop `journal_acc` BEFORE queuing onto `silva-journal-wr` (F3).
+            journal_writer.enqueue(ready);
+        });
+
         let fail_spawn = injected_fault == Some(WriterFaultKind::MoverSpawnFailed);
-        let mover = DurableMover::try_with_hooks_spawn_fault(
-            stream_name,
-            sync_fn,
-            rename_fn,
-            Some(Arc::new(move |ev| {
-                let ready = match ev {
-                    MoverEvent::Promoted {
-                        seq,
-                        final_name,
-                        size_bytes,
-                        sync_s,
-                        ..
-                    } => {
-                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                        stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
-                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                        acc.on_stream_resolved(
-                            stream_name,
-                            seq,
-                            StreamResolution::Promoted,
-                            &status,
-                            &session_fatal,
-                        )
-                    }
-                    MoverEvent::SyncFailed { seq, .. } => {
-                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                        status.inc_failed_syncs();
-                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                        acc.on_stream_resolved(
-                            stream_name,
-                            seq,
-                            StreamResolution::SyncFailed,
-                            &status,
-                            &session_fatal,
-                        )
-                    }
-                    MoverEvent::RenameFailed {
-                        seq,
-                        final_name,
-                        error,
-                        ..
-                    } => {
-                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                        stats.record_error(stream_name, &final_name, &error);
-                        session_fatal.record(WriterError::stream(stream_name, error));
-                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                        acc.on_stream_resolved(
-                            stream_name,
-                            seq,
-                            StreamResolution::Fatal,
-                            &status,
-                            &session_fatal,
-                        )
-                    }
-                    MoverEvent::Skipped { seq } => {
-                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                        acc.on_stream_resolved(
-                            stream_name,
-                            seq,
-                            StreamResolution::Skipped,
-                            &status,
-                            &session_fatal,
-                        )
-                    }
-                };
-                // Drop `journal_acc` BEFORE queuing onto `silva-journal-wr` (F3).
-                journal_writer.enqueue(ready);
-            })),
-            fail_spawn,
-        )
-        .map_err(|e| {
-            WriterError::internal(format!("failed to spawn {stream_name} mover thread: {e}"))
-        })?;
+        let mover = if let Some((handle, active_runs)) = shared_mover {
+            StreamMover::Shared {
+                handle,
+                on_complete,
+                active_runs,
+            }
+        } else {
+            StreamMover::Owned(
+                DurableMover::try_with_hooks_spawn_fault(
+                    stream_name,
+                    sync_fn,
+                    rename_fn,
+                    Some(on_complete),
+                    fail_spawn,
+                )
+                .map_err(|e| {
+                    WriterError::internal(format!(
+                        "failed to spawn {stream_name} mover thread: {e}"
+                    ))
+                })?,
+            )
+        };
 
         Ok(Self {
             stream_name,
@@ -946,7 +1144,7 @@ impl StreamWriter {
     }
 
     fn finish_mover_until(&mut self, deadline: Instant) -> bool {
-        self.mover.finish_and_wait_until(deadline)
+        self.mover.finish_until(deadline)
     }
 
     fn note_frames_lost_before_next(&mut self, capture_frames: u64) {
@@ -1225,14 +1423,17 @@ impl StreamWriter {
             &self.run_id,
             promoted_seq,
         );
-        self.mover.enqueue(PromoteRequest {
-            src: seg.part_path,
-            data_dir: self.data_dir.clone(),
-            final_name: seg.final_name,
-            size_bytes,
-            seq: promoted_seq,
-            awaiting_ticket: None,
-        });
+        self.mover.enqueue(
+            PromoteRequest {
+                src: seg.part_path,
+                data_dir: self.data_dir.clone(),
+                final_name: seg.final_name,
+                size_bytes,
+                seq: promoted_seq,
+                awaiting_ticket: None,
+            },
+            &self.run_id,
+        );
         Ok(true)
     }
 }
@@ -1344,6 +1545,47 @@ pub fn run_pipeline_session_with_options(
     global_stop: Option<&Arc<AtomicBool>>,
     stopping_sent: Option<&Arc<AtomicBool>>,
     opened_capture: Option<OpenedCapture>,
+    on_capture_started: Option<OnCaptureStarted>,
+    presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    fault: Option<PipelineFault>,
+    injected_xruns: &[InjectedXrun],
+    check_inter_run_gap: bool,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
+    run_id_override: Option<String>,
+    sync_fn_override: Option<SyncFn>,
+) -> PipelineOutcome {
+    run_pipeline_session_with_workspace(
+        cfg,
+        status,
+        stats,
+        session_stop,
+        global_stop,
+        stopping_sent,
+        opened_capture,
+        on_capture_started,
+        presence_check,
+        fault,
+        injected_xruns,
+        check_inter_run_gap,
+        journal_counts,
+        run_id_override,
+        sync_fn_override,
+        None,
+        None,
+    )
+}
+
+/// Like [`run_pipeline_session_with_options`], sharing workspace-lived movers / journal writer
+/// (`shared_movers`, F1) and an optional process exit deadline slot (`shared_exit_deadline`, F2/R7).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipeline_session_with_workspace(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    session_stop: &Arc<AtomicBool>,
+    global_stop: Option<&Arc<AtomicBool>>,
+    stopping_sent: Option<&Arc<AtomicBool>>,
+    opened_capture: Option<OpenedCapture>,
     mut on_capture_started: Option<OnCaptureStarted>,
     presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fault: Option<PipelineFault>,
@@ -1352,6 +1594,8 @@ pub fn run_pipeline_session_with_options(
     journal_counts: Option<Arc<JournalOpenCounts>>,
     run_id_override: Option<String>,
     sync_fn_override: Option<SyncFn>,
+    shared_movers: Option<SessionMoverHandles>,
+    shared_exit_deadline: Option<Arc<Mutex<Option<Instant>>>>,
 ) -> PipelineOutcome {
     let run_id = run_id_override.unwrap_or_else(generate_run_id);
     let sync_fn = sync_fn_override.unwrap_or_else(|| Arc::new(fsync_path));
@@ -1470,6 +1714,7 @@ pub fn run_pipeline_session_with_options(
                 writer_exit,
                 writer_written_frames,
                 writer_drain_deadline,
+                shared_movers,
             )
         }) {
         Ok(h) => h,
@@ -1519,6 +1764,12 @@ pub fn run_pipeline_session_with_options(
         }
         let d = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
         exit_deadline_slot = Some(d);
+        if let Some(ref shared_d) = shared_exit_deadline {
+            let mut g = shared_d.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(d);
+            }
+        }
         let mover_d = d.checked_sub(mover_join_margin).unwrap_or(d);
         *drain_deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(mover_d);
         d
@@ -1828,6 +2079,7 @@ fn run_writer_loop(
         exit_notify,
         Arc::new(AtomicU64::new(0)),
         Arc::new(Mutex::new(None)),
+        None,
     )
 }
 
@@ -1848,6 +2100,7 @@ fn run_writer_loop_with_opts(
     exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
     written_frames: Arc<AtomicU64>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
+    shared_movers: Option<SessionMoverHandles>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -1860,10 +2113,32 @@ fn run_writer_loop_with_opts(
     }));
 
     let session_fatal = SessionFatal::new(run_stop, exit_notify);
-    let mut journal_writer = JournalWriter::try_new().map_err(|e| {
-        WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
-    })?;
-    let journal_writer_handle = journal_writer.handle();
+    let (
+        mut owned_journal_writer,
+        journal_writer_handle,
+        raw_shared,
+        proc_shared,
+        _session_run_guard,
+    ) = if let Some(handles) = shared_movers {
+        *handles
+            .session_fatal_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&session_fatal));
+        let guard = handles.active_runs.acquire(&run_id);
+        let raw_s = handles
+            .raw_mover
+            .map(|h| (h, Arc::clone(&handles.active_runs)));
+        let proc_s = handles
+            .proc_mover
+            .map(|h| (h, Arc::clone(&handles.active_runs)));
+        (None, handles.journal_writer, raw_s, proc_s, Some(guard))
+    } else {
+        let jw = JournalWriter::try_new().map_err(|e| {
+            WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
+        })?;
+        let handle = jw.handle();
+        (Some(jw), handle, None, None, None)
+    };
     let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
         cfg.workspace.clone(),
         run_id.clone(),
@@ -1891,6 +2166,7 @@ fn run_writer_loop_with_opts(
             cfg.inject_write_delay_ms,
             raw_fault,
             Arc::clone(&sync_fn),
+            raw_shared,
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
@@ -1931,6 +2207,7 @@ fn run_writer_loop_with_opts(
             0,
             proc_fault,
             sync_fn,
+            proc_shared,
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
@@ -2250,39 +2527,44 @@ fn run_writer_loop_with_opts(
         }
     }
 
-    // R7: Give movers until the session exit deadline (published by the supervisor when
-    // stop/SIGTERM begins, with a fallback derived from `cfg.exit_deadline_ms` for direct
-    // unit calls or oneshot exits).
-    let fallback_margin = Duration::from_millis((cfg.exit_deadline_ms / 10).clamp(15, 250));
-    let fallback_limit = Instant::now()
-        + Duration::from_millis(cfg.exit_deadline_ms).saturating_sub(fallback_margin);
-    let drain_limit = drain_deadline
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map(|d| d.min(fallback_limit))
-        .unwrap_or(fallback_limit);
-    let raw_drained = raw_writer
-        .as_mut()
-        .map(|rw| rw.finish_mover_until(drain_limit))
-        .unwrap_or(true);
-    let proc_drained = processed_writer
-        .as_mut()
-        .map(|pw| pw.finish_mover_until(drain_limit))
-        .unwrap_or(true);
-    if !journal_writer.finish_and_wait_until(drain_limit) {
-        logging::warning(
-            "journal.drain_deadline_exceeded",
-            &[("deadline_ms", json!(cfg.exit_deadline_ms))],
-        );
+    // R7 / F1: For standalone sessions (`Owned` movers), give movers + journal writer until the
+    // exit deadline. A blocked `fsync` hitting the stop deadline is NOT a fatal error (Ruling S-1):
+    // log a warning and return cleanly; unpromoted `.part` files stay in `.buffer/` for rescue.
+    // For lifecycle-managed sessions (`Shared` movers), movers and `silva-journal-wr` outlive the
+    // session across reloads/unplugs and are drained by `lifecycle.rs` on process exit only.
+    if let Some(mut jw) = owned_journal_writer.take() {
+        let fallback_margin = Duration::from_millis((cfg.exit_deadline_ms / 10).clamp(15, 250));
+        let fallback_limit = Instant::now()
+            + Duration::from_millis(cfg.exit_deadline_ms).saturating_sub(fallback_margin);
+        let drain_limit = drain_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|d| d.min(fallback_limit))
+            .unwrap_or(fallback_limit);
+        let raw_drained = raw_writer
+            .as_mut()
+            .map(|rw| rw.finish_mover_until(drain_limit))
+            .unwrap_or(true);
+        let proc_drained = processed_writer
+            .as_mut()
+            .map(|pw| pw.finish_mover_until(drain_limit))
+            .unwrap_or(true);
+        if !(raw_drained && proc_drained) {
+            logging::warning(
+                "pipeline.mover_drain_deadline_exceeded",
+                &[("deadline_ms", json!(cfg.exit_deadline_ms))],
+            );
+        }
+        if !jw.finish_and_wait_until(drain_limit) {
+            logging::warning(
+                "journal.drain_deadline_exceeded",
+                &[("deadline_ms", json!(cfg.exit_deadline_ms))],
+            );
+        }
     }
 
     if let Some(fatal) = session_fatal.take() {
         return Err(fatal);
-    }
-    if !(raw_drained && proc_drained) {
-        return Err(WriterError::general(
-            "mover drain deadline exceeded while sync was blocked".to_string(),
-        ));
     }
 
     Ok(())

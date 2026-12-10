@@ -12,7 +12,7 @@ use crate::contracts::{
     is_valid_instance_id, parse_recorder_config, RecorderConfigDoc, RecorderStatusReason,
 };
 use crate::device::{resolve_device_selector, DeviceError};
-use crate::durable::{generate_run_id, init_workspace, rescue_orphans_for_run};
+use crate::durable::{fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs};
 use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
     EXIT_WRITE_FAILED,
@@ -23,13 +23,16 @@ use crate::health::{
 use crate::journal::{complete_last_run_journal_counted, JournalOpenCounts};
 use crate::locks::{InstanceLock, WorkspaceLock};
 use crate::logging;
-use crate::pipeline::{run_pipeline_session_with_options, OnCaptureStarted, PipelineOutcome};
+use crate::pipeline::{
+    run_pipeline_session_with_workspace, OnCaptureStarted, PipelineOutcome, WorkspaceMovers,
+};
 use crate::sha256::sha256_bytes;
 use crate::stats::RecordingStats;
 use crate::status::{
     bump_start_count, write_invocation_id, write_status_doc, ActiveConfigMeta, StatusTracker,
 };
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -162,6 +165,76 @@ fn join_bounded(handle: thread::JoinHandle<()>, timeout: Duration) {
         drop(g);
         let _ = joiner.join();
     }
+}
+
+struct WorkspaceRuntime {
+    workspace: PathBuf,
+    _lock: WorkspaceLock,
+    movers: WorkspaceMovers,
+}
+
+impl WorkspaceRuntime {
+    fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    fn is_idle(&self) -> bool {
+        self.movers.is_idle()
+    }
+}
+
+fn reap_idle_workspaces(retained: &mut HashMap<PathBuf, WorkspaceRuntime>) {
+    let idle_keys: Vec<PathBuf> = retained
+        .iter()
+        .filter_map(|(k, rt)| if rt.is_idle() { Some(k.clone()) } else { None })
+        .collect();
+    for key in idle_keys {
+        if let Some(mut rt) = retained.remove(&key) {
+            rt.movers.begin_shutdown();
+            let _ = rt.movers.try_join_if_idle();
+            // `_lock` drops here once movers + journal writer are cleanly joined.
+        }
+    }
+}
+
+fn park_active_workspace(
+    active: &mut Option<WorkspaceRuntime>,
+    retained: &mut HashMap<PathBuf, WorkspaceRuntime>,
+) {
+    if let Some(rt) = active.take() {
+        retained.insert(rt.workspace.clone(), rt);
+    }
+    reap_idle_workspaces(retained);
+}
+
+/// Drain every workspace's movers and journal writer in parallel up to `deadline`.
+/// Returns any fatal error surfaced by a mover or journal writer during drain.
+fn drain_all_workspaces_until(
+    workspaces: &mut HashMap<PathBuf, WorkspaceRuntime>,
+    deadline: Instant,
+) -> Option<String> {
+    for rt in workspaces.values() {
+        rt.movers.begin_shutdown();
+    }
+    loop {
+        let mut all_joined = true;
+        for rt in workspaces.values_mut() {
+            if !rt.movers.try_join_if_idle() {
+                all_joined = false;
+            }
+        }
+        if all_joined || Instant::now() >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(15)));
+    }
+    for rt in workspaces.values() {
+        if let Some(err) = rt.movers.take_fatal_error() {
+            return Some(err);
+        }
+    }
+    None
 }
 
 /// Run the full native Recorder lifecycle loop and return an exit code from `exit_codes`.
@@ -303,14 +376,17 @@ pub fn run_lifecycle_with_hooks(
         None => (PathBuf::from("/sys"), !opts.test_opts.mock_source),
     };
 
-    let mut workspace_lock: Option<WorkspaceLock> = None;
+    let mut active_ws: Option<WorkspaceRuntime> = None;
+    let mut retained_ws: HashMap<PathBuf, WorkspaceRuntime> = HashMap::new();
+    let shared_exit_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
     let mut last_standby_wd_ping = Instant::now();
     let mut in_standby_wd = true;
     let mut last_logged_busy = false;
     let stopping_sent = Arc::new(AtomicBool::new(false));
 
-    let exit_code: u8 = loop {
+    let mut exit_code: u8 = loop {
+        reap_idle_workspaces(&mut retained_ws);
         if global_stop.load(Ordering::Acquire) {
             status.set_stopped(
                 RecorderStatusReason::Signal,
@@ -335,7 +411,7 @@ pub fn run_lifecycle_with_hooks(
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
                     last_logged_busy = false;
-                    workspace_lock = None;
+                    park_active_workspace(&mut active_ws, &mut retained_ws);
                     if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
@@ -456,20 +532,40 @@ pub fn run_lifecycle_with_hooks(
             }
         };
 
-        // 5. Acquire/retain exclusive workspace flock (N-8) now that capture device is exclusively held.
-        let same_ws = workspace_lock
+        // 5. Acquire/retain exclusive workspace flock + workspace-lived movers (N-8, F1)
+        //    now that capture device is exclusively held.
+        let same_ws = active_ws
             .as_ref()
-            .is_some_and(|l| l.workspace() == session_cfg.workspace.as_path());
+            .is_some_and(|rt| rt.workspace() == session_cfg.workspace.as_path());
         if !same_ws {
-            workspace_lock = None; // prior writer already joined
-            match WorkspaceLock::acquire(&session_cfg.workspace) {
-                Ok(lock) => workspace_lock = Some(lock),
-                Err(err) => {
-                    drop(opened_capture);
-                    logging::error("workspace.lock_failed", &[("error", json!(err))]);
-                    status.set_stopped(RecorderStatusReason::Crashed, Some(err));
-                    break EXIT_USAGE_OR_INSTALL;
-                }
+            park_active_workspace(&mut active_ws, &mut retained_ws);
+            if let Some(reused) = retained_ws.remove(&session_cfg.workspace) {
+                active_ws = Some(reused);
+            } else {
+                let lock = match WorkspaceLock::acquire(&session_cfg.workspace) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        drop(opened_capture);
+                        logging::error("workspace.lock_failed", &[("error", json!(err))]);
+                        status.set_stopped(RecorderStatusReason::Crashed, Some(err));
+                        break EXIT_USAGE_OR_INSTALL;
+                    }
+                };
+                let movers = match WorkspaceMovers::try_new() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        drop(opened_capture);
+                        let msg = format!("failed to spawn journal writer thread: {err}");
+                        logging::error("pipeline.internal_error", &[("error", json!(msg))]);
+                        status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
+                        break EXIT_INTERNAL;
+                    }
+                };
+                active_ws = Some(WorkspaceRuntime {
+                    workspace: session_cfg.workspace.clone(),
+                    _lock: lock,
+                    movers,
+                });
             }
         }
 
@@ -489,15 +585,17 @@ pub fn run_lifecycle_with_hooks(
 
         // 5. Generate this session's `run_id` up front (R4) and, on initial start or a
         //    reload that enters a different workspace (R11.5), rescue `.buffer/` orphans
-        //    belonging to other run ids (safe: no writer running).
+        //    whose run_id is neither this run nor still queued in a persistent mover (F1).
         //    On a same-workspace reload (D-1, R11.5), nothing crashed: read NO journal
         //    and list NO directory.
         let is_same_ws_reload = is_reload && same_ws;
         let session_run_id = generate_run_id();
         if !is_same_ws_reload {
-            let orphan_report = rescue_orphans_for_run(
+            let active_runs_ref = active_ws.as_ref().unwrap().movers.active_runs();
+            let orphan_report = rescue_orphans_for_active_runs(
                 &session_cfg.workspace,
                 Some(&session_run_id),
+                active_runs_ref,
                 Some(session_cfg.segment_duration_s),
             );
             status.record_rescue_report(&orphan_report);
@@ -658,7 +756,27 @@ pub fn run_lifecycle_with_hooks(
                 None
             };
 
-        let outcome = run_pipeline_session_with_options(
+        let (session_mover_handles, session_fatal_slot) =
+            match active_ws.as_mut().unwrap().movers.prepare_session(
+                session_cfg.raw_enabled,
+                session_cfg.processed_enabled,
+                Arc::new(fsync_path),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(opened_capture);
+                    watcher_done.store(true, Ordering::Release);
+                    if let Some(h) = watcher_handle {
+                        join_bounded(h, Duration::from_millis(500));
+                    }
+                    let msg = format!("failed to spawn mover thread: {err}");
+                    logging::error("pipeline.internal_error", &[("error", json!(msg))]);
+                    status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
+                    break EXIT_INTERNAL;
+                }
+            };
+
+        let outcome = run_pipeline_session_with_workspace(
             &session_cfg,
             &status,
             &stats,
@@ -674,7 +792,14 @@ pub fn run_lifecycle_with_hooks(
             journal_counts.clone(),
             Some(session_run_id),
             None,
+            Some(session_mover_handles),
+            Some(Arc::clone(&shared_exit_deadline)),
         );
+        if let Some(ref mut ws_rt) = active_ws {
+            ws_rt
+                .movers
+                .register_session_fatal_slot(&session_fatal_slot);
+        }
 
         // `run_pipeline_session` already restored `WATCHDOG_USEC=60000000` + `WATCHDOG=1`
         // (or sent `STOPPING=1`) before draining.
@@ -723,7 +848,7 @@ pub fn run_lifecycle_with_hooks(
                     continue;
                 }
                 Some(SessionConfigAction::Removed) => {
-                    workspace_lock = None;
+                    park_active_workspace(&mut active_ws, &mut retained_ws);
                     if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
@@ -794,11 +919,30 @@ pub fn run_lifecycle_with_hooks(
         }
     };
 
-    // Orderly finalisation: notify systemd (if not already sent before drain), stop periodic
-    // status writer, write final `stopped` status with ZERO data-disk syscalls or directory scans
-    // (N-8, A-2), emit final summary event.
+    // Orderly finalisation: notify systemd (if not already sent before drain), drain all
+    // workspace movers + journal writers under the single shared exit deadline (R7, F1),
+    // stop periodic status writer, write final `stopped` status with ZERO data-disk syscalls
+    // or directory scans (N-8, A-2), and emit final summary event.
     if !stopping_sent.swap(true, Ordering::AcqRel) {
         sd_notify("STOPPING=1");
+    }
+    if let Some(rt) = active_ws.take() {
+        retained_ws.insert(rt.workspace.clone(), rt);
+    }
+    let final_deadline = shared_exit_deadline
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|| Instant::now() + Duration::from_millis(opts.test_opts.exit_deadline_ms));
+    let flush_margin = Duration::from_millis((opts.test_opts.exit_deadline_ms / 15).clamp(15, 150));
+    let drain_cutoff = final_deadline
+        .checked_sub(flush_margin)
+        .unwrap_or(final_deadline);
+    if let Some(fatal_err) = drain_all_workspaces_until(&mut retained_ws, drain_cutoff) {
+        if !global_stop.load(Ordering::Acquire) && exit_code == EXIT_OK {
+            logging::error("pipeline.writer_failed", &[("error", json!(fatal_err))]);
+            status.set_stopped(RecorderStatusReason::Crashed, Some(fatal_err));
+            exit_code = EXIT_WRITE_FAILED;
+        }
     }
     {
         let mut g = hb_stop.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,11 +950,14 @@ pub fn run_lifecycle_with_hooks(
         hb_stop.1.notify_all();
     }
     if let Some(h) = hb_handle {
-        join_bounded(h, Duration::from_millis(500));
+        let hb_budget = final_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        join_bounded(h, hb_budget.max(Duration::from_millis(20)));
     }
     flush_exit_status(&opts.station_env.runtime_path, &status, &stats);
     stats.emit_final_summary();
-    drop(workspace_lock);
+    drop(retained_ws);
     exit_code
 }
 
