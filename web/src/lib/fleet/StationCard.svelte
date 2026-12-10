@@ -128,14 +128,16 @@ function silentSince(since: string): string {
       <ul class="mt-1 divide-y text-sm" data-testid="fleet-station-microphones">
         {#each report.microphones as microphone (microphone.id)}
           {@const activity = microphone.recording}
-          <li class="flex items-center gap-2 py-1.5">
-            <StateDot
-              tone={silent || past || activity.state === "unknown"
-                ? "unknown"
-                : recordingTone(activity)}
-            />
-            <span class="min-w-0 truncate">{microphone.name}</span>
-            <span class="ml-auto shrink-0 text-muted-foreground">
+          <li class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
+            <span class="flex min-w-[60%] flex-1 items-center gap-2 sm:min-w-0">
+              <StateDot
+                tone={silent || past || activity.state === "unknown"
+                  ? "unknown"
+                  : recordingTone(activity)}
+              />
+              <span class="min-w-0 truncate">{microphone.name}</span>
+            </span>
+            <span class="ml-auto max-w-full text-muted-foreground sm:shrink-0">
               {reported(recordingStateLabel(activity.state))}{#if activity.last_segment_at}{" · "}{formatRelative(
                   new Date(activity.last_segment_at),
                   now,
