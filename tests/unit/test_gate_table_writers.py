@@ -56,6 +56,16 @@ ANY_TABLE = "*"
 TABLE_WRITERS: dict[str, frozenset[str]] = {
     "alerts": frozenset({"fleet.alerting", "fleet.watch"}),
     "analysis_models": frozenset({"core.database.analysis_models"}),
+    # api.auth.tokens creates, touches and revokes personal and fleet-agent
+    # tokens; api.recover_admin revokes an administrator's personal tokens on
+    # offline password recovery.
+    "api_tokens": frozenset({"api.auth.tokens", "api.recover_admin"}),
+    # api.auth.audit appends entries (async and sync recovery);
+    # api.auth.retention prunes entries past the 365-day age or 100,000-row cap.
+    "audit_log": frozenset({"api.auth.audit", "api.auth.retention"}),
+    # api.auth.retention prunes stale throttle buckets older than 24 hours;
+    # sign-in rate-limit writers follow in part 2.
+    "auth_throttle": frozenset({"api.auth.retention"}),
     "daily_counts": frozenset({"fleet.reports"}),
     "detection_rollups": frozenset({"core.database.rollups"}),
     # The analyzers build the rows; core.database.rollups adds them in the
@@ -89,15 +99,34 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
         }
     ),
     "report_samples": frozenset({"fleet.reports", "fleet.watch"}),
+    # api.auth.sessions creates, touches and revokes browser sessions;
+    # api.auth.retention prunes absolute- and idle-expired sessions;
+    # api.recover_admin revokes an administrator's sessions on offline recovery.
+    "sessions": frozenset({"api.auth.retention", "api.auth.sessions", "api.recover_admin"}),
     # The seeder writes every section's first state and the infrastructure
-    # values from .env; the Station API writes the station section
-    # (PATCH /station) and the sections it serves (PATCH /settings/{section}).
-    "settings": frozenset({"api.routes.settings", "api.routes.station", "controller.seeder"}),
+    # values from .env; api.station_settings validates and writes the station
+    # section for both PATCH /station and the initial claim in api.auth.setup;
+    # api.routes.settings writes PATCH /settings/{section}.
+    "settings": frozenset({"api.routes.settings", "api.station_settings", "controller.seeder"}),
     "species": frozenset({"bats.species", "birdnet.species", "core.enrichment.wiki_enricher"}),
+    # api.auth.setup records the SHA-256 of each setup code consumed by a
+    # committed station claim so spent files cannot be replayed.
+    "spent_setup_codes": frozenset({"api.auth.setup"}),
     "station_tokens": frozenset({"fleet.reports", "fleet.tokens"}),
     "stations": frozenset({"fleet.reports", "fleet.routes.stations"}),
     "uploads": frozenset({"processor.modules.audit_logger"}),
-    "users": frozenset({"controller.seeder"}),
+    # api.auth.setup creates the first administrator on claim;
+    # api.auth.credentials updates password_hash on password change/reset;
+    # api.recover_admin resets an administrator's password offline;
+    # controller.seeder stays listed until part 2 retires legacy seeding.
+    "users": frozenset(
+        {
+            "api.auth.credentials",
+            "api.auth.setup",
+            "api.recover_admin",
+            "controller.seeder",
+        }
+    ),
 }
 
 #: Writers the architecture does not want, each with the reason and when it

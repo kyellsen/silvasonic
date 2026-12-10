@@ -47,7 +47,11 @@ from silvasonic.api.routes.sync import (
     sync_status,
 )
 from silvasonic.api.settings import ApiSettings
-from silvasonic.api.station_settings import settings_of
+from silvasonic.api.station_settings import (
+    apply_station_update,
+    settings_of,
+    validate_station_update,
+)
 from silvasonic.api.station_status import (
     LOCATION_ANALYZERS,
     MicrophoneRow,
@@ -58,7 +62,7 @@ from silvasonic.api.station_status import (
     processor_components,
 )
 from silvasonic.api.writes import Writers, audit, precondition_required, require_match, write
-from silvasonic.apikit.problems import ApiError, invalid_parameter
+from silvasonic.apikit.problems import ApiError
 from silvasonic.core import __version__
 from silvasonic.core.database.models import Microphone, Module, Recording, SettingsSection
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
@@ -158,22 +162,6 @@ async def get_station(session: Session, response: Response) -> v1.Station:
     )
 
 
-def _changes(update: v1.StationUpdate, stored: StationSettings) -> dict[str, Any]:
-    """The stored fields the merge patch changes, with their new values."""
-    new: dict[str, Any] = {}
-    if "name" in update.model_fields_set:
-        new["name"] = update.name
-    if "timezone" in update.model_fields_set:
-        new["timezone"] = update.timezone
-    if "location" in update.model_fields_set:
-        location = update.location
-        if location is None:
-            new |= {"latitude": None, "longitude": None}
-        else:
-            new |= {"latitude": location.latitude, "longitude": location.longitude}
-    return {field: value for field, value in new.items() if getattr(stored, field) != value}
-
-
 @router.patch("/station", response_model=v1.Station)
 async def update_station(
     update: v1.StationUpdate,
@@ -185,22 +173,16 @@ async def update_station(
     """Rename the station or change its location or time zone."""
     if if_match is None or not if_match.strip():
         raise precondition_required()
-    if "language" in update.model_fields_set and update.language != STATION_LANGUAGE:
-        raise invalid_parameter(
-            "/language",
-            "not_allowed",
-            f"The station speaks {STATION_LANGUAGE!r} until it keeps a language of its own.",
-        )
+    checked = validate_station_update(update)
     now = datetime.now(UTC)
     async with write(writers) as writer:
         row = await writer.get(SettingsSection, "station")
         stored = _identity(row)
         assert row is not None  # _identity refused a missing row
         require_match(if_match, _etag(row))
-        changes = _changes(update, stored)
-        if changes:
-            # A new dict: the JSON column notices assignment, not mutation.
-            row.value = {**row.value, **changes}
+        stored, changes = await apply_station_update(
+            writer, checked, row=row, stored=stored, validated=True
+        )
     old = stored.model_dump()
     for field, value in sorted(changes.items()):
         audit("station", str(stored.id), field, old[field], value, now)

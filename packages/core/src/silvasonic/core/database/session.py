@@ -120,16 +120,34 @@ def _version_accepted() -> None:
         logger.info("database.schema_version_accepted", version=SCHEMA_VERSION)
 
 
+def apply_station_pragmas(
+    cursor: Any,
+    *,
+    busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    foreign_keys: bool = True,
+) -> None:
+    """Apply the standard station SQLite pragmas on *cursor*.
+
+    Shared between service connections (:func:`_configure_connection`) and
+    station-local tools such as ``recover_admin`` so every writer runs with
+    identical ``busy_timeout``, ``journal_mode = WAL``, ``synchronous = NORMAL``,
+    and (when *foreign_keys* is ``True``) ``foreign_keys = ON``.
+    """
+    cursor.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+    enable_wal(cursor, timeout_s=busy_timeout_ms / 1000)
+    cursor.execute("PRAGMA synchronous = NORMAL")
+    if foreign_keys:
+        cursor.execute("PRAGMA foreign_keys = ON")
+
+
 def _configure_connection(dbapi_connection: Any, _connection_record: Any) -> None:
     """Set the pragmas on a new connection and make sure the schema fits."""
     # The driver must not start transactions itself; ``_begin`` does.
     dbapi_connection.isolation_level = None
     cursor = dbapi_connection.cursor()
     try:
-        cursor.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        enable_wal(cursor, timeout_s=BUSY_TIMEOUT_MS / 1000)
-        cursor.execute("PRAGMA synchronous = NORMAL")
-        # Foreign keys are still off here, as the schema is built with.
+        # Foreign keys stay off until after ensure_schema, as the schema is built with.
+        apply_station_pragmas(cursor, busy_timeout_ms=BUSY_TIMEOUT_MS, foreign_keys=False)
         try:
             ensure_schema(dbapi_connection)
         except SchemaVersionError as error:
