@@ -248,16 +248,20 @@ class TestVerdict:
         assert verdict.conditions == []
         assert verdict.station_alerts_unknown is True
 
-    def test_station_recording_stalled_alert_is_not_duplicated_with_fleet_judgement(
+    def test_station_recording_stalled_alert_is_forwarded_and_unified_with_fleet_judgement(
         self, example: dict[str, Any]
     ) -> None:
+        """Station and fleet recording.stalled for one microphone are one condition (F2 / A-2)."""
+        mic = example["microphones"][0]
+        mic["recording"]["last_segment_at"] = None
+        mic["recording"]["state"] = "failed"
         example["alerts"] = [
             {
                 "id": str(uuid.uuid4()),
                 "code": "recording.stalled",
                 "severity": "critical",
                 "state": "active",
-                "subject": {"type": "microphone", "id": example["microphones"][0]["id"]},
+                "subject": {"type": "microphone", "id": mic["id"]},
                 "params": {"reason": "failed"},
                 "raised_at": "2027-01-01T06:25:00Z",
                 "acknowledged_at": None,
@@ -266,7 +270,18 @@ class TestVerdict:
             }
         ]
 
-        assert _verdict(example).conditions == []
+        [station_only] = _verdict(example).conditions
+        assert station_only.code is AlertCode.RECORDING_STALLED
+        assert station_only.subject_type == "microphone"
+        assert station_only.subject_id == mic["id"]
+        assert station_only.key == (STALLED, mic["id"])
+
+        # When both witnesses see the same microphone stalled, still one unified condition.
+        _stall(mic, example["sent_at"], minutes=20)
+        [both] = _verdict(example).conditions
+        assert both.code is AlertCode.RECORDING_STALLED
+        assert both.subject_id == mic["id"]
+        assert both.key == (STALLED, mic["id"])
 
 
 def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> models.Alert:
