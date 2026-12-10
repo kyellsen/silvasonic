@@ -1,6 +1,6 @@
 # ADR-0015: NVMe-Only Storage Policy
 
-> **Status:** Superseded by [ADR-0049](0049-reference-hardware-media-and-platforms.md) • **Date:** 2026-02-18
+> **Status:** Retired (obsolete — superseded by [ADR-0049](0049-reference-hardware-media-and-platforms.md)) • **Date:** 2026-02-18 — NVMe SSDs remain supported for high-write test stations alongside endurance SD cards as the reference default ([ADR-0049](0049-reference-hardware-media-and-platforms.md)).
 
 ## 1. Context & Problem
 

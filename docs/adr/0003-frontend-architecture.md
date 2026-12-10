@@ -1,6 +1,6 @@
 # ADR-0003: Frontend Architecture ("The Modern Monolith")
 
-> **Status:** Superseded by [ADR-0036](0036-svelte-spa-frontend.md) • **Date:** 2026-01-31
+> **Status:** Retired (obsolete — superseded by [ADR-0036](0036-svelte-spa-frontend.md)) • **Date:** 2026-01-31 — Nothing of the HTMX/Jinja2 frontend holds beyond the temporary `db-viewer` dev tool until retired.
 
 ## 1. Context & Problem
 The Silvasonic project requires a frontend architecture that follows the "Fast & Light" philosophy. The system must run performantly on constrained hardware (e.g., Raspberry Pi). Classic Single-Page Applications (SPAs) often require complex build pipelines and burden the client with expensive hydration processes.

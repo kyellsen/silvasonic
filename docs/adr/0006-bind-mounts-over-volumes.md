@@ -1,6 +1,6 @@
 # ADR-0006: Host Bind Mounts as Default Persistence Strategy
 
-> **Status:** Accepted • **Date:** 2026-02-18
+> **Status:** Retired (obsolete — superseded for stations by [ADR-0042](0042-native-units-rust-first.md)) • **Date:** 2026-02-18 — Plain host directories for station state still hold directly under `/var/lib/silvasonic/` without container bind mounts ([ADR-0005](0005-two-worlds-separation.md), [ADR-0042](0042-native-units-rust-first.md)).
 
 ## 1. Context & Problem
 Containerized applications require persistent storage. The standard approach often defaults to "Named Volumes" (managed by the container engine). However, on an edge device where the user (researcher/developer) interacts directly with the filesystem for debugging, copying files, or manual backups, the opacity of Named Volumes is a hindrance. We need a persistence strategy that is transparent and user-friendly while complementing the [Two-Worlds architecture](0005-two-worlds-separation.md).

@@ -1,9 +1,7 @@
 # ADR-0029: System Worker Orchestration
 
 ## Status
-Superseded by [ADR-0042](0042-native-units-rust-first.md) for stations
-
-> Analysis workers (`birdnet`, `bats`) run as native systemd system units switched by a root path-triggered oneshot from Controller desired-state files rather than Podman containers under [ADR-0042](0042-native-units-rust-first.md).
+Superseded for stations by [ADR-0042](0042-native-units-rust-first.md) — Singleton pull workers decoupled from microphone capture still hold, now run as native systemd units with systemd restart/backoff and installer-written RAM drop-ins under [ADR-0042](0042-native-units-rust-first.md) and [ADR-0018](0018-worker-pull-orchestration.md).
 
 > **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
 

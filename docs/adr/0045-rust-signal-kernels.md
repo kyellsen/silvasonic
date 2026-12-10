@@ -1,8 +1,8 @@
 # ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes
 
-> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02) • **Keeps:** [ADR-0024](0024-ffmpeg-audio-engine.md) (no Rust in the Recorder's capture — superseded by ADR-0042)
+> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02)
 >
-> Under [ADR-0042](0042-native-units-rust-first.md), Recorder audio capture leaves FFmpeg for a standalone Rust binary without FFmpeg, and Rust expands from PyO3 kernels to heavy workloads and privileged daemons while Python remains for ecosystem-bound services.
+> **Amended 2026-12-10 ([ADR-0042](0042-native-units-rust-first.md), B-12):** The admission rule of §2 (when a building block may move to Rust) **stays in force**; the earlier exclusions ("capture stays FFmpeg" and "all Rust lives in one crate / one wheel") are replaced by [ADR-0042](0042-native-units-rust-first.md) (standalone Rust Recorder binary without FFmpeg, Rust crates where the admission rule is met, and a later Rust network helper strictly for security so no interpreter runs as root).
 
 ## 1. Context & Problem
 
