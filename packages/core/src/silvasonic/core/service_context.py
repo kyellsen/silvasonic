@@ -238,7 +238,7 @@ class ServiceContext:
             redis = await get_redis_connection(self.redis_url)
         self._redis = redis
         self._heartbeat = self._build_heartbeat(redis)
-        await self._publish_initial_heartbeat()
+        self._write_initial_status_file()
         self._heartbeat.start(self._resource_collector)
         if self.redis_url is not None and redis is None:
             try:
@@ -265,13 +265,13 @@ class ServiceContext:
 
         logger.info("service_infrastructure_ready", service=self.service_name)
 
-    async def _publish_initial_heartbeat(self) -> None:
-        """Write the initial status document best-effort before signalling ``READY=1``."""
+    def _write_initial_status_file(self) -> None:
+        """Write the initial status document locally before signalling ``READY=1``."""
         if self._heartbeat is None or self._resource_collector is None:
             return
         try:
             resources = self._resource_collector.collect()
-            await self._heartbeat.publish_once(resources)
+            self._heartbeat.write_status_file_once(resources)
         except Exception as exc:
             logger.warning("heartbeat_initial_publish_failed", error=str(exc))
 
