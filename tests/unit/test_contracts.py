@@ -1084,6 +1084,59 @@ class TestSchemaBoundaryInvariants:
             ReleaseManifest.model_validate(payload)
 
     @pytest.mark.parametrize(
+        "version_with_build",
+        [
+            "0.13.0+20261213",
+            "0.13.0-rc.1+20261213",
+            "0.13.0+01234567",
+            "1.2.3-beta.1+exp.sha.5114f85",
+        ],
+    )
+    def test_release_manifest_version_rejects_build_metadata(self, version_with_build: str) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["version"] = version_with_build
+
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1, (
+            f"release-manifest schema must reject '+build' metadata on version "
+            f"{version_with_build!r} so '<version>+<short_sha>' remains valid SemVer (F1, B-5a)"
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            ReleaseManifest.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+    def test_release_manifest_has_invalid_build_metadata_fixture(self) -> None:
+        invalid_fixture = (
+            CONTRACTS_DIR
+            / "release-manifest"
+            / "examples"
+            / "invalid_version_with_build_metadata.json"
+        )
+        assert invalid_fixture.is_file(), (
+            "Missing invalid_version_with_build_metadata.json single-fault fixture (F1)"
+        )
+
+    @pytest.mark.parametrize(
+        "clean_version",
+        ["0.13.0", "0.13.0-rc.1", "1.0.0", "2.1.0-alpha.0"],
+    )
+    def test_release_manifest_version_accepts_clean_semver_and_forms_valid_release_id(
+        self, clean_version: str
+    ) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["version"] = clean_version
+        assert list(_schema_validator(schema).iter_errors(payload)) == []
+        parsed = ReleaseManifest.model_validate(payload)
+        release_id = f"{parsed.version}+{parsed.commit[:8]}"
+        assert re.fullmatch(SEMVER_PATTERN, release_id) is not None
+
+    @pytest.mark.parametrize(
         "bad_url",
         [
             "https://example.invalid/model.onnx\nINJECTED_LINE",
