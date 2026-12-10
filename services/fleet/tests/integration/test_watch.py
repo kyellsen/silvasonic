@@ -1273,7 +1273,7 @@ class TestAlertDamping:
         stall_logs = [entry for entry in logs if entry["event"] == "fleet.stalls_held"]
         alert_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
         assert len(stall_logs) == 1
-        assert sorted(entry.get("code") for entry in alert_logs) == [
+        assert sorted(entry["code"] for entry in alert_logs) == [
             "recording.stalled",
             "sensor.overheat",
         ]
@@ -1295,7 +1295,7 @@ class TestAlertDamping:
                 clock.advance(seconds=10)
                 items = [
                     _station_alert(
-                        f"flood.c{batch}",
+                        f"flood.c{idx}",
                         alert_id=str(uuid.UUID(int=10_000 + batch * 32 + idx)),
                         subject={"type": "sensor", "id": f"s-{batch}-{idx}"},
                         params={"n": idx},

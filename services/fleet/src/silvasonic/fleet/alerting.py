@@ -61,9 +61,11 @@ STATION_ALERT_KEY = "station_alert"
 #: Stalls one station may raise within an hour; more wait for the next hour.
 MAX_STALLS_PER_HOUR = 12
 
-#: Station-reported critical alerts judged per report and raise pushes per station per hour.
+#: Station-reported critical alerts judged per report, raise pushes per station per hour,
+#: and maximum non-stall station alert rows stored per station per hour (storage safety ceiling).
 JUDGED_STATION_ALERTS = 32
 MAX_STATION_ALERTS_PER_HOUR = 32
+MAX_STORED_STATION_ALERTS_PER_HOUR = 128
 
 #: Default hold time before an alert opened from a station's report resolves.
 DEFAULT_RESOLVE_HOLD = timedelta(seconds=600)
@@ -325,6 +327,7 @@ async def judge(
     stalled_after: timedelta,
     resolve_hold: timedelta = DEFAULT_RESOLVE_HOLD,
     stalls_held: set[uuid.UUID] | None = None,
+    station_rows_held: set[uuid.UUID] | None = None,
 ) -> Changes:
     """One pass over every station: raise what is wrong, resolve what is over.
 
@@ -337,10 +340,16 @@ async def judge(
             stay absent before its alert resolves.
         stalls_held: Station ids currently in a ``fleet.stalls_held`` episode;
             updated in place so the warning logs once per held episode.
+        station_rows_held: Station ids currently in a
+            ``fleet.station_alert_rows_held`` episode; updated in place so the
+            warning logs once per held episode.
     """
     stations = (await session.execute(select(models.Station))).scalars().all()
+    station_ids = {station.id for station in stations}
     if stalls_held is not None:
-        stalls_held.intersection_update({station.id for station in stations})
+        stalls_held.intersection_update(station_ids)
+    if station_rows_held is not None:
+        station_rows_held.intersection_update(station_ids)
     active = (
         (await session.execute(select(models.Alert).where(models.Alert.resolved_at.is_(None))))
         .scalars()
@@ -366,11 +375,31 @@ async def judge(
     )
     stalls: dict[uuid.UUID, int] = {station_id: count for station_id, count in recent_stalls}
 
+    recent_station_rows = await session.execute(
+        select(models.Alert.station_id, func.count())
+        .where(
+            models.Alert.source_alert_id.is_not(None),
+            models.Alert.code != AlertCode.RECORDING_STALLED.value,
+            models.Alert.raised_at >= since,
+        )
+        .group_by(models.Alert.station_id)
+    )
+    station_rows: dict[uuid.UUID, int] = {
+        station_id: count for station_id, count in recent_station_rows
+    }
+
     raised = resolved = 0
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            ending, starting, absent_updates, source_updates, held_stalls = _changes_of(
+            (
+                ending,
+                starting,
+                absent_updates,
+                source_updates,
+                held_stalls,
+                held_station_rows,
+            ) = _changes_of(
                 station,
                 raised_before,
                 now=now,
@@ -378,6 +407,8 @@ async def judge(
                 stalled_after=stalled_after,
                 resolve_hold=resolve_hold,
                 stall_budget=MAX_STALLS_PER_HOUR - stalls.get(station.id, 0),
+                station_row_budget=MAX_STORED_STATION_ALERTS_PER_HOUR
+                - station_rows.get(station.id, 0),
             )
         except Exception:
             # One station's stored state must not stop the judging of the others.
@@ -390,6 +421,17 @@ async def judge(
                     stalls_held.add(station.id)
         elif stalls_held is not None:
             stalls_held.discard(station.id)
+        if held_station_rows:
+            if station_rows_held is None or station.id not in station_rows_held:
+                logger.warning(
+                    "fleet.station_alert_rows_held",
+                    station_id=str(station.id),
+                    held=held_station_rows,
+                )
+                if station_rows_held is not None:
+                    station_rows_held.add(station.id)
+        elif station_rows_held is not None:
+            station_rows_held.discard(station.id)
         for alert, source_id in source_updates:
             alert.source_alert_id = source_id
         for alert, absent_at in absent_updates:
@@ -437,11 +479,13 @@ def _changes_of(
     stalled_after: timedelta,
     resolve_hold: timedelta,
     stall_budget: int,
+    station_row_budget: int,
 ) -> tuple[
     list[tuple[models.Alert, dict[str, Any]]],
     list[Condition],
     list[tuple[models.Alert, datetime | None]],
     list[tuple[models.Alert, uuid.UUID]],
+    int,
     int,
 ]:
     """The alerts of one station that end, conditions to raise, hold/source updates, held stalls.
@@ -514,6 +558,7 @@ def _changes_of(
 
     starting: list[Condition] = []
     held_stalls = 0
+    held_station_rows = 0
     for key, condition in sorted(wanted.items()):
         if key in raised_before:
             continue
@@ -533,8 +578,13 @@ def _changes_of(
                 held_stalls += 1
                 continue
             stall_budget -= 1
+        elif condition.source_alert_id is not None:
+            if station_row_budget <= 0:
+                held_station_rows += 1
+                continue
+            station_row_budget -= 1
         still_active_tuples.add(tuple_key)
         if condition.source_alert_id is not None:
             still_active_source_ids.add(condition.source_alert_id)
         starting.append(condition)
-    return ending, starting, absent_updates, source_updates, held_stalls
+    return ending, starting, absent_updates, source_updates, held_stalls, held_station_rows

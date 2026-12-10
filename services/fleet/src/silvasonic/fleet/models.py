@@ -125,6 +125,27 @@ class Alert(Base):
             "resolved_at",
             sqlite_where=text("resolved_at IS NOT NULL"),
         ),
+        Index(
+            "alerts_raise_notified",
+            "raise_notified_at",
+            "station_id",
+            "code",
+            sqlite_where=text("raise_notified_at IS NOT NULL"),
+        ),
+        Index(
+            "alerts_pending_raise",
+            "raised_at",
+            "id",
+            sqlite_where=text("resolved_at IS NULL AND raise_notified_at IS NULL"),
+        ),
+        Index(
+            "alerts_pending_resolve",
+            "raised_at",
+            "id",
+            sqlite_where=text(
+                "resolved_at IS NOT NULL AND resolve_notified_at IS NULL AND push_held = 0"
+            ),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
