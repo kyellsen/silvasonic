@@ -936,6 +936,108 @@ test("out-of-phase recovery from unreachable never floods alerts and restores ra
   );
 });
 
+test("live status re-check stays bounded over a simulated minute when all page queries fail and live status answers 200", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const PAGE_PATHS = new Set([
+    "/api/v1/stats/summary",
+    "/api/v1/detections",
+    "/api/v1/species",
+    "/api/v1/stats/detections/timeline",
+    "/api/v1/stats/detections/heatmap",
+    "/api/v1/stats/recordings/coverage",
+    "/api/v1/storage",
+    "/api/v1/alerts",
+  ]);
+  let failPageQueries = false;
+  let statusRequests = 0;
+  let syncRequests = 0;
+
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (failPageQueries && PAGE_PATHS.has(pathname)) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    if (failPageQueries && pathname === "/api/v1/station/status") statusRequests += 1;
+    if (failPageQueries && pathname === "/api/v1/sync") syncRequests += 1;
+    await route.fallback();
+  });
+
+  // Start online on /discover so station.status and station.sync hold fresh ok data.
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  // Fail all Overview page queries while /station/status and /sync keep answering 200 OK.
+  failPageQueries = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+
+  // Wait 500 ms wall-clock to expose any unthrottled reactive microtask storm.
+  await page.waitForTimeout(500);
+  // Advance fake timers across a full simulated minute (60 s).
+  for (let step = 0; step < 6; step++) {
+    await page.clock.runFor(10_000);
+  }
+
+  // Bound: at most 1 edge re-check on entry + 2 regular 30 s station.start() ticks = 3.
+  const MAX_REQUESTS_PER_MINUTE = 3;
+  expect(statusRequests).toBeLessThanOrEqual(MAX_REQUESTS_PER_MINUTE);
+  expect(syncRequests).toBeLessThanOrEqual(MAX_REQUESTS_PER_MINUTE);
+});
+
+test("brief station blip during navigation or range switch triggers at most one live re-check", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const PAGE_PATHS = new Set([
+    "/api/v1/stats/summary",
+    "/api/v1/detections",
+    "/api/v1/species",
+    "/api/v1/stats/detections/timeline",
+    "/api/v1/stats/detections/heatmap",
+    "/api/v1/stats/recordings/coverage",
+    "/api/v1/storage",
+    "/api/v1/alerts",
+  ]);
+  let failOnce = false;
+  let countLive = false;
+  let statusRequests = 0;
+
+  await playBack(page, reported);
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (failOnce && PAGE_PATHS.has(pathname)) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    if (countLive && pathname === "/api/v1/station/status") {
+      statusRequests += 1;
+      // Station recovered right as the live re-check runs.
+      failOnce = false;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  failOnce = true;
+  countLive = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+  await page.waitForTimeout(500);
+
+  // At most one re-check after the brief blip (no reactive request storm).
+  expect(statusRequests).toBeLessThanOrEqual(1);
+});
+
 test("on a phone, the range chip of every tile stays on the same line as its label", async ({
   page,
 }, testInfo) => {

@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import {
+  EdgeCooldown,
   hasFreshLiveState,
   hasResolvedOverviewState,
   isOverviewUnreachable,
@@ -106,5 +107,54 @@ describe("hasFreshLiveState", () => {
     expect(hasFreshLiveState([UNREACHABLE, UNAVAILABLE])).toBe(false);
     expect(hasFreshLiveState([LOADING, STALE_OK])).toBe(false);
     expect(hasFreshLiveState([])).toBe(false);
+  });
+});
+
+describe("EdgeCooldown", () => {
+  it("fires once per false-to-true edge and enforces a minimum distance in time", () => {
+    const gate = new EdgeCooldown(30_000);
+    // Initial false does not fire.
+    expect(gate.trigger(false, 0)).toBe(false);
+    // First false -> true edge fires once.
+    expect(gate.trigger(true, 1_000)).toBe(true);
+    // Staying true never re-fires.
+    expect(gate.trigger(true, 2_000)).toBe(false);
+    expect(gate.trigger(true, 40_000)).toBe(false);
+    // Oscillating false -> true inside the 30 s cooldown is suppressed.
+    expect(gate.trigger(false, 5_000)).toBe(false);
+    expect(gate.trigger(true, 10_000)).toBe(false);
+    expect(gate.trigger(false, 20_000)).toBe(false);
+    expect(gate.trigger(true, 30_999)).toBe(false);
+    // Once 30 s have passed since last firing (1_000 + 30_000), next edge fires.
+    expect(gate.trigger(false, 31_000)).toBe(false);
+    expect(gate.trigger(true, 31_000)).toBe(true);
+  });
+
+  it("does not consume cooldown when ready is false on an initial edge", () => {
+    const gate = new EdgeCooldown(30_000);
+    // Mounting while already active (not ready) records the state without locking cooldown.
+    expect(gate.trigger(true, 0, false)).toBe(false);
+    expect(gate.trigger(false, 5_000, true)).toBe(false);
+    // Real subsequent edge fires even though less than 30 s passed since mount.
+    expect(gate.trigger(true, 10_000, true)).toBe(true);
+  });
+
+  it("bounds repeated oscillations over a simulated minute under fake timers", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-05T18:50:00Z"));
+      const gate = new EdgeCooldown(30_000);
+      let fires = 0;
+      for (let second = 0; second <= 60; second++) {
+        gate.trigger(false, Date.now());
+        if (gate.trigger(true, Date.now())) fires += 1;
+        vi.advanceTimersByTime(1_000);
+      }
+      // At most 1 firing at t=0, t=30 s, and t=60 s -> bound is 3 over 60 s.
+      expect(fires).toBeLessThanOrEqual(3);
+      expect(fires).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
