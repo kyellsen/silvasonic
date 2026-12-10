@@ -1,0 +1,1468 @@
+#!/usr/bin/env python3
+"""Stage 1 hand-over for switching one microphone to the native Recorder and back.
+
+Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
+standard library only).  This is a Stage 1 soak tool and is retired in Stage 2.
+It never deletes, moves, or rewrites any recording, journal, or database file,
+never starts/stops/removes containers, takes no credentials, and scopes all
+paths under ``--root`` (default ``/``).
+
+Exit codes (also shown in ``--help``):
+    0  Success.
+    1  Operational or step failure.
+    2  CLI usage error.
+    3  Precondition failure (``.flac`` support, recording state, disk space, or data root).
+    4  Abort criterion triggered (no indexed native recording within ``--abort-after``;
+       automatic ``back`` was executed).
+    6  Station API requires authentication (HTTP 401/403); switch microphone in web app
+       and use ``forward --microphone-is-off`` / ``back --wait-recording``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_PRECONDITION = 3
+EXIT_ABORTED = 4
+EXIT_AUTH_REQUIRED = 6
+
+#: Default seconds to wait for the container Recorder to exit and release ALSA.
+DEFAULT_DEVICE_FREE_TIMEOUT_S = 60.0
+#: Default seconds to wait for native Recorder to reach ``state == recording``.
+DEFAULT_START_TIMEOUT_S = 30.0
+#: Default seconds to wait for the first native segment to appear in ``recordings``.
+DEFAULT_ABORT_AFTER_S = 600.0
+#: Default seconds to wait for container Recorder to resume on ``back``.
+DEFAULT_BACK_WAIT_TIMEOUT_S = 90.0
+
+_STATION_ENV_REL = "etc/silvasonic/station.env"
+_CURRENT_REL = "opt/silvasonic/current"
+_RELEASES_REL = "opt/silvasonic/releases"
+_AUDIO_SUFFIXES = (".flac", ".wav")
+_SEGMENT_RE = re.compile(
+    r"^(?P<ts>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z)_"
+    r"(?P<dur>[1-9][0-9]*)s_(?P<run>[0-9a-f]{8})_(?P<seq>[0-9]{8})(?:_unsynced)?\.(?:flac|wav)$"
+)
+_SAMPLE_BYTES: dict[str, int] = {"S16LE": 2, "S24LE": 3, "S32LE": 4}
+_ANALYSIS_RATE_HZ = 48000
+
+_PROCESSOR_FLAC_PROBE = (
+    "import inspect, soundfile as sf; "
+    "from silvasonic.processor import indexer, janitor; "
+    "assert 'FLAC' in sf.available_formats(), 'libsndfile lacks FLAC'; "
+    "assert '.flac' in getattr(indexer, '_AUDIO_SUFFIXES', ()), 'indexer lacks .flac'; "
+    "indexer.parse_timestamp('2027-01-01T00-00-00Z_10s_1a2b3c4d_00000000.flac'); "
+    "assert '.flac' in inspect.getsource(janitor._finished_segment_files), 'janitor walk'; "
+    "assert '.flac' in inspect.getsource(janitor._unlink_segment), 'janitor unlink lacks .flac'; "
+    "print('flac_ok')"
+)
+
+_API_FLAC_PROBE = (
+    "import inspect, soundfile as sf; "
+    "from pathlib import Path; "
+    "from silvasonic.api import media, spectrogram; "
+    "assert 'FLAC' in sf.available_formats(), 'libsndfile lacks FLAC'; "
+    "assert media.audio_media_type(Path('seg.flac')) == 'audio/flac', 'media lacks audio/flac'; "
+    "assert 'SoundFile' in inspect.getsource(spectrogram.render), 'spectrogram lacks SoundFile'; "
+    "print('flac_ok')"
+)
+
+_BIRDNET_FLAC_PROBE = (
+    "import inspect, soundfile as sf; "
+    "from silvasonic.birdnet import service; "
+    "assert 'FLAC' in sf.available_formats(), 'libsndfile lacks FLAC'; "
+    "src = inspect.getsource(service); "
+    "assert 'sf.read' in src and 'sf.info' in src, 'birdnet lacks soundfile'; "
+    "print('flac_ok')"
+)
+
+_BATS_FLAC_PROBE = (
+    "import inspect, soundfile as sf; "
+    "from silvasonic.bats import analysis; "
+    "assert 'FLAC' in sf.available_formats(), 'libsndfile lacks FLAC'; "
+    "assert 'SoundFile' in inspect.getsource(analysis), 'bats lacks SoundFile'; "
+    "print('flac_ok')"
+)
+
+_HELP_EPILOG = """exit codes:
+  0  success
+  1  operational or step failure
+  2  CLI usage error
+  3  precondition failure (.flac support, recording state, disk space, data root)
+  4  abort criterion triggered (no native recordings row within --abort-after; rolled back)
+  6  Station API requires auth (switch mic in app; use --microphone-is-off / --wait-recording)
+"""
+
+
+class HandoverError(RuntimeError):
+    """Structured handover error with exit code and failed step context."""
+
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        *,
+        failed_step: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Create a handover error with exit code, optional step name, and extra JSON payload."""
+        super().__init__(message)
+        self.code = code
+        self.failed_step = failed_step
+        self.extra: dict[str, Any] = extra or {}
+
+
+class ApiAuthRequiredError(HandoverError):
+    """Raised when the Station API answers HTTP 401 or 403."""
+
+    def __init__(self, message: str) -> None:
+        """Create an auth-required error pointing the operator to the manual switch path."""
+        super().__init__(EXIT_AUTH_REQUIRED, message, extra={"api_auth_required": True})
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerInfo:
+    """Resolved owner of the station data root."""
+
+    uid: int
+    gid: int
+    user: str
+    group: str
+
+
+def _under_root(root: Path, host_path: str | Path) -> Path:
+    raw = str(host_path)
+    if root == Path("/"):
+        return Path(raw)
+    return root / raw.lstrip("/")
+
+
+def _read_station_env_if_present(root: Path) -> tuple[str | None, str | None]:
+    env_path = root / _STATION_ENV_REL
+    if not env_path.is_file():
+        return None, None
+    parsed: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        parsed[k.strip()] = v.strip()
+    return parsed.get("SILVASONIC_DATA_ROOT"), parsed.get("SILVASONIC_RUNTIME_PATH")
+
+
+def _resolve_paths(
+    root: Path, data_root_arg: str | None, runtime_path_arg: str | None
+) -> tuple[str, str, bool]:
+    env_data, env_runtime = _read_station_env_if_present(root)
+    env_exists = env_data is not None and env_runtime is not None
+    data_root = env_data or data_root_arg
+    runtime_path = env_runtime or runtime_path_arg or "/run/silvasonic"
+    if not data_root:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            "station.env is absent and --data-root was not specified",
+            failed_step="preconditions",
+        )
+    return data_root, runtime_path, env_exists
+
+
+def _resolve_owner(root: Path, data_root: str) -> OwnerInfo:
+    target = _under_root(root, data_root)
+    if not target.is_dir():
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"data root missing or not a directory: {target}",
+            failed_step="preconditions",
+        )
+    st = os.stat(target)
+    if st.st_uid == 0:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"data root {target} is owned by root; refusing",
+            failed_step="preconditions",
+        )
+    try:
+        user_name = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        user_name = str(st.st_uid)
+    try:
+        group_name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group_name = str(st.st_gid)
+    return OwnerInfo(uid=st.st_uid, gid=st.st_gid, user=user_name, group=group_name)
+
+
+def _run_tool(
+    cmd: list[str], *, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    exe = shutil.which(cmd[0])
+    if exe is None:
+        return subprocess.CompletedProcess(cmd, 127, "", f"command not found on PATH: {cmd[0]}")
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, env=env, check=False)
+
+
+def _run_as_station_user(owner: OwnerInfo, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    env_extra = {"XDG_RUNTIME_DIR": f"/run/user/{owner.uid}"}
+    return _run_tool(["runuser", "-u", owner.user, "--", *cmd], env_extra=env_extra)
+
+
+def _api_request(
+    api_url: str,
+    method: str,
+    path: str,
+    *,
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    url = f"{api_url.rstrip('/')}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers = {"Accept": "application/json"}
+    if data is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    # Bypass ambient HTTP_PROXY variables for local Station API calls.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            payload = json.loads(resp.read().decode("utf-8"))
+            return resp.status, resp_headers, payload
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ApiAuthRequiredError(
+                f"Station API {method} {path} returned HTTP {exc.code}; "
+                "switch the microphone in the web app and use "
+                "'forward --microphone-is-off' or 'back --wait-recording'"
+            ) from exc
+        raw = exc.read().decode("utf-8", "replace")
+        raise HandoverError(
+            EXIT_ERROR,
+            f"Station API {method} {path} failed with HTTP {exc.code}: {raw}",
+        ) from exc
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"Station API {method} {path} unreachable at {api_url}: {exc}",
+        ) from exc
+
+
+def _list_podman_containers(owner: OwnerInfo) -> list[dict[str, str]]:
+    """Read-only ``podman ps`` listing running containers and their Silvasonic labels."""
+    fmt = (
+        '{{.Names}}\t{{index .Labels "io.silvasonic.service"}}\t'
+        '{{index .Labels "io.silvasonic.device_id"}}'
+    )
+    proc = _run_as_station_user(owner, ["podman", "ps", "--format", fmt])
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"unable to list running containers via podman ps: {detail}",
+            failed_step="preconditions",
+        )
+    containers: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        name = parts[0].strip()
+        service = parts[1].strip() if len(parts) > 1 else ""
+        device_id = parts[2].strip() if len(parts) > 2 else ""
+        containers.append({"name": name, "service": service, "device_id": device_id})
+    return containers
+
+
+def _read_enabled_analyzers_sqlite(db_path: Path) -> set[str]:
+    if not db_path.is_file():
+        return set()
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                "SELECT id FROM modules WHERE enabled != 0 AND id IN ('birdnet', 'bats')"
+            ).fetchall()
+            return {str(r[0]) for r in rows}
+        finally:
+            conn.close()
+    except sqlite3.Error as _exc:
+        return set()
+
+
+def _check_running_flac_support(
+    owner: OwnerInfo,
+    data_root_dir: Path,
+    api_url: str | None,
+    *,
+    allow_api: bool,
+) -> dict[str, Any]:
+    """Prove ``.flac`` support from running containers via read-only ``podman exec``."""
+    containers = _list_podman_containers(owner)
+    running_names = {c["name"] for c in containers}
+
+    enabled_analyzers: set[str] = set()
+    if allow_api and api_url:
+        try:
+            _, _, mods = _api_request(api_url, "GET", "/api/v1/modules")
+            for item in mods.get("items", []):
+                if item.get("enabled") and item.get("id") in ("birdnet", "bats"):
+                    enabled_analyzers.add(str(item["id"]))
+        except HandoverError:
+            enabled_analyzers = _read_enabled_analyzers_sqlite(
+                data_root_dir / "database" / "silvasonic.db"
+            )
+    else:
+        enabled_analyzers = _read_enabled_analyzers_sqlite(
+            data_root_dir / "database" / "silvasonic.db"
+        )
+
+    probes: list[tuple[str, str, bool]] = [
+        ("silvasonic-processor", _PROCESSOR_FLAC_PROBE, True),
+        ("silvasonic-api", _API_FLAC_PROBE, True),
+        ("silvasonic-birdnet", _BIRDNET_FLAC_PROBE, "birdnet" in enabled_analyzers),
+        ("silvasonic-bats", _BATS_FLAC_PROBE, "bats" in enabled_analyzers),
+    ]
+
+    results: dict[str, Any] = {}
+    issues: list[str] = []
+
+    for container, script, required in probes:
+        if container not in running_names:
+            if required:
+                issues.append(
+                    f"required container {container!r} is not running; cannot prove .flac support"
+                )
+                results[container] = {"ok": False, "status": "not_running"}
+            else:
+                results[container] = {"ok": True, "status": "not_running_optional"}
+            continue
+        proc = _run_as_station_user(owner, ["podman", "exec", container, "python", "-c", script])
+        if proc.returncode != 0 or "flac_ok" not in proc.stdout:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            issues.append(f"running container {container!r} failed .flac probe: {detail}")
+            results[container] = {"ok": False, "status": "probe_failed", "detail": detail}
+        else:
+            results[container] = {"ok": True, "status": "verified"}
+
+    return {
+        "name": "flac_support",
+        "ok": not issues,
+        "method": "podman_exec_readonly_probe",
+        "containers": results,
+        "issues": issues,
+    }
+
+
+def _read_warning_percent(data_root_dir: Path, api_url: str | None, *, allow_api: bool) -> float:
+    if allow_api and api_url:
+        try:
+            _, _, settings = _api_request(api_url, "GET", "/api/v1/settings")
+            storage = settings.get("storage")
+            if isinstance(storage, dict) and isinstance(
+                storage.get("warning_percent"), (int, float)
+            ):
+                return float(storage["warning_percent"])
+        except HandoverError:
+            pass
+    db_path = data_root_dir / "database" / "silvasonic.db"
+    if db_path.is_file():
+        uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE section = 'storage'"
+                ).fetchone()
+                if row:
+                    parsed = json.loads(str(row[0]))
+                    if isinstance(parsed.get("warning_percent"), (int, float)):
+                        return float(parsed["warning_percent"])
+            finally:
+                conn.close()
+        except (sqlite3.Error, json.JSONDecodeError) as _exc:
+            pass
+    return 70.0
+
+
+def _wav_bytes_per_day(
+    *,
+    sample_rate_hz: int,
+    channels: int,
+    sample_format: str,
+    processed_enabled: bool,
+    segment_duration_s: int,
+) -> int:
+    bps = _SAMPLE_BYTES.get(sample_format, 2)
+    segs_per_day = max(1, 86400 // max(1, segment_duration_s))
+    raw_bytes = sample_rate_hz * channels * bps * 86400 + 44 * segs_per_day
+    proc_bytes = (
+        (_ANALYSIS_RATE_HZ * channels * 2 * 86400 + 44 * segs_per_day) if processed_enabled else 0
+    )
+    return raw_bytes + proc_bytes
+
+
+def _check_free_space(
+    data_root_dir: Path,
+    *,
+    warning_percent: float,
+    config_doc: dict[str, Any] | None,
+    microphones: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    usage = shutil.disk_usage(data_root_dir)
+    writable = usage.used + usage.free
+    headroom_bytes = int(writable * (warning_percent / 100.0)) - usage.used
+
+    one_day_bytes = 0
+    config_inst = str(config_doc.get("instance_id", "")) if config_doc else ""
+    if config_doc:
+        audio = config_doc.get("audio") or {}
+        stream = config_doc.get("stream") or {}
+        one_day_bytes += _wav_bytes_per_day(
+            sample_rate_hz=int(audio.get("sample_rate_hz", 384000)),
+            channels=int(audio.get("channels", 1)),
+            sample_format=str(audio.get("sample_format", "S16LE")),
+            processed_enabled=bool(stream.get("processed_enabled", True)),
+            segment_duration_s=int(stream.get("segment_duration_s", 10)),
+        )
+    for mic in microphones or []:
+        if not mic.get("enabled") or mic.get("enrollment_state") != "enrolled":
+            continue
+        if config_inst and mic.get("hardware_id") == config_inst:
+            continue
+        cap = mic.get("capture")
+        if isinstance(cap, dict):
+            one_day_bytes += _wav_bytes_per_day(
+                sample_rate_hz=int(cap.get("sample_rate_hz", 48000)),
+                channels=int(cap.get("channels", 1)),
+                sample_format=str(cap.get("sample_format", "S16LE")),
+                processed_enabled=bool(cap.get("processed_enabled", True)),
+                segment_duration_s=int(cap.get("segment_duration_s", 10)),
+            )
+
+    if one_day_bytes == 0:
+        # Conservative fallback: 1 day of 384 kHz mono S16LE dual-stream WAV.
+        one_day_bytes = _wav_bytes_per_day(
+            sample_rate_hz=384000,
+            channels=1,
+            sample_format="S16LE",
+            processed_enabled=True,
+            segment_duration_s=10,
+        )
+
+    ok = headroom_bytes > one_day_bytes
+    issues: list[str] = []
+    if not ok:
+        issues.append(
+            f"insufficient disk headroom below janitor {warning_percent:.1f}% threshold: "
+            f"headroom={headroom_bytes} B <= 1-day WAV={one_day_bytes} B"
+        )
+    return {
+        "name": "free_space",
+        "ok": ok,
+        "warning_percent": warning_percent,
+        "writable_bytes": writable,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "headroom_below_threshold_bytes": headroom_bytes,
+        "one_day_wav_bytes": one_day_bytes,
+        "issues": issues,
+    }
+
+
+def _check_enabled_mics_recording(
+    api_url: str, target_mic_id: str | None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    _, _, page = _api_request(api_url, "GET", "/api/v1/microphones")
+    items = page.get("items", [])
+    if not isinstance(items, list):
+        raise HandoverError(EXIT_PRECONDITION, "unexpected /api/v1/microphones response shape")
+
+    enabled = [m for m in items if m.get("enabled") and m.get("enrollment_state") == "enrolled"]
+    issues: list[str] = []
+    if not enabled:
+        issues.append("no enabled enrolled microphone found in Station API")
+
+    for mic in enabled:
+        state = (mic.get("recording") or {}).get("state")
+        if state != "recording":
+            hid = mic.get("hardware_id")
+            issues.append(f"enabled microphone {hid!r} is in state {state!r}, not 'recording'")
+
+    if target_mic_id is not None and not any(m.get("hardware_id") == target_mic_id for m in items):
+        issues.append(f"target microphone {target_mic_id!r} not found in Station API")
+
+    return (
+        {
+            "name": "microphones_recording",
+            "ok": not issues,
+            "enabled_count": len(enabled),
+            "issues": issues,
+        },
+        items,
+    )
+
+
+def _find_microphone_uuid(api_url: str, hardware_id: str) -> str:
+    _, _, page = _api_request(api_url, "GET", "/api/v1/microphones")
+    for item in page.get("items", []):
+        if item.get("hardware_id") == hardware_id:
+            return str(item["id"])
+    raise HandoverError(EXIT_ERROR, f"microphone {hardware_id!r} not found in Station API")
+
+
+def _set_microphone_enabled(api_url: str, hardware_id: str, enabled: bool) -> dict[str, Any]:
+    mic_uuid = _find_microphone_uuid(api_url, hardware_id)
+    _, headers, _ = _api_request(api_url, "GET", f"/api/v1/microphones/{mic_uuid}")
+    etag = headers.get("etag")
+    if not etag:
+        raise HandoverError(EXIT_ERROR, f"GET /api/v1/microphones/{mic_uuid} returned no ETag")
+    _, _, updated = _api_request(
+        api_url,
+        "PATCH",
+        f"/api/v1/microphones/{mic_uuid}",
+        body={"enabled": enabled},
+        headers={"If-Match": etag},
+    )
+    return updated
+
+
+def _resolve_alsa_status_paths(root: Path, device_cfg: dict[str, Any]) -> list[Path]:
+    """Locate ``/proc/asound/card<N>/pcm*c/sub<S>/status`` for ``device_cfg``."""
+    asound = root / "proc" / "asound"
+    kind = device_cfg.get("kind")
+
+    if kind == "alsa":
+        alsa_dev = str(device_cfg.get("alsa_device", ""))
+        match = re.match(r"^(?:plug)?hw:(\d+)(?:,(\d+))?(?:,(\d+))?$", alsa_dev)
+        if match:
+            card = match.group(1)
+            dev = match.group(2) or "0"
+            sub = match.group(3) or "0"
+            return [asound / f"card{card}" / f"pcm{dev}c" / f"sub{sub}" / "status"]
+
+    if kind in ("usb_serial", "usb_port"):
+        want_vid = str(device_cfg.get("usb_vendor_id", "")).lower()
+        want_pid = str(device_cfg.get("usb_product_id", "")).lower()
+        want_serial = str(device_cfg.get("usb_serial", ""))
+        want_bus = str(device_cfg.get("usb_bus_path", ""))
+        subdev = int(device_cfg.get("alsa_subdevice", 0))
+        sys_sound = root / "sys" / "class" / "sound"
+        if sys_sound.is_dir():
+            for card_dir in sorted(sys_sound.glob("card[0-9]*")):
+                dev_link = card_dir / "device"
+                if not dev_link.exists():
+                    continue
+                usb_parent = dev_link.resolve().parent
+                vid_f = usb_parent / "idVendor"
+                pid_f = usb_parent / "idProduct"
+                if not (vid_f.is_file() and pid_f.is_file()):
+                    continue
+                if (
+                    vid_f.read_text(encoding="utf-8").strip().lower() != want_vid
+                    or pid_f.read_text(encoding="utf-8").strip().lower() != want_pid
+                ):
+                    continue
+                if kind == "usb_serial":
+                    ser_f = usb_parent / "serial"
+                    if (
+                        not ser_f.is_file()
+                        or ser_f.read_text(encoding="utf-8").strip() != want_serial
+                    ):
+                        continue
+                elif usb_parent.name != want_bus:
+                    continue
+                card_num = card_dir.name.removeprefix("card")
+                return [asound / f"card{card_num}" / "pcm0c" / f"sub{subdev}" / "status"]
+
+    return []
+
+
+def _alsa_device_is_closed(root: Path, device_cfg: dict[str, Any]) -> tuple[bool, str]:
+    paths = _resolve_alsa_status_paths(root, device_cfg)
+    if not paths:
+        return False, "could not resolve ALSA capture substream status file"
+    for path in paths:
+        if not path.is_file():
+            return False, f"ALSA status file missing: {path}"
+        content = path.read_text(encoding="utf-8").strip()
+        if content != "closed":
+            return False, f"{path} reports {content!r}, expected 'closed'"
+    return True, "closed"
+
+
+def _container_recorder_running(owner: OwnerInfo, mic_id: str, workspace_name: str) -> bool:
+    for c in _list_podman_containers(owner):
+        if c.get("device_id") == mic_id:
+            return True
+        name = c.get("name", "")
+        if c.get("service") == "recorder" and (mic_id in name or workspace_name in name):
+            return True
+        if name.startswith("silvasonic-recorder-") and (mic_id in name or workspace_name in name):
+            return True
+    return False
+
+
+def _segment_bounds(workspace_dir: Path) -> list[tuple[dt.datetime, dt.datetime, str]]:
+    """Return sorted ``(start_utc, end_utc, filename)`` for all audio files in ``data/raw/``."""
+    raw_dir = workspace_dir / "data" / "raw"
+    if not raw_dir.is_dir():
+        return []
+    found: list[tuple[dt.datetime, dt.datetime, str]] = []
+    for entry in raw_dir.iterdir():
+        if not entry.is_file() or not entry.name.endswith(_AUDIO_SUFFIXES):
+            continue
+        match = _SEGMENT_RE.match(entry.name)
+        if not match:
+            continue
+        ts = dt.datetime.strptime(match.group("ts")[:-1], "%Y-%m-%dT%H-%M-%S").replace(
+            tzinfo=dt.UTC
+        )
+        dur = int(match.group("dur"))
+        found.append((ts, ts + dt.timedelta(seconds=dur), entry.name))
+    found.sort(key=lambda item: (item[0], item[2]))
+    return found
+
+
+def _measure_switch_gap_s(
+    before_segments: list[tuple[dt.datetime, dt.datetime, str]],
+    after_segments: list[tuple[dt.datetime, dt.datetime, str]],
+) -> float | None:
+    """Measure seconds without recording from the last segment before to the first after."""
+    before_names = {item[2] for item in before_segments}
+    new_after = [item for item in after_segments if item[2] not in before_names]
+    if not before_segments or not new_after:
+        return None
+    last_end = before_segments[-1][1]
+    first_start = new_after[0][0]
+    return round(max(0.0, (first_start - last_end).total_seconds()), 3)
+
+
+def _read_native_journal_raw_paths(workspace_dir: Path, workspace_name: str) -> list[str]:
+    journal_dir = workspace_dir / "journal"
+    if not journal_dir.is_dir():
+        return []
+    paths: list[str] = []
+    for jfile in sorted(journal_dir.glob("segments-*.jsonl")):
+        for line in jfile.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError as _exc:
+                continue
+            raw_info = (entry.get("files") or {}).get("raw")
+            if isinstance(raw_info, dict) and isinstance(raw_info.get("name"), str):
+                paths.append(f"{workspace_name}/data/raw/{raw_info['name']}")
+    return paths
+
+
+def _any_row_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> str | None:
+    if not raw_paths or not db_path.is_file():
+        return None
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            placeholders = ",".join("?" for _ in raw_paths)
+            row = conn.execute(
+                f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders}) LIMIT 1",
+                raw_paths,
+            ).fetchone()
+            return str(row[0]) if row else None
+        finally:
+            conn.close()
+    except sqlite3.Error as _exc:
+        return None
+
+
+def _read_recorder_status(runtime_dir: Path, instance_id: str) -> dict[str, Any] | None:
+    path = runtime_dir / instance_id / "status.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, json.JSONDecodeError) as _exc:
+        return None
+
+
+def _find_workspace_for_mic(data_root_dir: Path, mic_id: str) -> str | None:
+    cfg_dir = data_root_dir / "config" / "recorder"
+    candidates = [cfg_dir / f"{mic_id}.json"]
+    if cfg_dir.is_dir():
+        candidates.extend(sorted(cfg_dir.glob(f"{mic_id}.json.disabled-*"), reverse=True))
+    for path in candidates:
+        if path.is_file():
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                ws = doc.get("workspace_name")
+                if isinstance(ws, str) and ws:
+                    return ws
+            except (OSError, json.JSONDecodeError) as _exc:
+                continue
+    return None
+
+
+def _run_preconditions(
+    *,
+    root: Path,
+    api_url: str,
+    data_root_arg: str | None,
+    runtime_path_arg: str | None,
+    mic_id: str | None,
+    config_doc: dict[str, Any] | None,
+    skip_api_mic_check: bool,
+) -> tuple[bool, dict[str, Any], OwnerInfo, str, str, bool]:
+    """Run all Step 1 preconditions without changing anything on disk."""
+    data_root, runtime_path, env_exists = _resolve_paths(root, data_root_arg, runtime_path_arg)
+    owner = _resolve_owner(root, data_root)
+    data_root_dir = _under_root(root, data_root)
+
+    checks: list[dict[str, Any]] = []
+    microphones: list[dict[str, Any]] | None = None
+
+    # 1a. Running containers .flac support
+    flac_check = _check_running_flac_support(
+        owner, data_root_dir, api_url, allow_api=not skip_api_mic_check
+    )
+    checks.append(flac_check)
+
+    # 1b. Every enabled microphone records (Station API)
+    if not skip_api_mic_check:
+        mic_check, microphones = _check_enabled_mics_recording(api_url, mic_id)
+        checks.append(mic_check)
+    else:
+        checks.append(
+            {
+                "name": "microphones_recording",
+                "ok": True,
+                "skipped": True,
+                "reason": "--microphone-is-off supplied",
+            }
+        )
+
+    # 1c. Free disk space > janitor warning threshold + 1 day WAV
+    warning_pct = _read_warning_percent(data_root_dir, api_url, allow_api=not skip_api_mic_check)
+    space_check = _check_free_space(
+        data_root_dir,
+        warning_percent=warning_pct,
+        config_doc=config_doc,
+        microphones=microphones,
+    )
+    checks.append(space_check)
+
+    # 1d. station.env exists or init-env can run
+    checks.append(
+        {
+            "name": "station_env",
+            "ok": True,
+            "present": env_exists,
+            "data_root": data_root,
+            "runtime_path": runtime_path,
+            "station_user": owner.user,
+            "will_init_env": not env_exists,
+        }
+    )
+
+    all_ok = all(c["ok"] for c in checks)
+    return all_ok, {"checks": checks}, owner, data_root, runtime_path, env_exists
+
+
+def _do_back(
+    *,
+    root: Path,
+    api_url: str,
+    data_root_arg: str | None,
+    runtime_path_arg: str | None,
+    mic_id: str,
+    wait_recording: bool,
+    wait_timeout_s: float,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Execute ``handover.py back`` (also called automatically by ``forward`` abort criterion)."""
+    data_root, runtime_path, _ = _resolve_paths(root, data_root_arg, runtime_path_arg)
+    owner = _resolve_owner(root, data_root)
+    data_root_dir = _under_root(root, data_root)
+    runtime_dir = _under_root(root, runtime_path)
+    workspace_name = _find_workspace_for_mic(data_root_dir, mic_id)
+    workspace_dir = data_root_dir / "recorder" / workspace_name if workspace_name else None
+    before_segments = _segment_bounds(workspace_dir) if workspace_dir else []
+    actions: list[str] = []
+    changed_so_far: list[str] = []
+
+    cfg_path = data_root_dir / "config" / "recorder" / f"{mic_id}.json"
+    unit = f"silvasonic-recorder@{mic_id}.service"
+    disabled_path: Path | None = None
+
+    if not wait_recording:
+        if cfg_path.is_file():
+            stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+            disabled_path = cfg_path.with_name(f"{mic_id}.json.disabled-{stamp}")
+            actions.append(f"rename {cfg_path} -> {disabled_path}")
+            if not dry_run:
+                os.replace(cfg_path, disabled_path)
+                changed_so_far.append(f"moved config aside to {disabled_path}")
+                # Wait briefly for Recorder to finalise open segment and reach standby/stopped.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    st = _read_recorder_status(runtime_dir, mic_id)
+                    rec = st.get("recorder") if isinstance(st, dict) else None
+                    if isinstance(rec, dict) and rec.get("state") in ("standby", "stopped"):
+                        break
+                    time.sleep(0.1)
+
+        actions.append(f"run systemctl stop {unit}")
+        if not dry_run:
+            _run_tool(["systemctl", "stop", unit])
+            changed_so_far.append(f"stopped {unit}")
+
+        actions.append(f"PATCH {api_url}/api/v1/microphones/<uuid> enabled=true")
+        if not dry_run:
+            try:
+                _set_microphone_enabled(api_url, mic_id, True)
+                changed_so_far.append(f"enabled microphone {mic_id} via Station API")
+            except ApiAuthRequiredError:
+                return {
+                    "ok": True,
+                    "command": "back",
+                    "dry_run": False,
+                    "microphone": mic_id,
+                    "config_moved_to": str(disabled_path) if disabled_path else None,
+                    "manual_action_required": True,
+                    "instruction": (
+                        f"Station API requires authentication. Switch microphone '{mic_id}' back "
+                        f"on in the web app, then run: "
+                        f"handover.py back --microphone {mic_id} --wait-recording"
+                    ),
+                    "switch_gap_s": None,
+                    "changed_so_far": changed_so_far,
+                    "actions": actions,
+                }
+
+    if dry_run:
+        actions.append(f"wait up to {wait_timeout_s:.0f}s for container Recorder to record")
+        return {
+            "ok": True,
+            "command": "back",
+            "dry_run": True,
+            "microphone": mic_id,
+            "switch_gap_s": None,
+            "actions": actions,
+        }
+
+    # Wait for container Recorder to be running and recording again.
+    deadline = time.monotonic() + wait_timeout_s
+    container_ready = False
+    while time.monotonic() < deadline:
+        ws_check = workspace_name or mic_id
+        c_running = _container_recorder_running(owner, mic_id, ws_check)
+        api_recording = False
+        try:
+            _, _, page = _api_request(api_url, "GET", "/api/v1/microphones")
+            for item in page.get("items", []):
+                if item.get("hardware_id") == mic_id:
+                    api_recording = (item.get("recording") or {}).get("state") == "recording"
+        except ApiAuthRequiredError:
+            # In auth-required mode, accept container running + new segment or active container.
+            api_recording = c_running
+        except HandoverError:
+            api_recording = False
+
+        if c_running and api_recording:
+            container_ready = True
+            break
+        time.sleep(0.2)
+
+    if not container_ready:
+        raise HandoverError(
+            EXIT_ERROR,
+            (
+                f"container Recorder for {mic_id!r} did not resume recording "
+                f"within {wait_timeout_s:.1f}s"
+            ),
+            failed_step="wait_container_recording",
+            extra={"changed_so_far": changed_so_far, "actions": actions},
+        )
+
+    after_segments = _segment_bounds(workspace_dir) if workspace_dir else []
+    switch_gap_s = _measure_switch_gap_s(before_segments, after_segments)
+    return {
+        "ok": True,
+        "command": "back",
+        "dry_run": False,
+        "microphone": mic_id,
+        "config_moved_to": str(disabled_path) if disabled_path else None,
+        "manual_action_required": False,
+        "switch_gap_s": switch_gap_s,
+        "changed_so_far": changed_so_far,
+        "actions": actions,
+    }
+
+
+def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Run preconditions alone without changing anything."""
+    config_doc: dict[str, Any] | None = None
+    if args.config is not None:
+        if not args.config.is_file():
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"config file not found: {args.config}",
+                failed_step="preconditions",
+            )
+        config_doc = json.loads(args.config.read_text(encoding="utf-8"))
+
+    all_ok, pre_data, _, _, _, _ = _run_preconditions(
+        root=args.root,
+        api_url=args.api_url,
+        data_root_arg=args.data_root,
+        runtime_path_arg=args.runtime_path,
+        mic_id=args.microphone,
+        config_doc=config_doc,
+        skip_api_mic_check=False,
+    )
+    payload = {
+        "ok": all_ok,
+        "command": "check",
+        "dry_run": args.dry_run,
+        **pre_data,
+    }
+    return (EXIT_OK if all_ok else EXIT_PRECONDITION), payload
+
+
+def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 1 handover steps 1 to 9 in strict order."""
+    root: Path = args.root
+    dry_run: bool = args.dry_run
+    mic_id: str = args.microphone
+    tarball: Path = args.tarball
+    config_src: Path = args.config
+    install_script: Path = args.install_script
+    accept_script: Path = args.accept_script
+
+    if not config_src.is_file():
+        raise HandoverError(
+            EXIT_PRECONDITION, f"config file not found: {config_src}", failed_step="preconditions"
+        )
+    config_text = config_src.read_text(encoding="utf-8")
+    config_doc = json.loads(config_text)
+    workspace_name = str(config_doc.get("workspace_name", ""))
+    device_cfg = config_doc.get("device")
+    if not workspace_name or not isinstance(device_cfg, dict):
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            "config file must define workspace_name and device",
+            failed_step="preconditions",
+        )
+
+    steps_completed: list[str] = []
+    changed_so_far: list[str] = []
+    actions: list[str] = []
+
+    # Step 1: Preconditions (+ init-env if station.env absent)
+    pre_ok, pre_data, owner, data_root, runtime_path, env_exists = _run_preconditions(
+        root=root,
+        api_url=args.api_url,
+        data_root_arg=args.data_root,
+        runtime_path_arg=args.runtime_path,
+        mic_id=mic_id,
+        config_doc=config_doc,
+        skip_api_mic_check=args.microphone_is_off,
+    )
+    if not pre_ok:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            "one or more handover preconditions failed",
+            failed_step="preconditions",
+            extra={
+                "preconditions": pre_data["checks"],
+                "steps_completed": steps_completed,
+                "changed_so_far": changed_so_far,
+            },
+        )
+
+    if not env_exists:
+        actions.append(
+            f"run install.py init-env --data-root {data_root} --runtime-path {runtime_path}"
+        )
+        if not dry_run:
+            proc_env = subprocess.run(
+                [
+                    sys.executable,
+                    str(install_script),
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    data_root,
+                    "--runtime-path",
+                    runtime_path,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc_env.returncode != 0:
+                raise HandoverError(
+                    EXIT_ERROR,
+                    f"init-env failed: {proc_env.stdout.strip() or proc_env.stderr.strip()}",
+                    failed_step="preconditions",
+                    extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+                )
+            changed_so_far.append("initialized /etc/silvasonic/station.env")
+
+    steps_completed.append("preconditions")
+    data_root_dir = _under_root(root, data_root)
+    runtime_dir = _under_root(root, runtime_path)
+    workspace_dir = data_root_dir / "recorder" / workspace_name
+    before_segments = _segment_bounds(workspace_dir)
+
+    if dry_run:
+        actions.extend(
+            [
+                f"run install.py install {tarball}",
+                f"run check-config --instance {mic_id} {config_src} as {owner.user}",
+                (
+                    "skip API microphone disable (--microphone-is-off)"
+                    if args.microphone_is_off
+                    else f"PATCH {args.api_url}/api/v1/microphones/<uuid> enabled=false"
+                ),
+                (
+                    f"wait up to {args.device_free_timeout:.0f}s "
+                    "for container Recorder gone and ALSA closed"
+                ),
+                (
+                    "place config atomically at "
+                    f"{data_root_dir / 'config' / 'recorder' / f'{mic_id}.json'}"
+                ),
+                f"start silvasonic-recorder@{mic_id}.service and wait for recording",
+                f"run accept_recorder.py --window {args.accept_window} --fault sigkill",
+                f"wait up to {args.abort_after:.0f}s for native recordings row in SQLite",
+            ]
+        )
+        return EXIT_OK, {
+            "ok": True,
+            "command": "forward",
+            "dry_run": True,
+            "microphone": mic_id,
+            "preconditions": pre_data["checks"],
+            "actions": actions,
+        }
+
+    # Step 2: Install release
+    proc_inst = subprocess.run(
+        [sys.executable, str(install_script), "--root", str(root), "install", str(tarball)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc_inst.returncode != 0:
+        raise HandoverError(
+            EXIT_ERROR,
+            f"release install failed: {proc_inst.stdout.strip() or proc_inst.stderr.strip()}",
+            failed_step="install",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    steps_completed.append("install")
+    changed_so_far.append(f"installed release from {tarball.name}")
+
+    # Step 3: Validate hand-written config using the new binary as station user
+    current_link = root / _CURRENT_REL
+    release_dir = (
+        root / _RELEASES_REL / Path(os.readlink(current_link)).name
+        if current_link.is_symlink()
+        else None
+    )
+    binary = release_dir / "bin" / "silvasonic-recorder" if release_dir else Path("")
+    proc_cfg = _run_as_station_user(
+        owner, [str(binary), "check-config", "--instance", mic_id, str(config_src)]
+    )
+    if proc_cfg.returncode != 0:
+        detail = proc_cfg.stderr.strip() or proc_cfg.stdout.strip() or f"exit {proc_cfg.returncode}"
+        raise HandoverError(
+            EXIT_ERROR,
+            f"check-config rejected {config_src}: {detail}",
+            failed_step="check_config",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    steps_completed.append("check_config")
+
+    # Step 4: Switch microphone off through Station API (unless --microphone-is-off)
+    if not args.microphone_is_off:
+        try:
+            _set_microphone_enabled(args.api_url, mic_id, False)
+        except HandoverError as exc:
+            raise HandoverError(
+                exc.code,
+                str(exc),
+                failed_step="disable_microphone",
+                extra={
+                    **exc.extra,
+                    "steps_completed": steps_completed,
+                    "changed_so_far": changed_so_far,
+                },
+            ) from exc
+        changed_so_far.append(f"disabled microphone {mic_id} via Station API")
+    steps_completed.append("disable_microphone")
+
+    # Step 5: Wait until container Recorder is gone (podman ps read-only) and ALSA substream closed
+    deadline = time.monotonic() + args.device_free_timeout
+    free_ok = False
+    last_reason = "container still running or ALSA open"
+    while time.monotonic() < deadline:
+        c_running = _container_recorder_running(owner, mic_id, workspace_name)
+        alsa_closed, alsa_msg = _alsa_device_is_closed(root, device_cfg)
+        if not c_running and alsa_closed:
+            free_ok = True
+            break
+        last_reason = (
+            "container Recorder still running"
+            if c_running
+            else f"ALSA device not free ({alsa_msg})"
+        )
+        time.sleep(0.1)
+
+    if not free_ok:
+        raise HandoverError(
+            EXIT_ERROR,
+            (
+                f"capture device did not become free within "
+                f"{args.device_free_timeout:.1f}s: {last_reason}"
+            ),
+            failed_step="wait_device_free",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    steps_completed.append("wait_device_free")
+
+    # Step 6: Atomically place configuration file owned by station user
+    cfg_dir = data_root_dir / "config" / "recorder"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        os.chown(cfg_dir, owner.uid, owner.gid)
+    placed_cfg = cfg_dir / f"{mic_id}.json"
+    tmp_cfg = cfg_dir / f".{mic_id}.json.tmp.{os.getpid()}"
+    try:
+        with tmp_cfg.open("w", encoding="utf-8") as fh:
+            fh.write(config_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_cfg, 0o644)
+        if os.geteuid() == 0:
+            os.chown(tmp_cfg, owner.uid, owner.gid)
+        os.replace(tmp_cfg, placed_cfg)
+    finally:
+        if tmp_cfg.exists():
+            tmp_cfg.unlink()
+    steps_completed.append("place_config")
+    changed_so_far.append(f"placed native recorder config at {placed_cfg}")
+
+    # Step 7: Start native Recorder unit and wait for state == recording
+    unit = f"silvasonic-recorder@{mic_id}.service"
+    proc_start = _run_tool(["systemctl", "start", unit])
+    if proc_start.returncode != 0:
+        detail = proc_start.stderr.strip() or proc_start.stdout.strip()
+        raise HandoverError(
+            EXIT_ERROR,
+            f"systemctl start {unit} failed: {detail}",
+            failed_step="start_native_unit",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    changed_so_far.append(f"started {unit}")
+
+    deadline = time.monotonic() + args.start_timeout
+    recording_reached = False
+    last_state: Any = None
+    while time.monotonic() < deadline:
+        st = _read_recorder_status(runtime_dir, mic_id)
+        rec = st.get("recorder") if isinstance(st, dict) else None
+        last_state = rec.get("state") if isinstance(rec, dict) else None
+        if last_state == "recording":
+            recording_reached = True
+            break
+        time.sleep(0.1)
+
+    if not recording_reached:
+        raise HandoverError(
+            EXIT_ERROR,
+            f"{unit} did not reach state 'recording' within {args.start_timeout:.1f}s "
+            f"(last state: {last_state!r})",
+            failed_step="start_native_unit",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    steps_completed.append("start_native_unit")
+
+    # Step 8: Run acceptance check as station user with --window and --fault sigkill
+    proc_acc = _run_as_station_user(
+        owner,
+        [
+            sys.executable,
+            str(accept_script),
+            "--root",
+            str(root),
+            "--window",
+            str(args.accept_window),
+            "--fault",
+            "sigkill",
+            "--config",
+            str(placed_cfg),
+        ],
+    )
+    if proc_acc.returncode != 0:
+        detail = proc_acc.stdout.strip() or proc_acc.stderr.strip()
+        raise HandoverError(
+            EXIT_ERROR,
+            f"acceptance check failed: {detail}",
+            failed_step="acceptance",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
+    steps_completed.append("acceptance")
+
+    # Step 9: Abort criterion — wait up to --abort-after for a recordings row of a native segment
+    db_path = data_root_dir / "database" / "silvasonic.db"
+    abort_deadline = time.monotonic() + args.abort_after
+    indexed_row: str | None = None
+    while time.monotonic() < abort_deadline:
+        native_paths = _read_native_journal_raw_paths(workspace_dir, workspace_name)
+        if native_paths:
+            indexed_row = _any_row_indexed_sqlite(db_path, native_paths)
+            if indexed_row is not None:
+                break
+        time.sleep(0.1)
+
+    if indexed_row is None:
+        # Automatic abort -> run `back` cleanly!
+        try:
+            back_res = _do_back(
+                root=root,
+                api_url=args.api_url,
+                data_root_arg=data_root,
+                runtime_path_arg=runtime_path,
+                mic_id=mic_id,
+                wait_recording=False,
+                wait_timeout_s=args.wait_timeout,
+                dry_run=False,
+            )
+        except HandoverError as back_exc:
+            back_res = {"ok": False, "error": str(back_exc)}
+        raise HandoverError(
+            EXIT_ABORTED,
+            f"abort criterion: no recordings row appeared for any native segment within "
+            f"{args.abort_after:.1f}s; executed automatic back",
+            failed_step="verify_indexed",
+            extra={
+                "steps_completed": steps_completed,
+                "changed_so_far": changed_so_far,
+                "aborted_to_back": True,
+                "back_result": back_res,
+            },
+        )
+
+    steps_completed.append("verify_indexed")
+    after_segments = _segment_bounds(workspace_dir)
+    switch_gap_s = _measure_switch_gap_s(before_segments, after_segments)
+
+    return EXIT_OK, {
+        "ok": True,
+        "command": "forward",
+        "dry_run": False,
+        "microphone": mic_id,
+        "indexed_native_row": indexed_row,
+        "switch_gap_s": switch_gap_s,
+        "steps_completed": steps_completed,
+        "changed_so_far": changed_so_far,
+    }
+
+
+def cmd_back(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 1 handover back to the container Recorder."""
+    res = _do_back(
+        root=args.root,
+        api_url=args.api_url,
+        data_root_arg=args.data_root,
+        runtime_path_arg=args.runtime_path,
+        mic_id=args.microphone,
+        wait_recording=args.wait_recording,
+        wait_timeout_s=args.wait_timeout,
+        dry_run=args.dry_run,
+    )
+    return EXIT_OK, res
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI parser for ``deploy/native/handover.py``."""
+    here = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(
+        prog="handover.py",
+        description="Stage 1 native Recorder hand-over (check, forward, back).",
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--root", type=Path, default=Path("/"), help="Root prefix (default: /).")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report planned actions without changing files, API state, or units.",
+    )
+    parser.add_argument(
+        "--api-url",
+        default="http://127.0.0.1:8000",
+        help="Local Station API base URL (takes no credentials; default: http://127.0.0.1:8000).",
+    )
+    parser.add_argument(
+        "--data-root",
+        default=None,
+        help="Existing station data root (used when /etc/silvasonic/station.env is absent).",
+    )
+    parser.add_argument(
+        "--runtime-path",
+        default="/run/silvasonic",
+        help="Station runtime directory (default: /run/silvasonic).",
+    )
+    parser.add_argument(
+        "--install-script",
+        type=Path,
+        default=here / "install.py",
+        help="Path to deploy/native/install.py.",
+    )
+    parser.add_argument(
+        "--accept-script",
+        type=Path,
+        default=here / "accept_recorder.py",
+        help="Path to deploy/native/accept_recorder.py.",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_chk = sub.add_parser("check", help="Run handover preconditions without changing anything.")
+    p_chk.add_argument("--microphone", default=None, help="Target microphone instance_id.")
+    p_chk.add_argument("--config", type=Path, default=None, help="Hand-written recorder config.")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_fwd = sub.add_parser(
+        "forward", help="Install release and switch one microphone to the native Recorder."
+    )
+    p_fwd.add_argument("tarball", type=Path, help="Release .tar.zst tarball to install.")
+    p_fwd.add_argument("--microphone", required=True, help="Target microphone instance_id.")
+    p_fwd.add_argument("--config", type=Path, required=True, help="Hand-written recorder config.")
+    p_fwd.add_argument(
+        "--microphone-is-off",
+        action="store_true",
+        help="Skip Station API disable step (operator already switched microphone off in app).",
+    )
+    p_fwd.add_argument(
+        "--device-free-timeout",
+        type=float,
+        default=DEFAULT_DEVICE_FREE_TIMEOUT_S,
+        help=(
+            "Seconds to wait for container exit & ALSA closed "
+            f"(default: {DEFAULT_DEVICE_FREE_TIMEOUT_S})."
+        ),
+    )
+    p_fwd.add_argument(
+        "--start-timeout",
+        type=float,
+        default=DEFAULT_START_TIMEOUT_S,
+        help=(
+            "Seconds to wait for native Recorder recording state "
+            f"(default: {DEFAULT_START_TIMEOUT_S})."
+        ),
+    )
+    p_fwd.add_argument(
+        "--accept-window",
+        type=float,
+        default=120.0,
+        help="Observation window seconds passed to accept_recorder.py (default: 120).",
+    )
+    p_fwd.add_argument(
+        "--abort-after",
+        type=float,
+        default=DEFAULT_ABORT_AFTER_S,
+        help=(
+            "Abort and run 'back' if no native recordings row appears "
+            f"(default: {DEFAULT_ABORT_AFTER_S}s)."
+        ),
+    )
+    p_fwd.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=DEFAULT_BACK_WAIT_TIMEOUT_S,
+        help=(
+            "Seconds to wait for container Recorder if abort triggers back "
+            f"(default: {DEFAULT_BACK_WAIT_TIMEOUT_S})."
+        ),
+    )
+    p_fwd.set_defaults(func=cmd_forward)
+
+    p_back = sub.add_parser("back", help="Move config aside, stop native unit, restore container.")
+    p_back.add_argument("--microphone", required=True, help="Target microphone instance_id.")
+    p_back.add_argument(
+        "--wait-recording",
+        action="store_true",
+        help="Wait for the container Recorder after operator re-enabled microphone in the app.",
+    )
+    p_back.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=DEFAULT_BACK_WAIT_TIMEOUT_S,
+        help=(
+            "Seconds to wait for container Recorder to record "
+            f"(default: {DEFAULT_BACK_WAIT_TIMEOUT_S})."
+        ),
+    )
+    p_back.set_defaults(func=cmd_back)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint printing one JSON object to stdout."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        code, payload = args.func(args)
+    except HandoverError as exc:
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "command": args.command,
+            "exit_code": exc.code,
+            "error": str(exc),
+            **({"failed_step": exc.failed_step} if exc.failed_step else {}),
+            **exc.extra,
+        }
+        print(json.dumps(err_payload, indent=2))
+        return exc.code
+    print(json.dumps(payload, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

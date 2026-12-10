@@ -685,7 +685,8 @@ def _lookup_indexed_api(api_url: str, started_times: list[dt.datetime]) -> set[s
         if cursor:
             params["cursor"] = cursor
         url = f"{base}/api/v1/recordings?{urllib.parse.urlencode(params)}"
-        with urllib.request.urlopen(url, timeout=10.0) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=10.0) as resp:
             page = json.loads(resp.read().decode("utf-8"))
         for item in page.get("items", []):
             ts = item.get("started_at")
