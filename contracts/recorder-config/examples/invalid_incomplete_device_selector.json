@@ -10,7 +10,8 @@
   },
   "audio": {
     "sample_rate_hz": 48000,
-    "channels": 2,
+    "channels": 1,
     "sample_format": "S16LE"
-  }
+  },
+  "output_format": "flac"
 }

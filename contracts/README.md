@@ -13,7 +13,8 @@ contracts/<name>/
 ├── schema.json          # Generated from packages/core — NEVER edit by hand
 └── examples/
     ├── valid_*.json     # Payloads every implementation MUST accept
-    └── invalid_*.json   # Payloads every implementation MUST reject
+    ├── invalid_*.json   # Payloads every implementation MUST reject
+    └── *_vectors.json   # Shared parser/formatter vectors (where applicable, e.g. device identity, segment names)
 ```
 
 The prose specification for each contract lives in [`docs/arch/contracts/`](../docs/arch/contracts/index.md).
@@ -40,14 +41,23 @@ HTTP APIs remain specified in OpenAPI 3.1 under `docs/api/openapi.yaml` and `doc
 
 ## Versioning & Compatibility Rules
 
-Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.PATCH`) and embeds the major version in `$id` (`.../v<MAJOR>.schema.json`).
+Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.PATCH`), embeds the major version in `$id` (`.../v<MAJOR>.schema.json`), and carries its major version in every document (B-2):
 
+| Contract | Document Major Version Field | Default When Absent |
+| --- | --- | --- |
+| `recorder-config` | `contract_version` (integer `>= 1`) | `1` |
+| `service-status` | `contract_version` (integer `>= 1`) | `1` |
+| `segment-journal` | `v` (integer `>= 1`) | `1` |
+| `release-manifest` | `contract_version` (integer `>= 1`) | `1` |
+| `fleet-report` | `protocol_version` (integer `>= 1`) | `1` |
+
+*   **Tolerant reading (B-2):** Within one major version, readers in both Python and Rust **ignore unknown fields at every level**. Neither `#[serde(deny_unknown_fields)]` nor Pydantic `extra="forbid"` is permitted in these contracts, except inside the closed discriminated union that needs it to distinguish variants (`DeviceSelector` variants in `recorder-config`). A reader refuses a document for version mismatch **only** when its major version field is greater than the highest major version the reader supports.
+*   **Unknown-field proof fixtures:** Every contract ships at least `examples/valid_unknown_top_level_field.json` and `examples/valid_unknown_nested_field.json`, which both JSON Schema validation and Pydantic / Rust readers must accept.
 *   **PATCH (`1.0.x`):** Documentation, description text, or example additions that do not change accepted or rejected payloads.
 *   **MINOR (`1.x.0`):** Backward-compatible additive changes only:
     *   Adding an **optional** field with a default value.
     *   Widening an open vocabulary or relaxing an overly strict bound.
     *   Within a major version, **nothing is removed**, renamed, or narrowed in type/enum, and no new required field is added.
-    *   Consumers must ignore unknown fields within a major version unless a sub-schema explicitly forbids them (such as discriminated union variants).
 *   **MAJOR (`x.0.0`):** Breaking changes (removing/renaming a field, making a field required, narrowing a type or enum).
     *   For `fleet-report`, the wire `protocol_version` integer tracks major versions and the fleet server **must accept both the current (`N`) and previous (`N - 1`) protocol version** so stations and servers can upgrade independently.
 

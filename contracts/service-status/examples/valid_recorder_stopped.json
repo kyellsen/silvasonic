@@ -1,0 +1,39 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785120.0,
+  "health": {
+    "status": "ok",
+    "live": false,
+    "components": {
+      "recorder": {
+        "healthy": true,
+        "details": "stopped: signal",
+        "required": true
+      }
+    }
+  },
+  "activity": "stopped",
+  "meta": {
+    "resources": {
+      "cpu_percent": 0.0,
+      "memory_mb": 26.2,
+      "num_threads": 2
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0",
+  "recorder": {
+    "state": "stopped",
+    "reason": "signal",
+    "detail": "Received SIGTERM; finalised open segment cleanly",
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 432,
+    "config_revision": 3,
+    "profile_slug": "ultramic_384_evo",
+    "clock_synchronized": true,
+    "last_segment_at": "2027-01-01T06:31:50Z"
+  }
+}

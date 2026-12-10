@@ -32,25 +32,25 @@
       "title": "AlsaDeviceSelector",
       "type": "object"
     },
-    "AudioConfig": {
-      "description": "Low-level audio capture settings.",
+    "RecorderAudioConfig": {
+      "description": "Hardware capture settings read by the native Recorder (ADR-0042, B-4).\n\nStandalone contract section — does not reuse ``AudioConfig`` and omits\nprofile-matching metadata (``match``) that the Recorder never reads.",
       "properties": {
         "sample_rate_hz": {
-          "description": "Target sample rate in Hz (e.g., 48000, 384000)",
+          "description": "Target ALSA capture sample rate in Hz (e.g. 48000, 384000)",
           "exclusiveMinimum": 0,
           "title": "Sample Rate Hz",
           "type": "integer"
         },
         "channels": {
           "default": 1,
-          "description": "Number of audio channels",
+          "description": "Number of audio capture channels (one channel per capsule by default)",
           "exclusiveMinimum": 0,
           "title": "Channels",
           "type": "integer"
         },
         "sample_format": {
           "default": "S16LE",
-          "description": "Audio sample format (bit depth)",
+          "description": "ALSA PCM capture sample format ('S16LE', 'S24LE', or 'S32LE')",
           "enum": [
             "S16LE",
             "S24LE",
@@ -58,135 +58,51 @@
           ],
           "title": "Sample Format",
           "type": "string"
-        },
-        "match": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MatchCriteria"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Structured USB/ALSA match criteria for auto-detection"
         }
       },
       "required": [
         "sample_rate_hz"
       ],
-      "title": "AudioConfig",
+      "title": "RecorderAudioConfig",
       "type": "object"
     },
-    "MatchCriteria": {
-      "description": "How to match a USB device to this profile (microphone_profiles.md).",
-      "properties": {
-        "usb_vendor_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "USB Vendor ID (stable, from sysfs)",
-          "title": "Usb Vendor Id"
-        },
-        "usb_product_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "USB Product ID (stable, from sysfs)",
-          "title": "Usb Product Id"
-        },
-        "alsa_name_contains": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Case-insensitive ALSA card name substring",
-          "title": "Alsa Name Contains"
-        }
-      },
-      "title": "MatchCriteria",
-      "type": "object"
-    },
-    "ProcessingConfig": {
-      "description": "Software-side processing settings.",
+    "RecorderProcessingConfig": {
+      "description": "Audio processing settings read by the native Recorder (ADR-0042, B-4).",
       "properties": {
         "gain_db": {
           "default": 0.0,
-          "description": "Software gain in dB",
+          "description": "Software gain in dB applied to the processed stream (0.0 disables gain)",
           "title": "Gain Db",
           "type": "number"
-        },
-        "chunk_frames": {
-          "default": 4096,
-          "description": "Buffer chunk size in frames",
-          "exclusiveMinimum": 0,
-          "title": "Chunk Frames",
-          "type": "integer"
-        },
-        "highpass_filter_hz": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional High-pass filter cutoff",
-          "title": "Highpass Filter Hz"
         }
       },
-      "title": "ProcessingConfig",
+      "title": "RecorderProcessingConfig",
       "type": "object"
     },
-    "StreamConfig": {
-      "description": "Stream splitting configuration.",
+    "RecorderStreamConfig": {
+      "description": "Output stream settings read by the native Recorder (ADR-0042, B-4).\n\nStandalone contract section — omits ``live_stream_enabled`` and imposes no\n60 s ceiling on ``segment_duration_s``.",
       "properties": {
         "raw_enabled": {
           "default": true,
-          "description": "Save Raw stream (native hardware SR)?",
+          "description": "Whether to write the native-rate raw stream under data/raw/",
           "title": "Raw Enabled",
           "type": "boolean"
         },
         "processed_enabled": {
           "default": true,
-          "description": "Save Processed (48kHz) stream?",
+          "description": "Whether to write the resampled 48 kHz processed stream under data/processed/",
           "title": "Processed Enabled",
-          "type": "boolean"
-        },
-        "live_stream_enabled": {
-          "default": false,
-          "description": "Enable Icecast Opus stream? (v0.9.0)",
-          "title": "Live Stream Enabled",
           "type": "boolean"
         },
         "segment_duration_s": {
           "default": 10,
-          "description": "File rotation interval in seconds",
+          "description": "Target segment rotation interval in seconds (positive integer, no upper cap)",
           "exclusiveMinimum": 0,
           "title": "Segment Duration S",
           "type": "integer"
         }
       },
-      "title": "StreamConfig",
+      "title": "RecorderStreamConfig",
       "type": "object"
     },
     "UsbPortSelector": {
@@ -281,16 +197,23 @@
       "type": "object"
     }
   },
-  "description": "Native Recorder configuration file contract (ADR-0042).\n\nWritten atomically by the Controller to\n``<data_root>/config/recorder/<instance_id>.json`` whenever an enrolled\nmicrophone's configuration changes.  The Recorder unit gates startup on\n``ConditionPathExists=`` for this file and reads nothing else.",
+  "description": "Native Recorder configuration file contract (ADR-0042, B-1 to B-4).\n\nWritten atomically by the Controller to\n``<data_root>/config/recorder/<instance_id>.json`` to enable or reconfigure\nrecording, and removed to disable recording.  The Recorder waits in standby\nuntil both this file and its capture device are present and valid, ignores\nunknown fields within major version 1, and rejects values with a higher\nmajor ``contract_version`` or mismatched ``instance_id``.",
   "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the recorder-config contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
     "revision": {
-      "description": "Monotonically increasing revision bumped on every Controller write",
+      "description": "Monotonically increasing revision bumped on every Controller write; echoed in RecorderStatus.config_revision for correlation",
       "minimum": 1,
       "title": "Revision",
       "type": "integer"
     },
     "instance_id": {
-      "description": "Stable hardware identifier (microphones.hardware_id)",
+      "description": "Opaque instance identifier that must equal the systemd unit instance %i; a mismatch causes the Recorder to reject the file",
       "maxLength": 128,
       "minLength": 1,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
@@ -298,7 +221,7 @@
       "type": "string"
     },
     "profile_slug": {
-      "description": "Slug of the assigned microphone profile",
+      "description": "Slug of the assigned microphone profile; echoed in RecorderStatus.profile_slug for correlation",
       "maxLength": 100,
       "minLength": 1,
       "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$",
@@ -314,7 +237,7 @@
       "type": "string"
     },
     "device": {
-      "description": "Hardware selector used to resolve the ALSA capture device on startup",
+      "description": "Sole hardware selector used by the Recorder to locate its ALSA capture card",
       "discriminator": {
         "mapping": {
           "alsa": "#/$defs/AlsaDeviceSelector",
@@ -337,23 +260,22 @@
       "title": "Device"
     },
     "audio": {
-      "$ref": "#/$defs/AudioConfig",
+      "$ref": "#/$defs/RecorderAudioConfig",
       "description": "Hardware capture settings"
     },
     "processing": {
-      "$ref": "#/$defs/ProcessingConfig",
-      "description": "DSP settings"
+      "$ref": "#/$defs/RecorderProcessingConfig",
+      "description": "Audio processing settings"
     },
     "stream": {
-      "$ref": "#/$defs/StreamConfig",
+      "$ref": "#/$defs/RecorderStreamConfig",
       "description": "Output stream settings"
     },
     "output_format": {
-      "default": "wav",
-      "description": "Audio container format written to local segment files",
+      "description": "Required audio container format written to local segment files ('flac' or 'wav'); carries no default (B-1)",
       "enum": [
-        "wav",
-        "flac"
+        "flac",
+        "wav"
       ],
       "title": "Output Format",
       "type": "string"
@@ -397,7 +319,8 @@
     "profile_slug",
     "workspace_name",
     "device",
-    "audio"
+    "audio",
+    "output_format"
   ],
   "title": "RecorderConfig",
   "type": "object"

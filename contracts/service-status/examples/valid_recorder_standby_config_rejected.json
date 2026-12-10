@@ -1,0 +1,38 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "error",
+    "live": true,
+    "components": {
+      "recorder": {
+        "healthy": false,
+        "details": "standby: config_rejected",
+        "required": true
+      }
+    }
+  },
+  "activity": "standby",
+  "meta": {
+    "resources": {
+      "cpu_percent": 0.1,
+      "memory_mb": 8.5,
+      "num_threads": 2
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0",
+  "recorder": {
+    "state": "standby",
+    "reason": "config_rejected",
+    "detail": "instance_id mismatch: expected 0869-0389-00000000CAFE",
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 0,
+    "config_revision": null,
+    "profile_slug": null,
+    "clock_synchronized": true
+  }
+}

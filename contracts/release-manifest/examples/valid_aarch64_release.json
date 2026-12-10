@@ -1,4 +1,5 @@
 {
+  "contract_version": 1,
   "version": "0.13.0",
   "commit": "0123456789abcdef0123456789abcdef01234567",
   "built_at": "2026-12-18T12:00:00Z",
@@ -18,6 +19,13 @@
       "kind": "binary",
       "size_bytes": 3842048,
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "executable": true
+    },
+    {
+      "path": "venv/bin/python",
+      "kind": "python_env",
+      "size_bytes": 16384,
+      "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
       "executable": true
     },
     {

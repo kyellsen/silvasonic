@@ -1,0 +1,33 @@
+{
+  "contract_version": 1,
+  "version": "0.13.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "built_at": "2026-12-18T12:00:00Z",
+  "target_arch": "aarch64",
+  "min_schema_version": 2,
+  "contracts": {
+    "recorder-config": "1.0.0",
+    "release-manifest": "1.0.0"
+  },
+  "artifacts": [
+    {
+      "path": "bin/silvasonic-recorder",
+      "kind": "binary",
+      "size_bytes": 3842048,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "executable": true,
+      "future_elf_build_id": "deadbeef"
+    }
+  ],
+  "models": [
+    {
+      "id": "birdnet-2.4-weights",
+      "path": "birdnet/v2.4/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
+      "source_url": "https://zenodo.org/records/15050749/files/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
+      "size_bytes": 51200000,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "license": "CC-BY-NC-SA-4.0",
+      "future_quantization": "fp32"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "segment": "2027-01-01T06-37-00Z_10s_1a2b3c4d_00000042_unsynced",
+  "run_id": "1a2b3c4d",
+  "sequence": 42,
+  "started_at": "2027-01-01T06:37:00.250000Z",
+  "clock_synced": false,
+  "frames_lost_before": 12000,
+  "files": {
+    "raw": {
+      "name": "2027-01-01T06-37-00Z_10s_1a2b3c4d_00000042_unsynced.wav",
+      "sample_rate_hz": 48000,
+      "channels": 1,
+      "frames": 480000,
+      "size_bytes": 960044,
+      "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    }
+  }
+}

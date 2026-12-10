@@ -5,8 +5,162 @@
   "x-contract-version": "1.0.0",
   "x-source-model": "silvasonic.core.schemas.status.HeartbeatPayload",
   "x-spec-doc": "docs/arch/contracts/service_status.md",
-  "description": "Heartbeat JSON payload schema (ADR-0019 §2.4, ADR-0041, ADR-0042).\n\nAll services write this schema to ``/run/silvasonic/<instance_id>/status.json``.\nService-specific fields live inside ``meta`` (e.g. ``meta.resources``,\n``meta.host_resources``, ``meta.recording``).",
+  "$defs": {
+    "RecorderStatus": {
+      "description": "Typed status payload emitted by the native Recorder (ADR-0042, B-5).\n\nOpen for additive fields within major version 1 (unknown keys ignored by\nreaders).  Contains no ``watchdog_*`` keys and no ``oom_score_adj``.\nKeys read by the Station API (``segments_promoted``, ``clock_synchronized``)\nkeep their existing names.",
+      "properties": {
+        "state": {
+          "description": "Recorder lifecycle state: 'standby' (waiting for valid config or device), 'recording' (capturing audio), or 'stopped' (orderly exit or ExecStopPost; a 'stopped' document does not go stale)",
+          "enum": [
+            "standby",
+            "recording",
+            "stopped"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "no_config",
+                "config_rejected",
+                "device_missing",
+                "device_busy",
+                "capture_failed",
+                "stall",
+                "config_changed",
+                "signal",
+                "crashed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Closed-vocabulary reason explaining 'standby' or 'stopped' states, or 'config_rejected' when a running Recorder refuses a modified config file while continuing to record (B-3)",
+          "title": "Reason"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional human-readable detail complementing 'reason'",
+          "title": "Detail"
+        },
+        "start_count": {
+          "description": "Starts of this Recorder instance since host boot, counted in a file inside its runtime directory (maps to Station API restart_count = start_count - 1)",
+          "minimum": 1,
+          "title": "Start Count",
+          "type": "integer"
+        },
+        "frames_dropped": {
+          "description": "Total capture frames dropped since this Recorder process started",
+          "minimum": 0,
+          "title": "Frames Dropped",
+          "type": "integer"
+        },
+        "segments_promoted": {
+          "description": "Total segments promoted since this Recorder process started",
+          "minimum": 0,
+          "title": "Segments Promoted",
+          "type": "integer"
+        },
+        "config_revision": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Active recorder-config revision currently applied, or null in standby",
+          "title": "Config Revision"
+        },
+        "profile_slug": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Active microphone profile slug echoed from recorder-config for correlation",
+          "title": "Profile Slug"
+        },
+        "clock_synchronized": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the host kernel clock is synchronised (adjtimex); null when unknown",
+          "title": "Clock Synchronized"
+        },
+        "last_segment_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional UTC timestamp of the last promoted segment start",
+          "title": "Last Segment At"
+        },
+        "level_dbfs": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional recent audio input level in dBFS",
+          "title": "Level Dbfs"
+        }
+      },
+      "required": [
+        "state",
+        "start_count",
+        "frames_dropped",
+        "segments_promoted"
+      ],
+      "title": "RecorderStatus",
+      "type": "object"
+    }
+  },
+  "description": "Heartbeat JSON payload schema (ADR-0019 §2.4, ADR-0041, ADR-0042).\n\nAll services write this schema to ``/run/silvasonic/<instance_id>/status.json``.\nThe native Recorder populates the typed ``recorder`` block (:class:`RecorderStatus`);\nother service-specific telemetry (and legacy Python Recorder fields during the\nStage 1 transition) live inside ``meta``.",
   "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the service-status contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
     "service": {
       "description": "Canonical service name (e.g. 'recorder', 'controller', 'processor', 'api')",
       "title": "Service",
@@ -29,13 +183,13 @@
       "type": "object"
     },
     "activity": {
-      "description": "Current high-level activity label (e.g. 'recording', 'running', 'idle')",
+      "description": "Current high-level activity label (e.g. 'recording', 'standby', 'stopped', 'running')",
       "title": "Activity",
       "type": "string"
     },
     "meta": {
       "additionalProperties": true,
-      "description": "Open telemetry map; conventionally includes 'resources' and optional service-specific sections such as 'host_resources' or 'recording'",
+      "description": "Open telemetry map; conventionally includes 'resources' and optional service-specific sections",
       "title": "Meta",
       "type": "object"
     },
@@ -52,6 +206,32 @@
       "default": null,
       "description": "Expected seconds until the next status update; omitted or null defaults to 10.0 s",
       "title": "Interval S"
+    },
+    "version": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional release version string from the installed manifest.json (B-5)",
+      "title": "Version"
+    },
+    "recorder": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecorderStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Typed Recorder status emitted by native Recorder instances (B-5)"
     }
   },
   "required": [

@@ -1,4 +1,5 @@
 {
+  "contract_version": 1,
   "revision": 1,
   "instance_id": "19f7-0003-port1-3.2",
   "profile_slug": "rode_nt_usb",
@@ -11,7 +12,7 @@
   },
   "audio": {
     "sample_rate_hz": 48000,
-    "channels": 2,
+    "channels": 1,
     "sample_format": "S16LE"
   },
   "stream": {

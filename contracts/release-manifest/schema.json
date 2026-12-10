@@ -7,7 +7,6 @@
   "x-spec-doc": "docs/arch/contracts/release_manifest.md",
   "$defs": {
     "ModelAsset": {
-      "additionalProperties": false,
       "description": "A pinned ML model asset fetched into ``<data_root>/models/`` at install time.",
       "properties": {
         "id": {
@@ -62,8 +61,7 @@
       "type": "object"
     },
     "ReleaseArtifact": {
-      "additionalProperties": false,
-      "description": "One file included in ``/opt/silvasonic/releases/<version>/``.",
+      "description": "One file included in ``/opt/silvasonic/releases/<version>+<sha>/``.",
       "properties": {
         "path": {
           "description": "Relative POSIX path inside the release directory",
@@ -119,8 +117,15 @@
       "type": "object"
     }
   },
-  "description": "Release metadata and checksum inventory for one tested station commit.",
+  "description": "Release metadata and checksum inventory for one tested station commit (``manifest.json``).",
   "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the release-manifest contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
     "version": {
       "description": "Semantic version of this release bundle (e.g. '0.13.0', '0.13.0-rc.1')",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
@@ -156,10 +161,18 @@
       "type": "string"
     },
     "min_schema_version": {
-      "description": "Minimum SQLite PRAGMA user_version required by this release (ADR-0039)",
-      "minimum": 1,
-      "title": "Min Schema Version",
-      "type": "integer"
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional minimum SQLite PRAGMA user_version required by this release (ADR-0039); omitted or null for releases that ship no database-accessing services (e.g. Stage 1)",
+      "title": "Min Schema Version"
     },
     "contracts": {
       "additionalProperties": {
@@ -194,7 +207,6 @@
     "commit",
     "built_at",
     "target_arch",
-    "min_schema_version",
     "contracts",
     "artifacts"
   ],

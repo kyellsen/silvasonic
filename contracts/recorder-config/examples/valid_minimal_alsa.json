@@ -9,5 +9,6 @@
   },
   "audio": {
     "sample_rate_hz": 48000
-  }
+  },
+  "output_format": "flac"
 }

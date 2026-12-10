@@ -5,24 +5,115 @@
   "x-contract-version": "1.0.0",
   "x-source-model": "silvasonic.core.schemas.segment_journal.SegmentJournalEntry",
   "x-spec-doc": "docs/arch/contracts/segment_journal.md",
-  "description": "One promoted audio segment recorded in the segment journal.",
+  "$defs": {
+    "SegmentFileEntry": {
+      "description": "Metadata for one promoted audio stream file belonging to a segment.",
+      "properties": {
+        "name": {
+          "description": "Promoted filename inside data/<stream>/ without directory prefix",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?\\.(?:flac|wav)$",
+          "title": "Name",
+          "type": "string"
+        },
+        "sample_rate_hz": {
+          "description": "Sample rate of this file in Hz (e.g. 48000, 384000)",
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate Hz",
+          "type": "integer"
+        },
+        "channels": {
+          "description": "Number of audio channels stored in this file",
+          "exclusiveMinimum": 0,
+          "title": "Channels",
+          "type": "integer"
+        },
+        "frames": {
+          "description": "Exact number of audio sample frames stored in this file",
+          "minimum": 1,
+          "title": "Frames",
+          "type": "integer"
+        },
+        "size_bytes": {
+          "description": "Exact size of the promoted file on disk in bytes (empty files are never promoted)",
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "SHA-256 digest (64 lowercase hex digits) of the promoted file bytes",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sample_rate_hz",
+        "channels",
+        "frames",
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "SegmentFileEntry",
+      "type": "object"
+    },
+    "SegmentFiles": {
+      "description": "Promoted audio files of a segment, keyed by stream name (ADR-0011, B-7).\n\n``raw`` is always present (ADR-0011); ``processed`` is present whenever the\nmicrophone profile enables the 48 kHz processed stream.  Open for additive\nstream keys within major version 1 (B-2).",
+      "properties": {
+        "raw": {
+          "$ref": "#/$defs/SegmentFileEntry",
+          "description": "Metadata of the native-rate raw stream file under data/raw/"
+        },
+        "processed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SegmentFileEntry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Metadata of the 48 kHz processed stream file under data/processed/, when enabled"
+        }
+      },
+      "required": [
+        "raw"
+      ],
+      "title": "SegmentFiles",
+      "type": "object"
+    }
+  },
+  "description": "One promoted audio segment recorded in ``journal/segments-YYYY-MM-DD.jsonl`` (B-7).\n\nWritten once per segment after all enabled streams of that segment have been\npromoted into ``data/<stream>/``.  Corresponds 1:1 to a ``recordings`` row.",
   "properties": {
-    "name": {
-      "description": "Promoted filename inside data/<stream>/ without directory prefix",
+    "v": {
+      "default": 1,
+      "description": "Major version of the segment-journal line format (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "V",
+      "type": "integer"
+    },
+    "segment": {
+      "description": "Canonical ADR-0011 segment name stem shared by all streams of this segment (without .flac/.wav extension)",
       "maxLength": 255,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:wav|flac)$",
-      "title": "Name",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?$",
+      "title": "Segment",
       "type": "string"
     },
-    "stream": {
-      "description": "Logical stream this file belongs to ('raw' or 'processed')",
-      "enum": [
-        "raw",
-        "processed"
-      ],
-      "title": "Stream",
+    "run_id": {
+      "description": "8-character lowercase hex Recorder process run identifier matching segment",
+      "pattern": "^[0-9a-f]{8}$",
+      "title": "Run Id",
       "type": "string"
+    },
+    "sequence": {
+      "description": "Zero-based segment sequence counter within run_id matching segment",
+      "minimum": 0,
+      "title": "Sequence",
+      "type": "integer"
     },
     "started_at": {
       "description": "UTC RFC 3339 timestamp of the first audio sample frame in this segment",
@@ -30,111 +121,30 @@
       "title": "Started At",
       "type": "string"
     },
-    "sample_rate_hz": {
-      "description": "Sample rate of this file in Hz (e.g. 48000, 384000)",
-      "exclusiveMinimum": 0,
-      "title": "Sample Rate Hz",
-      "type": "integer"
-    },
-    "channels": {
-      "description": "Number of audio channels stored in this file",
-      "exclusiveMinimum": 0,
-      "title": "Channels",
-      "type": "integer"
-    },
-    "frames": {
-      "description": "Exact number of audio sample frames stored in this segment",
-      "minimum": 1,
-      "title": "Frames",
-      "type": "integer"
-    },
-    "duration_s": {
-      "description": "Exact duration in seconds (frames / sample_rate_hz)",
-      "exclusiveMinimum": 0.0,
-      "title": "Duration S",
-      "type": "number"
-    },
-    "size_bytes": {
-      "description": "Size of the promoted file on disk in bytes",
-      "minimum": 1,
-      "title": "Size Bytes",
-      "type": "integer"
-    },
-    "sha256": {
-      "description": "SHA-256 digest (64 lowercase hex digits) of the promoted file bytes",
-      "pattern": "^[0-9a-f]{64}$",
-      "title": "Sha256",
-      "type": "string"
-    },
-    "gap_before_s": {
-      "anyOf": [
-        {
-          "minimum": 0.0,
-          "type": "number"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Elapsed gap in seconds between the end of the preceding segment in the same run_id and this segment's start: 0.0 when contiguous, > 0.0 when audio was lost, null for the first segment of a recorder run",
-      "title": "Gap Before S"
-    },
-    "run_id": {
-      "description": "Recorder process run identifier (8 lowercase hex digits or lowercase UUID)",
-      "pattern": "^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
-      "title": "Run Id",
-      "type": "string"
-    },
     "clock_synced": {
-      "default": true,
-      "description": "Whether the host system clock was synchronised (adjtimex) at segment start",
+      "description": "Whether the host system clock was synchronised (adjtimex) at segment start; false corresponds to the _unsynced suffix in segment",
       "title": "Clock Synced",
       "type": "boolean"
     },
-    "sequence": {
-      "anyOf": [
-        {
-          "minimum": 0,
-          "type": "integer"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Zero-based segment sequence counter within run_id",
-      "title": "Sequence"
+    "frames_lost_before": {
+      "description": "Whole audio frames lost at the capture sample rate between the previous segment in this run and this segment's start (0 when contiguous or at run start; never floating-point seconds)",
+      "minimum": 0,
+      "title": "Frames Lost Before",
+      "type": "integer"
     },
-    "format": {
-      "anyOf": [
-        {
-          "enum": [
-            "wav",
-            "flac"
-          ],
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Audio container format ('wav' or 'flac'); matches filename extension",
-      "title": "Format"
+    "files": {
+      "$ref": "#/$defs/SegmentFiles",
+      "description": "Promoted audio files belonging to this segment, keyed by stream ('raw', optional 'processed')"
     }
   },
   "required": [
-    "name",
-    "stream",
+    "segment",
+    "run_id",
+    "sequence",
     "started_at",
-    "sample_rate_hz",
-    "channels",
-    "frames",
-    "duration_s",
-    "size_bytes",
-    "sha256",
-    "run_id"
+    "clock_synced",
+    "frames_lost_before",
+    "files"
   ],
   "title": "SegmentJournalEntry",
   "type": "object"
