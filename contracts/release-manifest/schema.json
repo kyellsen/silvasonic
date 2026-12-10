@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/release-manifest/v1.schema.json",
+  "x-contract-name": "release-manifest",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.release.ReleaseManifest",
+  "x-spec-doc": "docs/arch/contracts/release_manifest.md",
+  "$defs": {
+    "ModelAsset": {
+      "description": "A pinned ML model asset fetched into ``<data_root>/models/`` at install time.",
+      "properties": {
+        "id": {
+          "description": "Stable model asset identifier",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "path": {
+          "description": "Target path relative to <data_root>/models/",
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)(?:/(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+))*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "source_url": {
+          "description": "Pinned HTTPS URL fetched during station installation (printable ASCII without whitespace or newlines)",
+          "pattern": "^https://[!-~]+$",
+          "title": "Source Url",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Expected downloaded file size in bytes",
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "Expected SHA-256 hex digest (64 lowercase hex digits)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "license": {
+          "description": "SPDX licence identifier of the model asset (ADR-0046)",
+          "minLength": 1,
+          "title": "License",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "source_url",
+        "size_bytes",
+        "sha256",
+        "license"
+      ],
+      "title": "ModelAsset",
+      "type": "object"
+    },
+    "ReleaseArtifact": {
+      "description": "One file included in ``/opt/silvasonic/releases/<version>+<sha>/``.",
+      "properties": {
+        "path": {
+          "description": "Relative POSIX path inside the release directory",
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)(?:/(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+))*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Artefact role used during station installation",
+          "enum": [
+            "binary",
+            "python_env",
+            "web_bundle",
+            "systemd_unit",
+            "udev_rule",
+            "tmpfiles_conf",
+            "migration",
+            "config",
+            "contract",
+            "other"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Exact file size in bytes",
+          "minimum": 0,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "SHA-256 hex digest (64 lowercase hex digits)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "executable": {
+          "default": false,
+          "description": "Whether the installed file requires executable permissions",
+          "title": "Executable",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "ReleaseArtifact",
+      "type": "object"
+    }
+  },
+  "description": "Release metadata and checksum inventory for one tested station commit (``manifest.json``).",
+  "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the release-manifest contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
+    "version": {
+      "description": "Semantic version of this release bundle without '+build' metadata (e.g. '0.13.0', '0.13.0-rc.1'); combined with commit[:8] as '<version>+<short_sha>' for the release directory name and SILVASONIC_RELEASE_VERSION (B-5a, B-8)",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "title": "Version",
+      "type": "string"
+    },
+    "commit": {
+      "description": "Full 40-character lowercase Git commit SHA built by CI",
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Commit",
+      "type": "string"
+    },
+    "built_at": {
+      "description": "UTC RFC 3339 build timestamp recorded by CI",
+      "format": "date-time",
+      "title": "Built At",
+      "type": "string"
+    },
+    "target_arch": {
+      "description": "Target Linux CPU architecture ('aarch64' or 'x86_64')",
+      "enum": [
+        "aarch64",
+        "x86_64"
+      ],
+      "title": "Target Arch",
+      "type": "string"
+    },
+    "target_os": {
+      "default": "debian-13",
+      "description": "Build and runtime OS baseline (e.g. 'debian-13')",
+      "minLength": 1,
+      "title": "Target Os",
+      "type": "string"
+    },
+    "min_schema_version": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional minimum SQLite PRAGMA user_version required by this release (ADR-0039); omitted or null for releases that ship no database-accessing services (e.g. Stage 1)",
+      "title": "Min Schema Version"
+    },
+    "contracts": {
+      "additionalProperties": {
+        "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+        "type": "string"
+      },
+      "description": "Map of contract name to semantic version supported by this release",
+      "minProperties": 1,
+      "title": "Contracts",
+      "type": "object"
+    },
+    "artifacts": {
+      "description": "Every artefact included in the release bundle with size and SHA-256",
+      "items": {
+        "$ref": "#/$defs/ReleaseArtifact"
+      },
+      "minItems": 1,
+      "title": "Artifacts",
+      "type": "array"
+    },
+    "models": {
+      "description": "Pinned ML model assets fetched and verified into <data_root>/models/",
+      "items": {
+        "$ref": "#/$defs/ModelAsset"
+      },
+      "title": "Models",
+      "type": "array"
+    }
+  },
+  "required": [
+    "version",
+    "commit",
+    "built_at",
+    "target_arch",
+    "contracts",
+    "artifacts"
+  ],
+  "title": "ReleaseManifest",
+  "type": "object"
+}

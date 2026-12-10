@@ -1,6 +1,8 @@
 # ADR-0022: Live Log Streaming — Podman Logs via Redis SSE
 
-> **Status:** Accepted • **Date:** 2026-02-23
+> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-02-23
+>
+> Under [ADR-0042](0042-native-units-rust-first.md) (completing [ADR-0041](0041-service-status-and-logs-without-redis.md) stage 2), live station logs move from Podman and Redis Pub/Sub to `systemd-journald` read by the Station API and filtered to `silvasonic-*.service` units.
 
 ## 1. Context & Problem
 

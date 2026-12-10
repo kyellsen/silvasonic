@@ -1,0 +1,19 @@
+{
+  "segment": "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001",
+  "run_id": "1a2b3c4d",
+  "sequence": 1,
+  "started_at": "2027-01-01T06:30:10Z",
+  "clock_synced": true,
+  "frames_lost_before": 0,
+  "files": {
+    "raw": {
+      "name": "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001.flac",
+      "sample_rate_hz": 48000,
+      "channels": 1,
+      "frames": 480000,
+      "size_bytes": 408120,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  },
+  "future_encoder_tag": "libFLAC-1.5"
+}

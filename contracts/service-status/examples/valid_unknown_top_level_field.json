@@ -1,0 +1,28 @@
+{
+  "contract_version": 1,
+  "service": "processor",
+  "instance_id": "processor",
+  "timestamp": 1798785005.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "indexer": {
+        "healthy": true,
+        "details": "running",
+        "required": true
+      }
+    }
+  },
+  "activity": "running",
+  "meta": {
+    "resources": {
+      "cpu_percent": 2.1,
+      "memory_mb": 48.0,
+      "num_threads": 4
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0+01234567",
+  "future_top_level_counter": 7
+}

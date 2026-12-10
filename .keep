@@ -31,6 +31,7 @@ VISION.md
 
 # === Project Directories ===
 config/
+contracts/
 crates/
 deploy/
 docs/

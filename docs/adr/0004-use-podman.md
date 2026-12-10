@@ -1,6 +1,6 @@
 # ADR-0004: Use Podman instead of Docker
 
-> **Status:** Accepted • **Date:** 2026-01-31
+> **Status:** Superseded for stations by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-01-31 — Podman still holds for the off-station fleet server ([ADR-0047](0047-fleet-stage-1-status-reports.md)).
 
 ## 1. Context & Problem
 We need a container runtime environment for developing, testing, and running the Silvasonic microservices. The standard solution in the industry is Docker. However, the development environment relies on Fedora Workstation, and security and system integration are high priorities. We need to decide whether to use Docker or an alternative like Podman.

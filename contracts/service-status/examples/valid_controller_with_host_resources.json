@@ -1,0 +1,41 @@
+{
+  "contract_version": 1,
+  "service": "controller",
+  "instance_id": "controller",
+  "timestamp": 1798785001.5,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "controller": {
+        "healthy": true,
+        "details": "running",
+        "required": true
+      },
+      "database": {
+        "healthy": true,
+        "details": "schema v2",
+        "required": true
+      }
+    }
+  },
+  "activity": "running",
+  "meta": {
+    "resources": {
+      "cpu_percent": 1.2,
+      "memory_mb": 54.0,
+      "num_threads": 3
+    },
+    "host_resources": {
+      "cpu_percent": 14.5,
+      "cpu_count": 4,
+      "memory_used_mb": 1120.0,
+      "memory_total_mb": 4096.0,
+      "memory_percent": 27.3,
+      "storage_used_gb": 72.4,
+      "storage_total_gb": 238.0,
+      "storage_percent": 30.4
+    }
+  },
+  "version": "0.13.0+01234567"
+}
