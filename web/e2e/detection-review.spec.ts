@@ -1090,3 +1090,90 @@ test("single review keeps its calm notice visible when 403 writes_disabled flips
   await expect(notice).toBeVisible();
   await expect(notice).toHaveAttribute("role", "status");
 });
+
+test("SpeciesPicker shows the selected species when the search changes and caps search length at 100", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const seeded = cloneDetections(recorded.detections.season.items);
+  if (!seeded[0] || !seeded[1]) throw new Error("expected at least two recorded detections");
+  // Detection 1 already carries a correction that will not appear in the initial page of /species.
+  seeded[1].review = {
+    state: "rejected",
+    corrected_species_id: "turdus-merula",
+    note: null,
+    reviewed_at: "2026-12-05T18:15:00Z",
+    reviewed_by: null,
+  };
+
+  await setupReviewApi(page, { writesEnabled: true, items: seeded });
+
+  const blackbird = recorded.species.season.items.find((item) => item.id === "turdus-merula");
+  if (!blackbird) throw new Error("expected turdus-merula in recorded species");
+  const otherSpecies = recorded.species.season.items.filter((item) => item.id !== "turdus-merula");
+
+  await page.route("**/api/v1/species?*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("detected") !== "false") {
+      await route.fallback();
+      return;
+    }
+    const q = url.searchParams.get("q")?.toLowerCase() ?? "";
+    const pool = q === "" ? otherSpecies : recorded.species.season.items;
+    const items = pool.filter(
+      (item) =>
+        q === "" ||
+        item.common_name.toLowerCase().includes(q) ||
+        item.scientific_name.toLowerCase().includes(q),
+    );
+    await route.fulfill({ status: 200, json: { items, next_cursor: null } });
+  });
+
+  await page.goto("/discover?range=season&review=all");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.nth(0).click();
+
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-correct").click();
+  const search = details.getByTestId("review-species-search");
+
+  // Search input enforces the API's Query(max_length=100) bound.
+  await expect(search).toHaveAttribute("maxlength", "100");
+
+  // Pick Eurasian Blackbird, then change the search so it leaves the visible options.
+  await search.fill("blackbird");
+  await expect(details.getByRole("option")).toHaveCount(1);
+  await details.getByRole("option", { name: /Eurasian Blackbird/ }).click();
+
+  const selected = details.getByTestId("review-species-selected");
+  await expect(selected).toBeVisible();
+  await expect(selected).toContainText("Eurasian Blackbird");
+  await expect(selected).toContainText("Turdus merula");
+
+  // Search for a different species (Blackbird disappears from listbox): selection stays visible.
+  await search.fill("robin");
+  await expect(details.getByRole("option", { name: /Eurasian Blackbird/ })).toHaveCount(0);
+  await expect(selected).toBeVisible();
+  await expect(selected).toContainText("Eurasian Blackbird");
+
+  // Search yielding zero matches: selection still stays visibly named and clearable.
+  await search.fill("zzz-no-match");
+  await expect(details.getByTestId("review-species-none")).toBeVisible();
+  await expect(selected).toBeVisible();
+  await expect(selected).toContainText("Eurasian Blackbird");
+
+  await details.getByTestId("review-species-clear").click();
+  await expect(selected).toHaveCount(0);
+  await expect(details.getByTestId("review-correct-submit")).toBeDisabled();
+
+  // Reopening Correct on a detection whose correction is outside the first page still shows it.
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+  await rows.nth(1).click();
+  await details.getByTestId("review-correct").click();
+  await expect(details.getByRole("option", { name: /Eurasian Blackbird/ })).toHaveCount(0);
+  await expect(selected).toBeVisible();
+  await expect(selected).toContainText("Eurasian Blackbird");
+  await expect(details.getByTestId("review-correct-submit")).toBeEnabled();
+});
