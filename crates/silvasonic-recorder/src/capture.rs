@@ -798,4 +798,43 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rev2_f4_xrun_clock_handles_usb_startup_latency_above_50ms() {
+        let sr = 384_000u32;
+        let origin = Instant::now();
+        let startup_delay = Duration::from_millis(80);
+        // Simulate USB mic taking 80 ms after pcm.start() to deliver its first packet,
+        // then streaming steadily for 10 h at ±50 ppm crystal drift before a 250 ms XRUN,
+        // and repeating the same 80 ms restart latency after XRUN recovery.
+        for ppm in [-50.0f64, 50.0f64] {
+            let mut clock = AlsaXrunClock::new_at(sr, 1, origin);
+            let actual_rate = f64::from(sr) * (1.0 + ppm * 1e-6);
+
+            let mut phase_start = origin;
+            for cycle in 0..2 {
+                let first_packet = phase_start + startup_delay;
+                let mut total_frames_f = 0.0f64;
+                let mut total_frames_u = 0u64;
+                // First USB period (~10.67 ms = 4096 frames) arrives after 80 ms startup latency.
+                clock.note_frames_at(4096, first_packet);
+                for sec in 1u64..=36_000 {
+                    total_frames_f += actual_rate;
+                    let target = total_frames_f.round() as u64;
+                    let chunk = target - total_frames_u;
+                    total_frames_u = target;
+                    clock.note_frames_at(chunk, first_packet + Duration::from_secs(sec));
+                }
+                let xrun_at =
+                    first_packet + Duration::from_secs(36_000) + Duration::from_millis(250);
+                let lost_frames = clock.estimate_xrun_lost_frames(xrun_at);
+                let lost_s = (lost_frames as f64) / f64::from(sr);
+                assert!(
+                    (lost_s - 0.250).abs() < 0.015,
+                    "cycle={cycle} ppm={ppm}: 80 ms USB startup latency must not disable 5 s drift re-anchor; expected ~0.250s, got {lost_s:.4}s"
+                );
+                phase_start = xrun_at;
+            }
+        }
+    }
 }
