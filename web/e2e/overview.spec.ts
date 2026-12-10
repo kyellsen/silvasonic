@@ -816,3 +816,36 @@ test("an unreachable overview recovers by itself when the station answers again"
     number.format(recorded.summary.season.detection_count),
   );
 });
+
+test("on a phone, the range chip of every tile stays on the same line as its label", async ({
+  page,
+}, testInfo) => {
+  test.skip(!onPhone(testInfo.project.name), "phone tile header wrapping check");
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+
+  for (const route of ["/?range=season", "/?range=30d"]) {
+    await page.goto(route);
+    await expect(page.getByTestId("tile-detections")).toBeVisible();
+    for (const testid of ["tile-detections", "tile-species", "tile-recorded"] as const) {
+      const tile = page.getByTestId(testid);
+      const heading = tile.locator("h3");
+      const chip = tile.locator('[data-follows="range"]');
+      const [tileBox, headingBox, chipBox] = await Promise.all([
+        tile.boundingBox(),
+        heading.boundingBox(),
+        chip.boundingBox(),
+      ]);
+      expect(tileBox).not.toBeNull();
+      expect(headingBox).not.toBeNull();
+      expect(chipBox).not.toBeNull();
+      if (!tileBox || !headingBox || !chipBox) continue;
+
+      // Chip and heading share one row (never wrapped onto a second line).
+      expect(chipBox.y).toBeLessThan(headingBox.y + headingBox.height);
+      expect(headingBox.y).toBeLessThan(chipBox.y + chipBox.height);
+      expect(chipBox.x).toBeGreaterThanOrEqual(headingBox.x + headingBox.width - 1);
+      expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
+    }
+  }
+});
