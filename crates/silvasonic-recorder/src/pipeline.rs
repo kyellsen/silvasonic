@@ -1914,4 +1914,64 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn c6_started_at_tag_preserves_subsecond_microsecond_precision() {
+        let mut saw_subsecond = false;
+        for _ in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let cfg = RecorderConfig {
+                workspace: tmp.path().to_path_buf(),
+                mock_source: true,
+                fast_mock: true,
+                sample_rate_hz: 48_000,
+                capture_channels: 1,
+                output_channels: 1,
+                segment_duration_s: 1,
+                raw_enabled: true,
+                processed_enabled: true,
+                oneshot_segments: Some(1),
+                redis_url: None,
+                ..Default::default()
+            };
+            let health = HealthState::new_from_config(&cfg);
+            let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+            let stop = Arc::new(AtomicBool::new(false));
+            run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline");
+
+            let raw_path = std::fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .next()
+                .expect("raw segment")
+                .path();
+            let proc_path = std::fs::read_dir(tmp.path().join("data/processed"))
+                .unwrap()
+                .flatten()
+                .next()
+                .expect("processed segment")
+                .path();
+            let raw_hdr = crate::ffi_flac::parse_flac_header(&raw_path).unwrap();
+            let proc_hdr = crate::ffi_flac::parse_flac_header(&proc_path).unwrap();
+            let raw_started = raw_hdr
+                .tag("SILVASONIC_STARTED_AT")
+                .expect("SILVASONIC_STARTED_AT tag");
+            let proc_started = proc_hdr
+                .tag("SILVASONIC_STARTED_AT")
+                .expect("SILVASONIC_STARTED_AT tag on processed");
+            assert_eq!(
+                raw_started, proc_started,
+                "raw and processed streams must share identical microsecond SILVASONIC_STARTED_AT"
+            );
+            if !raw_started.ends_with(".000000Z") {
+                saw_subsecond = true;
+            }
+            thread::sleep(Duration::from_millis(7));
+        }
+        assert!(
+            saw_subsecond,
+            "SILVASONIC_STARTED_AT must preserve real clock microsecond precision instead of hardcoded .000000Z"
+        );
+    }
 }
