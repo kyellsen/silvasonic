@@ -21,7 +21,9 @@ use crate::logging;
 use crate::pipeline::{run_pipeline_session, PipelineOutcome};
 use crate::sha256::sha256_bytes;
 use crate::stats::RecordingStats;
-use crate::status::{bump_start_count, write_status_doc, ActiveConfigMeta, StatusTracker};
+use crate::status::{
+    bump_start_count, write_invocation_id, write_status_doc, ActiveConfigMeta, StatusTracker,
+};
 use crate::sync_check::{
     rescue_buffer_orphans_only, snapshot_pending_sync_markers, spawn_pending_sync_checker,
     WorkspaceLock,
@@ -172,6 +174,9 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             return EXIT_USAGE_OR_INSTALL;
         }
     };
+    if let Ok(inv_id) = std::env::var("INVOCATION_ID") {
+        let _ = write_invocation_id(&opts.station_env.runtime_path, &opts.instance_id, &inv_id);
+    }
 
     let status = StatusTracker::new(opts.instance_id.clone(), start_count);
     // N-10: startup_duration_s = 0.0 so stdout logs events/summaries, never per-segment lines.

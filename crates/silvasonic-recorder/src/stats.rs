@@ -351,6 +351,39 @@ impl RecordingStats {
     }
 }
 
+/// Atomic point-in-time snapshot of all counters reported in `status.json` (A-4).
+#[derive(Debug, Clone)]
+pub struct StatsSnapshot {
+    pub total_promoted: u64,
+    pub total_overruns: u64,
+    pub total_not_durable: u64,
+    pub short_segments_json: Value,
+}
+
+impl RecordingStats {
+    /// Capture all status-reported counters atomically under one mutex acquisition (A-4).
+    pub fn snapshot(&self) -> StatsSnapshot {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = Map::new();
+        for (stream, &count) in &g.total_short {
+            let missing = g.total_missing_s.get(stream).copied().unwrap_or(0.0);
+            map.insert(
+                stream.clone(),
+                json!({
+                    "count": count,
+                    "missing_s": (missing * 1000.0).round() / 1000.0,
+                }),
+            );
+        }
+        StatsSnapshot {
+            total_promoted: g.total_promoted,
+            total_overruns: g.total_overruns,
+            total_not_durable: g.total_not_durable,
+            short_segments_json: Value::Object(map),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

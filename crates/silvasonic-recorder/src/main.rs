@@ -6,7 +6,7 @@ use silvasonic_recorder::contracts::{parse_recorder_config, OutputFormatKind};
 use silvasonic_recorder::device::{effective_sysfs_root, udev_identify_from_sysfs};
 use silvasonic_recorder::exit_codes::{EXIT_CHECK_FAILED, EXIT_OK, EXIT_USAGE_OR_INSTALL};
 use silvasonic_recorder::lifecycle::{run_lifecycle, RunOptions};
-use silvasonic_recorder::status::record_stop;
+use silvasonic_recorder::status::record_stop_with_invocation;
 use silvasonic_recorder::verify::verify_paths;
 use silvasonic_recorder::version::format_version_banner;
 use std::env;
@@ -276,13 +276,15 @@ fn cmd_record_stop(args: &[String]) -> u8 {
     let service_result = env::var("SERVICE_RESULT").unwrap_or_default();
     let exit_code = env::var("EXIT_CODE").unwrap_or_default();
     let exit_status = env::var("EXIT_STATUS").unwrap_or_default();
+    let invocation_id = env::var("INVOCATION_ID").ok();
 
-    match record_stop(
+    match record_stop_with_invocation(
         &runtime_path,
         &instance_id,
         &service_result,
         &exit_code,
         &exit_status,
+        invocation_id.as_deref(),
         None,
     ) {
         Ok(_) => EXIT_OK,
