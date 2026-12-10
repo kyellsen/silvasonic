@@ -312,6 +312,11 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
+                    workspace_lock = None;
+                    {
+                        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+                        rc.set_storage_probe_path(opts.station_env.data_root.clone());
+                    }
                     status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
                     flush_status(
@@ -646,6 +651,11 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     continue;
                 }
                 Some(SessionConfigAction::Removed) => {
+                    workspace_lock = None;
+                    {
+                        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+                        rc.set_storage_probe_path(opts.station_env.data_root.clone());
+                    }
                     status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
                     flush_status(
