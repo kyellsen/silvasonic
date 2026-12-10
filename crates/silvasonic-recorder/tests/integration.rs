@@ -1660,3 +1660,96 @@ fn r4_watchdog_is_fed_by_capture_loop_before_any_segment_promotion() {
         "capture-loop liveness must feed WATCHDOG=1 before any promotion (got {watchdog_pings}, msgs={before_stop_msgs:?})"
     );
 }
+
+#[test]
+fn r5_invalid_json_and_unknown_sample_format_exit_with_code_2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    for (label, config_json, expected_substr) in [
+        ("invalid_json", "{not-valid-json", "JSON"),
+        (
+            "unknown_sample_format",
+            r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"FLOAT32"}}"#,
+            "FLOAT32",
+        ),
+    ] {
+        let output = Command::new(bin_path())
+            .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+            .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+            .env("SILVASONIC_RECORDER_PORT", "0")
+            .env("SILVASONIC_REDIS_URL", "")
+            .env("SILVASONIC_RECORDER_CONFIG_JSON", config_json)
+            .args(["--oneshot-segments", "1", "--fast-mock"])
+            .output()
+            .expect("spawn recorder with bad config");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{label}: expected exit code 2 on invalid config, got {:?}, stderr={stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains(expected_substr),
+            "{label}: expected {expected_substr:?} in stderr, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn r5_flac_finish_reports_rlimit_fsize_failure_instead_of_promoting_truncated_file() {
+    // 1 s @ 8 kHz mono (or 48 kHz with a tiny limit): set RLIMIT_FSIZE to 512 bytes,
+    // which is large enough for the FLAC header (~180 bytes) but smaller than a single
+    // finalized 1 s FLAC segment (~10 KiB). Under libFLAC's stdio `init_file`, a small
+    // block flushed only in `fclose()` can silently return success; with `init_stream`
+    // over a Rust `File`, `finish()` MUST fail and nothing may be promoted into data/raw.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let mut cmd = Command::new(bin_path());
+    cmd.args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":8000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        );
+    // 1 s @ 8 kHz sine FLAC is ~1.5 KiB (fits inside glibc's 4 KiB stdio buffer until fclose!).
+    // A 512-byte RLIMIT_FSIZE lets header + stdio-buffered finish fail ONLY at flush/fclose!
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 512,
+                rlim_max: 512,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let output = cmd
+        .output()
+        .expect("spawn child under 512-byte RLIMIT_FSIZE");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let promoted = std::fs::read_dir(dir.path().join("data/raw"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert!(
+        !output.status.success(),
+        "FLAC finish exceeding RLIMIT_FSIZE must fail non-zero, promoted={promoted}\nstdout:\n{stdout}"
+    );
+    assert_eq!(
+        promoted, 0,
+        "truncated FLAC from failed finish must NEVER be promoted into data/raw\nstdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("File too large") || stdout.contains("os error 27"),
+        "init_stream finish must surface the real OS write error (EFBIG), got:\n{stdout}"
+    );
+}
