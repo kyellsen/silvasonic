@@ -2,7 +2,11 @@ import { render } from "svelte/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ApiResult, api, type Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
-import { DiscoverCategories, discoverCategories } from "./categories.svelte.ts";
+import {
+  CATEGORIES_FRESH_MS,
+  DiscoverCategories,
+  discoverCategories,
+} from "./categories.svelte.ts";
 import GroupsFallbackNotice from "./GroupsFallbackNotice.svelte";
 
 const SAMPLE: Schemas["CategoryStatsList"] = {
@@ -91,24 +95,29 @@ describe("DiscoverCategories", () => {
   });
 
   it("keeps prior categories on transient 500 refresh, but activates fallback on later 422", async () => {
+    let now = 1_000;
     const answers: ApiResult<Schemas["CategoryStatsList"]>[] = [
       ok(SAMPLE),
       problem(500, "internal_error"),
       problem(422, "invalid_parameter"),
     ];
     const loader = vi.fn(async () => answers.shift() ?? ok(SAMPLE));
-    const store = new DiscoverCategories(loader);
+    const store = new DiscoverCategories(loader, () => now);
 
     await store.ensure();
     expect(store.failed).toBe(false);
     expect(store.items).toEqual(SAMPLE.items);
 
+    now += CATEGORIES_FRESH_MS;
     await store.ensure();
     expect(store.failed).toBe(false);
     expect(store.items).toEqual(SAMPLE.items);
 
+    // After the failed 500 refresh, the next ensure() asks again immediately without waiting.
     await store.ensure();
+    expect(loader).toHaveBeenCalledTimes(3);
     expect(store.failed).toBe(true);
+    expect(store.refused).toBe(true);
     expect(store.items).toEqual([]);
   });
 
