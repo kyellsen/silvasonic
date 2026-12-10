@@ -234,6 +234,8 @@ def verdict_of(
                         params["microphone_name"] = short_name(mic.name)
                         if mic.recording.last_segment_at is not None:
                             params["last_segment_at"] = timestamp(mic.recording.last_segment_at)
+                        else:
+                            params.pop("last_segment_at", None)
                     station_conditions.append(
                         Condition(
                             AlertCode.RECORDING_STALLED,
