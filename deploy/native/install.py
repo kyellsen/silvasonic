@@ -1147,7 +1147,11 @@ def _list_recorder_units(*, states: str = "active") -> list[str]:
         check=False,
     )
     if proc.returncode != 0:
-        return []
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"systemctl list-units failed (exit {proc.returncode}): {detail}",
+        )
     units: list[str] = []
     for line in proc.stdout.splitlines():
         parts = line.split()
