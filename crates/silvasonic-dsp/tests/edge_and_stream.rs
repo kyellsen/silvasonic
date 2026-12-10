@@ -366,3 +366,36 @@ fn with_capacity_samples_handles_extreme_hints_without_panicking() {
         assert_eq!(mel.as_slice(), expected.as_slice());
     }
 }
+
+#[test]
+fn mel_stream_rolls_back_state_on_non_finite_output() {
+    let good_a = common::lcg_noise(2000, 101, 0.01);
+    let expected = mel_power(&good_a).unwrap();
+
+    // Case A: block overflows on its first straddling frame.
+    let huge = vec![1e30_f32; 2048];
+    let mut stream = MelStream::new();
+    stream.add(&good_a).unwrap();
+    let pending_before = stream.pending_len();
+    assert_eq!(stream.add(&huge), Err(DspError::NonFiniteOutput));
+    assert_eq!(stream.n_samples(), good_a.len());
+    assert_eq!(stream.pending_len(), pending_before);
+    let mel = stream.finish().unwrap();
+    assert!(mel.is_finite());
+    assert_eq!(mel.n_frames(), frame_count(good_a.len()));
+    assert_eq!(mel, expected);
+
+    // Case B: block completes several finite frames before overflowing on a later frame.
+    let mut mixed = common::lcg_noise(3000, 102, 0.01);
+    mixed.extend(std::iter::repeat_n(1e30_f32, 2048));
+    let mut stream2 = MelStream::new();
+    stream2.add(&good_a).unwrap();
+    let pending_before2 = stream2.pending_len();
+    assert_eq!(stream2.add(&mixed), Err(DspError::NonFiniteOutput));
+    assert_eq!(stream2.n_samples(), good_a.len());
+    assert_eq!(stream2.pending_len(), pending_before2);
+    let mel2 = stream2.finish().unwrap();
+    assert!(mel2.is_finite());
+    assert_eq!(mel2.n_frames(), frame_count(good_a.len()));
+    assert_eq!(mel2, expected);
+}
