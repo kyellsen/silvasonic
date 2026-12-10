@@ -10,6 +10,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";
@@ -21,6 +22,7 @@ let { reloadKey = 0 }: { reloadKey?: number } = $props();
 
 const sessions = new Query<Schemas["SessionPage"]>();
 let revokingId = $state<string | null>(null);
+let question = $state<Question | null>(null);
 let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
   null,
 );
@@ -37,6 +39,21 @@ onMount(() => {
 $effect(() => {
   if (reloadKey > 0) untrack(load);
 });
+
+function askRevoke(session: Schemas["Session"]): void {
+  const client = session.client?.user_agent || m.auth_sessions_unknown_client();
+  question = {
+    title: m.auth_sessions_revoke_confirm_title(),
+    text: [
+      session.current
+        ? m.auth_sessions_revoke_confirm_current_text()
+        : m.auth_sessions_revoke_confirm_text({ client }),
+    ],
+    action: m.auth_sessions_revoke_confirm_action(),
+    destructive: true,
+    run: () => revoke(session),
+  };
+}
 
 async function revoke(session: Schemas["Session"]): Promise<void> {
   if (revokingId !== null) return;
@@ -133,7 +150,7 @@ async function revoke(session: Schemas["Session"]): Promise<void> {
                   variant="outline"
                   size="sm"
                   disabled={revokingId === item.id}
-                  onclick={() => revoke(item)}
+                  onclick={() => askRevoke(item)}
                   data-testid="session-revoke"
                 >
                   {revokingId === item.id ? m.auth_sessions_revoking() : m.auth_sessions_revoke()}
@@ -146,3 +163,5 @@ async function revoke(session: Schemas["Session"]): Promise<void> {
     </QueryView>
   </div>
 </Panel>
+
+<ConfirmDialog bind:question />
