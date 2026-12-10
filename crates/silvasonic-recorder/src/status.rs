@@ -320,19 +320,27 @@ impl StatusTracker {
         uptime_override_s: Option<f64>,
         last_promoted_age_override_s: Option<Option<f64>>,
     ) -> ServiceStatusDoc {
-        // Capture the entire mutable status state AND RecordingStats counters atomically in
-        // one critical section (strict lock order: StatusTracker.inner -> RecordingStats.inner, A-4).
-        let (snap, stats_snap) = {
+        // Capture the entire mutable status state, RecordingStats counters, and observation
+        // instant atomically in one critical section (strict lock order: StatusTracker.inner ->
+        // RecordingStats.inner, A-4 / R1 G-1).
+        let (snap, stats_snap, snap_now) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ss = stats.snapshot();
-            (g.clone(), ss)
+            (g.clone(), ss, Instant::now())
         };
 
-        let uptime_s = uptime_override_s
-            .unwrap_or_else(|| (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+        let uptime_s = uptime_override_s.unwrap_or_else(|| {
+            (snap_now
+                .saturating_duration_since(self.started_at)
+                .as_secs_f64()
+                * 10.0)
+                .round()
+                / 10.0
+        });
         let last_promoted_age_s = last_promoted_age_override_s.unwrap_or_else(|| {
-            snap.last_promoted_at
-                .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0)
+            snap.last_promoted_at.map(|t| {
+                (snap_now.saturating_duration_since(t).as_secs_f64() * 10.0).round() / 10.0
+            })
         });
 
         let segments_promoted = stats_snap.total_promoted;

@@ -233,6 +233,55 @@ fn a4_concurrent_state_flipper_never_produces_mixed_status_document() {
 }
 
 #[test]
+fn g1_status_snapshot_is_atomic_across_status_and_promotion_updates() {
+    // Adapted from R1's `g1_health_snapshot_is_atomic_across_status_and_promotion_updates` to
+    // R2a's single-mutex `StatusTracker`: concurrent transitions between Standby/Recording and
+    // promotion timestamp updates must never expose a torn snapshot across `state`, `health.live`,
+    // `meta.recording.active`, `last_promoted_age_s`, and `recorder.last_segment_at`.
+    let stats = RecordingStats::new(0.0, 3600.0);
+    for _ in 0..2_000 {
+        let tracker = StatusTracker::new("0869-0389-00000000G100".to_string(), 1);
+        let writer = Arc::clone(&tracker);
+        let t = thread::spawn(move || {
+            writer.set_recording(sample_cfg_meta(1));
+            writer.record_segment_promoted(Some("2027-01-01T06:30:00Z".to_string()));
+        });
+        loop {
+            let doc = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
+            let rec = doc.recorder.as_ref().unwrap();
+            let rec_meta = doc.meta["recording"].as_object().unwrap();
+            let age = rec_meta["last_promoted_age_s"].as_f64();
+            let last_seg = rec.last_segment_at.as_deref();
+            assert_eq!(
+                age.is_some(),
+                last_seg.is_some(),
+                "torn promotion snapshot: last_promoted_age_s={age:?} vs last_segment_at={last_seg:?}"
+            );
+            assert_eq!(doc.health["live"].as_bool(), Some(true));
+            match rec.state {
+                RecorderState::Standby => {
+                    assert_eq!(rec_meta["active"].as_bool(), Some(false));
+                    assert!(rec.config_revision.is_none());
+                    assert!(
+                        age.is_none(),
+                        "torn snapshot: Standby paired with promoted age {age:?}"
+                    );
+                }
+                RecorderState::Recording => {
+                    assert_eq!(rec_meta["active"].as_bool(), Some(true));
+                    assert_eq!(rec.config_revision, Some(1));
+                    if age.is_some() {
+                        break;
+                    }
+                }
+                RecorderState::Stopped => panic!("unexpected Stopped state"),
+            }
+        }
+        t.join().unwrap();
+    }
+}
+
+#[test]
 fn a3_process_counters_survive_in_process_reinitialization() {
     let tracker = StatusTracker::new("0869-0389-00000000CAFE".to_string(), 1);
     let stats = RecordingStats::new(60.0, 60.0);
@@ -251,6 +300,7 @@ fn a3_process_counters_survive_in_process_reinitialization() {
         rescued_damaged_segments: 1,
         rescued_replaced_frames: 1024,
         rescued_replaced_ms: 21,
+        ..RescueReport::default()
     });
 
     // Simulate N-5 config reload & standby -> recording cycle inside same process
