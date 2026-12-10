@@ -3087,3 +3087,85 @@ fn r4_f7_first_watchdog_ping_strictly_precedes_first_journal_read_and_candidate_
     );
     assert_eq!(counts.audio_opens(), 2);
 }
+
+#[test]
+fn r11_4_standby_sends_two_watchdog_pings_without_ever_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir_all(&sysfs).unwrap();
+
+    let notify_path = tmp.path().join("notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+
+    let instance_id = "0869-0389-00000000WDST";
+    let cfg_path = data_root.join(format!("config/recorder/{instance_id}.json"));
+
+    // No config file is written: the Recorder must remain in standby(no_config) and never record.
+    // Inject WATCHDOG_USEC=600000 (600 ms -> 200 ms ping interval via sd_watchdog_ping_interval).
+    let mut child = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                instance_id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "50")
+            .env("NOTIFY_SOCKET", &notify_path)
+            .env("WATCHDOG_USEC", "600000")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut msgs: Vec<String> = Vec::new();
+    let mut wd_pings = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline && wd_pings < 2 {
+        match notify_sock.recv(&mut buf) {
+            Ok(n) => {
+                let s = String::from_utf8_lossy(&buf[..n]).to_string();
+                if s.lines().any(|l| l == "WATCHDOG=1") {
+                    wd_pings += 1;
+                }
+                msgs.push(s);
+            }
+            Err(_) => {}
+        }
+    }
+
+    let doc = read_status(&runtime, instance_id).expect("status.json written during standby");
+    let rec = doc.recorder.as_ref().expect("recorder section present");
+    assert_eq!(rec.state, RecorderState::Standby);
+    assert_eq!(rec.reason, Some(RecorderStatusReason::NoConfig));
+    assert_eq!(rec.segments_promoted, 0);
+
+    child.send_sigterm();
+    let exit = child
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("standby process exits promptly on SIGTERM");
+    assert_eq!(exit.code(), Some(0));
+
+    assert!(
+        msgs.iter().any(|m| m.contains("READY=1")),
+        "expected READY=1 on NOTIFY_SOCKET; got {msgs:?}"
+    );
+    assert!(
+        wd_pings >= 2,
+        "R11.4: expected at least 2 WATCHDOG=1 pings while idling in standby without recording; got {wd_pings} in {msgs:?}"
+    );
+}
