@@ -30,6 +30,7 @@ export interface SpeciesName {
   id: string;
   common_name: string;
   scientific_name: string;
+  category?: Schemas["SpeciesCategory"];
 }
 
 const speciesCache = new Map<string, SpeciesName>();
@@ -45,6 +46,7 @@ export function rememberSpecies(items: readonly SpeciesName[], locale: string): 
       id: item.id,
       common_name: item.common_name,
       scientific_name: item.scientific_name,
+      category: item.category,
     });
   }
 }
@@ -70,6 +72,7 @@ export async function resolveSpeciesName(
     id: result.data.id,
     common_name: result.data.common_name,
     scientific_name: result.data.scientific_name,
+    category: result.data.category,
   };
   speciesCache.set(cacheKey(locale, id), entry);
   return entry;

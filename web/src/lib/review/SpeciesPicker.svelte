@@ -119,6 +119,7 @@ function pick(species: Schemas["Species"]): void {
     id: species.id,
     common_name: species.common_name,
     scientific_name: species.scientific_name,
+    category: species.category,
   };
   rememberSpecies([entry], i18n.locale);
   selectedId = species.id;

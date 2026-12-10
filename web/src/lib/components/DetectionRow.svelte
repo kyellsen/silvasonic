@@ -13,6 +13,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ReviewBadge from "#lib/review/ReviewBadge.svelte";
+import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
@@ -22,6 +23,7 @@ let {
   detection,
   scientific = false,
   picture = true,
+  soundClass = false,
 }: {
   detection: Schemas["Detection"];
   /**
@@ -31,6 +33,8 @@ let {
   scientific?: boolean;
   /** Shows the species' picture; off where every row is of one species. */
   picture?: boolean;
+  /** True when the row is known to belong to a sound-class group (keeps one-name labels upright). */
+  soundClass?: boolean;
 } = $props();
 
 /** Within a day the time is enough; a longer range needs the date. */
@@ -43,7 +47,13 @@ let when = $derived(
 );
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let selected = $derived(selection.key === `detection:${detection.id}`);
-let name = $derived(speciesDisplayName(detection));
+let name = $derived(
+  speciesDisplayName({
+    ...detection,
+    category: cachedSpeciesName(detection.species_id, i18n.locale)?.category,
+    soundClass,
+  }),
+);
 </script>
 
 <button

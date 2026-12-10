@@ -19,6 +19,7 @@ import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import DetectionReviewPanel from "#lib/review/DetectionReviewPanel.svelte";
+import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
 import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
@@ -32,7 +33,12 @@ let started = $derived(new Date(detection.started_at));
 let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
-let name = $derived(speciesDisplayName(detection));
+let name = $derived(
+  speciesDisplayName({
+    ...detection,
+    category: cachedSpeciesName(detection.species_id, i18n.locale)?.category,
+  }),
+);
 
 function play(): void {
   if (!detection.clip_url) return;
