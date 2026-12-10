@@ -89,3 +89,8 @@ class ApiSettings(BaseSettings):
     #: Seconds between the comment lines that keep an idle log stream open
     #: through proxies.
     API_LOG_HEARTBEAT_S: float = Field(default=15.0, gt=0, le=60)
+
+    #: Path to the station's unique setup code file (mode 0600, ADR-0034 §5.1).
+    #: Created by the installer or ``python -m silvasonic.api.setup_code`` and
+    #: deleted once the first administrator claims the station.
+    API_SETUP_CODE_PATH: Path | None = None
