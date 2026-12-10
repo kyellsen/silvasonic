@@ -379,6 +379,22 @@ class TestApiTokensAndScopes:
             assert principal.owner_type == "station"
             assert principal.role == "viewer"
 
+    @pytest.mark.parametrize("bad_role", ["public", "superuser", ""])
+    async def test_create_personal_token_rejects_non_assignable_role_with_422(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        bad_role: str,
+    ) -> None:
+        """Non-assignable roles such as 'public' raise 422 before hitting SQLite CHECK (F6)."""
+        _, _, writers = db_pair
+        admin = await _add_user(writers, username="role-adm", password="fake-role-pass-1234")
+
+        async with write(writers) as db:
+            with pytest.raises(ApiError) as exc:
+                create_personal_token(db, admin, name="bad", role=bad_role, now=T0)
+            assert exc.value.status == 422
+            assert exc.value.code == "validation_failed"
+
 
 @pytest.mark.integration
 class TestPasswordChangeAndResetAtomicity:
