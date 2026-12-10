@@ -231,6 +231,7 @@ class TestNativeServiceContext:
         monkeypatch.delenv("SILVASONIC_RELEASE_VERSION", raising=False)
 
         instance = f"native-{uuid.uuid4().hex[:6]}"
+        status_file = tmp_path / instance / "status.json"
         ctx = ServiceContext(
             service_name="controller",
             service_port=_free_tcp_port(),
@@ -238,12 +239,22 @@ class TestNativeServiceContext:
             redis_url="",
             heartbeat_interval=10.0,
         )
-        await ctx.setup()
+        from silvasonic.core import sd_notify
+
+        status_existed_at_ready: list[bool] = []
+        real_ready = sd_notify.ready
+
+        def spy_ready() -> bool:
+            status_existed_at_ready.append(status_file.is_file())
+            return real_ready()
+
+        with patch("silvasonic.core.service_context.sd_notify.ready", side_effect=spy_ready):
+            await ctx.setup()
         try:
-            # First datagram is READY=1, and status.json is already written on disk.
+            # First datagram is READY=1, and status.json was ALREADY on disk before READY=1 fired.
+            assert status_existed_at_ready == [True]
             first = await _wait_for_datagram(server)
             assert first == b"READY=1"
-            status_file = tmp_path / instance / "status.json"
             assert status_file.is_file()
             raw = json.loads(status_file.read_text(encoding="utf-8"))
             assert "version" not in raw

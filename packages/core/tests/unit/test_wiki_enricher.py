@@ -163,6 +163,7 @@ class FakeDatabase:
         self.row = row
         self.open = False
         self.selects: list[Any] = []
+        self.select_sqls: list[str] = []
         self.writes: list[Any] = []
 
     @asynccontextmanager
@@ -174,7 +175,9 @@ class FakeDatabase:
 
         async def execute(stmt: Any) -> Any:
             if stmt.is_select:
-                self.selects.append(stmt.compile().params)
+                compiled = stmt.compile()
+                self.selects.append(compiled.params)
+                self.select_sqls.append(str(compiled))
                 return lookup
             self.writes.append(stmt.compile().params)
             return MagicMock()
@@ -1521,6 +1524,11 @@ class TestDirectDbLookupWithoutSpeciesIdOf:
             result = await enrich_if_needed(BLACKBIRD, tmp_path, analyzer="birdnet")
 
         (select_params,) = db.selects
+        (select_sql,) = db.select_sqls
+        where_clause = select_sql.split("WHERE", 1)[1]
+        assert "species.analyzer =" in where_clause
+        assert "species.label =" in where_clause
+        assert "species.scientific_name" not in where_clause
         assert sorted(select_params.values()) == [BLACKBIRD, "birdnet"]
         assert fetch.await_count == 2
         assert result.image_path == "wiki/img/turdus-merula.jpg"
@@ -1543,6 +1551,10 @@ class TestDirectDbLookupWithoutSpeciesIdOf:
             )
 
         (select_params,) = db.selects
+        (select_sql,) = db.select_sqls
+        where_clause = select_sql.split("WHERE", 1)[1]
+        assert "species.analyzer =" in where_clause
+        assert "species.id =" in where_clause
         assert sorted(select_params.values()) == ["bats", "pipistrellus-pipistrellus"]
         assert fetch.await_count == 2
         assert result.image_path == "wiki/img/pipistrellus-pipistrellus.jpg"

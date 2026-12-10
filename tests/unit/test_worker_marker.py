@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import io
 import os
 import subprocess
 import sys
@@ -77,8 +78,28 @@ class TestPresenceOnlySemantics:
         marker = tmp_path / "birdnet.enabled"
         marker.write_bytes(content)
 
-        with patch.object(builtins, "open", side_effect=AssertionError("must never open marker")):
+        # Patch builtins.open, io.open, os.open, and Path.open so neither open()
+        # nor Path.read_bytes()/read_text() can open the marker undetected (L2).
+        fail = AssertionError("must never open marker")
+        with (
+            patch.object(builtins, "open", side_effect=fail),
+            patch.object(io, "open", side_effect=fail),
+            patch.object(os, "open", side_effect=fail),
+            patch.object(Path, "open", side_effect=fail),
+        ):
             assert is_marker_present(marker) is True
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can open mode 0o000 files")
+    def test_unreadable_existing_file_is_still_present(self, tmp_path: Path) -> None:
+        from silvasonic.core.worker_marker import is_marker_present
+
+        marker = tmp_path / "bats.enabled"
+        marker.write_bytes(b"unreadable")
+        marker.chmod(0o000)
+        try:
+            assert is_marker_present(marker) is True
+        finally:
+            marker.chmod(0o600)
 
 
 @pytest.mark.unit

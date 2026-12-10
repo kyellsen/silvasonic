@@ -532,14 +532,17 @@ class TestMarkerGatedLifecycle:
         runtime_dir.mkdir()
         monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
         monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
-        monkeypatch.setenv("WATCHDOG_USEC", "60000")
+        monkeypatch.setenv("WATCHDOG_USEC", "40000")
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
 
         svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        # Shorter than the idle wait so dropping wait_for_marker(..., on_tick=health.touch)
+        # causes is_live() to expire before shutdown (L2).
+        svc.health._liveness_timeout = 0.05
         events: list[str] = []
 
         async def stop_after_idle() -> None:
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.16)
             svc._shutdown_event.set()
 
         with (

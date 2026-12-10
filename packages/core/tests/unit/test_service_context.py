@@ -706,3 +706,85 @@ class TestServiceContextNativeMode:
 
         warned_events = [call.args[0] for call in mock_logger.warning.call_args_list]
         assert "sd_notify_ready_failed" not in warned_events
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_initial_status_file_is_written_before_sd_notify_ready(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """READY=1 is emitted only after the initial status.json is already on disk (L2)."""
+        from silvasonic.core.runtime_status import StatusFileWriter
+
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path))
+
+        status_file = tmp_path / "controller" / "status.json"
+        order: list[str] = []
+        status_existed_at_ready: list[bool] = []
+        orig_write = StatusFileWriter.write
+
+        def spy_write(self_writer: StatusFileWriter, payload: str) -> bool:
+            written = orig_write(self_writer, payload)
+            order.append("STATUS_WRITE")
+            return written
+
+        def spy_ready() -> bool:
+            status_existed_at_ready.append(status_file.is_file())
+            order.append("READY")
+            return True
+
+        with (
+            patch.object(StatusFileWriter, "write", spy_write),
+            patch("silvasonic.core.service_context.sd_notify.ready", side_effect=spy_ready),
+        ):
+            ctx = ServiceContext(
+                service_name="controller",
+                service_port=9100,
+                instance_id="controller",
+                redis_url="",
+                heartbeat_interval=10.0,
+            )
+            await ctx.setup()
+            await ctx.teardown()
+
+        assert status_existed_at_ready == [True]
+        assert order[:2] == ["STATUS_WRITE", "READY"]
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_watchdog_interval_capped_by_heartbeat_interval(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Watchdog uses min(WATCHDOG_USEC/2, heartbeat_interval), not WATCHDOG_USEC/2 alone."""
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        # half_watchdog_s = 30.0 s, far larger than heartbeat_interval = 0.03 s.
+        monkeypatch.setenv("WATCHDOG_USEC", "60000000")
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        ticks: list[str] = []
+        with patch(
+            "silvasonic.core.service_context.sd_notify.watchdog",
+            side_effect=lambda: ticks.append("WATCHDOG") or True,
+        ):
+            ctx = ServiceContext(
+                service_name="controller",
+                service_port=9100,
+                redis_url="",
+                heartbeat_interval=0.03,
+            )
+            await ctx.setup()
+            try:
+                await asyncio.sleep(0.14)
+            finally:
+                await ctx.teardown()
+
+        assert len(ticks) >= 2
