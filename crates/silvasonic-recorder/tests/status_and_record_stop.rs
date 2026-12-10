@@ -70,6 +70,66 @@ fn start_count_persists_across_restarts_and_requires_existing_runtime_root() {
     assert!(bump_start_count(&runtime, "../escape").is_err());
 }
 
+fn assert_status_invariants(doc: &silvasonic_recorder::contracts::ServiceStatusDoc) {
+    let rec = doc.recorder.as_ref().expect("recorder block required");
+
+    // Invariant 1: activity matches recorder.state
+    assert_eq!(doc.activity, rec.state.as_str());
+
+    // Invariant 2: health.live == (state != stopped)
+    let live = doc.health["live"].as_bool().unwrap();
+    assert_eq!(live, rec.state != RecorderState::Stopped);
+
+    // Invariant 3: meta.recording.active == (state == recording), NO forbidden keys,
+    // and RecordingStats counters never tear across locks (not_durable <= segments_promoted,
+    // last_segment_at.is_some() ==> segments_promoted >= 1).
+    let rec_meta = doc.meta["recording"].as_object().unwrap();
+    assert_eq!(
+        rec_meta["active"].as_bool().unwrap(),
+        rec.state == RecorderState::Recording
+    );
+    let promoted = rec_meta["segments_promoted"].as_u64().unwrap();
+    let not_durable = rec_meta["not_durable_promotions"].as_u64().unwrap();
+    assert_eq!(promoted, rec.segments_promoted);
+    assert!(
+        not_durable <= promoted,
+        "torn RecordingStats snapshot: not_durable_promotions ({not_durable}) > segments_promoted ({promoted})"
+    );
+    if rec.last_segment_at.is_some() {
+        assert!(
+            promoted >= 1,
+            "torn StatusTracker/RecordingStats snapshot: last_segment_at={:?} while segments_promoted=0",
+            rec.last_segment_at
+        );
+    }
+    for key in rec_meta.keys() {
+        assert!(!key.starts_with("watchdog_"), "forbidden key {key}");
+        assert_ne!(key, "oom_score_adj", "forbidden key oom_score_adj");
+    }
+
+    // Invariant 4: state-specific consistency (never mixed!)
+    match rec.state {
+        RecorderState::Standby => {
+            let reason = rec.reason.expect("standby must carry reason");
+            if reason == RecorderStatusReason::NoConfig {
+                assert!(rec.config_revision.is_none());
+                assert_eq!(doc.health["status"].as_str(), Some("ok"));
+            } else {
+                assert_eq!(doc.health["status"].as_str(), Some("error"));
+            }
+        }
+        RecorderState::Recording => {
+            assert!(rec.config_revision.is_some());
+            assert!(rec.profile_slug.is_some());
+            assert_eq!(doc.health["status"].as_str(), Some("ok"));
+        }
+        RecorderState::Stopped => {
+            assert!(rec.reason.is_some());
+            assert!(!live);
+        }
+    }
+}
+
 #[test]
 fn a4_concurrent_state_flipper_never_produces_mixed_status_document() {
     let tmp = tempfile::tempdir().unwrap();
@@ -78,106 +138,97 @@ fn a4_concurrent_state_flipper_never_produces_mixed_status_document() {
     let start_count = bump_start_count(&runtime, id).unwrap();
 
     let tracker = StatusTracker::new(id.to_string(), start_count);
-    let stats = Arc::new(RecordingStats::new(60.0, 60.0));
+    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
     tracker.set_standby(RecorderStatusReason::NoConfig, None, None);
 
-    // Write initial document before starting reader
+    // Write initial document before starting concurrent threads
     let initial = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
     write_status_doc(&runtime, &initial).unwrap();
 
     let done = Arc::new(AtomicBool::new(false));
-    let t_flip = Arc::clone(&tracker);
-    let s_flip = Arc::clone(&stats);
-    let r_flip = runtime.clone();
-    let d_flip = Arc::clone(&done);
+    let barrier = Arc::new(std::sync::Barrier::new(3));
 
-    // Fixed iteration count, zero sleeps (A-4).
-    let flipper = thread::spawn(move || {
-        for i in 0u64..250 {
+    // Thread 1 (Mutator): rapidly flips StatusTracker state and records non-durable promotions
+    // concurrently while Thread 2 builds snapshots (fixed iteration count, zero sleeps, A-4).
+    let t_mut = Arc::clone(&tracker);
+    let s_mut = Arc::clone(&stats);
+    let d_mut = Arc::clone(&done);
+    let b_mut = Arc::clone(&barrier);
+    let mutator = thread::spawn(move || {
+        b_mut.wait();
+        for i in 0u64..8_000 {
             match i % 5 {
-                0 => t_flip.set_standby(RecorderStatusReason::NoConfig, None, None),
-                1 => t_flip.set_recording(sample_cfg_meta(3)),
-                2 => {
-                    t_flip.set_recording(sample_cfg_meta(3));
-                    t_flip.set_recording_config_rejected("bad field".to_string());
+                0 => t_mut.set_standby(RecorderStatusReason::NoConfig, None, None),
+                1 => {
+                    t_mut.set_recording(sample_cfg_meta(3));
+                    s_mut.record_promotion("raw", "seg.flac", 1024, 0.01, false);
+                    t_mut.record_segment_promoted(Some("2027-01-01T06:30:00Z".to_string()));
                 }
-                3 => t_flip.set_standby(
+                2 => {
+                    t_mut.set_recording(sample_cfg_meta(3));
+                    t_mut.set_recording_config_rejected("bad field".to_string());
+                }
+                3 => t_mut.set_standby(
                     RecorderStatusReason::DeviceMissing,
                     Some("unplugged".to_string()),
                     Some(sample_cfg_meta(3)),
                 ),
-                _ => t_flip.set_stopped(
+                _ => t_mut.set_stopped(
                     RecorderStatusReason::Signal,
                     Some("Received SIGTERM".to_string()),
                 ),
             }
-            let doc = t_flip.build_status_doc(
-                &s_flip,
-                json!({"num_threads": 2}),
-                1_798_785_000.0 + i as f64,
+        }
+        d_mut.store(true, Ordering::Release);
+    });
+
+    // Thread 2 (Builder/Writer): concurrently snapshots StatusTracker + RecordingStats and writes status.json.
+    let t_bld = Arc::clone(&tracker);
+    let s_bld = Arc::clone(&stats);
+    let r_bld = runtime.clone();
+    let d_bld = Arc::clone(&done);
+    let b_bld = Arc::clone(&barrier);
+    let builder = thread::spawn(move || {
+        b_bld.wait();
+        let mut built = 0u64;
+        while !d_bld.load(Ordering::Acquire) || built < 1_000 {
+            let doc = t_bld.build_status_doc(
+                &s_bld,
+                json!({"num_threads": 3}),
+                1_798_785_000.0 + built as f64,
                 true,
                 None,
             );
-            write_status_doc(&r_flip, &doc).unwrap();
+            assert_status_invariants(&doc);
+            if built % 8 == 0 {
+                write_status_doc(&r_bld, &doc).unwrap();
+            }
+            built += 1;
+            if built >= 20_000 && d_bld.load(Ordering::Acquire) {
+                break;
+            }
         }
-        d_flip.store(true, Ordering::Release);
+        built
     });
 
+    // Thread 3 (Disk Reader): concurrently parses status.json from disk.
     let status_path = runtime.join(id).join("status.json");
+    barrier.wait();
     let mut verified_reads = 0usize;
     while !done.load(Ordering::Acquire) || verified_reads < 200 {
         let raw = fs::read_to_string(&status_path).unwrap();
         let doc = parse_service_status(&raw)
             .unwrap_or_else(|e| panic!("corrupt status.json read #{verified_reads}: {e}\n{raw}"));
-        let rec = doc.recorder.as_ref().expect("recorder block required");
-
-        // Invariant 1: activity matches recorder.state
-        assert_eq!(doc.activity, rec.state.as_str());
-
-        // Invariant 2: health.live == (state != stopped)
-        let live = doc.health["live"].as_bool().unwrap();
-        assert_eq!(live, rec.state != RecorderState::Stopped);
-
-        // Invariant 3: meta.recording.active == (state == recording), and NO forbidden keys
-        let rec_meta = doc.meta["recording"].as_object().unwrap();
-        assert_eq!(
-            rec_meta["active"].as_bool().unwrap(),
-            rec.state == RecorderState::Recording
-        );
-        for key in rec_meta.keys() {
-            assert!(!key.starts_with("watchdog_"), "forbidden key {key}");
-            assert_ne!(key, "oom_score_adj", "forbidden key oom_score_adj");
-        }
-
-        // Invariant 4: state-specific consistency (never mixed!)
-        match rec.state {
-            RecorderState::Standby => {
-                let reason = rec.reason.expect("standby must carry reason");
-                if reason == RecorderStatusReason::NoConfig {
-                    assert!(rec.config_revision.is_none());
-                    assert_eq!(doc.health["status"].as_str(), Some("ok"));
-                } else {
-                    assert_eq!(doc.health["status"].as_str(), Some("error"));
-                }
-            }
-            RecorderState::Recording => {
-                assert!(rec.config_revision.is_some());
-                assert!(rec.profile_slug.is_some());
-                assert_eq!(doc.health["status"].as_str(), Some("ok"));
-            }
-            RecorderState::Stopped => {
-                assert!(rec.reason.is_some());
-                assert!(!live);
-            }
-        }
-
+        assert_status_invariants(&doc);
         verified_reads += 1;
         if verified_reads >= 500 && done.load(Ordering::Acquire) {
             break;
         }
     }
 
-    flipper.join().unwrap();
+    mutator.join().unwrap();
+    let built_count = builder.join().unwrap();
+    assert!(built_count >= 1_000);
     assert!(verified_reads >= 200);
 }
 
@@ -322,6 +373,133 @@ fn record_stop_maps_every_systemd_result_and_preserves_same_start_stopped_status
         s2_doc.recorder.as_ref().unwrap().reason,
         Some(RecorderStatusReason::Stall)
     );
+}
+
+#[test]
+fn finding8_record_stop_reports_early_startup_crash_after_clean_stop_and_on_first_boot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path();
+
+    // Case A: First boot dies before bump_start_count -> record-stop persists start_count=1
+    // so the next real start gets start_count=2 instead of reusing 1.
+    let id_boot = "0869-0389-00000000B007";
+    let wrote_boot = record_stop(runtime, id_boot, "exit-code", "exited", "127", None).unwrap();
+    assert!(wrote_boot);
+    assert_eq!(
+        read_start_count(runtime, id_boot),
+        1,
+        "early crash on first boot must persist start_count=1"
+    );
+    let boot_doc = parse_service_status(
+        &fs::read_to_string(runtime.join(id_boot).join("status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boot_doc.recorder.as_ref().unwrap().start_count, 1);
+    assert_eq!(
+        boot_doc.recorder.as_ref().unwrap().reason,
+        Some(RecorderStatusReason::Crashed)
+    );
+
+    // Case B: Run #1 stopped cleanly (start_count=1, reason=signal), then Run #2 dies BEFORE
+    // bump_start_count with oom-kill -> record-stop must NOT leave status stuck on signal!
+    let id = "0869-0389-00000000F8F8";
+    let sc1 = bump_start_count(runtime, id).unwrap();
+    assert_eq!(sc1, 1);
+    let tracker = StatusTracker::new(id.to_string(), sc1);
+    let stats = RecordingStats::new(0.0, 3600.0);
+    tracker.set_stopped(
+        RecorderStatusReason::Signal,
+        Some("Received termination signal".to_string()),
+    );
+    let clean_doc = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
+    write_status_doc(runtime, &clean_doc).unwrap();
+
+    // Same clean exit calling record-stop with SERVICE_RESULT=success stays untouched.
+    assert!(
+        !record_stop(runtime, id, "success", "exited", "0", None).unwrap(),
+        "clean success record-stop must preserve process-written stopped(signal)"
+    );
+
+    // Next start crashes before bump_start_count (oom-kill) -> must bump start_count and report crashed.
+    let wrote_crash = record_stop(runtime, id, "oom-kill", "killed", "9", None).unwrap();
+    assert!(
+        wrote_crash,
+        "early startup crash after clean stop must NOT be masked by prior start_count"
+    );
+    let after =
+        parse_service_status(&fs::read_to_string(runtime.join(id).join("status.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        after.recorder.as_ref().unwrap().reason,
+        Some(RecorderStatusReason::Crashed)
+    );
+    assert_eq!(after.recorder.as_ref().unwrap().start_count, 2);
+    assert_eq!(read_start_count(runtime, id), 2);
+
+    // Case C: Under systemd, a distinct INVOCATION_ID proves a new start died before
+    // bump_start_count even when the prior start ended in a failure (e.g. stall -> oom-kill).
+    let bin = env!("CARGO_BIN_EXE_silvasonic-recorder");
+    let id_inv = "0869-0389-000000001122";
+    let sc_inv1 = bump_start_count(runtime, id_inv).unwrap();
+    let t_inv = StatusTracker::new(id_inv.to_string(), sc_inv1);
+    t_inv.set_stopped(RecorderStatusReason::Stall, Some("prior stall".to_string()));
+    write_status_doc(
+        runtime,
+        &t_inv.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None),
+    )
+    .unwrap();
+    fs::write(runtime.join(id_inv).join("invocation_id"), "inv-run-001\n").unwrap();
+
+    // Same INVOCATION_ID must NOT overwrite the process-written stopped(stall).
+    let same_out = std::process::Command::new(bin)
+        .args([
+            "record-stop",
+            "--instance",
+            id_inv,
+            "--runtime-path",
+            runtime.to_str().unwrap(),
+        ])
+        .env("SERVICE_RESULT", "oom-kill")
+        .env("EXIT_CODE", "killed")
+        .env("EXIT_STATUS", "9")
+        .env("INVOCATION_ID", "inv-run-001")
+        .output()
+        .unwrap();
+    assert!(same_out.status.success());
+    let still_stall = parse_service_status(
+        &fs::read_to_string(runtime.join(id_inv).join("status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        still_stall.recorder.as_ref().unwrap().reason,
+        Some(RecorderStatusReason::Stall)
+    );
+
+    // New INVOCATION_ID dying early must bump start_count and overwrite with crashed.
+    let next_out = std::process::Command::new(bin)
+        .args([
+            "record-stop",
+            "--instance",
+            id_inv,
+            "--runtime-path",
+            runtime.to_str().unwrap(),
+        ])
+        .env("SERVICE_RESULT", "oom-kill")
+        .env("EXIT_CODE", "killed")
+        .env("EXIT_STATUS", "9")
+        .env("INVOCATION_ID", "inv-run-002")
+        .output()
+        .unwrap();
+    assert!(next_out.status.success());
+    let after_inv2 = parse_service_status(
+        &fs::read_to_string(runtime.join(id_inv).join("status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_inv2.recorder.as_ref().unwrap().reason,
+        Some(RecorderStatusReason::Crashed)
+    );
+    assert_eq!(after_inv2.recorder.as_ref().unwrap().start_count, 2);
 }
 
 #[test]
