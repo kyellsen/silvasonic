@@ -1,0 +1,99 @@
+"""Unit tests for setup code generation, file permissions, CLI and no-log guarantee (R2, B1-F1)."""
+
+from __future__ import annotations
+
+import logging
+import math
+import stat
+from pathlib import Path
+
+import pytest
+import structlog.testing
+from silvasonic.api import setup_code as setup_code_cli
+from silvasonic.api.auth.setup import (
+    SETUP_CODE_ALPHABET,
+    SETUP_CODE_LENGTH,
+    SetupCodeExistsError,
+    create_setup_code_file,
+    generate_setup_code,
+    normalize_setup_code,
+)
+from silvasonic.api.settings import ApiSettings
+
+
+@pytest.mark.unit
+class TestSetupCodeGenerationAndFile:
+    """Setup code entropy, 0600 exclusive file creation, never overwritten, never logged (R2)."""
+
+    def test_generated_code_has_about_100_bits_of_entropy(self) -> None:
+        """20 symbols from a 32-char alphabet provide exactly 100 bits of entropy."""
+        code = generate_setup_code()
+        raw_symbols = normalize_setup_code(code)
+        assert len(raw_symbols) == SETUP_CODE_LENGTH
+        assert set(raw_symbols) <= set(SETUP_CODE_ALPHABET)
+        bits = len(raw_symbols) * math.log2(len(SETUP_CODE_ALPHABET))
+        assert bits >= 100.0
+        # Two consecutive codes must never collide.
+        assert code != generate_setup_code()
+
+    def test_create_setup_code_file_sets_0600_never_overwrites_and_never_logs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """File is created exclusively with mode 0600, never overwritten, and never logged."""
+        target = tmp_path / "auth" / "setup.code"
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            structlog.testing.capture_logs() as captured,
+        ):
+            created = create_setup_code_file(target)
+
+        assert target.is_file()
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        assert target.read_text(encoding="utf-8").strip() == created
+
+        # Must never appear in any structlog or stdlib log record (raw or normalized).
+        normalized = normalize_setup_code(created)
+        for event in captured:
+            rendered = repr(event)
+            assert created not in rendered
+            assert normalized not in rendered
+        assert created not in caplog.text
+        assert normalized not in caplog.text
+
+        # Second call MUST refuse rather than overwrite.
+        with pytest.raises(SetupCodeExistsError):
+            create_setup_code_file(target)
+        assert target.read_text(encoding="utf-8").strip() == created
+
+    def test_cli_creates_once_from_setting_or_flag_and_never_overwrites(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """CLI entry point reads API_SETUP_CODE_PATH or --path and enforces no-overwrite."""
+        target = tmp_path / "setup.code"
+        monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", str(target))
+        assert target == ApiSettings().API_SETUP_CODE_PATH
+
+        with structlog.testing.capture_logs() as captured:
+            exit_code = setup_code_cli.main([])
+        assert exit_code == setup_code_cli.EXIT_OK
+        out = capsys.readouterr().out.strip()
+        assert out == target.read_text(encoding="utf-8").strip()
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        for event in captured:
+            assert out not in repr(event)
+
+        # Running again without --if-missing fails with EXIT_EXISTS and keeps content.
+        exit_again = setup_code_cli.main(["--path", str(target)])
+        assert exit_again == setup_code_cli.EXIT_EXISTS
+        assert target.read_text(encoding="utf-8").strip() == out
+
+        # Running with --if-missing succeeds idempotently without overwriting or re-printing secret.
+        capsys.readouterr()
+        exit_idempotent = setup_code_cli.main(["--path", str(target), "--if-missing"])
+        assert exit_idempotent == setup_code_cli.EXIT_OK
+        assert out not in capsys.readouterr().out
+        assert target.read_text(encoding="utf-8").strip() == out
