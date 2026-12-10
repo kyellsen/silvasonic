@@ -2,7 +2,7 @@
 
 > **Status:** Superseded by [ADR-0042](0042-native-units-rust-first.md) for stations • **Date:** 2026-02-17
 >
-> Station services no longer run as Controller-managed Podman containers; udev starts Recorder units and the reduced Controller manages configuration files and worker units through systemd under [ADR-0042](0042-native-units-rust-first.md).
+> Station services no longer run as Controller-managed Podman containers; udev starts Recorder units and the reduced Controller writes configuration and desired-state files applied by a root path-triggered systemd oneshot under [ADR-0042](0042-native-units-rust-first.md).
 
 > **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
 
