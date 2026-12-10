@@ -58,6 +58,28 @@ impl ChildGuard {
             }
         }
     }
+
+    /// Reap child via `wait4` within `timeout`, returning `(exit_code, ru_maxrss_kib)`.
+    fn wait_with_max_rss_kib(&mut self, timeout: Duration) -> Option<(i32, u64)> {
+        let pid = self.0.as_ref()?.id() as libc::pid_t;
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            let ret = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+            if ret == pid {
+                let _ = self.0.take();
+                let code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
+                return Some((code, usage.ru_maxrss.max(0) as u64));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
 }
 
 impl Drop for ChildGuard {
@@ -5096,5 +5118,212 @@ fn l2_failed_sync_file_is_not_synced_again_after_replug_in_same_process() {
     assert!(
         v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
         "L2: verify after fresh restart must pass with 0 unjournaled files: {v:#?}"
+    );
+}
+
+fn read_last_journal_line(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let tail = len.min(4096);
+    f.seek(SeekFrom::Start(len - tail)).ok()?;
+    let mut buf = Vec::with_capacity(tail as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let s = String::from_utf8_lossy(&buf);
+    s.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::to_string)
+}
+
+#[test]
+fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
+    use silvasonic_recorder::clock::now_utc_parts;
+    use silvasonic_recorder::contracts::{format_unix_secs_utc_date, parse_segment_journal_entry};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use std::io::{BufWriter, Write};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    let id = "0869-0389-00000000M3MM";
+    let serial = "00000000M3MM";
+    let ws_name = "m3-long-run-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    let raw_dir = ws.join("data/raw");
+    let journal_dir = ws.join("journal");
+    fs::create_dir_all(&raw_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    fs::create_dir_all(data_root.join("config/recorder")).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    create_fake_usb_card(&sysfs, 0, "1-1.1", "0869", "0389", Some(serial));
+
+    // Populate 18 days of 10 s segments from a prior continuous run (~155,520 segments,
+    // ~91 MB across 18 daily JSONL files). Leave two real FLAC segments unjournaled —
+    // one early hole on Day 0 and one trailing segment on Day 17 — so startup completion
+    // MUST scan across the entire multi-day run and backfill both while keeping peak
+    // anonymous memory bounded far below MemoryHigh=192M / MemoryMax=256M (M3).
+    const DAYS: usize = 18;
+    const SEGS_PER_DAY: usize = 8_640;
+    const PRIOR_RUN_ID: &str = "abcdef01";
+    let (now_secs, _) = now_utc_parts();
+    let today_midnight = now_secs - now_secs.rem_euclid(86_400);
+
+    let missing_day0_seq: u64 = 5;
+    let missing_last_seq: u64 = (DAYS * SEGS_PER_DAY - 1) as u64;
+    let mut day0_journal_path = PathBuf::new();
+    let mut last_journal_path = PathBuf::new();
+    let mut missing_day0_stem = String::new();
+    let mut missing_last_stem = String::new();
+
+    let fake_sha = "ab".repeat(32);
+    let write_real_flac = |path: &Path, started_at: &str| {
+        let mut enc = FlacEncoder::create(
+            path,
+            48_000,
+            1,
+            16,
+            0,
+            4_800,
+            &[
+                ("SILVASONIC_RUN_ID", PRIOR_RUN_ID),
+                ("SILVASONIC_STARTED_AT", started_at),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .expect("create FLAC");
+        enc.write_interleaved(&vec![123i32; 4_800]).unwrap();
+        enc.finish().unwrap();
+    };
+
+    for d in 0..DAYS {
+        let day_midnight = today_midnight - ((DAYS - d) as i64) * 86_400;
+        let day_str = format_unix_secs_utc_date(day_midnight);
+        let jpath = journal_dir.join(format!("segments-{day_str}.jsonl"));
+        if d == 0 {
+            day0_journal_path = jpath.clone();
+        }
+        if d == DAYS - 1 {
+            last_journal_path = jpath.clone();
+        }
+        let mut writer = BufWriter::with_capacity(256 * 1024, fs::File::create(&jpath).unwrap());
+        for i in 0..SEGS_PER_DAY {
+            let seq = (d * SEGS_PER_DAY + i) as u64;
+            let secs_in_day = i * 10;
+            let h = secs_in_day / 3600;
+            let m = (secs_in_day % 3600) / 60;
+            let s = secs_in_day % 60;
+            let stem = format!("{day_str}T{h:02}-{m:02}-{s:02}Z_10s_{PRIOR_RUN_ID}_{seq:08}");
+            let started_at = format!("{day_str}T{h:02}:{m:02}:{s:02}.000000Z");
+            let fname = format!("{stem}.flac");
+            let fpath = raw_dir.join(&fname);
+
+            if seq == missing_day0_seq {
+                missing_day0_stem = stem;
+                write_real_flac(&fpath, &started_at);
+                continue;
+            }
+            if seq == missing_last_seq {
+                missing_last_stem = stem;
+                write_real_flac(&fpath, &started_at);
+                continue;
+            }
+
+            let _ = fs::File::create(&fpath).unwrap();
+            writeln!(
+                writer,
+                r#"{{"v":1,"segment":"{stem}","run_id":"{PRIOR_RUN_ID}","sequence":{seq},"started_at":"{started_at}","clock_synced":true,"frames_lost_before":0,"files":{{"raw":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}},"processed":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}}}}}}"#
+            )
+            .unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "50")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for M3 memory bound test"),
+    );
+
+    let mut day0_done = false;
+    let mut last_done = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    while Instant::now() < deadline {
+        if !day0_done {
+            day0_done = read_last_journal_line(&day0_journal_path)
+                .is_some_and(|line| line.contains(&missing_day0_stem));
+        }
+        if !last_done {
+            last_done = read_last_journal_line(&last_journal_path)
+                .is_some_and(|line| line.contains(&missing_last_stem));
+        }
+        if day0_done && last_done {
+            break;
+        }
+        assert!(
+            proc.try_wait().is_none(),
+            "M3: recorder exited prematurely while scanning 18-day journal"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    proc.send_sigterm();
+    let (exit_code, peak_rss_kib) = proc
+        .wait_with_max_rss_kib(Duration::from_secs(5))
+        .expect("M3: recorder must exit cleanly on SIGTERM");
+    assert_eq!(exit_code, 0);
+    assert!(
+        peak_rss_kib > 0,
+        "M3: kernel wait4 ru_maxrss must be non-zero"
+    );
+
+    assert!(
+        day0_done && last_done,
+        "M3: startup journal completion must backfill both Day 0 ({day0_done}) and Day 17 ({last_done}) within 60 s"
+    );
+    let day0_entry =
+        parse_segment_journal_entry(&read_last_journal_line(&day0_journal_path).unwrap())
+            .expect("Day 0 backfilled line must be valid");
+    assert_eq!(day0_entry.segment, missing_day0_stem);
+    assert_eq!(day0_entry.run_id, PRIOR_RUN_ID);
+    let last_entry =
+        parse_segment_journal_entry(&read_last_journal_line(&last_journal_path).unwrap())
+            .expect("Day 17 backfilled line must be valid");
+    assert_eq!(last_entry.segment, missing_last_stem);
+    assert_eq!(last_entry.run_id, PRIOR_RUN_ID);
+
+    // MemoryHigh=192 MiB, MemoryMax=256 MiB. Bounded streaming startup must stay far below
+    // that regardless of how many days the prior run lasted (< 48 MiB peak RSS).
+    const MAX_RSS_KIB: u64 = 48 * 1024;
+    assert!(
+        peak_rss_kib < MAX_RSS_KIB,
+        "M3: startup memory grew with the length of the 18-day run: peak ru_maxrss = {} MiB ({} KiB), limit = {} MiB",
+        peak_rss_kib / 1024,
+        peak_rss_kib,
+        MAX_RSS_KIB / 1024,
     );
 }
