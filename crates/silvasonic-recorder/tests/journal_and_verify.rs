@@ -1094,3 +1094,60 @@ fn r4_f2_utc_midnight_rollover_completes_previous_day_run_after_new_run_writes_t
     assert_eq!(v.journal_entries_checked, 4);
     assert_eq!(v.unjournaled_files, 0);
 }
+
+#[test]
+fn r4_f4_reconcile_drops_truncated_unterminated_crash_tail_line() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("tail-ws");
+    setup_workspace(&ws);
+
+    let stem0 = "2027-01-01T06-30-00Z_2s_f4f40001_00000000";
+    let fname0 = format!("{stem0}.flac");
+    let p0 = ws.join("data/raw").join(&fname0);
+    write_valid_flac(&p0, 48_000, 1, 96_000, "2027-01-01T06:30:00Z");
+    let jpath = append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "f4f40001".to_string(),
+            sequence: 0,
+            started_at: "2027-01-01T06:30:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p0, 48_000, 1, 96_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    // Simulate a power cut leaving an unterminated partial JSON fragment at EOF (no trailing \n).
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(br#"{"v":1,"segment":"2027-01-01T06-30-02Z_2s_f4f40001_00000001","run_id":"#)
+            .unwrap();
+    }
+
+    // Simulate in-place A-1 repair changing stem0's frame count/size/SHA-256 on disk.
+    write_valid_flac(&p0, 48_000, 1, 80_000, "2027-01-01T06:30:00Z");
+    reconcile_journal_for_segment(&ws, &fname0).unwrap();
+
+    let after = fs::read_to_string(&jpath).unwrap();
+    let lines: Vec<&str> = after.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "Finding 4: reconcile must drop unterminated truncated crash tail instead of cementing it with \\n:\n{after}"
+    );
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "Finding 4: verify must pass after reconcile drops truncated tail: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 1);
+}
