@@ -252,10 +252,12 @@ impl StatusTracker {
         uptime_override_s: Option<f64>,
         last_promoted_age_override_s: Option<Option<f64>>,
     ) -> ServiceStatusDoc {
-        // Capture the entire mutable status state in one critical section (A-4).
-        let snap = {
+        // Capture the entire mutable status state AND RecordingStats counters atomically in
+        // one critical section (strict lock order: StatusTracker.inner -> RecordingStats.inner, A-4).
+        let (snap, stats_snap) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.clone()
+            let ss = stats.snapshot();
+            (g.clone(), ss)
         };
 
         let uptime_s = uptime_override_s
@@ -265,10 +267,10 @@ impl StatusTracker {
                 .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0)
         });
 
-        let segments_promoted = stats.total_promoted();
-        let overruns = stats.total_overruns();
-        let not_durable = stats.total_not_durable();
-        let short_segments = stats.short_segments_json();
+        let segments_promoted = stats_snap.total_promoted;
+        let overruns = stats_snap.total_overruns;
+        let not_durable = stats_snap.total_not_durable;
+        let short_segments = stats_snap.short_segments_json;
 
         let (healthy, live, component_details) = match snap.state {
             RecorderState::Recording => {
@@ -469,6 +471,32 @@ pub fn bump_start_count(runtime_path: &Path, instance_id: &str) -> Result<u64, S
     Ok(next)
 }
 
+/// Read `<runtime_path>/<instance_id>/invocation_id`, returning `None` if absent or empty.
+pub fn read_invocation_id(runtime_path: &Path, instance_id: &str) -> Option<String> {
+    if !is_valid_instance_id(instance_id) {
+        return None;
+    }
+    let path = runtime_path.join(instance_id).join("invocation_id");
+    fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Atomically persist the current systemd `INVOCATION_ID` for `<instance_id>`.
+pub fn write_invocation_id(
+    runtime_path: &Path,
+    instance_id: &str,
+    invocation_id: &str,
+) -> Result<(), String> {
+    let trimmed = invocation_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let dir = ensure_instance_runtime_dir(runtime_path, instance_id)?;
+    atomic_write_bytes(&dir, "invocation_id", format!("{trimmed}\n").as_bytes())
+}
+
 /// Atomically write `<runtime_path>/<instance_id>/status.json` from a typed `ServiceStatusDoc`.
 pub fn write_status_doc(runtime_path: &Path, doc: &ServiceStatusDoc) -> Result<(), String> {
     let dir = ensure_instance_runtime_dir(runtime_path, &doc.instance_id)?;
@@ -514,9 +542,7 @@ pub fn map_systemd_stop_reason(
 
 /// `ExecStopPost=` subcommand implementation (`silvasonic-recorder record-stop --instance <id>`).
 ///
-/// Writes a `state: stopped` status document if the process did not already record `stopped`
-/// for the current `start_count`. Returns `Ok(true)` if a new `stopped` document was written,
-/// or `Ok(false)` if an existing same-start `stopped` status was left untouched.
+/// Convenience wrapper without an explicit systemd `INVOCATION_ID`.
 pub fn record_stop(
     runtime_path: &Path,
     instance_id: &str,
@@ -525,42 +551,118 @@ pub fn record_stop(
     exit_status: &str,
     version_override: Option<&str>,
 ) -> Result<bool, String> {
+    record_stop_with_invocation(
+        runtime_path,
+        instance_id,
+        service_result,
+        exit_code,
+        exit_status,
+        None,
+        version_override,
+    )
+}
+
+/// `ExecStopPost=` subcommand implementation with optional systemd `INVOCATION_ID` correlation.
+///
+/// Writes a `state: stopped` status document if the process did not already record `stopped`
+/// for the current start. Also detects early startup crashes that died before `bump_start_count`
+/// (first boot `start_count == 0`, distinct `INVOCATION_ID`, or a non-clean failure following a
+/// prior clean `stopped(signal)`), bumping `start_count` so the failure is never masked.
+pub fn record_stop_with_invocation(
+    runtime_path: &Path,
+    instance_id: &str,
+    service_result: &str,
+    exit_code: &str,
+    exit_status: &str,
+    invocation_id: Option<&str>,
+    version_override: Option<&str>,
+) -> Result<bool, String> {
     let dir = ensure_instance_runtime_dir(runtime_path, instance_id)?;
-    let start_count = read_start_count(runtime_path, instance_id).max(1);
+    let raw_sc = read_start_count(runtime_path, instance_id);
+    let recorded_inv = read_invocation_id(runtime_path, instance_id);
+    let current_inv = invocation_id.map(str::trim).filter(|s| !s.is_empty());
 
     let status_path = dir.join("status.json");
     let existing = fs::read_to_string(&status_path)
         .ok()
         .and_then(|raw| parse_service_status(&raw).ok());
 
-    if let Some(ref prev) = existing {
-        if let Some(ref rec) = prev.recorder {
-            if rec.state == RecorderState::Stopped && rec.start_count == start_count {
-                return Ok(false);
+    let (reason, detail) = map_systemd_stop_reason(service_result, exit_code, exit_status);
+
+    let mut new_unrecorded_start = false;
+    let start_count = if raw_sc == 0 {
+        // First boot died before `run` reached `bump_start_count`: persist 1 so next start gets 2.
+        new_unrecorded_start = true;
+        bump_start_count(runtime_path, instance_id)?
+    } else if let Some(inv) = current_inv {
+        if recorded_inv.as_deref() != Some(inv) {
+            // Distinct systemd invocation died before reaching `bump_start_count` / `write_invocation_id`.
+            new_unrecorded_start = true;
+            bump_start_count(runtime_path, instance_id)?
+        } else {
+            raw_sc
+        }
+    } else {
+        // No INVOCATION_ID (e.g. manual invocation): a non-signal crash arriving after a prior
+        // clean `stopped(signal)` at the same start_count indicates a new start crashed early.
+        let crash_after_clean_stop = existing
+            .as_ref()
+            .and_then(|p| p.recorder.as_ref())
+            .is_some_and(|r| {
+                r.state == RecorderState::Stopped
+                    && r.start_count == raw_sc
+                    && r.reason == Some(RecorderStatusReason::Signal)
+                    && reason != RecorderStatusReason::Signal
+            });
+        if crash_after_clean_stop {
+            new_unrecorded_start = true;
+            bump_start_count(runtime_path, instance_id)?
+        } else {
+            raw_sc
+        }
+    };
+
+    if !new_unrecorded_start {
+        if let Some(ref prev) = existing {
+            if let Some(ref rec) = prev.recorder {
+                if rec.state == RecorderState::Stopped && rec.start_count == start_count {
+                    return Ok(false);
+                }
             }
         }
     }
 
-    let (reason, detail) = map_systemd_stop_reason(service_result, exit_code, exit_status);
+    if let Some(inv) = current_inv {
+        let _ = write_invocation_id(runtime_path, instance_id, inv);
+    }
+
     let (secs, micros) = now_utc_parts();
     let now_unix_s = (secs as f64) + (f64::from(micros) / 1_000_000.0);
     let clock_synced = is_clock_synced();
 
-    // Preserve last known counters & config correlation if existing status was for the same start.
-    let same_start_rec = existing
-        .as_ref()
-        .and_then(|p| p.recorder.as_ref())
-        .filter(|r| r.start_count == start_count);
-    let same_start_meta_rec = existing
-        .as_ref()
-        .filter(|p| {
-            p.recorder
-                .as_ref()
-                .is_some_and(|r| r.start_count == start_count)
-        })
-        .and_then(|p| p.meta.get("recording"))
-        .and_then(|v| v.as_object())
-        .cloned();
+    // Preserve last known counters & config correlation ONLY when existing status was for the same start.
+    let same_start_rec = if new_unrecorded_start {
+        None
+    } else {
+        existing
+            .as_ref()
+            .and_then(|p| p.recorder.as_ref())
+            .filter(|r| r.start_count == start_count)
+    };
+    let same_start_meta_rec = if new_unrecorded_start {
+        None
+    } else {
+        existing
+            .as_ref()
+            .filter(|p| {
+                p.recorder
+                    .as_ref()
+                    .is_some_and(|r| r.start_count == start_count)
+            })
+            .and_then(|p| p.meta.get("recording"))
+            .and_then(|v| v.as_object())
+            .cloned()
+    };
 
     let mut recording_meta = same_start_meta_rec.unwrap_or_default();
     recording_meta.insert("engine".to_string(), json!("rust"));
