@@ -8,7 +8,7 @@ use crate::contracts::{
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -325,21 +325,33 @@ fn probe_promoted_file_counted(
     ))
 }
 
-type PriorRunTail = (String, u64, OutputFormatKind);
+type PriorRunTail = (String, OutputFormatKind);
 
-/// Scan a single daily journal file from the bottom up for the last valid complete line whose
-/// `run_id` differs from `exclude_run_id`.
-fn scan_last_prior_run(
+fn journal_date_from_path(jpath: &Path) -> Option<String> {
+    let fname = jpath.file_name()?.to_str()?;
+    let date = fname.strip_prefix("segments-")?.strip_suffix(".jsonl")?;
+    if date.len() == 10 {
+        Some(date.to_string())
+    } else {
+        None
+    }
+}
+
+/// Read all valid complete segment stems from `jpath` and return the last valid complete entry
+/// whose `run_id` differs from `exclude_run_id`.
+fn scan_journal_file_for_prior_run(
     jpath: &Path,
     exclude_run_id: Option<&str>,
     counts: Option<&JournalOpenCounts>,
-) -> Result<Option<PriorRunTail>, String> {
+) -> Result<(BTreeSet<String>, Option<PriorRunTail>), String> {
     if let Some(c) = counts {
         c.record_journal_read();
     }
     let content =
         fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-    for line in complete_journal_lines(&content).into_iter().rev() {
+    let mut stems = BTreeSet::new();
+    let mut last_prior: Option<PriorRunTail> = None;
+    for line in complete_journal_lines(&content) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -347,6 +359,7 @@ fn scan_last_prior_run(
         let Ok(entry) = parse_segment_journal_entry(trimmed) else {
             continue;
         };
+        stems.insert(entry.segment);
         if exclude_run_id == Some(entry.run_id.as_str()) {
             continue;
         }
@@ -354,14 +367,14 @@ fn scan_last_prior_run(
             .ok()
             .and_then(|p| p.extension)
         {
-            return Ok(Some((entry.run_id, entry.sequence, last_ext)));
+            last_prior = Some((entry.run_id, last_ext));
         }
     }
-    Ok(None)
+    Ok((stems, last_prior))
 }
 
 /// Complete missing segment journal lines for **one run only**: the run named by the journal's
-/// last valid complete line (D-1).
+/// last valid complete line (D-1, R5).
 ///
 /// Convenience wrapper around [`complete_last_run_journal_counted`] with no exclusion filter,
 /// stop flag, or open-count seam.
@@ -370,20 +383,21 @@ pub fn complete_last_run_journal(workspace: &Path) -> Result<JournalCompletionRe
 }
 
 /// Complete missing segment journal lines for **one run only**: the run named by the last valid
-/// complete line of the newest daily journal file (D-1).
+/// complete line of the newest daily journal file (D-1, R5).
 ///
-/// Bound (D-1):
+/// Bound (D-1, R5):
 /// - Lists `journal/` at most once and opens the newest `segments-*.jsonl` file (plus at most
 ///   the single immediately preceding daily file if the newest file holds no complete prior-run
-///   line, e.g. after a UTC midnight rollover or a crash mid-write of its first line). Never reads
-///   older daily journal files. If no journal exists yet or neither file has a valid prior-run
-///   line, returns immediately without listing `data/raw/`.
+///   line, e.g. after a UTC midnight rollover or a crash mid-write of its first line). If no
+///   journal exists yet or neither file has a valid prior-run line, returns immediately without
+///   listing `data/raw/`.
 /// - Performs at most one listing of `data/raw/` and compares filenames purely in memory; opens
-///   and hashes **only** the matching candidates (`run_id == last_run_id` and
-///   `sequence > last_sequence`, matching the last line's format),
-///   plus their paired `data/processed/` file if present.
-/// - Never opens files of another run, sequences `<= last_sequence`, or files in a workspace that
-///   has no journal yet.
+///   and hashes **only** promoted files of `last_run_id` matching the last line's format whose
+///   stem is not already present in that UTC day's journal (covering both trailing post-crash
+///   segments and middle holes left by a failed `fsync` that was rescued on restart, R5), plus
+///   their paired `data/processed/` file if present.
+/// - Never opens files of another run, already-journaled segments of `last_run_id`, or files in
+///   a workspace that has no journal yet.
 pub fn complete_last_run_journal_counted(
     workspace: &Path,
     exclude_run_id: Option<&str>,
@@ -393,8 +407,9 @@ pub fn complete_last_run_journal_counted(
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
-    // file if the newest file holds no complete prior-run line) to find the last prior run.
-    let last_prior = {
+    // file if the newest file holds no complete prior-run line) to find the last prior run and
+    // collect all already-journaled stems in the read file(s).
+    let (last_prior, mut known_stems_by_date) = {
         let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
@@ -403,15 +418,25 @@ pub fn complete_last_run_journal_counted(
         let Some(newest_journal) = journal_files.last() else {
             return Ok(report);
         };
-        let mut found = scan_last_prior_run(newest_journal, exclude_run_id, counts)?;
+        let mut by_date: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let (newest_stems, mut found) =
+            scan_journal_file_for_prior_run(newest_journal, exclude_run_id, counts)?;
+        if let Some(date) = journal_date_from_path(newest_journal) {
+            by_date.insert(date, newest_stems);
+        }
         if found.is_none() && journal_files.len() >= 2 {
             let prev_journal = &journal_files[journal_files.len() - 2];
-            found = scan_last_prior_run(prev_journal, exclude_run_id, counts)?;
+            let (prev_stems, prev_found) =
+                scan_journal_file_for_prior_run(prev_journal, exclude_run_id, counts)?;
+            if let Some(date) = journal_date_from_path(prev_journal) {
+                by_date.insert(date, prev_stems);
+            }
+            found = prev_found;
         }
-        found
+        (found, by_date)
     };
 
-    let Some((last_run_id, last_sequence, last_ext)) = last_prior else {
+    let Some((last_run_id, last_ext)) = last_prior else {
         return Ok(report);
     };
 
@@ -441,15 +466,33 @@ pub fn complete_last_run_journal_counted(
         let Ok(parsed) = parse_segment_filename(&fname) else {
             continue;
         };
-        if parsed.run_id != last_run_id
-            || parsed.sequence <= last_sequence
-            || parsed.extension != Some(last_ext)
-        {
+        if parsed.run_id != last_run_id || parsed.extension != Some(last_ext) {
             continue;
         }
         let Ok(stem) = format_segment_stem(&parsed) else {
             continue;
         };
+        let cand_date = match parsed.started_at.get(..10) {
+            Some(d) => d.to_string(),
+            None => continue,
+        };
+        if !known_stems_by_date.contains_key(&cand_date) {
+            let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
+            let stems = if jpath.is_file() {
+                let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let (s, _) = scan_journal_file_for_prior_run(&jpath, exclude_run_id, counts)?;
+                s
+            } else {
+                BTreeSet::new()
+            };
+            known_stems_by_date.insert(cand_date.clone(), stems);
+        }
+        if known_stems_by_date
+            .get(&cand_date)
+            .is_some_and(|stems| stems.contains(&stem))
+        {
+            continue;
+        }
         if !seen_stems.insert(stem.clone()) {
             continue;
         }
