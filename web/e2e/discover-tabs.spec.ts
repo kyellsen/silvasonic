@@ -63,6 +63,52 @@ test("the species heard in the range are cards, animal species only", async ({ p
   await expect(page).toHaveURL(new RegExp(`/discover/species/${animals[0]?.id}\\?range=season$`));
 });
 
+test("species cards show distinct placeholder signs per group and italicize scientific names", async ({
+  page,
+}) => {
+  await playBack(page);
+  await page.goto("/discover/species?range=season");
+  const cards = page.getByTestId("species-card");
+  await expect(cards).toHaveCount(animals.length);
+
+  // Bird and amphibian placeholder pictures use different category icons.
+  const birdCard = cards.filter({ hasText: "Eurasian Blackbird" });
+  const amphibianCard = cards.filter({ hasText: "European Tree Frog" });
+  const birdIcon = await birdCard
+    .getByTestId("species-picture-placeholder")
+    .locator("svg")
+    .getAttribute("class");
+  const amphibianIcon = await amphibianCard
+    .getByTestId("species-picture-placeholder")
+    .locator("svg")
+    .getAttribute("class");
+  expect(birdIcon).toBeTruthy();
+  expect(amphibianIcon).toBeTruthy();
+  expect(birdIcon).not.toBe(amphibianIcon);
+
+  // A species with both names keeps the common name upright and italicizes the scientific name.
+  await expect(birdCard.getByRole("link", { name: "Eurasian Blackbird" })).not.toHaveClass(
+    /\bitalic\b/,
+  );
+  await expect(birdCard.locator(".italic", { hasText: "Turdus merula" })).toBeVisible();
+
+  // A biological species without a common name sets its scientific name once, in italics.
+  const gryllusCard = cards.filter({ hasText: "Gryllus campestris" });
+  await expect(gryllusCard.getByRole("link", { name: "Gryllus campestris" })).toHaveClass(
+    /\bitalic\b/,
+  );
+  expect(((await gryllusCard.textContent()) ?? "").split("Gryllus campestris")).toHaveLength(2);
+
+  // A sound class card stays upright rather than italicized as Latin.
+  await page.goto("/discover/species?range=season&group=environment");
+  const engineLink = page
+    .getByTestId("species-card")
+    .filter({ hasText: "Engine" })
+    .getByRole("link", { name: "Engine" });
+  await expect(engineLink).toBeVisible();
+  await expect(engineLink).not.toHaveClass(/\bitalic\b/);
+});
+
 test("a search and the order narrow the cards on the station and stay in the address", async ({
   page,
 }) => {
