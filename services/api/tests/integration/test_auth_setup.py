@@ -7,10 +7,12 @@ real SQLite database file with recordings (S-3, B1-F2).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -985,3 +987,86 @@ class TestStationClaimAndRace:
             assert (await db.execute(select(AuditLog))).scalars().all() == []
             assert await db.get(SettingsSection, "station") is None
         assert code_path.is_file()
+
+    async def test_fifo_and_symlink_setup_code_paths_fail_non_blocking_as_unreadable(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """A FIFO or symlink setup code path is rejected without blocking as UNREADABLE (L-1)."""
+        db_path, _, writers = db_pair
+        fifo = tmp_path / "fifo.code"
+        os.mkfifo(fifo)
+
+        real_file = tmp_path / "real.code"
+        real_code = create_setup_code_file(real_file)
+        symlink = tmp_path / "symlink.code"
+        symlink.symlink_to(real_file)
+
+        # 1. FIFO must never block get_setup_status, claim_station or recover_admin.
+        outcome: dict[str, object] = {}
+        stop = threading.Event()
+
+        def _probe_fifo() -> None:
+            async def _run() -> None:
+                engine = create_station_engine(db_path)
+                local_writers = async_sessionmaker(engine, expire_on_commit=False)
+                try:
+                    async with local_writers() as local_db:
+                        outcome["status"] = await get_setup_status(local_db, fifo)
+                    if stop.is_set():
+                        return
+                    try:
+                        await claim_station(
+                            local_writers,
+                            setup_code=real_code,
+                            setup_code_path=fifo,
+                            username="owner",
+                            password="fake-fifo-pass-1234",
+                            now=T0,
+                        )
+                    except ApiError as exc:
+                        outcome["claim_error"] = (exc.status, exc.code)
+                    outcome["recover_hash"] = recover_admin._read_setup_code_hash(fifo)
+                finally:
+                    await engine.dispose()
+
+            asyncio.run(_run())
+
+        worker = threading.Thread(target=_probe_fifo, daemon=True)
+        worker.start()
+        worker.join(timeout=0.5)
+        blocked = worker.is_alive()
+        if blocked:
+            stop.set()
+            # Unblock a stuck blocking open(fifo, "r") so the test exits cleanly on red runs.
+            with contextlib.suppress(OSError):
+                unblock_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(unblock_fd)
+            worker.join(timeout=2.0)
+
+        assert not blocked, "Reading a FIFO setup code path blocked instead of failing fast"
+        fifo_status = outcome["status"]
+        assert isinstance(fifo_status, auth_setup.SetupStatus)
+        assert fifo_status.setup_required is True
+        assert fifo_status.code_state is SetupCodeState.UNREADABLE
+        assert outcome["claim_error"] == (503, "setup_code_unavailable")
+        assert outcome["recover_hash"] is None
+
+        # 2. Symlink to a valid setup code file is refused as UNREADABLE (O_NOFOLLOW).
+        async with writers() as db:
+            sym_status = await get_setup_status(db, symlink)
+        assert sym_status.setup_required is True
+        assert sym_status.code_state is SetupCodeState.UNREADABLE
+        with pytest.raises(ApiError) as sym_exc:
+            await claim_station(
+                writers,
+                setup_code=real_code,
+                setup_code_path=symlink,
+                username="owner",
+                password="fake-symlink-pass-1234",
+                now=T0,
+            )
+        assert sym_exc.value.status == 503
+        assert sym_exc.value.code == "setup_code_unavailable"
+        assert recover_admin._read_setup_code_hash(symlink) is None
