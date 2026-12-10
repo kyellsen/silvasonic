@@ -4302,7 +4302,7 @@
 <tr>
 <td>Variables</td>
 <td><code>SILVASONIC_FLEET_SERVER_*</code> in <code>.env</code></td>
-<td>The table in the <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment">service README §5</a>. <code>NOTIFY_URLS</code> holds secrets and comes from where the machine keeps its secrets</td>
+<td>The table in the <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment">service README §5</a>, including damping settings <code>ALERT_RESOLVE_HOLD_S</code> (default <code>600</code>) and <code>ALERT_CODE_BUDGET_PER_HOUR</code> (default <code>4</code>). <code>NOTIFY_URLS</code> holds secrets and comes from where the machine keeps its secrets</td>
 </tr>
 <tr>
 <td>Limits</td>
@@ -4380,7 +4380,7 @@
 <tr>
 <td>A backup</td>
 <td>The database is one SQLite file</td>
-<td>A daily copy taken while the server runs, kept off the machine. The database is in WAL mode, so <code>sqlite3 fleet.db "VACUUM INTO '&lt;copy&gt;'"</code> or SQLite's backup command gives a consistent copy without stopping the server</td>
+<td>A daily copy taken while the server runs, kept off the machine. The database is in WAL mode, so <code>sqlite3 fleet.db "VACUUM INTO '&lt;copy&gt;'"</code> or SQLite's backup command gives a consistent copy without stopping the server. Before applying a schema migration to an existing database, the server also writes a <code>VACUUM INTO</code> backup beside it (<code>fleet.db.pre-migration</code>)</td>
 <td>The same</td>
 </tr>
 <tr>
@@ -4425,14 +4425,14 @@
 <p><strong>TO-BE.</strong> The server is not ready for a public address. Before a VM, these are fixed or decided; the first two come from the second review of 2026-12-06, which read the limits below:</p>
 <ul>
 <li><strong>Update the server before its stations.</strong> A server refuses the report of a newer station whose <code>status</code> holds a value it does not know yet, and that station falls silent. ADR-0047 §4 does not say so yet.</li>
-<li><strong>Resolved alerts are kept for good.</strong> Names are kept short now, so a row is small; with full names the review counted about 72 MB a day per token within the stall budget. Deleting resolved alerts after a long horizon is open.</li>
-<li>Public <code>GET /health</code> tells anyone <code>watch_stalled</code> or <code>messages_undelivered</code>, that is when alarms do not leave, and <code>GET /info</code> shows the software version. A bare status on the public listener and the problem codes on the admin listener would say less.</li>
+<li><strong>Resolved alerts are kept for good.</strong> Names are kept short and station-supplied alert items are bounded at intake (<code>code</code> at most 64 characters matching <code>[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+</code>, <code>params</code> at most 16 keys, keys at most 64 characters, scalar values only with strings at most 256 characters, compact ASCII-escaped JSON at most 2 KiB; offending items are dropped and counted per station), so each alert row is small. Deleting resolved alerts after a long horizon is open.</li>
+<li>Public <code>GET /health</code> already collapses <code>watch_stalled</code> and <code>messages_undelivered</code> to <code>503</code> (<code>service_unavailable</code>) and public <code>GET /info</code> withholds <code>software_version</code> (<code>""</code>, <code>writes_enabled: false</code>), but database errors still answer <code>503</code> (<code>database_unavailable</code>) on the public listener rather than a generic <code>service_unavailable</code>.</li>
 <li>A wall clock stepped back hides a real silence for as long as the step: the stored time of the last report lies ahead of the clock.</li>
 <li>A channel that rests or refuses beside one that works shows in the log only; health stays <code>200</code>.</li>
 <li>The server warns about a trusted proxy list of exactly <code>*</code> only; <code>0.0.0.0/0</code> and <code>::/0</code> trust everyone as well, without a warning.</li>
 <li>A message sent and then not marked, because the database was locked, is sent once more in the next round.</li>
 </ul>
-<p>Smaller, known and open: Uvicorn's <code>503</code> at the connection limit is plain text without <code>Retry-After</code>, not a problem document; a day whose midnight falls into a daylight-saving change, in the few zones that change at 00:00, and every day of a zone the server's tz database does not know but UTC, are left out of the daily counts; <code>fleet.stalls_held</code> is logged on every pass; a message every channel refuses is asked again in every round; a client that disconnects during its body, or a report that waits too long for the write lock, gets <code>500</code>; whether Caddy's timeouts hold for HTTP/3 is not verified.</p>
+<p>Smaller, known and open: Uvicorn's <code>503</code> at the connection limit is plain text without <code>Retry-After</code>, not a problem document; a day whose midnight falls into a daylight-saving change, in the few zones that change at 00:00, and every day of a zone the server's tz database does not know but UTC, are left out of the daily counts; a message every channel refuses is asked again in every round; a client that disconnects during its body, or a report that waits too long for the write lock, gets <code>500</code>; whether Caddy's timeouts hold for HTTP/3 is not verified.</p>
 <p><strong>AS-IS.</strong> The four faults the review of 2026-12-06 found, reached with a station token or without one (a station token lives on a device in the field):</p>
 <table>
 <thead>
@@ -4461,7 +4461,7 @@
 <tr>
 <td>No limit on microphones, names or new alerts, and a message every channel refused held up the ones after it</td>
 <td>One token flooded the channels or blocked every message</td>
-<td>The first 32 microphones that should record are judged, and a report with more is taken; names are kept and shown on one line, without control or format characters, at most 80 characters; twelve stalls a station an hour; the round goes on after a refusal and stops only when every channel rests</td>
+<td>The first 32 microphones that should record are judged, and a report with more is taken; names are kept and shown on one line, without control or format characters, at most 80 characters; stored rows are capped at 12 stalls and 128 other station alerts per station an hour (excess rows held with once-per-episode warnings); report-backed alerts wait <code>ALERT_RESOLVE_HOLD_S</code> (default 600 s) before resolving and obey per-code (<code>ALERT_CODE_BUDGET_PER_HOUR</code>, default 4/h) and per-station (32/h) raise push budgets (alerts over push budget up to the row cap stay stored with <code>push_held</code> set, and held warnings log once per episode); station alert items are bounded at intake and drops counted per station; the round goes on after a refusal and stops only when every channel rests</td>
 </tr>
 </tbody>
 </table>
