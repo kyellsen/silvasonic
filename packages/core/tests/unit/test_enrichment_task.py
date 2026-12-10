@@ -260,6 +260,25 @@ class TestHangingAndFailingLookups:
         assert task.pending == ()
         assert task.running
 
+    async def test_failed_lookup_is_retried_on_next_enqueue_in_event_driven_mode(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """Event-driven single-analyzer mode preserves E-5 immediate retry on next detection."""
+        enrichment_io.lookup.side_effect = [
+            RuntimeError("unexpected"),
+            WikiEnrichmentResult(settled=True),
+        ]
+        pauses = _Pauses()
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await _settle()
+            assert enrichment_io.lookup.await_count == 1
+
+            task.enqueue({BLACKBIRD})
+            await _settle()
+            assert enrichment_io.lookup.await_count == 2
+
     async def test_dead_task_is_reported_and_still_takes_labels(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace
     ) -> None:
@@ -435,3 +454,177 @@ class TestPauseBetweenLookups:
 
         assert enrichment_io.lookup.await_count == 1
         assert pauses.seconds == []
+
+
+@pytest.mark.unit
+class TestMultiAnalyzerPolling:
+    """Single DB-polling task enriches multiple analyzers without cross-service imports."""
+
+    async def test_seeds_and_enriches_multiple_analyzers_into_their_own_workspaces(
+        self, tmp_path: Path, enrichment_io: SimpleNamespace
+    ) -> None:
+        birdnet_dir = tmp_path / "birdnet"
+        bats_dir = tmp_path / "bats"
+        pipistrelle = "Pipistrellus pipistrellus"
+
+        async def seed_for(analyzer: str) -> list[str]:
+            if analyzer == "birdnet":
+                return [BLACKBIRD]
+            if analyzer == "bats":
+                return [pipistrelle]
+            return []
+
+        enrichment_io.seed.side_effect = seed_for
+        multi = EnrichmentTask.for_analyzers(
+            [("birdnet", birdnet_dir), ("bats", bats_dir)],
+            poll_interval_s=60.0,
+        )
+        try:
+            multi.start()
+            await _settle(30)
+        finally:
+            await multi.stop()
+
+        assert [(c.args, c.kwargs) for c in enrichment_io.lookup.await_args_list] == [
+            ((BLACKBIRD, birdnet_dir), {"analyzer": "birdnet"}),
+            ((pipistrelle, bats_dir), {"analyzer": "bats"}),
+        ]
+        assert multi.pending == ()
+        assert multi.pending_items == ()
+
+    def test_pending_stays_tuple_of_labels_and_pending_items_pairs_analyzers(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep ``pending`` as ``tuple[str, ...]`` and pair analyzers in ``pending_items``."""
+        pipistrelle = "Pipistrellus pipistrellus"
+        multi = EnrichmentTask.for_analyzers(
+            [("birdnet", tmp_path / "birdnet"), ("bats", tmp_path / "bats")]
+        )
+        multi.enqueue({BLACKBIRD}, analyzer="birdnet")
+        multi.enqueue({pipistrelle}, analyzer="bats")
+
+        labels: tuple[str, ...] = multi.pending
+        items: tuple[tuple[str, str], ...] = multi.pending_items
+        assert labels == (BLACKBIRD, pipistrelle)
+        assert items == (("birdnet", BLACKBIRD), ("bats", pipistrelle))
+
+    async def test_periodic_polling_discovers_newly_detected_species(
+        self, tmp_path: Path, enrichment_io: SimpleNamespace
+    ) -> None:
+        birdnet_dir = tmp_path / "birdnet"
+        bats_dir = tmp_path / "bats"
+        pipistrelle = "Pipistrellus pipistrellus"
+        db_rows: dict[str, list[str]] = {"birdnet": [], "bats": []}
+
+        async def seed_for(analyzer: str) -> list[str]:
+            return list(db_rows[analyzer])
+
+        enrichment_io.seed.side_effect = seed_for
+        multi = EnrichmentTask(
+            analyzers={"birdnet": birdnet_dir, "bats": bats_dir},
+            poll_interval_s=0.02,
+        )
+        try:
+            multi.start()
+            await _settle(10)
+            assert enrichment_io.lookup.await_count == 0
+
+            # Workers later insert new species rows; the poller discovers both automatically.
+            db_rows["birdnet"].append(BLACKBIRD)
+            db_rows["bats"].append(pipistrelle)
+            await asyncio.wait_for(
+                _until(lambda: enrichment_io.lookup.await_count == 2),
+                timeout=2.0,
+            )
+
+            # Already settled rows are not looked up again on later poll ticks.
+            await _real_sleep(0.06)
+            assert enrichment_io.lookup.await_count == 2
+        finally:
+            await multi.stop()
+
+        assert [(c.args, c.kwargs) for c in enrichment_io.lookup.await_args_list] == [
+            ((BLACKBIRD, birdnet_dir), {"analyzer": "birdnet"}),
+            ((pipistrelle, bats_dir), {"analyzer": "bats"}),
+        ]
+
+    async def test_seed_failure_for_one_analyzer_does_not_block_the_other(
+        self, tmp_path: Path, enrichment_io: SimpleNamespace
+    ) -> None:
+        birdnet_dir = tmp_path / "birdnet"
+        bats_dir = tmp_path / "bats"
+        pipistrelle = "Pipistrellus pipistrellus"
+
+        async def seed_for(analyzer: str) -> list[str]:
+            if analyzer == "birdnet":
+                raise ConnectionError("transient read error")
+            return [pipistrelle]
+
+        enrichment_io.seed.side_effect = seed_for
+        multi = EnrichmentTask.for_analyzers(
+            [("birdnet", birdnet_dir), ("bats", bats_dir)],
+            poll_interval_s=60.0,
+        )
+        try:
+            multi.start()
+            await _settle(30)
+        finally:
+            await multi.stop()
+
+        enrichment_io.lookup.assert_awaited_once_with(pipistrelle, bats_dir, analyzer="bats")
+
+    async def test_unexpected_failure_waits_for_retry_interval_across_polls(
+        self, tmp_path: Path, enrichment_io: SimpleNamespace
+    ) -> None:
+        """A species whose lookup raises unexpectedly is not retried on every poll (L3)."""
+        birdnet_dir = tmp_path / "birdnet"
+        enrichment_io.seed.return_value = [BLACKBIRD]
+        enrichment_io.lookup.side_effect = RuntimeError("unexpected failure")
+
+        multi = EnrichmentTask.for_analyzers([("birdnet", birdnet_dir)], poll_interval_s=0.01)
+        with patch.object(enrichment_task, "FAILURE_PAUSE_S", 0.0):
+            try:
+                multi.start()
+                await asyncio.wait_for(
+                    _until(lambda: enrichment_io.seed.await_count >= 5),
+                    timeout=2.0,
+                )
+                assert enrichment_io.lookup.await_count == 1
+
+                # Once the retry interval has elapsed, a later poll retries it.
+                multi._not_before[("birdnet", BLACKBIRD)] = 0.0
+                await asyncio.wait_for(
+                    _until(lambda: enrichment_io.lookup.await_count >= 2),
+                    timeout=2.0,
+                )
+            finally:
+                await multi.stop()
+
+    def test_invalid_constructor_arguments_raise_value_error(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="analyzer"):
+            EnrichmentTask.for_analyzers([])
+        with pytest.raises(ValueError, match="poll_interval_s"):
+            EnrichmentTask.for_analyzers([("birdnet", tmp_path)], poll_interval_s=0.0)
+
+    def test_enrichment_modules_import_zero_analyzer_service_packages(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        code = (
+            "import sys\n"
+            "import silvasonic.core.enrichment.enrichment_task\n"
+            "import silvasonic.core.enrichment.wiki_enricher\n"
+            "prefixes = ('silvasonic.birdnet', 'silvasonic.bats')\n"
+            "bad = [m for m in sys.modules if m.startswith(prefixes)]\n"
+            "print(sorted(bad))\n"
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path.cwd() / "packages/core/src")}
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        assert proc.stdout.strip() == "[]"

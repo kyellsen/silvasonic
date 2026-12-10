@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -452,3 +453,512 @@ class TestStop:
             await self._cancel_mid_analysis(worker, pull)
         assert [call.args for call in log.warning.call_args_list] == [("fake.claim_lost",)]
         assert log.warning.call_args.kwargs == {"recording_id": RECORDING_ID, "when": "release"}
+
+
+class MarkerFakeWorker(FakeWorker):
+    """FakeWorker configured for E-1 marker-gated idle/active transitions."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        marker_required: bool = True,
+        polling_interval_s: float = 0.01,
+    ) -> None:
+        """Build a test worker wired to a temporary marker directory."""
+        markers_dir = tmp_path / "config" / "modules"
+        markers_dir.mkdir(parents=True, exist_ok=True)
+        AnalysisWorker.__init__(
+            self,
+            WorkerEnvSettings(
+                INSTANCE_ID="test-fake",
+                WORKSPACE_DIR=str(tmp_path / "fake"),
+                RECORDINGS_DIR=str(tmp_path / "recorder"),
+                REDIS_URL="",
+                HEARTBEAT_INTERVAL_S=0.04,
+                POLLING_INTERVAL_S=polling_interval_s,
+                DB_RETRY_INTERVAL_S=0.01,
+                WORKER_MARKER_REQUIRED=marker_required,
+                MARKER_POLL_INTERVAL_S=0.01,
+                WORKER_MARKERS_DIR=str(markers_dir),
+            ),
+        )
+        self.markers_dir = markers_dir
+        self.marker_file = markers_dir / "fake.enabled"
+        self.stats = FakeStats()
+        self.model: str | None = "model-a"
+        self.result: AnalysisOutcome | BaseException = AnalysisOutcome(AnalysisState.done(0))
+        self.analysed: list[Path] = []
+        self.calls: list[str] = []
+        self.finished: list[tuple[uuid.UUID, AnalysisOutcome, float]] = []
+        self.order = False
+        self.where: list[ColumnElement[bool]] = [literal(True)]
+        self.refresh = AsyncMock()
+        self._refresh_config = self.refresh
+        self.release_calls = 0
+        self.on_analyse: tuple[asyncio.Event, asyncio.Event] | None = None
+        self.on_ready_model: Any = None
+        self.on_release_model: Any = None
+
+    async def ready_model(self) -> str | None:
+        if self.on_ready_model is not None:
+            result: str | None = await self.on_ready_model()
+            return result
+        return await super().ready_model()
+
+    async def analyse(self, recording: Any, audio: Path, model: str) -> AnalysisOutcome:
+        if self.on_analyse is not None:
+            started, allow_finish = self.on_analyse
+            self.analysed.append(audio)
+            started.set()
+            await allow_finish.wait()
+            return AnalysisOutcome(AnalysisState.done(1))
+        return await super().analyse(recording, audio, model)
+
+    async def release_model(self) -> None:
+        self.release_calls += 1
+        self.calls.append("release_model")
+        if self.on_release_model is not None:
+            await self.on_release_model()
+
+
+@pytest.mark.unit
+class TestMarkerGatedLifecycle:
+    """Ruling E-1: idle without marker, activate on creation, release on removal."""
+
+    @staticmethod
+    def _prepare_audio(tmp_path: Path) -> None:
+        audio = tmp_path / "recorder" / "mic/data/raw/seg.wav"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"RIFF")
+
+    async def test_starts_idle_without_calling_ready_model_and_stays_live(
+        self, tmp_path: Path, pull: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        self._prepare_audio(tmp_path)
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("WATCHDOG_USEC", "40000")
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        # Shorter than the idle wait so dropping wait_for_marker(..., on_tick=health.touch)
+        # causes is_live() to expire before shutdown (L2).
+        svc.health._liveness_timeout = 0.05
+        events: list[str] = []
+
+        async def stop_after_idle() -> None:
+            await asyncio.sleep(0.16)
+            svc._shutdown_event.set()
+
+        with (
+            patch(
+                "silvasonic.core.service_context.sd_notify.ready",
+                side_effect=lambda: events.append("READY") or True,
+            ),
+            patch(
+                "silvasonic.core.service_context.sd_notify.watchdog",
+                side_effect=lambda: events.append("WATCHDOG") or True,
+            ),
+            patch(
+                "silvasonic.core.service_context.sd_notify.stopping",
+                side_effect=lambda: events.append("STOPPING") or True,
+            ),
+        ):
+            stopper = asyncio.create_task(stop_after_idle())
+            await svc._main()
+            await stopper
+
+        assert svc.calls == []
+        pull.claim.assert_not_called()
+        assert svc.health.is_live()
+        assert svc.health.get_status()["components"]["fake"] == {
+            "healthy": True,
+            "details": "idle",
+            "required": True,
+        }
+        status_file = runtime_dir / "test-fake" / "status.json"
+        assert status_file.is_file()
+        status_doc = json.loads(status_file.read_text(encoding="utf-8"))
+        assert status_doc["activity"] == "idle"
+        assert status_doc["health"]["components"]["fake"]["details"] == "idle"
+        assert events[0] == "READY"
+        assert "WATCHDOG" in events
+        assert events[-1] == "STOPPING"
+
+    async def test_activates_on_marker_finishes_in_progress_and_releases_on_removal(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        activities: list[str] = []
+        svc._ctx.heartbeat = cast(Any, SimpleNamespace(set_activity=activities.append))
+
+        in_analysis = asyncio.Event()
+        allow_finish = asyncio.Event()
+        svc.on_analyse = (in_analysis, allow_finish)
+
+        claim_count = 0
+
+        async def claim_once(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal claim_count
+            claim_count += 1
+            return _recording() if claim_count == 1 else None
+
+        pull.claim.side_effect = claim_once
+
+        with patch.object(worker_module.gc, "collect") as mock_gc:
+            run_task = asyncio.create_task(svc.run())
+
+            # Stays idle while marker is absent.
+            await asyncio.sleep(0.04)
+            assert svc.calls == []
+            assert activities == ["idle"]
+
+            # Marker appears -> worker loads model, reports running, and claims the recording.
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(in_analysis.wait(), timeout=2.0)
+            assert svc.calls[:2] == ["ready_model", "on_ready:model-a"]
+            assert activities[-1] == "running"
+
+            # Remove marker MID-ANALYSIS and wait several poll intervals: the in-progress
+            # recording MUST NOT be aborted or released until analyse() returns (Finding 2).
+            svc.marker_file.unlink()
+            await asyncio.sleep(0.06)
+            assert svc.release_calls == 0
+            assert svc.finished == []
+            pull.finish.assert_not_awaited()
+            pull.release.assert_not_awaited()
+            assert not run_task.done()
+
+            allow_finish.set()
+
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert svc.release_calls == 1
+            assert mock_gc.call_count >= 1
+            assert len(svc.finished) == 1
+            pull.finish.assert_awaited_once()
+            pull.release.assert_not_awaited()
+            assert claim_count == 1, "must not claim another recording after marker removal"
+            assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+            assert activities[:2] == ["idle", "running"]
+            assert activities[-1] == "idle"
+
+            # Re-creating the marker activates the worker a second time.
+            svc.marker_file.write_bytes(b"")
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                svc.calls.count("ready_model") < 2 and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert svc.calls.count("ready_model") == 2
+
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_marker_required_false_preserves_e5_backward_compatibility(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=False)
+        assert not svc.marker_file.exists()
+
+        _stop_after(svc, pull.claim, 1)
+        await svc.run()
+
+        assert svc.calls[:2] == ["ready_model", "on_ready:model-a"]
+        pull.claim.assert_awaited_once()
+
+    def test_worker_env_settings_honours_data_root_and_marker_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SILVASONIC_RECORDINGS_DIR", raising=False)
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", "/tmp/station")
+        monkeypatch.setenv("SILVASONIC_INSTANCE_ID", "bats")
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_DIR", "/tmp/station/bats")
+        monkeypatch.setenv("SILVASONIC_WORKER_MARKER_REQUIRED", "true")
+
+        settings = WorkerEnvSettings()
+        assert settings.RECORDINGS_DIR == "/tmp/station/recorder"
+        assert settings.WORKER_MARKER_REQUIRED is True
+
+    async def test_marker_removal_while_ready_model_holds_unhealthy_returns_to_idle_and_retries(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Removing the marker cancels a held/retrying ready_model() and returns to idle (M2)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+
+        attempts = 0
+        held = asyncio.Event()
+
+        async def flaky_ready_model() -> str | None:
+            nonlocal attempts
+            attempts += 1
+            svc.calls.append(f"ready_model:{attempts}")
+            if attempts == 1:
+                held.set()
+                await svc.hold_unhealthy("fake", "model file not the pinned one")
+                return None
+            return "model-b"
+
+        svc.on_ready_model = flaky_ready_model
+        run_task = asyncio.create_task(svc.run())
+        try:
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(held.wait(), timeout=2.0)
+
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                svc.health.get_status()["components"].get("fake", {}).get("healthy", True)
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert svc.health.get_status()["components"]["fake"] == {
+                "healthy": False,
+                "details": "model file not the pinned one",
+                "required": True,
+            }
+
+            # Removing the marker must interrupt hold_unhealthy, call release_model(), and go idle.
+            svc.marker_file.unlink()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert svc.release_calls == 1
+            assert svc.health.get_status()["components"]["fake"] == {
+                "healthy": True,
+                "details": "idle",
+                "required": True,
+            }
+
+            # Re-creating the marker retries ready_model() and activates normally.
+            svc.marker_file.write_bytes(b"")
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                "on_ready:model-b" not in svc.calls and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert "on_ready:model-b" in svc.calls
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_slow_ready_model_after_idle_keeps_liveness_alive(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Liveness enabled during idle stays alive while ready_model() loads (L5)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        svc.health._liveness_timeout = 0.06
+
+        live_samples: list[bool] = []
+        load_done = asyncio.Event()
+
+        async def slow_ready_model() -> str | None:
+            for _ in range(4):
+                await asyncio.sleep(0.04)
+                live_samples.append(svc.health.is_live())
+            load_done.set()
+            return "model-slow"
+
+        svc.on_ready_model = slow_ready_model
+        run_task = asyncio.create_task(svc.run())
+        try:
+            # Idle first so health.touch() has enabled the liveness watchdog.
+            await asyncio.sleep(0.04)
+            assert svc.health._liveness_enabled is True
+
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(load_done.wait(), timeout=2.0)
+            assert live_samples == [True, True, True, True]
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_marker_removal_drops_local_model_reference_before_gc(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """run() clears its local model ref before gc.collect() so weights are freed (Finding 5)."""
+
+        class _TrackableModel:
+            pass
+
+        class _WeakrefWorker(AnalysisWorker[_TrackableModel, FakeStats]):
+            analyzer = "fake"
+            service_name = "fake"
+            service_port = 9999
+
+            def __init__(self, root: Path) -> None:
+                markers_dir = root / "config" / "modules"
+                markers_dir.mkdir(parents=True, exist_ok=True)
+                super().__init__(
+                    WorkerEnvSettings(
+                        INSTANCE_ID="test-weakref",
+                        WORKSPACE_DIR=str(root / "fake"),
+                        RECORDINGS_DIR=str(root / "recorder"),
+                        REDIS_URL="",
+                        POLLING_INTERVAL_S=0.01,
+                        DB_RETRY_INTERVAL_S=0.01,
+                        WORKER_MARKER_REQUIRED=True,
+                        MARKER_POLL_INTERVAL_S=0.01,
+                        WORKER_MARKERS_DIR=str(markers_dir),
+                    )
+                )
+                self.marker_file = markers_dir / "fake.enabled"
+                self.stats = FakeStats()
+                self._refresh_config = AsyncMock()
+                self.model_ref: weakref.ref[_TrackableModel] | None = None
+                self.activated = asyncio.Event()
+                self.released = asyncio.Event()
+
+            async def ready_model(self) -> _TrackableModel | None:
+                obj = _TrackableModel()
+                self.model_ref = weakref.ref(obj)
+                return obj
+
+            async def on_ready(self, model: _TrackableModel) -> None:
+                self.activated.set()
+
+            def audio_path(self, recording: Any) -> Path:
+                return self.recordings_dir / recording.raw_path
+
+            async def analyse(
+                self, recording: Any, audio: Path, model: _TrackableModel
+            ) -> AnalysisOutcome:
+                return AnalysisOutcome(AnalysisState.done(0))
+
+            async def release_model(self) -> None:
+                self.released.set()
+
+        svc = _WeakrefWorker(tmp_path)
+        run_task = asyncio.create_task(svc.run())
+        try:
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(svc.activated.wait(), timeout=2.0)
+            assert svc.model_ref is not None
+            assert svc.model_ref() is not None
+
+            svc.marker_file.unlink()
+            await asyncio.wait_for(svc.released.wait(), timeout=2.0)
+            # Allow the line right after release_model() (gc.collect()) to run.
+            await asyncio.sleep(0.02)
+            assert svc.model_ref() is None
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_release_model_exception_logs_warning_and_returns_to_idle(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """A failing release_model() must not crash the worker (Finding 5)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        polled = asyncio.Event()
+
+        async def poll_once(*_args: Any, **_kwargs: Any) -> Any:
+            polled.set()
+            return None
+
+        pull.claim.side_effect = poll_once
+
+        async def broken_release() -> None:
+            if svc.release_calls == 1:
+                raise RuntimeError("cleanup boom")
+
+        svc.on_release_model = broken_release
+
+        with patch.object(worker_module, "log") as mock_log:
+            run_task = asyncio.create_task(svc.run())
+            try:
+                svc.marker_file.write_bytes(b"")
+                await asyncio.wait_for(polled.wait(), timeout=2.0)
+
+                svc.marker_file.unlink()
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+
+                assert not run_task.done()
+                assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+                warned = [call.args for call in mock_log.warning.call_args_list]
+                assert ("fake.release_model_failed",) in warned
+
+                # Worker can still activate again after surviving release_model() failure.
+                svc.marker_file.write_bytes(b"")
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while (
+                    svc.calls.count("ready_model") < 2
+                    and asyncio.get_running_loop().time() < deadline
+                ):
+                    await asyncio.sleep(0.01)
+                assert svc.calls.count("ready_model") == 2
+            finally:
+                svc._shutdown_event.set()
+                await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_marker_removed_before_ready_model_returns_releases_without_claiming(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Marker vanishing right as ready_model() completes skips on_ready/claim (Finding 5)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+
+        async def unlink_and_return() -> str | None:
+            svc.calls.append("ready_model")
+            svc.marker_file.unlink()
+            return "model-raced"
+
+        svc.on_ready_model = unlink_and_return
+        run_task = asyncio.create_task(svc.run())
+        try:
+            svc.marker_file.write_bytes(b"")
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert svc.release_calls == 1
+            assert svc.calls == ["ready_model", "release_model"]
+            pull.claim.assert_not_awaited()
+            assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_empty_poll_wait_capped_by_marker_poll_interval(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Long POLLING_INTERVAL_S does not delay marker removal detection (Finding 5)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True, polling_interval_s=600.0)
+        polled = asyncio.Event()
+
+        async def empty_poll(*_args: Any, **_kwargs: Any) -> Any:
+            polled.set()
+            return None
+
+        pull.claim.side_effect = empty_poll
+        run_task = asyncio.create_task(svc.run())
+        try:
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(polled.wait(), timeout=2.0)
+            # Let the worker enter the idle sleep after claim_next() returned None.
+            await asyncio.sleep(0.02)
+
+            svc.marker_file.unlink()
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert svc.release_calls == 1
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
