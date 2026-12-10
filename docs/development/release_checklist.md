@@ -164,6 +164,10 @@ git push origin vX.Y.Z
 
 A pushed tag is never moved or deleted.
 
+### Native Recorder Release Artefact (Stage 1, ADR-0042)
+
+Every green CI run (`Full Pipeline (ci)`, `Station app (web gate)`, and `Rust recorder`) builds and uploads the commit-pinned native release tarballs `silvasonic-<version>+<sha>-linux-arm64.tar.zst` and `silvasonic-<version>+<sha>-linux-amd64.tar.zst` (workflow artefacts `silvasonic-release-<commit>-arm64` and `silvasonic-release-<commit>-amd64`). Fetch and verify a green commit's artefact with `python3 scripts/fetch_release.py <commit> --arch arm64` into `.tmp/releases/` before station rollout (see [`deploy/native/README.md`](https://github.com/kyellsen/silvasonic/blob/main/deploy/native/README.md)).
+
 ---
 
 ## 5. Post-Release
