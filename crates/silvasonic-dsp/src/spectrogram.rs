@@ -50,6 +50,9 @@ fn logstep() -> f64 {
 }
 
 /// Convert a frequency in Hz to the Slaney mel scale (`librosa` with `htk=False`).
+///
+/// Non-finite inputs follow IEEE-754 propagation without panicking:
+/// `NaN` returns `NaN`, `+inf` returns `+inf`, and `-inf` returns `-inf`.
 #[must_use]
 pub fn hz_to_mel(hz: f64) -> f64 {
     if hz >= MIN_LOG_HZ {
@@ -60,6 +63,9 @@ pub fn hz_to_mel(hz: f64) -> f64 {
 }
 
 /// Convert a Slaney mel value back to Hz.
+///
+/// Non-finite inputs follow IEEE-754 propagation without panicking:
+/// `NaN` returns `NaN`, `+inf` returns `+inf`, and `-inf` returns `-inf`.
 #[must_use]
 pub fn mel_to_hz(mel: f64) -> f64 {
     if mel >= MIN_LOG_MEL {

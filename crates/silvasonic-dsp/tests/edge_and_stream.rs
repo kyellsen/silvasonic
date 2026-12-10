@@ -3,8 +3,9 @@ mod common;
 use silvasonic_dsp::{
     DspError, F_MIN, GROUP_SAMPLES, HOP, LEVEL_FLOOR_DB, MelSpectrogram, MelStream, N_FFT, N_MELS,
     STEP_FRAMES, WINDOW_FRAMES, active_windows, averaged_floor, background, band_start,
-    frame_count, frame_levels, mel_frequencies, mel_power, mel_power_stream, noise_floor,
-    normalize, periodicity, plain_floor, segment, sounding, window_levels, window_starts,
+    frame_count, frame_levels, hz_to_mel, mel_frequencies, mel_power, mel_power_stream, mel_to_hz,
+    noise_floor, normalize, periodicity, plain_floor, segment, sounding, window_levels,
+    window_starts,
 };
 
 #[test]
@@ -404,4 +405,15 @@ fn mel_stream_rolls_back_state_on_non_finite_output() {
 fn plain_floor_rejects_overflow_on_extreme_negative_power() {
     let neg_extreme = MelSpectrogram::new(vec![-1e38_f32; 30 * N_MELS], 30, N_MELS).unwrap();
     assert_eq!(plain_floor(&neg_extreme), Err(DspError::NonFiniteOutput));
+}
+
+#[test]
+fn mel_scale_propagates_non_finite_ieee754_without_panicking() {
+    assert!(hz_to_mel(f64::NAN).is_nan());
+    assert_eq!(hz_to_mel(f64::INFINITY), f64::INFINITY);
+    assert_eq!(hz_to_mel(f64::NEG_INFINITY), f64::NEG_INFINITY);
+
+    assert!(mel_to_hz(f64::NAN).is_nan());
+    assert_eq!(mel_to_hz(f64::INFINITY), f64::INFINITY);
+    assert_eq!(mel_to_hz(f64::NEG_INFINITY), f64::NEG_INFINITY);
 }
