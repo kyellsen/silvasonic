@@ -510,6 +510,19 @@ def _strict_int(value: Any, *, min_value: int) -> int | None:
     return value
 
 
+def _is_safe_segment_filename(name: Any) -> bool:
+    """Return True iff ``name`` is a single safe basename with no path separators or traversal."""
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and Path(name).name == name
+    )
+
+
 def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Read all daily ``journal/segments-YYYY-MM-DD.jsonl`` files sorted chronologically."""
     journal_dir = workspace_dir / "journal"
@@ -578,7 +591,7 @@ def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], li
                         )
                         continue
                     fname = finfo.get("name")
-                    if not isinstance(fname, str) or not fname:
+                    if not _is_safe_segment_filename(fname):
                         line_errors.append(f"{loc}: invalid files.{stream_name}.name={fname!r}")
                     sha = finfo.get("sha256")
                     if not isinstance(sha, str) or not sha:
@@ -751,7 +764,7 @@ def _evaluate_window_for_target(
                 )
             actual_sha = _sha256_file(fpath)
             expected_sha = finfo.get("sha256")
-            if actual_sha != expected_sha:
+            if not isinstance(expected_sha, str) or actual_sha != expected_sha.lower():
                 issues.append(
                     f"segment {stem}: {stream}/{fname} sha256 mismatch "
                     f"(journal={expected_sha}, disk={actual_sha})"
@@ -1061,7 +1074,9 @@ def query_sqlite_ro(
         exec_runner = runner if runner is not None else _sqlite_owner_runner
         payload = json.dumps({"db_path": str(db_path), "queries": queries})
         try:
-            proc = exec_runner(db_uid, db_user, [sys.executable, "-c", _SQLITE_RO_HELPER], payload)
+            proc = exec_runner(
+                db_uid, db_user, [sys.executable, "-I", "-c", _SQLITE_RO_HELPER], payload
+            )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"timed out querying {db_path} as {db_user}") from exc
         if proc.returncode != 0:
@@ -1510,7 +1525,7 @@ def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[
         if not isinstance(finfo, dict):
             return False, f"missing '{stream}' file metadata in journal entry"
         fname = finfo.get("name")
-        if not isinstance(fname, str) or not fname:
+        if not _is_safe_segment_filename(fname):
             return False, f"invalid '{stream}' filename in journal entry"
         frames = finfo.get("frames")
         rate = finfo.get("sample_rate_hz")
@@ -2695,6 +2710,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _validate_window_args(parser, args)
+    if args.soak is not None and (args.fault or args.fault_usb_unbind is not None):
+        parser.error("--soak cannot be combined with --fault or --fault-usb-unbind")
     try:
         return _run_main(args)
     except Exception as exc:
