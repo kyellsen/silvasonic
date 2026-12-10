@@ -742,3 +742,36 @@ test("no alert strip appears when none is open, and warning-only alerts keep the
   await expect(page.getByTestId("overview-alerts-list").getByRole("listitem")).toHaveCount(1);
   await expect(page.getByTestId("notifications-badge")).toHaveAttribute("data-severity", "warning");
 });
+
+test("upload tile never says up to date while files wait in the queue", async ({ page }) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  const tile = page.getByTestId("tile-upload");
+  await expect(tile).toContainText("12");
+  await expect(tile).toContainText("In the queue");
+  await expect(tile).toContainText("Waiting");
+  await expect(tile).toContainText("Last success:");
+  await expect(tile).not.toContainText("Up to date");
+
+  // With an empty queue in idle state it says up to date.
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/sync": { ...reported["/sync"], state: "idle", pending_count: 0, pending_bytes: 0 },
+  });
+  await page.reload();
+  await expect(tile).toContainText("0");
+  await expect(tile).toContainText("Up to date");
+  await expect(tile).toHaveAttribute("data-tile-state", "ok");
+
+  // Same guarantee in German.
+  await page.unrouteAll();
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.reload();
+  await expect(tile).toContainText("12");
+  await expect(tile).toContainText("In der Warteschlange");
+  await expect(tile).toContainText("Wartet");
+  await expect(tile).toContainText("Letzter Erfolg:");
+  await expect(tile).not.toContainText("Aktuell");
+});
