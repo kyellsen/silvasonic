@@ -69,7 +69,7 @@ def _make_fake_recorder_binary(
 ) -> Path:
     """Create a small fake ``silvasonic-recorder`` executable answering ``--version``."""
     ver_line = (
-        f"silvasonic-recorder {reported_version}\\nlibs: alsa=1.2.14 flac=1.5.0 soxr=0.1.3"
+        f"silvasonic-recorder {reported_version}\nlibs: alsa=1.2.14 flac=1.5.0 soxr=0.1.3"
         if reported_version is not None
         else ""
     )
@@ -449,9 +449,12 @@ class TestNativeInstaller:
         assert out2["changed"] is False
         assert env_file.read_text(encoding="utf-8").splitlines() == lines
 
-    def test_refuses_root_owned_or_missing_data_root(self, tmp_path: Path) -> None:
-        root = tmp_path / "root"
-        root.mkdir()
+    def test_refuses_root_owned_or_missing_data_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import importlib.util
+
+        root, _ = _setup_station_root(tmp_path)
         bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
 
         # Missing data root refused
@@ -471,23 +474,52 @@ class TestNativeInstaller:
         assert out_missing["ok"] is False
         assert not (root / "etc" / "silvasonic" / "station.env").exists()
 
-        # Root-owned directory on the real host (/usr) refused under --root / --dry-run
-        code_root, out_root = _run_installer(
-            bin_dir,
+        # Root-owned data root (st_uid == 0) refused (tested via os.stat so it holds in userns).
+        spec = importlib.util.spec_from_file_location("native_install", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        install_mod = importlib.util.module_from_spec(spec)
+        sys.modules["native_install"] = install_mod
+        spec.loader.exec_module(install_mod)
+
+        real_stat = os.stat
+        target_dir = (root / "var" / "lib" / "silvasonic").resolve()
+
+        def fake_stat(p: Any, *args: Any, **kwargs: Any) -> Any:
+            st = real_stat(p, *args, **kwargs)
+            if Path(p).resolve() == target_dir:
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        0,
+                        0,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        monkeypatch.setattr(install_mod.os, "stat", fake_stat)
+        code_root = install_mod.main(
             [
                 "--root",
-                "/",
-                "--dry-run",
+                str(root),
                 "init-env",
                 "--data-root",
-                "/usr",
+                "/var/lib/silvasonic",
                 "--runtime-path",
                 "/run/silvasonic",
-            ],
+            ]
         )
-        assert code_root != 0
+        out_root = json.loads(capsys.readouterr().out)
+        assert code_root == install_mod.EXIT_PRECONDITION
         assert out_root["ok"] is False
         assert "root" in out_root["error"].lower()
+        assert not (root / "etc" / "silvasonic" / "station.env").exists()
 
     def test_fresh_install_applies_host_files_dropin_and_never_triggers_udev(
         self, tmp_path: Path
