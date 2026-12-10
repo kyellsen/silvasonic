@@ -117,7 +117,8 @@ def _account_key_hash(username: str) -> str:
 
 
 def _account_overflow_key_hash() -> str:
-    return hash_token("account:__overflow__")
+    # Distinct prefix ("account-overflow:") that _account_key_hash ("account:...") can never emit.
+    return hash_token("account-overflow:")
 
 
 def _ip_key_hash(client_ip: str) -> str:

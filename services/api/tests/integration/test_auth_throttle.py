@@ -1142,7 +1142,7 @@ class TestAtomicThrottleConcurrencyAndBounds:
         overflow_lease = await acquire_login_throttle(
             writers, username="roll-overflow", user_id=None, client_ip=None, now=T0
         )
-        assert overflow_lease.recorded_keys == (hash_token("account:__overflow__"),)
+        assert overflow_lease.recorded_keys == (hash_token("account-overflow:"),)
 
         # Exactly 15 minutes later, T0's rows and overflow slot have aged out of the window.
         later = T0 + THROTTLE_WINDOW
