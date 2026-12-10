@@ -3002,3 +3002,319 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
         "R6: supervisor watchdog must track what the writer writes (expected Stall when writer stalls 750 ms > 250 ms while capture still feeds ring), got {outcome_b:?}"
     );
 }
+
+#[test]
+fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
+    use silvasonic_recorder::durable::{
+        fsync_path, rescue_orphans_for_run, set_target_xattr, DurableMover, PromoteRequest,
+        RenameFn, SyncFn,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let sr = 48_000u32;
+    let make_pcm = |seed: i32, frames: usize| -> Vec<i16> {
+        (0..frames)
+            .map(|i| (((i as i32 + seed * 137) % 23_003) - 11_501) as i16)
+            .collect()
+    };
+
+    let write_finished_part =
+        |part_path: &Path, run_id: &str, started_at: &str, target_name: &str, pcm: &[i16]| {
+            let tags = [
+                ("SILVASONIC_RECORDER", "silvasonic-recorder/0.10.0-dev"),
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", run_id),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", started_at),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ];
+            let mut enc =
+                FlacEncoder::create(part_path, sr, 1, 16, 5, pcm.len() as u64, &tags).unwrap();
+            let i32_samples: Vec<i32> = pcm.iter().map(|&s| i32::from(s)).collect();
+            enc.write_interleaved(&i32_samples).unwrap();
+            enc.finish().unwrap();
+            let _ = set_target_xattr(part_path, target_name);
+        };
+
+    let assert_recovered_once_exact = |label: &str,
+                                       ws: &Path,
+                                       target_name: &str,
+                                       expected_pcm: &[i16]| {
+        let raw_entries: Vec<String> = std::fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            raw_entries,
+            vec![target_name.to_string()],
+            "R8 ({label}): segment must be in data/raw/ exactly once, got {raw_entries:?}"
+        );
+
+        let buf_entries: Vec<String> = std::fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+                buf_entries.is_empty(),
+                "R8 ({label}): .buffer/raw/ must be empty after restart rescue (no duplicates/collisions), got {buf_entries:?}"
+            );
+
+        let recovered_dir = ws.join("data/recovered");
+        let recovered_entries: Vec<String> = if recovered_dir.exists() {
+            std::fs::read_dir(&recovered_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert!(
+                recovered_entries.is_empty(),
+                "R8 ({label}): nothing may be in data/recovered/ that is also in data/raw/, got {recovered_entries:?}"
+            );
+
+        let decoded = decode_flac_to_pcm_i16(&ws.join("data/raw").join(target_name));
+        assert_eq!(
+            decoded, expected_pcm,
+            "R8 ({label}): decoded audio must be sample-exact"
+        );
+    };
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+
+    // -------------------------------------------------------------------------
+    // Crash Point 1: After the segment is closed in .buffer/raw/ (before sync).
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp1");
+        init_workspace(&ws).unwrap();
+        let pcm = make_pcm(1, sr as usize);
+        let run_id = "aa880001";
+        let target = format!("2026-12-10T10-00-01Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+        write_finished_part(&part, run_id, "2026-12-10T10:00:01Z", &target, &pcm);
+
+        let report = rescue_orphans_for_run(&ws, Some("bb880001"), Some(1));
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.rescued_damaged_segments, 0);
+        assert_recovered_once_exact("CP1 after-close", &ws, &target, &pcm);
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash Point 2: During fsync(src) (fault injected inside file sync).
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp2");
+        init_workspace(&ws).unwrap();
+        let pcm = make_pcm(2, sr as usize);
+        let run_id = "aa880002";
+        let target = format!("2026-12-10T10-00-02Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+        write_finished_part(&part, run_id, "2026-12-10T10:00:02Z", &target, &pcm);
+
+        let sync_fn: SyncFn = Arc::new(|_p, is_dir| {
+            if !is_dir {
+                return Err("simulated crash during file fsync".to_string());
+            }
+            Ok(())
+        });
+        let mut mover = DurableMover::with_hooks("raw", sync_fn, None, None);
+        mover.enqueue(PromoteRequest {
+            src: part.clone(),
+            data_dir: ws.join("data/raw"),
+            final_name: target.clone(),
+            size_bytes: std::fs::metadata(&part).unwrap().len(),
+            seq: 0,
+            awaiting_ticket: None,
+        });
+        assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
+        assert!(std::fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        let report = rescue_orphans_for_run(&ws, Some("bb880002"), Some(1));
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.rescued_damaged_segments, 0);
+        assert_recovered_once_exact("CP2 during-sync", &ws, &target, &pcm);
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash Point 3: After fsync(src) returns Ok and BEFORE rename(2).
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp3");
+        init_workspace(&ws).unwrap();
+        let pcm = make_pcm(3, sr as usize);
+        let run_id = "aa880003";
+        let target = format!("2026-12-10T10-00-03Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+        write_finished_part(&part, run_id, "2026-12-10T10:00:03Z", &target, &pcm);
+
+        let file_syncs = Arc::new(AtomicUsize::new(0));
+        let fs_cb = Arc::clone(&file_syncs);
+        let sync_fn: SyncFn = Arc::new(move |p, is_dir| {
+            let res = fsync_path(p, is_dir);
+            if !is_dir && res.is_ok() {
+                fs_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            res
+        });
+        let rename_fn: RenameFn =
+            Arc::new(|_src, _dst| Err(std::io::Error::other("simulated crash before rename")));
+        let mut mover = DurableMover::with_hooks("raw", sync_fn, Some(rename_fn), None);
+        mover.enqueue(PromoteRequest {
+            src: part.clone(),
+            data_dir: ws.join("data/raw"),
+            final_name: target.clone(),
+            size_bytes: std::fs::metadata(&part).unwrap().len(),
+            seq: 0,
+            awaiting_ticket: None,
+        });
+        assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
+        assert_eq!(file_syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(std::fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        let report = rescue_orphans_for_run(&ws, Some("bb880003"), Some(1));
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.rescued_damaged_segments, 0);
+        assert_recovered_once_exact("CP3 after-sync-before-rename", &ws, &target, &pcm);
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash Point 4: After rename(2) and BEFORE directory fsync(data_dir).
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp4");
+        init_workspace(&ws).unwrap();
+        let pcm = make_pcm(4, sr as usize);
+        let run_id = "aa880004";
+        let target = format!("2026-12-10T10-00-04Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+        write_finished_part(&part, run_id, "2026-12-10T10:00:04Z", &target, &pcm);
+
+        let sync_fn: SyncFn = Arc::new(|p, is_dir| {
+            if is_dir {
+                return Err("simulated crash before dir fsync".to_string());
+            }
+            fsync_path(p, is_dir)
+        });
+        let mut mover = DurableMover::with_hooks("raw", sync_fn, None, None);
+        mover.enqueue(PromoteRequest {
+            src: part.clone(),
+            data_dir: ws.join("data/raw"),
+            final_name: target.clone(),
+            size_bytes: std::fs::metadata(&part).unwrap().len(),
+            seq: 0,
+            awaiting_ticket: None,
+        });
+        assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
+        assert!(ws.join("data/raw").join(&target).is_file());
+
+        let report = rescue_orphans_for_run(&ws, Some("bb880004"), Some(1));
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.rescued_damaged_segments, 0);
+        assert_recovered_once_exact("CP4 after-rename-before-dir-sync", &ws, &target, &pcm);
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash Point 5a: In rescue after finished copy is promoted into data/raw/
+    // and BEFORE its source .buffer/raw/*.part.flac is deleted.
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp5a");
+        init_workspace(&ws).unwrap();
+        let pcm = make_pcm(5, sr as usize);
+        let run_id = "aa88005a";
+        let target = format!("2026-12-10T10-00-05Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+        write_finished_part(&part, run_id, "2026-12-10T10:00:05Z", &target, &pcm);
+        let orig_bytes = std::fs::read(&part).unwrap();
+
+        // First rescue promotes into data/raw/<target>; then simulate crash before unlinking source.
+        let r1 = rescue_orphans_for_run(&ws, Some("cc88005a"), Some(1));
+        assert_eq!(r1.rescue_io_errors, 0);
+        assert!(ws.join("data/raw").join(&target).is_file());
+        std::fs::write(&part, &orig_bytes).unwrap();
+        let _ = set_target_xattr(&part, &target);
+
+        let r2 = rescue_orphans_for_run(&ws, Some("bb88005a"), Some(1));
+        assert_eq!(r2.rescue_io_errors, 0);
+        assert_eq!(r2.rescued_damaged_segments, 0);
+        assert_recovered_once_exact(
+            "CP5a rescue-promoted-before-unlink-finished",
+            &ws,
+            &target,
+            &pcm,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash Point 5b: In rescue of an UNFINISHED orphan after the re-encoded
+    // copy is promoted into data/raw/ and BEFORE its source .part.flac is deleted.
+    // -------------------------------------------------------------------------
+    {
+        let ws = tmp.path().join("cp5b");
+        init_workspace(&ws).unwrap();
+        let run_id = "aa88005b";
+        let target = format!("2026-12-10T10-00-06Z_1s_{run_id}_00000000.flac");
+        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
+
+        // Write 32_768 samples (multiple complete FLAC frames) and drop WITHOUT finish() -> unfinished orphan.
+        let pcm = make_pcm(6, 32_768);
+        {
+            let tags = [
+                ("SILVASONIC_RECORDER", "silvasonic-recorder/0.10.0-dev"),
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", run_id),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:06Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ];
+            let mut enc = FlacEncoder::create(&part, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+            let i32_samples: Vec<i32> = pcm.iter().map(|&s| i32::from(s)).collect();
+            enc.write_interleaved(&i32_samples).unwrap();
+            drop(enc);
+        }
+        let _ = set_target_xattr(&part, &target);
+        let unfinished_bytes = std::fs::read(&part).unwrap();
+
+        // First rescue re-encodes and promotes into data/raw/<target>; capture exact rescued PCM.
+        let r1 = rescue_orphans_for_run(&ws, Some("cc88005b"), Some(1));
+        assert_eq!(r1.rescue_io_errors, 0);
+        assert_eq!(r1.rescued_damaged_segments, 0);
+        let promoted_path = ws.join("data/raw").join(&target);
+        assert!(promoted_path.is_file());
+        let expected_rescued_pcm = decode_flac_to_pcm_i16(&promoted_path);
+        assert!(
+            expected_rescued_pcm.len() >= 16_384,
+            "unfinished orphan must yield >= 16384 decoded frames"
+        );
+        assert_eq!(
+            expected_rescued_pcm,
+            pcm[..expected_rescued_pcm.len()],
+            "first rescue PCM must match original prefix bit-for-bit"
+        );
+
+        // Simulate crash RIGHT BEFORE removing the unfinished source (and leaving a stale scratch file).
+        std::fs::write(&part, &unfinished_bytes).unwrap();
+        let _ = set_target_xattr(&part, &target);
+        std::fs::write(ws.join(".buffer/raw/.rescue_cc88005b_0.flac.tmp"), b"stale").unwrap();
+
+        let r2 = rescue_orphans_for_run(&ws, Some("bb88005b"), Some(1));
+        assert_eq!(r2.rescue_io_errors, 0);
+        assert_eq!(r2.rescued_damaged_segments, 0);
+        assert_recovered_once_exact(
+            "CP5b rescue-promoted-before-unlink-reencoded",
+            &ws,
+            &target,
+            &expected_rescued_pcm,
+        );
+    }
+}
