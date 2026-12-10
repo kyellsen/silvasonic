@@ -2543,3 +2543,142 @@ fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
         "final status.json must include detail: {final_status}"
     );
 }
+
+#[test]
+fn finding3_pending_sync_files_decrements_when_live_debt_sync_completes() {
+    use silvasonic_recorder::durable::DurableMover;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path();
+    init_workspace(ws).unwrap();
+
+    let part = ws.join(".buffer/raw/f3f3f3f3_00000000.part.flac");
+    std::fs::write(&part, b"dummy-audio-bytes").unwrap();
+
+    // Block file fsync until released so promote() times out (`!outcome.durable`) and creates
+    // a real `.buffer/pending_sync/raw/<name>` marker handled by DurableMover's debt worker.
+    let release = Arc::new(AtomicBool::new(false));
+    let rel_bg = Arc::clone(&release);
+    let mover = DurableMover::with_sync_fn(
+        "raw",
+        Duration::from_millis(40),
+        8,
+        Arc::new(move |_p: &Path, is_dir: bool| {
+            if !is_dir {
+                while !rel_bg.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let final_name = "2027-01-01T06-30-00Z_1s_f3f3f3f3_00000000.flac";
+    let outcome = mover
+        .promote(&part, &ws.join("data/raw"), final_name)
+        .expect("promote succeeds via debt path");
+    assert!(!outcome.durable, "must enter pending_sync debt path");
+
+    let tracker = Arc::new(StatusTracker::new("mic-debt".to_string(), 1));
+    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
+    tracker.inc_pending_sync_files();
+    let during = serde_json::to_value(tracker.build_status_doc(
+        &stats,
+        json!({}),
+        1_798_785_000.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(during["meta"]["recording"]["pending_sync_files"], 1);
+
+    // Allow DurableMover's debt worker to finish syncing and unlink the marker on disk.
+    release.store(true, Ordering::Release);
+    assert!(mover.wait_idle(Duration::from_secs(3)));
+    assert!(
+        !ws.join(".buffer/pending_sync/raw")
+            .join(final_name)
+            .exists(),
+        "DurableMover debt worker must unlink marker once sync succeeds"
+    );
+
+    // Next real promotion in the pipeline must reconcile `pending_sync_files` against
+    // `.buffer/pending_sync/` so the counter drops back to 0 instead of drifting upward forever.
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = ws.to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 48_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.segment_duration_s = 1;
+    cfg.oneshot_segments = Some(1);
+    cfg.processed_enabled = false;
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg, &tracker, &stats, &stop).expect("pipeline run");
+
+    let after = serde_json::to_value(tracker.build_status_doc(
+        &stats,
+        json!({}),
+        1_798_785_002.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        after["meta"]["recording"]["pending_sync_files"], 0,
+        "pending_sync_files must drop back to 0 once DurableMover completes debt sync"
+    );
+}
+
+#[test]
+fn finding3_dropped_gap_markers_and_ring_overruns_survive_consecutive_sessions() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path();
+    init_workspace(ws).unwrap();
+
+    let tracker = Arc::new(StatusTracker::new("mic-a3-gaps".to_string(), 1));
+    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
+
+    // Simulate non-zero per-process counters accumulated during an earlier session in this process.
+    tracker.set_ring_metrics(25.0, 42);
+    tracker.set_dropped_gap_markers(7);
+
+    // Run a subsequent clean in-process recording session whose fresh ring buffer has 0 drops.
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = ws.to_path_buf();
+    cfg.mock_source = true;
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = 48_000;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.segment_duration_s = 1;
+    cfg.oneshot_segments = Some(1);
+    cfg.processed_enabled = false;
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg, &tracker, &stats, &stop).expect("session 2 run");
+
+    let after = serde_json::to_value(tracker.build_status_doc(
+        &stats,
+        json!({}),
+        1_798_785_010.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert!(
+        after["meta"]["recording"]["ring_overruns"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 42,
+        "A-3: ring_overruns must survive across consecutive sessions: {after}"
+    );
+    assert!(
+        after["meta"]["recording"]["dropped_gap_markers"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 7,
+        "A-3: dropped_gap_markers must survive across consecutive sessions: {after}"
+    );
+}
