@@ -8,6 +8,9 @@ hash-only storage of session and token secrets.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import errno
 import os
 import sqlite3
 from collections.abc import AsyncIterator
@@ -16,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from silvasonic.api.auth import tokens as auth_tokens
 from silvasonic.api.auth.credentials import change_user_password, reset_user_password
 from silvasonic.api.auth.crypto import hash_password, hash_token, verify_password
 from silvasonic.api.auth.policy import Principal, authorize_principal
@@ -422,6 +426,82 @@ class TestApiTokensAndScopes:
             exp_db = await db.get(ApiToken, expired_row.id)
             assert rev_db is not None and rev_db.last_used_at is None
             assert exp_db is not None and exp_db.last_used_at is None
+
+    async def test_issue_fleet_token_preserves_old_token_when_replace_fails(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If os.replace fails (e.g. EBUSY), SQLite rolls back and keeps the prior token (R2-F8)."""
+        _, _, writers = db_pair
+        token_dir = tmp_path / "runtime" / "api"
+        token_path = token_dir / "fleet-agent.token"
+        first_token = await issue_fleet_agent_token(writers, token_path, now=T0)
+
+        def _fail_replace(_src: object, _dst: object) -> None:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        monkeypatch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="Device or resource busy"):
+            await issue_fleet_agent_token(writers, token_path, now=T0)
+
+        assert token_path.read_text(encoding="utf-8").strip() == first_token
+        assert list(token_dir.glob(".token.*")) == []
+        async with writers() as db:
+            principal = await verify_api_token(db, first_token, now=T0)
+            assert principal.owner_type == "station"
+            assert principal.role == "viewer"
+
+    async def test_concurrent_issue_fleet_token_keeps_disk_and_sqlite_matching(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Concurrent issue_fleet_agent_token calls never leave stale secret on disk (R2-F8)."""
+        _, _, writers = db_pair
+        token_path = tmp_path / "runtime" / "api" / "fleet-agent.token"
+
+        real_write = auth_tokens.write
+        first_exited = asyncio.Event()
+        second_finished = asyncio.Event()
+        calls = 0
+
+        @contextlib.asynccontextmanager
+        async def _staggered_write(
+            factory: async_sessionmaker[AsyncSession],
+        ) -> AsyncIterator[AsyncSession]:
+            nonlocal calls
+            calls += 1
+            call_num = calls
+            async with real_write(factory) as db:
+                yield db
+            if call_num == 1:
+                first_exited.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(second_finished.wait(), timeout=0.2)
+            else:
+                second_finished.set()
+
+        monkeypatch.setattr(auth_tokens, "write", _staggered_write)
+
+        async def _second() -> str:
+            await first_exited.wait()
+            return await issue_fleet_agent_token(writers, token_path, now=T0)
+
+        tok_a, tok_b = await asyncio.gather(
+            issue_fleet_agent_token(writers, token_path, now=T0),
+            _second(),
+        )
+        assert tok_a != tok_b
+
+        # Whatever token sits on disk MUST verify against SQLite!
+        on_disk = token_path.read_text(encoding="utf-8").strip()
+        async with writers() as db:
+            principal = await verify_api_token(db, on_disk, now=T0)
+            assert principal.owner_type == "station"
+            assert principal.role == "viewer"
 
 
 @pytest.mark.integration
