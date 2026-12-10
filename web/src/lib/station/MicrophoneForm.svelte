@@ -157,19 +157,10 @@ function confirmQuestionFor(
       run: () => sendPatch(body),
     };
   }
-  if (kind === "unenroll") {
-    return {
-      title: m.settings_microphone_confirm_unenroll_title(),
-      text: [m.settings_microphone_confirm_unenroll_text()],
-      action: m.settings_microphone_confirm_unenroll_action(),
-      destructive: true,
-      run: () => sendPatch(body),
-    };
-  }
   return {
-    title: m.settings_microphone_confirm_profile_title(),
-    text: [m.settings_microphone_confirm_profile_text()],
-    action: m.settings_microphone_confirm_profile_action(),
+    title: m.settings_microphone_confirm_unenroll_title(),
+    text: [m.settings_microphone_confirm_unenroll_text()],
+    action: m.settings_microphone_confirm_unenroll_action(),
     destructive: true,
     run: () => sendPatch(body),
   };
