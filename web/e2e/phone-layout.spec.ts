@@ -250,6 +250,11 @@ test.describe("phone layout invariants (de)", () => {
 
       // Hour labels live inside the grid (same scroll container as the cells).
       const hasLabelsInScroller = grid.textContent?.includes("18:00") ?? false;
+      const headingRect = firstRow?.querySelector("p")?.getBoundingClientRect() ?? null;
+      const headingUnclipped =
+        headingRect !== null &&
+        headingRect.left >= scrollerRect.left - 1 &&
+        headingRect.right <= scrollerRect.right + 1;
 
       return {
         cellCount: buttons.length,
@@ -262,6 +267,7 @@ test.describe("phone layout invariants (de)", () => {
         hasCutCell,
         hasFadeCue,
         hasLabelsInScroller,
+        headingUnclipped,
       };
     });
 
@@ -270,6 +276,7 @@ test.describe("phone layout invariants (de)", () => {
 
     expect(metrics.cellCount).toBe(24);
     expect(metrics.hasLabelsInScroller).toBe(true);
+    expect(metrics.headingUnclipped).toBe(true);
 
     if (phone) {
       expect(metrics.minWidth).toBeGreaterThanOrEqual(28);
@@ -614,5 +621,148 @@ test.describe("phone layout invariants (de)", () => {
     }
 
     expect(broken, `Storage threshold label/value split:\n${broken.join("\n")}`).toEqual([]);
+  });
+});
+
+test.describe("phone layout invariants (en dark)", () => {
+  test.use({ locale: "en-US", colorScheme: "dark" });
+
+  test("T-1..T-6 hold in English dark mode on changed views", async ({ page }, testInfo) => {
+    const phone = onPhone(testInfo.project.name);
+
+    // T-4 & T-3 on /timeline
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.today,
+    });
+    await page.goto("/timeline");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    await settleLayout(page);
+
+    if (phone) {
+      const cov = await page.evaluate(() => {
+        const grid = document.querySelector<HTMLElement>('[data-testid="coverage-grid"]');
+        const scroller = grid?.parentElement;
+        const row = grid?.querySelector('[data-testid="coverage-row"]');
+        const buttons = [...(row?.querySelectorAll("button") ?? [])];
+        return {
+          minWidth: Math.min(...buttons.map((b) => b.getBoundingClientRect().width)),
+          scrolls: (scroller?.scrollWidth ?? 0) > (scroller?.clientWidth ?? 0),
+          scrollLeft: scroller?.scrollLeft ?? 0,
+        };
+      });
+      expect(cov.minWidth).toBeGreaterThanOrEqual(28);
+      expect(cov.scrolls).toBe(true);
+      expect(cov.scrollLeft).toBeGreaterThan(0);
+    }
+
+    await page.getByTestId("timeline-recordings").getByRole("button").first().click();
+    await expect(page.getByTestId("recording-details")).toBeVisible();
+    await settleLayout(page);
+    const det = await page.evaluate(() => {
+      const details = document.querySelector<HTMLElement>('[data-testid="recording-details"]');
+      const buttons = [...(details?.querySelectorAll<HTMLElement>('[data-slot="button"]') ?? [])];
+      return {
+        containerW: details ? Math.round(details.getBoundingClientRect().width) : 0,
+        tops: buttons.map((b) => Math.round(b.getBoundingClientRect().top)),
+        bottoms: buttons.map((b) => Math.round(b.getBoundingClientRect().bottom)),
+        overflowing: buttons.filter((b) => b.scrollWidth > b.clientWidth + 1).length,
+      };
+    });
+    expect(det.overflowing).toBe(0);
+    if (det.containerW < 384 && det.tops.length >= 2) {
+      expect(det.tops[1]).toBeGreaterThanOrEqual((det.bottoms[0] ?? 0) - 1);
+    }
+
+    // T-6a on /discover/species
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await playBack(page, reported);
+    await page.goto("/discover/species?range=season");
+    await expect(page.getByTestId("species-grid")).toBeVisible();
+    await settleLayout(page);
+    const selectOk = await page.evaluate(() => {
+      const select = document.querySelector<HTMLSelectElement>('[data-testid="species-order"]');
+      if (!select) return false;
+      const text = (select.selectedOptions[0]?.textContent ?? "").trim();
+      const style = getComputedStyle(select);
+      const ctx = document.createElement("canvas").getContext("2d");
+      if (!ctx) return false;
+      ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const needed =
+        ctx.measureText(text).width +
+        (Number.parseFloat(style.paddingLeft) || 0) +
+        (Number.parseFloat(style.paddingRight) || 0) +
+        24;
+      return select.clientWidth >= needed;
+    });
+    expect(selectOk).toBe(true);
+
+    // T-1, T-6b, T-6c, T-6d on /station, /station/diagnostics, /station/storage
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await playBack(page, {
+      ...reported,
+      "/station": STATION_WITH_META,
+      "/microphones": MICS_WITH_CAPTURE,
+      "/alerts": ACTIVE_ALERTS,
+    });
+    await page.route("**/api/v1/logs/stream*", () => undefined);
+
+    if (phone) {
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.goto("/station");
+      await expect(page.getByTestId("microphone-card")).toHaveCount(2);
+      await settleLayout(page);
+      const ov = await page.evaluate(() => {
+        const main = document.querySelector("main");
+        return {
+          docOver: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          mainOver: main ? main.scrollWidth - main.clientWidth : 0,
+        };
+      });
+      expect(ov).toEqual({ docOver: 0, mainOver: 0 });
+    }
+
+    await page.goto("/station/diagnostics");
+    await expect(page.getByTestId("services")).toBeVisible();
+    await settleLayout(page);
+    const diagClipped = await page.evaluate(() => {
+      const services = document.querySelector('[data-testid="services"]');
+      const msgs = [...(services?.querySelectorAll<HTMLElement>(".text-muted-foreground") ?? [])];
+      return msgs.filter(
+        (el) =>
+          (el.textContent ?? "").trim().length >= 30 &&
+          (getComputedStyle(el).textOverflow === "ellipsis" || el.scrollWidth > el.clientWidth + 1),
+      ).length;
+    });
+    expect(diagClipped).toBe(0);
+
+    // T-5 on /stations (phone)
+    if (phone) {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await playBack(page, fleet);
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.goto("/stations");
+      await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+      await settleLayout(page);
+      const crushed = await page.evaluate(() => {
+        const items = [
+          ...document.querySelectorAll<HTMLLIElement>(
+            '[data-testid="fleet-station-microphones"] li',
+          ),
+        ];
+        return items.filter((li) => {
+          const rowRect = li.getBoundingClientRect();
+          const nameEl = li.querySelector<HTMLElement>(".truncate");
+          const statusEl = li.lastElementChild as HTMLElement | null;
+          if (!nameEl || !statusEl) return false;
+          const nameRect = nameEl.getBoundingClientRect();
+          const statusRect = statusEl.getBoundingClientRect();
+          const wrapped = statusRect.top >= nameRect.bottom - 1;
+          const share = rowRect.width > 0 ? (statusRect.left - rowRect.left) / rowRect.width : 0;
+          return !wrapped && share < 0.6;
+        }).length;
+      });
+      expect(crushed).toBe(0);
+    }
   });
 });
