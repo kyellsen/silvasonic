@@ -4620,3 +4620,255 @@ fn m1_sigterm_after_reload_and_unplug_still_gets_full_exit_deadline() {
         );
     }
 }
+
+#[test]
+fn m2_replug_during_processed_promotion_stall_writes_one_valid_journal_line_per_file() {
+    use silvasonic_recorder::contracts::{parse_segment_journal_entry, OutputFormatKind};
+    use silvasonic_recorder::sha256::sha256_file;
+    use silvasonic_recorder::verify::verify_paths;
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000M200";
+    let serial = "00000000M200";
+    let ws_name = "m2-replug-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    create_fake_usb_card(&sysfs, 0, "1-6.3", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    // Both raw and processed enabled (dual-stream).
+    assert_eq!(cfg["stream"]["raw_enabled"], json!(true));
+    assert_eq!(cfg["stream"]["processed_enabled"], json!(true));
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "3000")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let read_journal_lines =
+        |ws_dir: &Path| -> Vec<silvasonic_recorder::contracts::SegmentJournalEntry> {
+            let jdir = ws_dir.join("journal");
+            if !jdir.is_dir() {
+                return Vec::new();
+            }
+            let mut files: Vec<PathBuf> = fs::read_dir(&jdir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+                .collect();
+            files.sort();
+            let mut out = Vec::new();
+            for f in files {
+                for line in fs::read_to_string(&f).unwrap_or_default().lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        out.push(
+                            parse_segment_journal_entry(t)
+                                .unwrap_or_else(|e| panic!("invalid journal line {t}: {e}")),
+                        );
+                    }
+                }
+            }
+            out
+        };
+    let count_dir = |p: PathBuf| -> usize {
+        if !p.is_dir() {
+            return 0;
+        }
+        fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .count()
+    };
+
+    // Wait for >= 2 complete journal lines first so the workspace has an established prior run.
+    let init_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < init_deadline {
+        if read_journal_lines(&ws).len() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        read_journal_lines(&ws).len() >= 2,
+        "M2: expected at least 2 initial journal lines"
+    );
+
+    // Deterministically catch a segment right after `raw` promotes into `data/raw/` while
+    // `processed` has not yet promoted into `data/processed/`.
+    let mut split_caught = false;
+    for _attempt in 0..8 {
+        let raw_before = count_dir(ws.join("data/raw"));
+        let wait_raw = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_raw {
+            if count_dir(ws.join("data/raw")) > raw_before {
+                fs::write(&block_file, "hold").unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(200));
+        if count_dir(ws.join("data/raw")) > count_dir(ws.join("data/processed")) {
+            split_caught = true;
+            break;
+        }
+        let _ = fs::remove_file(&block_file);
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        split_caught,
+        "M2: failed to block processed sync right after raw promoted (raw={}, proc={})",
+        count_dir(ws.join("data/raw")),
+        count_dir(ws.join("data/processed"))
+    );
+
+    // Unplug -> standby(device_missing) -> replug -> recording while processed sync is still blocked.
+    let _ = fs::remove_file(sysfs.join("class/sound/card0"));
+    let _ = fs::remove_dir_all(sysfs.join("devices/platform/usb1/1-6.3"));
+    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby
+                && r.reason == Some(RecorderStatusReason::DeviceMissing)
+        })
+    });
+    create_fake_usb_card(&sysfs, 0, "1-6.3", "0869", "0389", Some(serial));
+    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+
+    // Give any background completion on replug time to run while the processed mover is still blocked.
+    thread::sleep(Duration::from_millis(1000));
+    let lines_while_stalled = read_journal_lines(&ws);
+    assert!(
+        lines_while_stalled.iter().all(|e| e.files.processed.is_some()),
+        "M2: replug during processed stall must NOT write a premature journal line with processed=null: {lines_while_stalled:#?}"
+    );
+
+    // Release sync, wait for queues to drain and both runs to finish promoting, then SIGTERM cleanly.
+    let _ = fs::remove_file(&block_file);
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drain_deadline {
+        if count_dir(ws.join("data/raw")) == count_dir(ws.join("data/processed"))
+            && count_dir(ws.join(".buffer/processed")) <= 1
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    proc1.send_sigterm();
+    let exit_status = proc1
+        .wait_with_timeout(Duration::from_secs(5))
+        .expect("M2: clean SIGTERM exit");
+    assert_eq!(exit_status.code(), Some(0));
+
+    let raw_files: Vec<String> = {
+        let mut v: Vec<String> = fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let proc_files: Vec<String> = {
+        let mut v: Vec<String> = fs::read_dir(ws.join("data/processed"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        raw_files, proc_files,
+        "M2: every promoted raw file must have a matching processed file"
+    );
+
+    let final_lines = read_journal_lines(&ws);
+    assert_eq!(
+        final_lines.len(),
+        raw_files.len(),
+        "M2: must have exactly ONE journal line per promoted segment (lines={}, files={})\nlines={final_lines:#?}",
+        final_lines.len(),
+        raw_files.len()
+    );
+    let mut seen_stems = BTreeSet::new();
+    for entry in &final_lines {
+        assert!(
+            seen_stems.insert(entry.segment.clone()),
+            "M2: duplicate journal line for segment {}",
+            entry.segment
+        );
+        let raw_path = ws.join("data/raw").join(&entry.files.raw.name);
+        assert_eq!(
+            entry.files.raw.size_bytes,
+            fs::metadata(&raw_path).unwrap().len(),
+            "M2: raw size_bytes mismatch for {}",
+            entry.segment
+        );
+        assert_eq!(
+            entry.files.raw.sha256,
+            sha256_file(&raw_path).unwrap(),
+            "M2: raw sha256 mismatch for {}",
+            entry.segment
+        );
+        let proc_meta = entry.files.processed.as_ref().unwrap_or_else(|| {
+            panic!(
+                "M2: missing processed entry on journal line {}",
+                entry.segment
+            )
+        });
+        assert_eq!(proc_meta.name, entry.files.raw.name);
+        let proc_path = ws.join("data/processed").join(&proc_meta.name);
+        assert_eq!(
+            proc_meta.size_bytes,
+            fs::metadata(&proc_path).unwrap().len(),
+            "M2: processed size_bytes mismatch for {}",
+            entry.segment
+        );
+        assert_eq!(
+            proc_meta.sha256,
+            sha256_file(&proc_path).unwrap(),
+            "M2: processed sha256 mismatch for {}",
+            entry.segment
+        );
+    }
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+        "M2: verify must pass cleanly with 0 unjournaled files: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, raw_files.len());
+}
