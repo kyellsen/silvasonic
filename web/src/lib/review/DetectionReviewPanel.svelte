@@ -1,3 +1,12 @@
+<script module lang="ts">
+import { SvelteSet } from "svelte/reactivity";
+
+// Tracks detections with a review PATCH currently in flight so switching to
+// another detection (or closing and reopening the phone sheet) never blocks
+// unrelated rows or lets a stale response overwrite another detection's draft.
+const pendingIds = new SvelteSet<string>();
+</script>
+
 <script lang="ts">
 // Single-detection review section inside DetectionDetails (inspector / phone sheet).
 // Always displays the current review state badge, corrected species, note and time;
@@ -46,9 +55,14 @@ let noteDraft = $state("");
 let correcting = $state(false);
 let correctPanelEl = $state<HTMLDivElement | null>(null);
 let pickedSpeciesId = $state("");
-let sending = $state(false);
+let sending = $derived(pendingIds.has(detection.id));
 let notice = $state<Notice | null>(null);
 let correctedInfo = $state<SpeciesName | null>(null);
+let mounted = true;
+
+$effect(() => () => {
+  mounted = false;
+});
 
 let lastDetectionId = "";
 let lastServerNote: string | null = null;
@@ -103,32 +117,45 @@ let isReviewed = $derived(detection.review.state !== "unreviewed");
 let noteChanged = $derived(normalizeReviewNote(noteDraft) !== (detection.review.note ?? null));
 
 async function apply(patch: Schemas["DetectionUpdate"]): Promise<boolean> {
-  if (sending) return false;
-  sending = true;
+  const targetId = detection.id;
+  if (pendingIds.has(targetId)) return false;
+  pendingIds.add(targetId);
   notice = null;
-  const result = await submitDetectionReview(detection.id, patch);
-  sending = false;
+  let result: Awaited<ReturnType<typeof submitDetectionReview>>;
+  try {
+    result = await submitDetectionReview(targetId, patch);
+  } finally {
+    pendingIds.delete(targetId);
+  }
+
+  const stillShowing = mounted && detection.id === targetId;
 
   if (result.kind === "ok") {
-    lastServerNote = result.data.review.note ?? null;
-    noteDraft = result.data.review.note ?? "";
-    pickedSpeciesId = result.data.review.corrected_species_id ?? "";
-    correcting = false;
+    if (stillShowing) {
+      lastServerNote = result.data.review.note ?? null;
+      noteDraft = result.data.review.note ?? "";
+      pickedSpeciesId = result.data.review.corrected_species_id ?? "";
+      correcting = false;
+    }
     publishDetectionUpdate(result.data);
     return true;
   }
   if (result.kind === "unreachable") {
-    notice = { text: m.state_unreachable(), tone: "calm" };
+    if (stillShowing) {
+      notice = { text: m.state_unreachable(), tone: "calm" };
+    }
     return false;
   }
   const { problem } = result;
   if (problem.code === "writes_disabled") {
     void station.info.load(() => call(api.GET("/info")));
   }
-  notice = {
-    text: reviewProblemText(problem),
-    tone: isTransient(problem) || problem.code === "writes_disabled" ? "calm" : "error",
-  };
+  if (stillShowing) {
+    notice = {
+      text: reviewProblemText(problem),
+      tone: isTransient(problem) || problem.code === "writes_disabled" ? "calm" : "error",
+    };
+  }
   return false;
 }
 
