@@ -297,6 +297,10 @@ impl Default for MelStream {
     }
 }
 
+/// Upper bound on advisory upfront output pre-allocation in `MelStream`
+/// (`32_768` frames ≈ 65.5 s at 384 kHz ≈ 16 MiB of `f32` mel power).
+const MAX_PREALLOC_FRAMES: usize = 32_768;
+
 impl MelStream {
     /// Start an empty stream, pre-padded by `N_FFT / 2` leading zeros.
     #[must_use]
@@ -304,7 +308,11 @@ impl MelStream {
         Self::with_capacity_frames(0)
     }
 
-    /// Start an empty stream with output pre-allocated for `expected_samples` audio samples.
+    /// Start an empty stream with an advisory output pre-allocation for `expected_samples`.
+    ///
+    /// Pre-allocation is capped at `32_768` frames (16 MiB) and uses fallible reservation,
+    /// so arbitrary hints (including `usize::MAX`) never panic or abort; the output buffer
+    /// still grows normally if more audio is streamed.
     #[must_use]
     pub fn with_capacity_samples(expected_samples: usize) -> Self {
         Self::with_capacity_frames(frame_count(expected_samples))
@@ -317,10 +325,16 @@ impl MelStream {
         let mut pending = Vec::with_capacity(N_FFT + N_FFT / 2);
         pending.resize(N_FFT / 2, 0.0_f32);
 
+        let mut output = Vec::new();
+        let cap_elems = expected_frames
+            .min(MAX_PREALLOC_FRAMES)
+            .saturating_mul(N_MELS);
+        let _ = output.try_reserve_exact(cap_elems);
+
         Self {
             kernel: k,
             pending,
-            output: Vec::with_capacity(expected_frames.saturating_mul(N_MELS)),
+            output,
             n_samples: 0,
             fft_in: k.fft.make_input_vec(),
             fft_out: k.fft.make_output_vec(),

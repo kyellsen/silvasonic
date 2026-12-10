@@ -24,7 +24,8 @@ use silvasonic_dsp::{
 
 const DEFAULT_MIN_FREQUENCY_HZ: f64 = 15_000.0;
 const DEFAULT_THRESHOLD_DB: f64 = 23.0;
-const BLOCK_FRAMES: usize = 65_536;
+/// Upper bound in bytes on the PCM read chunk buffer, independent of channel count.
+const MAX_RAW_BUF_BYTES: usize = 256 * 1024;
 const PCM_SUBFORMAT_GUID: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
@@ -146,16 +147,31 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
     let data_bytes = data_size.ok_or_else(|| "WAV missing data chunk".to_string())?;
     let bytes_per_frame = fmt.channels * usize::from(fmt.bits_per_sample / 8);
 
-    let mut remaining = usize::try_from(data_bytes).unwrap_or(usize::MAX);
+    // Clamp untrusted header `data_size` against the actual remaining bytes in the file so
+    // truncated/power-cut headers (e.g. `data_size = 0xFFFF_FFFF`) never trigger huge allocations.
+    let file_len = reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    let data_offset = reader
+        .stream_position()
+        .map_err(|e| format!("tell {}: {e}", path.display()))?;
+    let actual_remaining = file_len.saturating_sub(data_offset);
+    let clamped_bytes = u64::from(data_bytes).min(actual_remaining);
+
+    let mut remaining = usize::try_from(clamped_bytes).unwrap_or(usize::MAX);
     let expected_samples = remaining / bytes_per_frame;
-    let mut raw_buf = vec![0_u8; BLOCK_FRAMES * bytes_per_frame];
-    let mut mono_buf = Vec::with_capacity(BLOCK_FRAMES);
+    let block_frames = (MAX_RAW_BUF_BYTES / bytes_per_frame).max(1);
+    let buf_frames = expected_samples.min(block_frames);
+    let mut raw_buf = vec![0_u8; buf_frames * bytes_per_frame];
+    let mut mono_buf = Vec::with_capacity(buf_frames);
     let mut stream = MelStream::with_capacity_samples(expected_samples);
     let scale = 1.0_f32 / 32_768.0_f32;
     let inv_channels = 1.0_f32 / (fmt.channels as f32);
 
     while remaining >= bytes_per_frame {
-        let want_frames = (remaining / bytes_per_frame).min(BLOCK_FRAMES);
+        let want_frames = (remaining / bytes_per_frame).min(buf_frames);
         let want_bytes = want_frames * bytes_per_frame;
         let mut filled = 0_usize;
         while filled < want_bytes {
