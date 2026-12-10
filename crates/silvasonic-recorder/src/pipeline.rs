@@ -3512,4 +3512,242 @@ mod tests {
             "F8: failed mover thread spawn must surface InternalError, got {outcome:?}"
         );
     }
+
+    #[test]
+    fn r2_writer_close_and_handoff_under_50ms_while_mover_sync_blocks() {
+        use crate::contracts::{parse_segment_journal_entry, OutputFormatKind};
+        use crate::durable::init_workspace;
+        use crate::journal::list_journal_files;
+        use crate::verify::verify_paths;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        init_workspace(ws).unwrap();
+
+        let sr = 48_000u32;
+        let run_id = "ab220001".to_string();
+        let status = StatusTracker::new("0869-0389-00000000R200".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let registry = Arc::new(Mutex::new(SegmentMetaRegistry::new(
+            1_765_310_400,
+            true,
+            true,
+        )));
+        let run_stop = Arc::new(AtomicBool::new(false));
+        let exit_notify = Arc::new((
+            Mutex::new(ThreadExitState {
+                cap_done: false,
+                writer_done: false,
+            }),
+            Condvar::new(),
+        ));
+        let session_fatal = SessionFatal::new(run_stop, exit_notify);
+        let written_frames = Arc::new(AtomicU64::new(0));
+        let mut journal_writer = JournalWriter::try_new().unwrap();
+        let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
+            ws.to_path_buf(),
+            run_id.clone(),
+            true,
+            false,
+            false,
+            None,
+            None,
+        )));
+
+        // Gate seg 0's file fsync until the writer has closed and handed off 5 more segments.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let sync_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let gate_cb = Arc::clone(&gate);
+        let order_cb = Arc::clone(&sync_order);
+        let sync_fn: SyncFn = Arc::new(move |path, is_dir| {
+            if !is_dir {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                order_cb.lock().unwrap().push(name.clone());
+                if name.ends_with("_00000000.part.flac") {
+                    let (lock, cv) = &*gate_cb;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true; // entered seg 0 sync
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            }
+            fsync_path(path, is_dir)
+        });
+
+        let mut writer = StreamWriter::new(
+            "raw",
+            sr,
+            1,
+            SampleFormat::S16LE,
+            OutputFormat::Flac,
+            0,
+            1,
+            run_id.clone(),
+            ws,
+            registry,
+            0,
+            None,
+            sync_fn,
+            None,
+            None,
+            Arc::clone(&stats),
+            Arc::clone(&status),
+            Arc::clone(&journal_acc),
+            journal_writer.handle(),
+            session_fatal,
+            written_frames,
+        )
+        .expect("spawn StreamWriter");
+
+        let body_samples = vec![1_000i32; (sr as usize) - 1];
+        let closing_sample = [1_000i32];
+        let mut gap = false;
+        let zero_buf = || 0.0f64;
+
+        // Close segment 0 and wait until the mover is actively blocked inside seg 0's fsync.
+        writer
+            .write_samples(
+                &body_samples,
+                &zero_buf,
+                &mut gap,
+                &stats,
+                &status,
+                &journal_acc,
+            )
+            .unwrap();
+        let closed0 = writer
+            .write_samples(
+                &closing_sample,
+                &zero_buf,
+                &mut gap,
+                &stats,
+                &status,
+                &journal_acc,
+            )
+            .unwrap();
+        assert_eq!(closed0, 1);
+
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(3);
+            while !st.0 {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "L3/R2: mover never entered seg 0 fsync");
+                let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+        }
+
+        // While seg 0's fsync is blocked inside the mover, close 5 more segments through the
+        // real StreamWriter. Every close-and-handoff MUST return in < 50 ms (R2, L3).
+        let mut max_handoff = Duration::ZERO;
+        for seq in 1..6u64 {
+            writer
+                .write_samples(
+                    &body_samples,
+                    &zero_buf,
+                    &mut gap,
+                    &stats,
+                    &status,
+                    &journal_acc,
+                )
+                .unwrap();
+            let t0 = Instant::now();
+            let closed = writer
+                .write_samples(
+                    &closing_sample,
+                    &zero_buf,
+                    &mut gap,
+                    &stats,
+                    &status,
+                    &journal_acc,
+                )
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(closed, 1);
+            max_handoff = max_handoff.max(elapsed);
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "L3/R2: StreamWriter close+handoff for seg {seq} took {elapsed:?} (>= 50 ms) while mover sync was blocked"
+            );
+        }
+
+        // Still blocked: nothing may have entered data/raw/, all 6 finished parts sit in
+        // .buffer/raw/, and awaiting_promotion reports 6.
+        assert!(
+            std::fs::read_dir(ws.join("data/raw"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "L3/R2: data/raw/ must stay empty while seg 0 fsync is blocked"
+        );
+        assert_eq!(
+            std::fs::read_dir(ws.join(".buffer/raw"))
+                .unwrap()
+                .flatten()
+                .count(),
+            6,
+            "L3/R2: all 6 closed segments must queue in .buffer/raw/"
+        );
+        assert_eq!(status.awaiting_promotion_count(), 6);
+
+        // Unblock seg 0 and verify strict FIFO promotion + ordered journal emission.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        assert!(
+            writer.finish_mover_until(Instant::now() + Duration::from_secs(5)),
+            "L3/R2: mover must drain cleanly once unblocked (max_handoff={max_handoff:?})"
+        );
+        journal_writer.begin_shutdown();
+        let j_deadline = Instant::now() + Duration::from_secs(5);
+        while !journal_writer.try_join_if_idle() {
+            assert!(
+                Instant::now() < j_deadline,
+                "L3/R2: journal writer did not drain"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let expected_order: Vec<String> = (0..6u64)
+            .map(|seq| format!("{run_id}_{seq:08}.part.flac"))
+            .collect();
+        assert_eq!(
+            *sync_order.lock().unwrap(),
+            expected_order,
+            "L3/R2: mover must promote queued writer segments in strict FIFO order"
+        );
+        assert_eq!(status.awaiting_promotion_count(), 0);
+        assert!(std::fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        let jfiles = list_journal_files(ws).unwrap();
+        assert_eq!(jfiles.len(), 1);
+        let jlines: Vec<u64> = std::fs::read_to_string(&jfiles[0])
+            .unwrap()
+            .lines()
+            .map(|l| parse_segment_journal_entry(l).unwrap().sequence)
+            .collect();
+        assert_eq!(jlines, vec![0, 1, 2, 3, 4, 5]);
+
+        let v = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+        assert!(
+            v.ok && v.errors.is_empty()
+                && v.journal_entries_checked == 6
+                && v.unjournaled_files == 0,
+            "L3/R2: verify failed: {v:#?}"
+        );
+    }
 }
