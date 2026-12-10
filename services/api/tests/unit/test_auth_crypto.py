@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import threading
 import time
 import tracemalloc
+import types
+import unicodedata
 from collections.abc import Awaitable, Callable
+from typing import Literal
 
 import pytest
 from argon2 import PasswordHasher, Type
@@ -456,10 +460,12 @@ class TestPasswordUnicodeNormalization:
     async def test_oversized_expanding_unicode_rejected_before_nfkc_without_stall_or_ram_spike(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Oversized NFKC-expanding payloads fail in O(1) before unicodedata.normalize runs."""
+        """Oversized payloads never invoke unicodedata.normalize (deterministic spy, R1)."""
         hashed = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$aGFzaA"
         # U+FDFA expands 18x under NFKC (200,000 -> 3,600,000 chars, >20 MiB if normalized).
         payload = "\ufdfa" * 200_000
+        just_over_cap = "a" * (crypto.PASSWORD_RAW_MAX_LENGTH + 1)
+        valid_pw = f"pw-{secrets.token_hex(12)}"
 
         class FailIfCalledHasher:
             def verify(self, _password_hash: str, _password: str) -> bool:
@@ -468,35 +474,46 @@ class TestPasswordUnicodeNormalization:
             def hash(self, _password: str) -> str:
                 raise AssertionError("Argon2 hash must not run on oversized payload")
 
+        normalize_inputs: list[str] = []
+        real_normalize = unicodedata.normalize
+
+        def _spy_normalize(form: Literal["NFC", "NFD", "NFKC", "NFKD"], text: str) -> str:
+            normalize_inputs.append(text)
+            if len(text) > crypto.PASSWORD_RAW_MAX_LENGTH:
+                raise AssertionError(
+                    f"unicodedata.normalize called on oversized input (len={len(text)})"
+                )
+            return real_normalize(form, text)
+
         monkeypatch.setattr(crypto, "_hasher", FailIfCalledHasher)
+        monkeypatch.setattr(crypto, "unicodedata", types.SimpleNamespace(normalize=_spy_normalize))
 
         tracemalloc.start()
         try:
             tracemalloc.reset_peak()
-            t0 = time.perf_counter()
+            for candidate in (just_over_cap, payload):
+                assert await crypto.verify_password(hashed, candidate) is False
+                assert crypto.verify_password_sync(hashed, candidate) is False
+                await crypto.verify_dummy_password(candidate)
+                with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                    await crypto.hash_password(candidate)
+                with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                    crypto.hash_password_sync(candidate)
+                with pytest.raises(ApiError) as policy_exc:
+                    crypto.validate_password_policy(candidate)
+                assert policy_exc.value.status == 422
+                assert policy_exc.value.errors is not None
+                assert policy_exc.value.errors[0].code == "password_too_long"
 
-            assert await crypto.verify_password(hashed, payload) is False
-            assert crypto.verify_password_sync(hashed, payload) is False
-            await crypto.verify_dummy_password(payload)
-            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
-                await crypto.hash_password(payload)
-            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
-                crypto.hash_password_sync(payload)
-            with pytest.raises(ApiError) as policy_exc:
-                crypto.validate_password_policy(payload)
-            assert policy_exc.value.status == 422
-            assert policy_exc.value.errors is not None
-            assert policy_exc.value.errors[0].code == "password_too_long"
+            assert normalize_inputs == []
 
-            # Valid password with an oversized NFKC-expanding username must also stay O(1).
-            crypto.validate_password_policy("valid-field-station-2026", username=payload)
-
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            # Valid password with an oversized NFKC-expanding username normalizes only password.
+            crypto.validate_password_policy(valid_pw, username=payload)
+            assert normalize_inputs == [valid_pw]
             _, peak_bytes = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
 
-        assert elapsed_ms < 25.0, f"Oversized NFKC payload stalled for {elapsed_ms:.1f} ms"
         assert peak_bytes < 1024 * 1024, (
             f"Oversized NFKC payload allocated {peak_bytes / (1024 * 1024):.1f} MiB"
         )
@@ -510,3 +527,144 @@ class TestPasswordUnicodeNormalization:
         crypto.validate_password_policy(max_4to1_nfd)
         hashed_4to1 = await crypto.hash_password(max_4to1_nfd)
         assert await crypto.verify_password(hashed_4to1, max_4to1_nfc) is True
+
+
+@pytest.mark.unit
+class TestLoneSurrogatesAndArgon2Queue:
+    """Lone UTF-16 surrogates, bounded Argon2 wait queue and dummy-hash warmup (R1)."""
+
+    @pytest.mark.parametrize(
+        "surrogate",
+        ["\ud800", "\udfff", "\ud83d"],
+        ids=["high-surrogate-min", "low-surrogate-max", "unpaired-high-surrogate"],
+    )
+    async def test_lone_surrogates_rejected_before_nfkc_and_argon2(
+        self, monkeypatch: pytest.MonkeyPatch, surrogate: str
+    ) -> None:
+        """Lone UTF-16 surrogates fail cleanly in every crypto entry point without NFKC/Argon2."""
+        hashed = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$aGFzaA"
+        bad_candidate = f"prefix-{secrets.token_hex(6)}-{surrogate}-suffix"
+
+        class FailIfCalledHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                raise AssertionError("Argon2 verify must not run on surrogate input")
+
+            def hash(self, _password: str) -> str:
+                raise AssertionError("Argon2 hash must not run on surrogate input")
+
+        def _fail_normalize(_form: str, _text: str) -> str:
+            raise AssertionError("unicodedata.normalize must not run on surrogate input")
+
+        monkeypatch.setattr(crypto, "_hasher", FailIfCalledHasher)
+        monkeypatch.setattr(crypto, "unicodedata", types.SimpleNamespace(normalize=_fail_normalize))
+
+        with pytest.raises(ApiError) as policy_exc:
+            crypto.validate_password_policy(bad_candidate, pointer="/new_password")
+        assert policy_exc.value.status == 422
+        assert policy_exc.value.code == "validation_failed"
+        assert policy_exc.value.errors is not None
+        assert len(policy_exc.value.errors) == 1
+        assert policy_exc.value.errors[0].pointer == "/new_password"
+        assert policy_exc.value.errors[0].code == "invalid_format"
+
+        assert crypto.verify_password_sync(hashed, bad_candidate) is False
+        assert await crypto.verify_password(hashed, bad_candidate) is False
+        await crypto.verify_dummy_password(bad_candidate)
+
+        with pytest.raises(ValueError, match=r"UTF-8|surrogate|Unicode"):
+            crypto.hash_password_sync(bad_candidate)
+        with pytest.raises(ValueError, match=r"UTF-8|surrogate|Unicode"):
+            await crypto.hash_password(bad_candidate)
+
+        # constant_time_equal also handles lone surrogates cleanly without crashing.
+        assert crypto.constant_time_equal(bad_candidate, "plain-candidate") is False
+        assert crypto.constant_time_equal("plain-candidate", bad_candidate) is False
+
+    async def test_argon2_wait_queue_caps_waiters_and_returns_503_auth_busy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """At most ARGON2_MAX_WAITERS (8) callers may wait; overflow raises 503 auth_busy."""
+        assert crypto.ARGON2_MAX_WAITERS == 8
+        hashed = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$aGFzaA"
+        candidate = f"pw-{secrets.token_hex(12)}"
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        class GatedHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered.set()
+                    assert release.wait(timeout=5.0)
+                return True
+
+        monkeypatch.setattr(crypto, "_hasher", GatedHasher)
+
+        # 1 active caller occupies the semaphore.
+        active_task = asyncio.create_task(crypto.verify_password(hashed, candidate))
+        deadline = time.perf_counter() + 5.0
+        while not entered.is_set():
+            assert time.perf_counter() < deadline
+            await asyncio.sleep(0.002)
+
+        # Fill all ARGON2_MAX_WAITERS (8) wait slots.
+        waiter_tasks: list[asyncio.Task[bool]] = []
+        for _ in range(crypto.ARGON2_MAX_WAITERS):
+            task = asyncio.create_task(crypto.verify_password(hashed, candidate))
+            waiter_tasks.append(task)
+        await asyncio.sleep(0.01)
+
+        # Next caller sees a full wait queue -> immediate 503 auth_busy with Retry-After: 2.
+        with pytest.raises(ApiError) as busy_exc:
+            await crypto.verify_password(hashed, candidate)
+        assert busy_exc.value.status == 503
+        assert busy_exc.value.code == "auth_busy"
+        assert busy_exc.value.headers.get("Retry-After") == "2"
+
+        # Cancelling one waiter frees its slot so a new waiter is accepted.
+        waiter_tasks[-1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_tasks[-1]
+        replacement = asyncio.create_task(crypto.verify_password(hashed, candidate))
+        await asyncio.sleep(0.01)
+
+        # Queue is full again -> 503.
+        with pytest.raises(ApiError) as busy_again:
+            await crypto.verify_password(hashed, candidate)
+        assert busy_again.value.status == 503
+        assert busy_again.value.code == "auth_busy"
+
+        # Releasing the active hash lets all accepted callers finish cleanly.
+        release.set()
+        results = await asyncio.gather(active_task, *waiter_tasks[:-1], replacement)
+        assert results == [True] * (crypto.ARGON2_MAX_WAITERS + 1)
+
+    async def test_warm_dummy_hash_populates_cache_off_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """warm_dummy_hash() computes the cached dummy hash on the Argon2 worker thread."""
+        crypto._dummy_hash.cache_clear()
+        seen_threads: list[str] = []
+        real_hasher = crypto._hasher()
+
+        class TrackingHasher:
+            def hash(self, value: str) -> str:
+                seen_threads.append(threading.current_thread().name)
+                return real_hasher.hash(value)
+
+        monkeypatch.setattr(crypto, "_hasher", TrackingHasher)
+        try:
+            await crypto.warm_dummy_hash()
+            assert crypto._dummy_hash.cache_info().currsize == 1
+            assert len(seen_threads) == 1
+            assert seen_threads[0].startswith("silvasonic-argon2")
+            assert seen_threads[0] != threading.current_thread().name
+
+            # Second warmup reuses the cached hash without recomputing.
+            await crypto.warm_dummy_hash()
+            assert len(seen_threads) == 1
+        finally:
+            crypto._dummy_hash.cache_clear()

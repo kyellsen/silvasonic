@@ -1,11 +1,28 @@
-"""Batched retention pruning for sessions, login throttle and audit log (S-7, R7).
+"""Batched retention pruning for sessions, throttle, trusted devices and audit log (S-7, B1-F4).
 
-Retention bounds:
-*   ``sessions``: prune rows past either absolute expiry (30 days) or idle
-    expiry (14 days without use).
-*   ``auth_throttle``: prune rows whose ``updated_at`` is older than 24 hours.
-*   ``audit_log``: keep at most 365 days and at most 100,000 rows, pruning the
-    oldest rows first (by ``occurred_at ASC, id ASC``).
+Pruning is split into two stages so 100%-offline stations with an unsynchronised
+clock still keep bounded storage (B1-F4):
+
+1.  **Clock-independent row caps** (:func:`prune_auth_row_caps`): never read
+    wall-clock ``now``.
+    *   ``audit_log`` refusal rows (``denied``, ``*_failed`` / ``*.failed`` /
+        ``*.denied`` via :func:`audit_refusal_clause`): keep at most 10,000
+        newest rows (M-6), so a refusal flood can never push out operational
+        records.
+    *   ``audit_log`` non-refusal rows: keep at most 100,000 newest rows
+        (oldest ``occurred_at ASC, id ASC`` pruned first).
+    *   ``auth_throttle``: keep at most 5,000 newest rows (oldest
+        ``updated_at ASC`` pruned first).
+    *   ``trusted_devices``: keep at most 5,000 newest rows (oldest
+        ``created_at ASC`` pruned first).
+
+2.  **Clock-dependent age cutoffs** (:func:`prune_auth_age_cutoffs`): run only
+    when the station clock is trusted.
+    *   ``sessions``: prune rows past either absolute expiry (30 days) or idle
+        expiry (14 days without use).
+    *   ``auth_throttle``: prune rows whose ``updated_at`` is older than 24 h.
+    *   ``audit_log``: prune rows whose ``occurred_at`` is older than 365 days.
+    *   ``trusted_devices``: prune rows whose ``expires_at <= now``.
 
 Every delete runs in short ``BEGIN IMMEDIATE`` batches (default 2,000 rows)
 with a short wall-clock pause (:data:`DEFAULT_PRUNE_BATCH_PAUSE_S`, 25 ms)
@@ -18,12 +35,19 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from silvasonic.api.auth.audit import audit_refusal_clause
 from silvasonic.api.auth.sessions import SESSION_IDLE_TTL
 from silvasonic.api.writes import write
-from silvasonic.core.database.models.auth import AuditLog, AuthSession, AuthThrottle
+from silvasonic.core.database.models.auth import (
+    AuditLog,
+    AuthSession,
+    AuthThrottle,
+    TrustedDevice,
+)
 from silvasonic.core.database.session import READ_SNAPSHOT
 from sqlalchemy import Executable, delete, func, select
 from sqlalchemy.engine import CursorResult
@@ -35,8 +59,17 @@ THROTTLE_RETENTION = timedelta(hours=24)
 #: Audit log entries older than 365 days are pruned (S-7).
 AUDIT_LOG_MAX_AGE = timedelta(days=365)
 
-#: Maximum audit log entries kept on the station; oldest rows go first (S-7).
+#: Maximum non-refusal audit log entries kept on the station; oldest go first (S-7, M-6).
 AUDIT_LOG_MAX_ROWS = 100_000
+
+#: Maximum refusal/failure audit log entries kept apart from operational rows (M-6).
+AUDIT_LOG_REFUSAL_MAX_ROWS = 10_000
+
+#: Maximum rows kept in ``auth_throttle`` regardless of wall clock (B1-F4).
+THROTTLE_MAX_ROWS = 5_000
+
+#: Maximum rows kept in ``trusted_devices`` regardless of wall clock (B1-F4).
+TRUSTED_DEVICES_MAX_ROWS = 5_000
 
 #: Rows deleted per short ``BEGIN IMMEDIATE`` transaction to cap write-lock hold time.
 DEFAULT_PRUNE_BATCH_SIZE = 2_000
@@ -48,13 +81,67 @@ DEFAULT_PRUNE_BATCH_PAUSE_S = 0.025
 
 
 @dataclass(frozen=True)
-class PruneResult:
-    """Counts of rows deleted across the three bounded auth tables."""
+class RowCapPruneResult:
+    """Counts of rows deleted by clock-independent row-cap pruning."""
+
+    audit_cap_deleted: int
+    audit_refusal_cap_deleted: int
+    throttle_cap_deleted: int
+    trusted_devices_cap_deleted: int
+
+    @property
+    def total_deleted(self) -> int:
+        """Total rows deleted across all row-cap checks."""
+        return (
+            self.audit_cap_deleted
+            + self.audit_refusal_cap_deleted
+            + self.throttle_cap_deleted
+            + self.trusted_devices_cap_deleted
+        )
+
+
+@dataclass(frozen=True)
+class AgePruneResult:
+    """Counts of rows deleted by clock-dependent age/expiry pruning."""
 
     sessions_deleted: int
-    throttle_deleted: int
+    throttle_age_deleted: int
     audit_age_deleted: int
-    audit_cap_deleted: int
+    trusted_devices_age_deleted: int
+
+    @property
+    def total_deleted(self) -> int:
+        """Total rows deleted across all age-cutoff checks."""
+        return (
+            self.sessions_deleted
+            + self.throttle_age_deleted
+            + self.audit_age_deleted
+            + self.trusted_devices_age_deleted
+        )
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """Counts of rows deleted across all bounded auth tables."""
+
+    sessions_deleted: int = 0
+    throttle_age_deleted: int = 0
+    throttle_cap_deleted: int = 0
+    audit_age_deleted: int = 0
+    audit_cap_deleted: int = 0
+    audit_refusal_cap_deleted: int = 0
+    trusted_devices_age_deleted: int = 0
+    trusted_devices_cap_deleted: int = 0
+
+    @property
+    def throttle_deleted(self) -> int:
+        """Total ``auth_throttle`` rows deleted (age + cap)."""
+        return self.throttle_age_deleted + self.throttle_cap_deleted
+
+    @property
+    def trusted_devices_deleted(self) -> int:
+        """Total ``trusted_devices`` rows deleted (age + cap)."""
+        return self.trusted_devices_age_deleted + self.trusted_devices_cap_deleted
 
     @property
     def total_deleted(self) -> int:
@@ -64,6 +151,8 @@ class PruneResult:
             + self.throttle_deleted
             + self.audit_age_deleted
             + self.audit_cap_deleted
+            + self.audit_refusal_cap_deleted
+            + self.trusted_devices_deleted
         )
 
 
@@ -72,6 +161,11 @@ def _validate_batch_options(batch_size: int, batch_pause_s: float) -> None:
         raise ValueError("batch_size must be at least 1")
     if not math.isfinite(batch_pause_s) or batch_pause_s < 0:
         raise ValueError("batch_pause_s must be finite and non-negative")
+
+
+def _validate_max_rows(max_rows: int, name: str = "max_rows") -> None:
+    if max_rows < 0:
+        raise ValueError(f"{name} must be non-negative")
 
 
 async def _delete_in_batches(
@@ -93,6 +187,48 @@ async def _delete_in_batches(
         if deleted < batch_size:
             return total
         await asyncio.sleep(batch_pause_s)
+
+
+async def _prune_to_row_cap(
+    writers: async_sessionmaker[AsyncSession],
+    count_stmt: Executable,
+    delete_stmt_factory: Callable[[int], Executable],
+    *,
+    max_rows: int,
+    batch_size: int,
+    batch_pause_s: float,
+) -> int:
+    """Enforce a clock-independent row cap in short batches with a lock-free pre-check."""
+    _validate_batch_options(batch_size, batch_pause_s)
+    _validate_max_rows(max_rows)
+
+    async with writers() as read_db:
+        await read_db.connection(execution_options={READ_SNAPSHOT: True})
+        current_count = int((await read_db.execute(count_stmt)).scalar_one())
+
+    if current_count <= max_rows:
+        return 0
+
+    cap_deleted = 0
+    while True:
+        async with write(writers) as db:
+            total = int((await db.execute(count_stmt)).scalar_one())
+            excess = total - max_rows
+            if excess <= 0:
+                break
+            take = min(batch_size, excess)
+            result = await db.execute(
+                delete_stmt_factory(take),
+                execution_options={"synchronize_session": False},
+            )
+            assert isinstance(result, CursorResult)
+            deleted = max(0, int(result.rowcount or 0))
+        cap_deleted += deleted
+        if deleted == 0 or excess <= batch_size:
+            break
+        await asyncio.sleep(batch_pause_s)
+
+    return cap_deleted
 
 
 async def prune_expired_sessions(
@@ -166,26 +302,44 @@ async def prune_stale_throttle(
     )
 
 
-async def prune_audit_log(
+async def prune_expired_trusted_devices(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime | None = None,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> int:
+    """Delete ``trusted_devices`` rows whose ``expires_at <= now`` in batches."""
+    _validate_batch_options(batch_size, batch_pause_s)
+    ts = now or datetime.now(UTC)
+    stmt = delete(TrustedDevice).where(
+        TrustedDevice.token_hash.in_(
+            select(TrustedDevice.token_hash)
+            .where(TrustedDevice.expires_at <= ts)
+            .order_by(TrustedDevice.expires_at.asc())
+            .limit(batch_size)
+        )
+    )
+    return await _delete_in_batches(
+        writers,
+        stmt,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+
+
+async def prune_audit_log_age(
     writers: async_sessionmaker[AsyncSession],
     *,
     now: datetime | None = None,
     max_age: timedelta = AUDIT_LOG_MAX_AGE,
-    max_rows: int = AUDIT_LOG_MAX_ROWS,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
-) -> tuple[int, int]:
-    """Prune ``audit_log`` by age (365 d) and row cap (100,000, oldest first) in batches.
-
-    Returns ``(age_deleted, cap_deleted)``.
-    """
+) -> int:
+    """Delete ``audit_log`` rows older than *max_age* (365 d) in batches."""
     _validate_batch_options(batch_size, batch_pause_s)
-    if max_rows < 0:
-        raise ValueError("max_rows must be non-negative")
-
     ts = now or datetime.now(UTC)
     cutoff = ts - max_age
-
     age_stmt = delete(AuditLog).where(
         AuditLog.id.in_(
             select(AuditLog.id)
@@ -194,72 +348,241 @@ async def prune_audit_log(
             .limit(batch_size)
         )
     )
-    age_deleted = await _delete_in_batches(
+    return await _delete_in_batches(
         writers,
         age_stmt,
         batch_size=batch_size,
         batch_pause_s=batch_pause_s,
     )
 
-    count_stmt = select(func.count()).select_from(AuditLog)
 
-    # Lock-free pre-check: avoid taking any write lock when already within row cap.
-    async with writers() as read_db:
-        await read_db.connection(execution_options={READ_SNAPSHOT: True})
-        current_count = int((await read_db.execute(count_stmt)).scalar_one())
+async def prune_audit_log_cap(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    max_rows: int = AUDIT_LOG_MAX_ROWS,
+    max_refusal_rows: int = AUDIT_LOG_REFUSAL_MAX_ROWS,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> tuple[int, int]:
+    """Enforce separate row caps for operational (100k) and refusal (10k) ``audit_log`` rows (M-6).
 
-    if current_count <= max_rows:
-        return age_deleted, 0
+    Clock-independent: oldest rows by ``(occurred_at ASC, id ASC)`` go first
+    within each partition.  Returns ``(non_refusal_deleted, refusal_deleted)``.
+    """
+    _validate_max_rows(max_rows, "max_rows")
+    _validate_max_rows(max_refusal_rows, "max_refusal_rows")
+    refusal = audit_refusal_clause()
+    non_refusal = ~refusal
 
-    cap_deleted = 0
-    while True:
-        async with write(writers) as db:
-            total = int((await db.execute(count_stmt)).scalar_one())
-            excess = total - max_rows
-            if excess <= 0:
-                break
-            take = min(batch_size, excess)
-            delete_oldest = delete(AuditLog).where(
-                AuditLog.id.in_(
-                    select(AuditLog.id)
-                    .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
-                    .limit(take)
-                )
+    refusal_deleted = await _prune_to_row_cap(
+        writers,
+        select(func.count()).select_from(AuditLog).where(refusal),
+        lambda take: delete(AuditLog).where(
+            AuditLog.id.in_(
+                select(AuditLog.id)
+                .where(refusal)
+                .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
+                .limit(take)
             )
-            result = await db.execute(
-                delete_oldest, execution_options={"synchronize_session": False}
-            )
-            assert isinstance(result, CursorResult)
-            deleted = max(0, int(result.rowcount or 0))
-        cap_deleted += deleted
-        if deleted == 0 or excess <= batch_size:
-            break
-        await asyncio.sleep(batch_pause_s)
+        ),
+        max_rows=max_refusal_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
 
-    return age_deleted, cap_deleted
+    non_refusal_deleted = await _prune_to_row_cap(
+        writers,
+        select(func.count()).select_from(AuditLog).where(non_refusal),
+        lambda take: delete(AuditLog).where(
+            AuditLog.id.in_(
+                select(AuditLog.id)
+                .where(non_refusal)
+                .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
+                .limit(take)
+            )
+        ),
+        max_rows=max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    return non_refusal_deleted, refusal_deleted
+
+
+async def prune_throttle_cap(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    max_rows: int = THROTTLE_MAX_ROWS,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> int:
+    """Enforce clock-independent row cap on ``auth_throttle`` (oldest ``updated_at ASC`` first)."""
+    return await _prune_to_row_cap(
+        writers,
+        select(func.count()).select_from(AuthThrottle),
+        lambda take: delete(AuthThrottle).where(
+            AuthThrottle.key_hash.in_(
+                select(AuthThrottle.key_hash).order_by(AuthThrottle.updated_at.asc()).limit(take)
+            )
+        ),
+        max_rows=max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+
+
+async def prune_trusted_devices_cap(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    max_rows: int = TRUSTED_DEVICES_MAX_ROWS,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> int:
+    """Enforce clock-independent cap on ``trusted_devices`` (oldest ``created_at ASC`` first)."""
+    return await _prune_to_row_cap(
+        writers,
+        select(func.count()).select_from(TrustedDevice),
+        lambda take: delete(TrustedDevice).where(
+            TrustedDevice.token_hash.in_(
+                select(TrustedDevice.token_hash)
+                .order_by(TrustedDevice.created_at.asc())
+                .limit(take)
+            )
+        ),
+        max_rows=max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+
+
+async def prune_audit_log(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime | None = None,
+    max_age: timedelta = AUDIT_LOG_MAX_AGE,
+    max_rows: int = AUDIT_LOG_MAX_ROWS,
+    max_refusal_rows: int = AUDIT_LOG_REFUSAL_MAX_ROWS,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> tuple[int, int]:
+    """Prune ``audit_log`` by age (365 d) and partitioned row caps (100k / 10k) in batches.
+
+    Returns ``(age_deleted, total_cap_deleted)``.
+    """
+    age_deleted = await prune_audit_log_age(
+        writers,
+        now=now,
+        max_age=max_age,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    non_refusal_del, refusal_del = await prune_audit_log_cap(
+        writers,
+        max_rows=max_rows,
+        max_refusal_rows=max_refusal_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    return age_deleted, non_refusal_del + refusal_del
+
+
+async def prune_auth_row_caps(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    audit_max_rows: int = AUDIT_LOG_MAX_ROWS,
+    audit_refusal_max_rows: int = AUDIT_LOG_REFUSAL_MAX_ROWS,
+    throttle_max_rows: int = THROTTLE_MAX_ROWS,
+    trusted_devices_max_rows: int = TRUSTED_DEVICES_MAX_ROWS,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> RowCapPruneResult:
+    """Enforce all clock-independent row caps across auth tables (B1-F4, M-6).
+
+    Safe to run on a 100%-offline station whose system clock is unsynchronised.
+    """
+    audit_cap_deleted, audit_refusal_cap_deleted = await prune_audit_log_cap(
+        writers,
+        max_rows=audit_max_rows,
+        max_refusal_rows=audit_refusal_max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    throttle_cap_deleted = await prune_throttle_cap(
+        writers,
+        max_rows=throttle_max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    trusted_devices_cap_deleted = await prune_trusted_devices_cap(
+        writers,
+        max_rows=trusted_devices_max_rows,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
+    return RowCapPruneResult(
+        audit_cap_deleted=audit_cap_deleted,
+        audit_refusal_cap_deleted=audit_refusal_cap_deleted,
+        throttle_cap_deleted=throttle_cap_deleted,
+        trusted_devices_cap_deleted=trusted_devices_cap_deleted,
+    )
+
+
+async def prune_auth_age_cutoffs(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime | None = None,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
+) -> AgePruneResult:
+    """Enforce all wall-clock-dependent age and expiry cutoffs across auth tables."""
+    ts = now or datetime.now(UTC)
+    sessions_deleted = await prune_expired_sessions(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
+    throttle_age_deleted = await prune_stale_throttle(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
+    audit_age_deleted = await prune_audit_log_age(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
+    trusted_devices_age_deleted = await prune_expired_trusted_devices(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
+    return AgePruneResult(
+        sessions_deleted=sessions_deleted,
+        throttle_age_deleted=throttle_age_deleted,
+        audit_age_deleted=audit_age_deleted,
+        trusted_devices_age_deleted=trusted_devices_age_deleted,
+    )
 
 
 async def prune_auth_tables(
     writers: async_sessionmaker[AsyncSession],
     *,
     now: datetime | None = None,
+    include_age_cutoffs: bool = True,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> PruneResult:
-    """Run all auth retention pruners (sessions, throttle, audit log) and return counts."""
-    ts = now or datetime.now(UTC)
-    sessions_deleted = await prune_expired_sessions(
-        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
-    )
-    throttle_deleted = await prune_stale_throttle(
-        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
-    )
-    audit_age_deleted, audit_cap_deleted = await prune_audit_log(
-        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
-    )
+    """Run row-cap pruning always and age-cutoff pruning when *include_age_cutoffs* is ``True``."""
+    if include_age_cutoffs:
+        age = await prune_auth_age_cutoffs(
+            writers, now=now, batch_size=batch_size, batch_pause_s=batch_pause_s
+        )
+    else:
+        age = AgePruneResult(
+            sessions_deleted=0,
+            throttle_age_deleted=0,
+            audit_age_deleted=0,
+            trusted_devices_age_deleted=0,
+        )
+    caps = await prune_auth_row_caps(writers, batch_size=batch_size, batch_pause_s=batch_pause_s)
     return PruneResult(
-        sessions_deleted=sessions_deleted,
-        throttle_deleted=throttle_deleted,
-        audit_age_deleted=audit_age_deleted,
-        audit_cap_deleted=audit_cap_deleted,
+        sessions_deleted=age.sessions_deleted,
+        throttle_age_deleted=age.throttle_age_deleted,
+        throttle_cap_deleted=caps.throttle_cap_deleted,
+        audit_age_deleted=age.audit_age_deleted,
+        audit_cap_deleted=caps.audit_cap_deleted,
+        audit_refusal_cap_deleted=caps.audit_refusal_cap_deleted,
+        trusted_devices_age_deleted=age.trusted_devices_age_deleted,
+        trusted_devices_cap_deleted=caps.trusted_devices_cap_deleted,
     )
