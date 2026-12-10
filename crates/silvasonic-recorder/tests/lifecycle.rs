@@ -4356,3 +4356,267 @@ fn f4_rescued_orphan_from_prior_run_behind_later_journaled_run_gets_journaled() 
         "F4: only the 1 unrescued legacy file should be unjournaled (got {v:#?})"
     );
 }
+
+#[test]
+fn m1_sigterm_after_reload_and_unplug_still_gets_full_exit_deadline() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::verify::verify_paths;
+
+    // Part A: After one in-process config reload, waiting longer than `exit_deadline_ms`,
+    // then sending SIGTERM while a promotion sync is blocked (and releases 0.5 s later),
+    // the mover MUST still get the full shutdown budget (2.5 s) so the file promotes cleanly
+    // instead of exiting immediately on a stale deadline poisoned by the earlier reload.
+    {
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        let data_root = tmp.path().join("data");
+        let runtime = tmp.path().join("run");
+        let sysfs = tmp.path().join("sys");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+
+        let id = "0869-0389-00000000M10A";
+        let serial = "00000000M10A";
+        let ws_name = "m1-reload-ws";
+        let ws = data_root.join("recorder").join(ws_name);
+        create_fake_usb_card(&sysfs, 0, "1-6.1", "0869", "0389", Some(serial));
+
+        let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+        let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+        cfg["stream"]["processed_enabled"] = json!(false);
+        write_atomic_json(&cfg_path, &cfg);
+
+        let block_file = tmp.path().join("sync.block");
+        let entered_file = tmp.path().join("sync.entered");
+
+        let mut proc1 = ChildGuard::new(
+            Command::new(bin_path())
+                .args([
+                    "run",
+                    "--instance",
+                    id,
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
+                .env("SILVASONIC_DATA_ROOT", &data_root)
+                .env("SILVASONIC_RUNTIME_PATH", &runtime)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+                .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+                .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "2500")
+                .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+                .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+
+        wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+            d.recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+        });
+
+        // Trigger an in-process reload, then wait strictly longer than the 2.5 s exit deadline
+        // so any stale deadline recorded during the reload has already expired.
+        cfg["revision"] = json!(2);
+        cfg["processing"]["gain_db"] = json!(6.0);
+        write_atomic_json(&cfg_path, &cfg);
+
+        wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+            d.recorder.as_ref().is_some_and(|r| {
+                r.state == RecorderState::Recording && r.config_revision == Some(2)
+            })
+        });
+        thread::sleep(Duration::from_millis(2800));
+
+        // Block the next promotion sync, wait until a sync is actually in flight, send SIGTERM,
+        // and release the sync 0.5 s after SIGTERM (well inside the 2.5 s shutdown budget).
+        let _ = fs::remove_file(&entered_file);
+        fs::write(&block_file, "1").unwrap();
+        let entered_deadline = Instant::now() + Duration::from_secs(3);
+        while !entered_file.exists() && Instant::now() < entered_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            entered_file.exists(),
+            "M1 Part A: mover must enter blocked fsync before SIGTERM"
+        );
+
+        let term_at = Instant::now();
+        proc1.send_sigterm();
+        let block_bg = block_file.clone();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let _ = fs::remove_file(&block_bg);
+        });
+        let exit_status = proc1
+            .wait_with_timeout(Duration::from_secs(4))
+            .expect("M1 Part A: process must exit within shutdown deadline");
+        let elapsed = term_at.elapsed();
+        let _ = releaser.join();
+        let _ = fs::remove_file(&block_file);
+
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "M1 Part A: SIGTERM must exit 0"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(2400),
+            "M1 Part A: mover must receive the 2.5 s shutdown budget after reload so the 0.5 s sync finishes (exited in {elapsed:?})"
+        );
+        let buf_left: Vec<String> = fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            buf_left.is_empty(),
+            "M1 Part A: in-flight file must finish promoting within the 2.5 s budget after reload; left in .buffer/raw: {buf_left:?}"
+        );
+        let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+        assert!(
+            v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+            "M1 Part A: verify must pass with 0 unjournaled files: {v:#?}"
+        );
+    }
+
+    // Part B: After an unplug + replug, waiting longer than `exit_deadline_ms`, then sending
+    // SIGTERM while a sync stays blocked past the deadline: the process must wait out the real
+    // 1.0 s budget (not 0 s and not hanging), leave the unpromoted file intact in `.buffer/raw/`,
+    // and rescue + journal it cleanly on restart.
+    {
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        let data_root = tmp.path().join("data");
+        let runtime = tmp.path().join("run");
+        let sysfs = tmp.path().join("sys");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+
+        let id = "0869-0389-00000000M10B";
+        let serial = "00000000M10B";
+        let ws_name = "m1-unplug-ws";
+        let ws = data_root.join("recorder").join(ws_name);
+        create_fake_usb_card(&sysfs, 0, "1-6.2", "0869", "0389", Some(serial));
+
+        let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+        let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+        cfg["stream"]["processed_enabled"] = json!(false);
+        write_atomic_json(&cfg_path, &cfg);
+
+        let block_file = tmp.path().join("sync.block");
+        let entered_file = tmp.path().join("sync.entered");
+
+        let mut proc1 = ChildGuard::new(
+            Command::new(bin_path())
+                .args([
+                    "run",
+                    "--instance",
+                    id,
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
+                .env("SILVASONIC_DATA_ROOT", &data_root)
+                .env("SILVASONIC_RUNTIME_PATH", &runtime)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+                .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+                .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "1000")
+                .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+                .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+
+        wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+            d.recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+        });
+
+        // Unplug -> standby(device_missing) -> replug -> recording.
+        let _ = fs::remove_file(sysfs.join("class/sound/card0"));
+        let _ = fs::remove_dir_all(sysfs.join("devices/platform/usb1/1-6.2"));
+        wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+            d.recorder.as_ref().is_some_and(|r| {
+                r.state == RecorderState::Standby
+                    && r.reason == Some(RecorderStatusReason::DeviceMissing)
+            })
+        });
+        create_fake_usb_card(&sysfs, 0, "1-6.2", "0869", "0389", Some(serial));
+        wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+            d.recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording)
+        });
+
+        // Wait past the 1.0 s exit deadline so any poisoned deadline from unplug has expired.
+        thread::sleep(Duration::from_millis(1300));
+
+        let _ = fs::remove_file(&entered_file);
+        fs::write(&block_file, "1").unwrap();
+        let entered_deadline = Instant::now() + Duration::from_secs(3);
+        while !entered_file.exists() && Instant::now() < entered_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            entered_file.exists(),
+            "M1 Part B: mover must enter blocked fsync before SIGTERM"
+        );
+
+        let term_at = Instant::now();
+        proc1.send_sigterm();
+        let exit_status = proc1
+            .wait_with_timeout(Duration::from_secs(4))
+            .expect("M1 Part B: process must exit within shutdown deadline");
+        let elapsed = term_at.elapsed();
+        let _ = fs::remove_file(&block_file);
+
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "M1 Part B: SIGTERM must exit 0"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(750) && elapsed <= Duration::from_millis(1800),
+            "M1 Part B: SIGTERM after unplug must honor the 1.0 s budget (exited in {elapsed:?})"
+        );
+
+        let buf_left: Vec<String> = fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !buf_left.is_empty(),
+            "M1 Part B: blocked file must remain intact in .buffer/raw/ for restart rescue"
+        );
+
+        // Fresh restart rescues every unpromoted file cleanly with 0 unjournaled files.
+        let out2 = Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .output()
+            .expect("M1 Part B restart");
+        assert!(out2.status.success(), "M1 Part B restart failed");
+        let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+        assert!(
+            v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+            "M1 Part B: verify after restart rescue must pass with 0 unjournaled files: {v:#?}"
+        );
+    }
+}
