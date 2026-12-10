@@ -2887,3 +2887,77 @@ class TestNativeAcceptRecorder:
         assert proc.returncode == 2, f"rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}"
         assert elapsed < 3.0
         assert "--window-start" in proc.stderr or "--window-end" in proc.stderr, proc.stderr
+
+    def test_r2a_unjournaled_files_outside_window_pass_while_inside_window_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """R2a round-4: verify exit 0 + unjournaled_files passes; window files must be journaled."""
+        # 1. Pre-existing legacy .wav files outside the acceptance window + verify reporting
+        #    unjournaled_files > 0 with exit 0 -> acceptance passes.
+        env1 = _FakeStationEnv(tmp_path / "outside", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e1 = _write_segment(env1.workspace, start=t0, duration_s=10, seq=0, processed_enabled=False)
+        # Plant legacy Python Recorder .wav files from before the acceptance window.
+        (
+            env1.workspace / "data" / "raw" / "2026-12-10T11-00-00Z_10s_legacy00_00000000.wav"
+        ).write_bytes(b"RIFFlegacy")
+        (
+            env1.workspace / "data" / "raw" / "2026-12-10T11-00-10Z_10s_legacy00_00000001.wav"
+        ).write_bytes(b"RIFFlegacy2")
+        _init_recordings_db(
+            env1.db_path, [f"{env1.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
+        )
+        # Fake binary `verify` reports unjournaled_files=2 and exits 0 (R2a contract).
+        bin_path = env1.release_dir / "bin" / "silvasonic-recorder"
+        bin_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "print(json.dumps({'ok': True, 'checked': 1, 'unjournaled_files': 2}))\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        bin_path.chmod(0o755)
+
+        c1, out1 = env1.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert c1 == 0, out1
+        assert out1["ok"] is True
+        checks1 = _check_map(out1)
+        assert checks1["recorder_verify"]["ok"] is True
+        assert (
+            checks1["recorder_verify"]["instances"][env1.instance_id]["output"]["unjournaled_files"]
+            == 2
+        )
+        assert checks1["window_segments_and_journal"]["ok"] is True
+
+        # 2. Unjournaled file INSIDE the acceptance window still fails window_segments_and_journal.
+        (
+            env1.workspace / "data" / "raw" / "2026-12-10T12-00-05Z_10s_deadbeef_00000099.flac"
+        ).write_bytes(b"fLaCunjournaled-in-window")
+        c2, out2 = env1.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert c2 == 1, out2
+        assert out2["ok"] is False
+        checks2 = _check_map(out2)
+        assert checks2["recorder_verify"]["ok"] is True
+        assert checks2["window_segments_and_journal"]["ok"] is False
+        assert any(
+            "2026-12-10T12-00-05Z_10s_deadbeef_00000099.flac" in msg
+            for msg in checks2["window_segments_and_journal"]["issues"]
+        ), checks2["window_segments_and_journal"]["issues"]
