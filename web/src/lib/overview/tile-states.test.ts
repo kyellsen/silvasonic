@@ -58,6 +58,7 @@ describe("recordingTileState", () => {
     expect(recordingTileState({ kind: "ok", data: statusOf(2, 2) })).toBe("ok");
     expect(recordingTileState({ kind: "ok", data: statusOf(1, 1) })).toBe("ok");
     expect(recordingTileState({ kind: "ok", data: statusOf(3, 2) })).toBe("ok");
+    expect(recordingTileState({ kind: "ok", data: statusOf(1, 0) })).toBe("ok");
   });
 
   it("is warning when fewer microphones record than expected", () => {
