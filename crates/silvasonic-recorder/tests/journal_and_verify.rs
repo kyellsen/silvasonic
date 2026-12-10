@@ -1151,3 +1151,121 @@ fn r4_f4_reconcile_drops_truncated_unterminated_crash_tail_line() {
     );
     assert_eq!(v.journal_entries_checked, 1);
 }
+
+#[test]
+fn r11_1a_completion_trims_unterminated_crash_tail_before_append() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("r11-1a-ws");
+    setup_workspace(&ws);
+
+    let stem0 = "2026-12-09T06-30-00Z_1s_beef0001_00000000";
+    let stem1 = "2026-12-09T06-30-01Z_1s_beef0001_00000001";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    let p1 = ws.join(format!("data/raw/{stem1}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-09T06:30:00Z");
+    write_valid_flac(&p1, 48_000, 1, 48_000, "2026-12-09T06:30:01Z");
+
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "beef0001".to_string(),
+        sequence: 0,
+        started_at: "2026-12-09T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p0, 48_000, 1, 48_000),
+            processed: None,
+        },
+    };
+    let jpath = append_journal_entry(&ws, &e0).unwrap();
+
+    // Simulate power cut mid-write of seq 1's journal line (no trailing '\n').
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(
+            br#"{"v":1,"segment":"2026-12-09T06-30-01Z_1s_beef0001_00000001","run_id":"be"#,
+        )
+        .unwrap();
+    }
+
+    let summary = complete_last_run_journal_counted(&ws, Some("cafe0002"), None, None).unwrap();
+    assert_eq!(summary.added, 1, "expected seq 1 to be completed");
+
+    let content = fs::read_to_string(&jpath).unwrap();
+    assert!(
+        content.ends_with('\n'),
+        "journal must end with newline:\n{content}"
+    );
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected exactly 2 valid lines (seq 0 and seq 1):\n{content}"
+    );
+    for (idx, line) in lines.iter().enumerate() {
+        let parsed: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("line {} must be valid JSON: {e}: {line}", idx + 1));
+        assert_eq!(parsed["sequence"].as_u64(), Some(idx as u64));
+    }
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "R11.1a: verify must pass after completion trims unterminated crash tail: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 2);
+    assert_eq!(v.unjournaled_files, 0);
+}
+
+#[test]
+fn r11_1b_live_append_trims_unterminated_crash_tail_before_append() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("r11-1b-ws");
+    setup_workspace(&ws);
+
+    let stem0 = "2026-12-10T06-30-00Z_1s_cafe0002_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-10T06:30:00Z");
+
+    // Journal contains only an unterminated partial line (power cut mid-write of first line).
+    let jpath = ws.join("journal/segments-2026-12-10.jsonl");
+    fs::write(
+        &jpath,
+        r#"{"v":1,"segment":"2026-12-10T06-29-59Z_1s_beef0001_00000000""#,
+    )
+    .unwrap();
+
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "cafe0002".to_string(),
+        sequence: 0,
+        started_at: "2026-12-10T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p0, 48_000, 1, 48_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(&ws, &e0).unwrap();
+
+    let content = fs::read_to_string(&jpath).unwrap();
+    assert!(content.ends_with('\n'));
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 valid line after trimming leading crash tail:\n{content}"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "R11.1b: verify must pass after live append trims unterminated tail: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 1);
+    assert_eq!(v.unjournaled_files, 0);
+}
