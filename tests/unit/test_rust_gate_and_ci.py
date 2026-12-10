@@ -295,7 +295,7 @@ class TestCiWorkflowRustMatrix:
         )
 
     def test_ci_and_check_docstrings_have_no_stale_stage_counts(self) -> None:
-        """scripts/ci.py, scripts/check.py, and scripts/test.py docstrings stay in sync with Rust stages."""
+        """scripts/ci.py, check.py, and test.py docstrings match Rust stages."""
         import check
         import ci
         import test as test_script
