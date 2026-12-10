@@ -19,9 +19,10 @@ What it does, in order:
     5 s, because another step may be in the middle of a table rebuild.
 2.  Takes the write lock and reads the version under it.
 3.  If files are pending for a database that holds a schema: checks the free
-    space, then writes a backup with ``VACUUM INTO``, the database exactly as
-    it is before the first statement.  One copy, beside the database
-    (:func:`backup_path`), replaced by the next run that migrates.
+    space, then writes a dated backup with ``VACUUM INTO``, the database
+    exactly as it is before the first statement.  Each migration writes its
+    own ``<db>.pre-migration-<YYYYMMDDTHHMMSSZ>`` file beside the database
+    and never overwrites an earlier backup.
 4.  Applies every pending file and commits once.  If anything fails, the
     database is as it was.
 
@@ -138,9 +139,29 @@ class MigrationResult:
     backup: Path | None
 
 
-def backup_path(database: Path) -> Path:
-    """Where the step keeps the copy of the database it migrated last."""
-    return database.with_name(database.name + BACKUP_SUFFIX)
+def _allocate_backup_path(database: Path) -> Path:
+    """Pick an unused dated backup path beside ``database`` (UTC, second precision).
+
+    Uses ``<database.name>.pre-migration-YYYYMMDDTHHMMSSZ`` and appends a
+    monotonic ``-1``, ``-2``, … counter suffix on a same-second collision so an
+    earlier backup is never overwritten.
+    """
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    base = f"{database.name}{BACKUP_SUFFIX}-{stamp}"
+    candidate = database.with_name(base)
+    counter = 1
+    while candidate.exists():
+        candidate = database.with_name(f"{base}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _cleanup_stale_partials(database: Path) -> None:
+    """Remove any ``.partial`` backup leftovers from an earlier interrupted run."""
+    with contextlib.suppress(OSError):
+        for leftover in database.parent.glob(f"{database.name}{BACKUP_SUFFIX}*.partial"):
+            with contextlib.suppress(OSError):
+                leftover.unlink(missing_ok=True)
 
 
 def database_size(database: Path) -> int:
@@ -187,14 +208,17 @@ def write_backup(database: Path, *, timeout_s: float) -> Path:
     """Copy the database as its last commit left it and return the copy's path.
 
     Reads on a connection of its own, so it works while the caller holds the
-    write lock: the copy is the state before the caller's transaction.  It
-    is written under another name and moved into place when complete, so
-    the backup of an earlier run stays whole until this one is.
+    write lock: the copy is the state before the caller's transaction.  Writes
+    to a unique dated path (``<db>.pre-migration-YYYYMMDDTHHMMSSZ``, with a
+    ``-<n>`` suffix on same-second collisions) via a ``.partial`` sibling
+    renamed into place when complete, so an earlier backup is never
+    overwritten.
 
     Raises:
         MigrationError: If the copy cannot be written.
     """
-    target = backup_path(database)
+    _cleanup_stale_partials(database)
+    target = _allocate_backup_path(database)
     partial = target.with_name(target.name + ".partial")
     try:
         partial.unlink(missing_ok=True)

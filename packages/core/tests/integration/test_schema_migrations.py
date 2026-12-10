@@ -527,12 +527,12 @@ class TestMigrationStep:
 
         frozen = datetime(2026, 12, 10, 18, 30, 0, tzinfo=UTC)
 
-        class _FrozenDatetime(datetime):
-            @classmethod
-            def now(cls, tz: Any = None) -> datetime:
+        class _FrozenClock:
+            @staticmethod
+            def now(tz: Any = None) -> datetime:
                 return frozen
 
-        monkeypatch.setattr(step, "datetime", _FrozenDatetime)
+        monkeypatch.setattr(step, "datetime", _FrozenClock)
         path = tmp_path / "silvasonic.db"
         _station(path).close()
 
