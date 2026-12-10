@@ -82,6 +82,8 @@ pub struct HealthState {
     details: Mutex<String>,
     pipeline_started_ms: AtomicU64,
     last_promoted_ms: AtomicU64,
+    last_raw_promoted_ms: AtomicU64,
+    last_processed_promoted_ms: AtomicU64,
     promotion_stale_limit_ms: AtomicU64,
     ring_fill_x10: AtomicU64,
     ring_overruns: AtomicU64,
@@ -128,6 +130,8 @@ impl HealthState {
             details: Mutex::new("starting".to_string()),
             pipeline_started_ms: AtomicU64::new(NO_TIMESTAMP_MS),
             last_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
+            last_raw_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
+            last_processed_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
             promotion_stale_limit_ms: AtomicU64::new(stale_limit_ms),
             ring_fill_x10: AtomicU64::new(0),
             ring_overruns: AtomicU64::new(0),
@@ -161,10 +165,26 @@ impl HealthState {
         g.push_str(details);
     }
 
-    /// Record that a segment was successfully promoted right now.
+    /// Record that a segment was successfully promoted right now across all streams.
     pub fn record_segment_promoted(&self) {
-        self.last_promoted_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
+        let now = self.elapsed_ms();
+        self.last_promoted_ms.store(now, Ordering::Relaxed);
+        self.last_raw_promoted_ms.store(now, Ordering::Relaxed);
+        self.last_processed_promoted_ms
+            .store(now, Ordering::Relaxed);
+    }
+
+    /// Record that a segment on `stream` (`"raw"` or `"processed"`) was promoted right now.
+    pub fn record_stream_promoted(&self, stream: &str) {
+        let now = self.elapsed_ms();
+        self.last_promoted_ms.store(now, Ordering::Relaxed);
+        match stream {
+            "raw" => self.last_raw_promoted_ms.store(now, Ordering::Relaxed),
+            "processed" => self
+                .last_processed_promoted_ms
+                .store(now, Ordering::Relaxed),
+            _ => {}
+        }
     }
 
     /// Freshness ceiling (segment length + 10 s) beyond which health turns unhealthy.
@@ -181,32 +201,69 @@ impl HealthState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        let last_p = self.last_promoted_ms.load(Ordering::Relaxed);
         let started = self.pipeline_started_ms.load(Ordering::Relaxed);
         let limit_ms = self.promotion_stale_limit_ms.load(Ordering::Relaxed);
 
-        let age_ms = if last_p != NO_TIMESTAMP_MS {
-            Some(now_ms.saturating_sub(last_p))
-        } else if started != NO_TIMESTAMP_MS {
-            Some(now_ms.saturating_sub(started))
-        } else {
-            None
-        };
-        let age_s = age_ms.map(|ms| ((ms as f64 / 1000.0) * 10.0).round() / 10.0);
+        let mut streams: [(&str, u64); 2] = [("", NO_TIMESTAMP_MS); 2];
+        let mut count = 0usize;
+        if self.meta_cfg.raw_enabled {
+            streams[count] = ("raw", self.last_raw_promoted_ms.load(Ordering::Relaxed));
+            count += 1;
+        }
+        if self.meta_cfg.processed_enabled {
+            streams[count] = (
+                "processed",
+                self.last_processed_promoted_ms.load(Ordering::Relaxed),
+            );
+            count += 1;
+        }
+        if count == 0 {
+            streams[0] = ("", self.last_promoted_ms.load(Ordering::Relaxed));
+            count = 1;
+        }
+
+        let mut worst: Option<(&str, bool, u64)> = None;
+        let mut stale_count = 0usize;
+        for &(stream, last_p) in &streams[..count] {
+            let entry = if last_p != NO_TIMESTAMP_MS {
+                Some((stream, true, now_ms.saturating_sub(last_p)))
+            } else if started != NO_TIMESTAMP_MS {
+                Some((stream, false, now_ms.saturating_sub(started)))
+            } else {
+                None
+            };
+            if let Some((s, has_promoted, ms)) = entry {
+                if ms > limit_ms {
+                    stale_count += 1;
+                }
+                if worst.is_none_or(|(_, _, prev_ms)| ms > prev_ms) {
+                    worst = Some((s, has_promoted, ms));
+                }
+            }
+        }
+
+        let age_s = worst.map(|(_, _, ms)| ((ms as f64 / 1000.0) * 10.0).round() / 10.0);
 
         if base_healthy {
-            if let Some(ms) = age_ms {
+            if let Some((stream, has_promoted, ms)) = worst {
                 if ms > limit_ms {
                     let actual_s = (ms as f64) / 1000.0;
                     let limit_s = (limit_ms as f64) / 1000.0;
-                    let msg = if last_p != NO_TIMESTAMP_MS {
-                        format!(
+                    let single_stream_stale =
+                        count > 1 && stale_count < count && !stream.is_empty();
+                    let msg = match (has_promoted, single_stream_stale) {
+                        (true, true) => format!(
+                            "stale: last segment promoted on {stream} stream {actual_s:.1}s ago (limit {limit_s:.1}s)"
+                        ),
+                        (true, false) => format!(
                             "stale: last segment promoted {actual_s:.1}s ago (limit {limit_s:.1}s)"
-                        )
-                    } else {
-                        format!(
+                        ),
+                        (false, true) => format!(
+                            "stale: no segment promoted on {stream} stream for {actual_s:.1}s (limit {limit_s:.1}s)"
+                        ),
+                        (false, false) => format!(
                             "stale: no segment promoted for {actual_s:.1}s (limit {limit_s:.1}s)"
-                        )
+                        ),
                     };
                     return (false, false, msg, age_s);
                 }
@@ -1024,9 +1081,15 @@ mod tests {
             assert!(details.contains("no segment promoted"), "details={details}");
             assert!(age.unwrap() > f64::from(seg_s) + 10.0);
 
-            // After a promotion, freshness resets relative to that promotion
+            // After promotions on all enabled streams, freshness resets relative to that promotion
             health
                 .last_promoted_ms
+                .store(base + 5_000, Ordering::Relaxed);
+            health
+                .last_raw_promoted_ms
+                .store(base + 5_000, Ordering::Relaxed);
+            health
+                .last_processed_promoted_ms
                 .store(base + 5_000, Ordering::Relaxed);
             let (ok, active, _, _) = health.effective_status_at(base + 5_000 + limit_ms);
             assert!(ok && active);
@@ -1143,6 +1206,10 @@ mod tests {
 
         // Case 2: Previously promoted at t = 5_000 ms, then stalled & restarted at t = 20_000 ms.
         health.last_promoted_ms.store(5_000, Ordering::Relaxed);
+        health.last_raw_promoted_ms.store(5_000, Ordering::Relaxed);
+        health
+            .last_processed_promoted_ms
+            .store(5_000, Ordering::Relaxed);
         health.set_pipeline_status(false, "error: write failed");
         health.set_pipeline_status(true, "recording");
 
@@ -1162,12 +1229,61 @@ mod tests {
         );
         assert_eq!(age, Some(13.0));
 
-        // Only an actual promotion recovers health.
+        // Only actual promotions on enabled streams recover health.
+        let recovered_at = 5_000 + limit_ms + 2_000;
         health
             .last_promoted_ms
-            .store(5_000 + limit_ms + 2_000, Ordering::Relaxed);
-        let (ok, active, _, age) = health.effective_status_at(5_000 + limit_ms + 2_000);
+            .store(recovered_at, Ordering::Relaxed);
+        health
+            .last_raw_promoted_ms
+            .store(recovered_at, Ordering::Relaxed);
+        health
+            .last_processed_promoted_ms
+            .store(recovered_at, Ordering::Relaxed);
+        let (ok, active, _, age) = health.effective_status_at(recovered_at);
         assert!(ok && active);
         assert_eq!(age, Some(0.0));
+    }
+
+    #[test]
+    fn rev2_f1_dual_stream_health_stays_unhealthy_when_processed_stalls() {
+        let cfg = RecorderConfig {
+            segment_duration_s: 1, // freshness limit = 11_000 ms
+            raw_enabled: true,
+            processed_enabled: true,
+            ..Default::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let limit_ms = 11_000u64;
+
+        health.set_pipeline_status(true, "recording");
+        health.pipeline_started_ms.store(0, Ordering::Relaxed);
+
+        // `raw` promotes continuously, while `processed` never promotes.
+        health
+            .last_raw_promoted_ms
+            .store(limit_ms + 500, Ordering::Relaxed);
+        health
+            .last_promoted_ms
+            .store(limit_ms + 500, Ordering::Relaxed);
+
+        let (ok, active, details, age) = health.effective_status_at(limit_ms + 1_000);
+        assert!(
+            !ok && !active,
+            "dual-stream health must be unhealthy when processed never promotes: {details}"
+        );
+        assert!(
+            details.contains("processed"),
+            "stale details should name the lagging stream: {details}"
+        );
+        assert_eq!(age, Some(12.0));
+
+        // Once `processed` also promotes, health recovers.
+        health
+            .last_processed_promoted_ms
+            .store(limit_ms + 1_000, Ordering::Relaxed);
+        let (ok, active, _, age) = health.effective_status_at(limit_ms + 1_000);
+        assert!(ok && active);
+        assert_eq!(age, Some(0.5));
     }
 }

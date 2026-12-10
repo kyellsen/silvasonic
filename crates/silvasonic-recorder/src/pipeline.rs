@@ -162,6 +162,36 @@ struct ThreadExitState {
     writer_done: bool,
 }
 
+#[derive(Default)]
+struct LastPromoTracker {
+    raw_ms: AtomicU64,
+    processed_ms: AtomicU64,
+    any_ms: AtomicU64,
+}
+
+impl LastPromoTracker {
+    fn record(&self, stream: &str, elapsed_ms: u64) {
+        self.any_ms.store(elapsed_ms, Ordering::Relaxed);
+        match stream {
+            "raw" => self.raw_ms.store(elapsed_ms, Ordering::Relaxed),
+            "processed" => self.processed_ms.store(elapsed_ms, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn oldest_enabled_ms(&self, raw_enabled: bool, processed_enabled: bool) -> u64 {
+        match (raw_enabled, processed_enabled) {
+            (true, true) => self
+                .raw_ms
+                .load(Ordering::Relaxed)
+                .min(self.processed_ms.load(Ordering::Relaxed)),
+            (true, false) => self.raw_ms.load(Ordering::Relaxed),
+            (false, true) => self.processed_ms.load(Ordering::Relaxed),
+            (false, false) => self.any_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct ExitNotify {
     shared: Arc<(Mutex<ThreadExitState>, Condvar)>,
     is_writer: bool,
@@ -335,7 +365,7 @@ impl StreamWriter {
         gap_occurred: &mut bool,
         stats: &RecordingStats,
         health: &HealthState,
-        last_promo_ms: &AtomicU64,
+        last_promo: &LastPromoTracker,
         epoch: Instant,
     ) -> Result<u64, String> {
         let ch = self.channels as usize;
@@ -399,13 +429,7 @@ impl StreamWriter {
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
-                self.close_and_promote(
-                    CloseReason::FullSegment,
-                    stats,
-                    health,
-                    last_promo_ms,
-                    epoch,
-                )?;
+                self.close_and_promote(CloseReason::FullSegment, stats, health, last_promo, epoch)?;
                 promoted += 1;
             }
         }
@@ -417,7 +441,7 @@ impl StreamWriter {
         reason: CloseReason,
         stats: &RecordingStats,
         health: &HealthState,
-        last_promo_ms: &AtomicU64,
+        last_promo: &LastPromoTracker,
         epoch: Instant,
     ) -> Result<bool, String> {
         let Some(seg) = self.open.take() else {
@@ -500,8 +524,8 @@ impl StreamWriter {
                     outcome.sync_s,
                     outcome.durable,
                 );
-                health.record_segment_promoted();
-                last_promo_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                health.record_stream_promoted(self.stream_name);
+                last_promo.record(self.stream_name, epoch.elapsed().as_millis() as u64);
                 self.seq += 1;
                 Ok(true)
             }
@@ -548,7 +572,7 @@ pub fn run_pipeline_once_with_hooks(
     let (anchor_unix_secs, _) = now_utc_parts();
     let initial_synced = is_clock_synced();
     let epoch = Instant::now();
-    let last_promo_ms = Arc::new(AtomicU64::new(0));
+    let last_promo = Arc::new(LastPromoTracker::default());
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
     let exit_notify = Arc::new((
@@ -621,7 +645,7 @@ pub fn run_pipeline_once_with_hooks(
     let writer_run_id = run_id.clone();
     let writer_stats = Arc::clone(stats);
     let writer_health = Arc::clone(health);
-    let writer_last_promo = Arc::clone(&last_promo_ms);
+    let writer_last_promo = Arc::clone(&last_promo);
     let writer_counters = Arc::clone(&counters);
     let writer_exit = Arc::clone(&exit_notify);
     let writer_handle = thread::Builder::new()
@@ -687,7 +711,7 @@ pub fn run_pipeline_once_with_hooks(
 
         if !run_stop.load(Ordering::Relaxed) {
             let now_ms = epoch.elapsed().as_millis() as u64;
-            let last_ms = last_promo_ms.load(Ordering::Relaxed);
+            let last_ms = last_promo.oldest_enabled_ms(cfg.raw_enabled, cfg.processed_enabled);
             if now_ms.saturating_sub(last_ms) > stall_limit_ms {
                 let err = format!(
                     "pipeline stalled: no segment promoted for {:.1}s",
@@ -764,14 +788,25 @@ where
     let mut consecutive_failures = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
-        let promoted_before = stats.total_promoted();
+        let (raw_before, proc_before) = stats.stream_promoted_counts();
+        let total_before = stats.total_promoted();
         match run_once() {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                if stats.total_promoted() > promoted_before {
+                let (raw_after, proc_after) = stats.stream_promoted_counts();
+                // Reset the consecutive-failure streak only when every enabled stream
+                // promoted at least one segment during this run; otherwise a permanent
+                // failure on `processed` (after `raw` promotes first) would loop forever.
+                let made_progress = match (cfg.raw_enabled, cfg.processed_enabled) {
+                    (true, true) => raw_after > raw_before && proc_after > proc_before,
+                    (true, false) => raw_after > raw_before,
+                    (false, true) => proc_after > proc_before,
+                    (false, false) => stats.total_promoted() > total_before,
+                };
+                if made_progress {
                     consecutive_failures = 0;
                 }
                 consecutive_failures += 1;
@@ -829,7 +864,7 @@ fn run_writer_loop(
     epoch: Instant,
     stats: &RecordingStats,
     health: &HealthState,
-    last_promo_ms: &AtomicU64,
+    last_promo: &LastPromoTracker,
     counters: &CaptureCounters,
     fault: Option<PipelineFault>,
 ) -> Result<(), String> {
@@ -978,7 +1013,7 @@ fn run_writer_loop(
                         proc_gap,
                         stats,
                         health,
-                        last_promo_ms,
+                        last_promo,
                         epoch,
                     )?;
                 }
@@ -997,7 +1032,7 @@ fn run_writer_loop(
                 CloseReason::Gap { lost_s: missing_s },
                 stats,
                 health,
-                last_promo_ms,
+                last_promo,
                 epoch,
             )?;
         }
@@ -1006,7 +1041,7 @@ fn run_writer_loop(
                 CloseReason::Gap { lost_s: missing_s },
                 stats,
                 health,
-                last_promo_ms,
+                last_promo,
                 epoch,
             )?;
         }
@@ -1125,7 +1160,7 @@ fn run_writer_loop(
                 &mut raw_gap,
                 stats,
                 health,
-                last_promo_ms,
+                last_promo,
                 epoch,
             )?;
         }
@@ -1138,7 +1173,7 @@ fn run_writer_loop(
                     &mut proc_gap,
                     stats,
                     health,
-                    last_promo_ms,
+                    last_promo,
                     epoch,
                 )?;
             }
@@ -1156,28 +1191,16 @@ fn run_writer_loop(
                 &mut proc_gap,
                 stats,
                 health,
-                last_promo_ms,
+                last_promo,
                 epoch,
             )?;
         }
     }
     if let Some(ref mut rw) = raw_writer {
-        rw.close_and_promote(
-            CloseReason::FinalPartial,
-            stats,
-            health,
-            last_promo_ms,
-            epoch,
-        )?;
+        rw.close_and_promote(CloseReason::FinalPartial, stats, health, last_promo, epoch)?;
     }
     if let Some(ref mut pw) = processed_writer {
-        pw.close_and_promote(
-            CloseReason::FinalPartial,
-            stats,
-            health,
-            last_promo_ms,
-            epoch,
-        )?;
+        pw.close_and_promote(CloseReason::FinalPartial, stats, health, last_promo, epoch)?;
     }
 
     Ok(())
@@ -1290,7 +1313,7 @@ mod tests {
         let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let health = HealthState::new(OutputFormat::Flac);
-        let last_promo = Arc::new(AtomicU64::new(0));
+        let last_promo = Arc::new(LastPromoTracker::default());
         let counters = Arc::new(CaptureCounters::default());
 
         // Push 0.5 s of audio, record an ALSA XRUN that lost 0.25 s (12_000 samples),
@@ -1336,12 +1359,13 @@ mod tests {
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 4 isolated crashes, each after promoting a segment -> NEVER exhausts max_restarts=2!
+        // 4 isolated crashes, each after promoting on all enabled streams -> NEVER exhausts max_restarts=2!
         let mut calls = 0u32;
         let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
             calls += 1;
             if calls <= 4 {
                 stats.record_promotion("raw", "seg.flac", 100, 0.0, true);
+                stats.record_promotion("processed", "seg.flac", 100, 0.0, true);
                 Err(format!("transient ENODEV #{calls}"))
             } else {
                 Ok(())
@@ -1513,7 +1537,7 @@ mod tests {
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(AtomicU64::new(0));
+        let last_promo = Arc::new(LastPromoTracker::default());
 
         run_writer_loop(
             &cfg,
@@ -1625,7 +1649,7 @@ mod tests {
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(AtomicU64::new(0));
+        let last_promo = Arc::new(LastPromoTracker::default());
         let counters = Arc::new(CaptureCounters::default());
 
         let cfg_w = cfg.clone();
@@ -1744,7 +1768,7 @@ mod tests {
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(AtomicU64::new(0));
+        let last_promo = Arc::new(LastPromoTracker::default());
         let counters = Arc::new(CaptureCounters::default());
 
         let cfg_w = cfg.clone();
