@@ -16,7 +16,7 @@ use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
     EXIT_WRITE_FAILED,
 };
-use crate::health::{sd_notify, ResourceCollector};
+use crate::health::{collect_proc_only_resources, sd_notify, ResourceCollector};
 use crate::logging;
 use crate::pipeline::{run_pipeline_session, PipelineOutcome};
 use crate::sha256::sha256_bytes;
@@ -107,10 +107,20 @@ fn flush_status(
             status.sync_pending_sync_files_from_workspace(&ws);
         }
     }
-    let res_val = {
-        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
-        rc.collect()
+    let res_val = match resources.try_lock() {
+        Ok(mut rc) => rc.collect(),
+        Err(_) => collect_proc_only_resources(),
     };
+    let doc = status.build_status_doc(stats, res_val, now_unix_f64(), is_clock_synced(), None);
+    if let Err(err) = write_status_doc(runtime_path, &doc) {
+        logging::warning("status.write_failed", &[("error", json!(err))]);
+    }
+}
+
+/// Write final terminal `stopped` status on exit without touching `resources.lock()`,
+/// calling `statvfs` on the data disk, or scanning `.buffer/pending_sync/` (N-8, A-2).
+fn flush_exit_status(runtime_path: &Path, status: &StatusTracker, stats: &RecordingStats) {
+    let res_val = collect_proc_only_resources();
     let doc = status.build_status_doc(stats, res_val, now_unix_f64(), is_clock_synced(), None);
     if let Err(err) = write_status_doc(runtime_path, &doc) {
         logging::warning("status.write_failed", &[("error", json!(err))]);
@@ -323,8 +333,7 @@ pub fn run_lifecycle_with_presence_override(
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
                     workspace_lock = None;
-                    {
-                        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
                     status.set_active_workspace(None);
@@ -455,8 +464,7 @@ pub fn run_lifecycle_with_presence_override(
         }
 
         status.set_active_workspace(Some(session_cfg.workspace.clone()));
-        {
-            let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut rc) = resources.try_lock() {
             rc.set_storage_probe_path(session_cfg.workspace.clone());
         }
 
@@ -670,8 +678,7 @@ pub fn run_lifecycle_with_presence_override(
                 }
                 Some(SessionConfigAction::Removed) => {
                     workspace_lock = None;
-                    {
-                        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
                     status.set_active_workspace(None);
@@ -766,8 +773,8 @@ pub fn run_lifecycle_with_presence_override(
     };
 
     // Orderly finalisation: notify systemd (if not already sent before drain), stop periodic
-    // status writer, write final `stopped` status with ZERO directory scans (A-2), emit final
-    // summary event.
+    // status writer, write final `stopped` status with ZERO data-disk syscalls or directory scans
+    // (N-8, A-2), emit final summary event.
     if !stopping_sent.swap(true, Ordering::AcqRel) {
         sd_notify("STOPPING=1");
     }
@@ -779,13 +786,7 @@ pub fn run_lifecycle_with_presence_override(
     if let Some(h) = hb_handle {
         join_bounded(h, Duration::from_millis(500));
     }
-    flush_status(
-        &opts.station_env.runtime_path,
-        &status,
-        &stats,
-        &resources,
-        false,
-    );
+    flush_exit_status(&opts.station_env.runtime_path, &status, &stats);
     stats.emit_final_summary();
     drop(workspace_lock);
     exit_code

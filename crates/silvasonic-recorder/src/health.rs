@@ -136,6 +136,23 @@ impl ResourceCollector {
     }
 }
 
+/// Collect process-local resource metrics from `/proc/self` only, without acquiring any
+/// mutex or calling `statvfs` on the data filesystem (A-2 exit path & lock-contention fallback).
+pub fn collect_proc_only_resources() -> Value {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let memory_mb = read_proc_rss_pages()
+        .map(|pages| {
+            let mb = (pages as f64 * page_size as f64) / (1024.0 * 1024.0);
+            (mb * 100.0).round() / 100.0
+        })
+        .unwrap_or(0.0);
+    let num_threads = read_proc_threads().unwrap_or(1);
+    let mut map = Map::new();
+    map.insert("memory_mb".to_string(), json!(memory_mb));
+    map.insert("num_threads".to_string(), json!(num_threads));
+    Value::Object(map)
+}
+
 fn read_proc_cpu_ticks() -> Option<u64> {
     let stat = fs::read_to_string("/proc/self/stat").ok()?;
     let after_comm = stat.rsplit_once(") ")?.1;
