@@ -8,6 +8,7 @@ import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
+import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import AlertsStrip from "#lib/overview/AlertsStrip.svelte";
 import Glance from "#lib/overview/Glance.svelte";
@@ -240,6 +241,30 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
   <div class="space-y-4 sm:space-y-7">
     {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
       <AlertsStrip alerts={alerts.state.data.items} />
+    {:else if alerts.state.kind === "problem" || alerts.state.kind === "unreachable"}
+      <section
+        role="alert"
+        data-testid="overview-alerts-error"
+        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 ring-warning/60 sm:p-4"
+      >
+        <div class="flex min-w-0 items-start gap-2.5">
+          <CloudOff class="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden="true" />
+          <div class="min-w-0">
+            <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
+            <p class="text-xs text-muted-foreground sm:text-sm">
+              {alerts.state.kind === "problem"
+                ? problemText(alerts.state.problem)
+                : m.state_unreachable()}
+            </p>
+          </div>
+        </div>
+        <a
+          href={range.href("/station/diagnostics")}
+          class="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium underline-offset-4 hover:underline sm:text-sm"
+        >
+          {m.station_tab_diagnostics()}
+        </a>
+      </section>
     {/if}
     <Glance summary={summary.state} storage={storage.state} />
     <div class="grid gap-3.5 lg:grid-cols-2">
