@@ -1,0 +1,204 @@
+// Phone layout and touch-target invariants (WP-G3):
+// T-1: no route scrolls sideways at 360, 390 or 412 CSS px.
+// T-2: every visible interactive control has a >= 44 x 44 CSS px hit area on coarse pointers.
+import { expect, type Page, test } from "@playwright/test";
+import { onPhone } from "./api.ts";
+import { ALL_ROUTES } from "./phone-fixtures.ts";
+
+const PHONE_WIDTHS = [360, 390, 412] as const;
+const MIN_HIT_PX = 43.5; // Allows 0.5 px subpixel rounding for a 44 CSS px target.
+
+async function settleLayout(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    if (document.fonts) await document.fonts.ready;
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  });
+}
+
+test.describe("phone layout invariants (de)", () => {
+  test.use({ locale: "de-DE" });
+
+  test("T-1: no route overflows horizontally at 360, 390 or 412 px", async ({ page }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone viewport check");
+    test.setTimeout(90_000);
+
+    const violations: string[] = [];
+
+    for (const route of ALL_ROUTES) {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await route.setup(page);
+      await page.setViewportSize({ width: PHONE_WIDTHS[0], height: 844 });
+      await page.goto(route.url);
+      await route.ready(page);
+
+      for (const width of PHONE_WIDTHS) {
+        await page.setViewportSize({ width, height: 844 });
+        await settleLayout(page);
+
+        const result = await page.evaluate(() => {
+          const doc = document.documentElement;
+          const main = document.querySelector("main");
+          const docOver = doc.scrollWidth - doc.clientWidth;
+          const mainOver = main ? main.scrollWidth - main.clientWidth : 0;
+          const offenders: string[] = [];
+
+          if (docOver > 0 || mainOver > 0) {
+            const limit = main ? main.getBoundingClientRect().right : window.innerWidth;
+            const root = main ?? document.body;
+            for (const el of root.querySelectorAll("*")) {
+              const st = getComputedStyle(el);
+              if (st.display === "none" || st.visibility === "hidden") continue;
+              let insideScroller = false;
+              let parent = el.parentElement;
+              while (parent && parent !== root && parent !== document.body) {
+                const ps = getComputedStyle(parent);
+                if (ps.overflowX === "auto" || ps.overflowX === "scroll") {
+                  insideScroller = true;
+                  break;
+                }
+                parent = parent.parentElement;
+              }
+              if (insideScroller) continue;
+              const rect = el.getBoundingClientRect();
+              if (rect.right > limit + 1) {
+                const id = el.getAttribute("data-testid");
+                const tag = el.tagName.toLowerCase();
+                offenders.push(
+                  `${tag}${id ? `[${id}]` : ""}(w=${Math.round(rect.width)},over=${Math.round(rect.right - limit)})`,
+                );
+                if (offenders.length >= 3) break;
+              }
+            }
+          }
+
+          return {
+            docSW: doc.scrollWidth,
+            docCW: doc.clientWidth,
+            mainSW: main?.scrollWidth ?? 0,
+            mainCW: main?.clientWidth ?? 0,
+            docOver,
+            mainOver,
+            offenders,
+          };
+        });
+
+        if (result.docOver > 0 || result.mainOver > 0) {
+          violations.push(
+            `${route.name} (${route.url}) @ ${width}px: doc ${result.docSW}/${result.docCW}, main ${result.mainSW}/${result.mainCW}${result.offenders.length > 0 ? ` [${result.offenders.join(", ")}]` : ""}`,
+          );
+        }
+      }
+    }
+
+    expect(violations, `Horizontal overflow detected:\n${violations.join("\n")}`).toEqual([]);
+  });
+
+  test("T-2: every visible interactive control has a 44 x 44 px hit area on coarse pointers", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "coarse-pointer phone check");
+    test.setTimeout(90_000);
+
+    const isCoarse = await page.evaluate(() => matchMedia("(pointer: coarse)").matches);
+    expect(isCoarse, "phone project must match (pointer: coarse)").toBe(true);
+
+    const violations: string[] = [];
+
+    for (const route of ALL_ROUTES) {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await route.setup(page);
+      await page.goto(route.url);
+      await route.ready(page);
+      await settleLayout(page);
+
+      const small = await page.evaluate((minPx) => {
+        const selector =
+          'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
+        const findings: string[] = [];
+
+        for (const el of document.querySelectorAll(selector)) {
+          const style = getComputedStyle(el);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            Number.parseFloat(style.opacity) === 0
+          ) {
+            continue;
+          }
+          if (el.classList.contains("sr-only")) continue;
+
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 2 && rect.height <= 2) continue;
+
+          // Links inside running text are exempt.
+          if (el.tagName === "A" && style.display === "inline" && el.parentElement) {
+            const siblingText = [...el.parentElement.childNodes]
+              .filter((node) => node !== el && node.nodeType === Node.TEXT_NODE)
+              .map((node) => node.textContent ?? "")
+              .join("")
+              .trim();
+            if (siblingText.length > 0) continue;
+          }
+
+          let effW = rect.width;
+          let effH = rect.height;
+
+          // Include expanded hit area from ::before / ::after pseudo-elements.
+          for (const pseudo of ["::after", "::before"] as const) {
+            const ps = getComputedStyle(el, pseudo);
+            if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
+              const pw = Number.parseFloat(ps.width);
+              const ph = Number.parseFloat(ps.height);
+              if (!Number.isNaN(pw) && pw > effW) effW = pw;
+              if (!Number.isNaN(ph) && ph > effH) effH = ph;
+            }
+          }
+
+          // Checkboxes and radios wrapped in a visible <label> share the label's hit area.
+          if (
+            el instanceof HTMLInputElement &&
+            (el.type === "checkbox" || el.type === "radio") &&
+            el.labels
+          ) {
+            for (const label of el.labels) {
+              const lr = label.getBoundingClientRect();
+              if (lr.width > effW) effW = lr.width;
+              if (lr.height > effH) effH = lr.height;
+            }
+          }
+
+          if (effW < minPx || effH < minPx) {
+            const tag = el.tagName.toLowerCase();
+            const role = el.getAttribute("role");
+            const testid = el.getAttribute("data-testid");
+            const labelledBy = el.getAttribute("aria-labelledby");
+            const name = (
+              el.getAttribute("aria-label") ||
+              (labelledBy ? (document.getElementById(labelledBy)?.textContent ?? "") : "") ||
+              el.textContent ||
+              ""
+            )
+              .trim()
+              .replace(/\s+/g, " ")
+              .slice(0, 40);
+            const desc = `${tag}${role ? `[role=${role}]` : ""}${testid ? `[${testid}]` : ""} "${name}"`;
+            findings.push(`${desc}: ${Math.round(effW * 10) / 10}x${Math.round(effH * 10) / 10}px`);
+          }
+        }
+
+        return findings;
+      }, MIN_HIT_PX);
+
+      for (const item of small) {
+        violations.push(`${route.name} (${route.url}) @ 412px: ${item}`);
+      }
+    }
+
+    expect(
+      violations,
+      `Interactive elements below 44 x 44 px (${violations.length}):\n${violations.join("\n")}`,
+    ).toEqual([]);
+  });
+});
