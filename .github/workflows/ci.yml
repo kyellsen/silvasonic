@@ -406,12 +406,11 @@ jobs:
       - name: Build and package release in Debian 13 userland
         env:
           TARGET_ARCH: ${{ matrix.arch }}
-          # On pull_request events, actions/checkout checks out the PR merge commit
-          # (the exact tree tested by ci/web/rust) while COMMIT_SHA and the artefact
-          # name record pull_request.head.sha so `scripts/fetch_release.py` matches
-          # `gh run list --json headSha`. Station rollouts always use green `main`
-          # pushes where `github.sha` is the exact built commit.
-          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Always label the release with the exact commit checked out in the
+          # workspace (github.sha). On pull_request events this builds the tested
+          # merge commit as build proof; scripts/fetch_release.py accepts only
+          # completed green `push` runs on `main` for station rollouts.
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           mkdir -p .tmp/releases
@@ -426,12 +425,14 @@ jobs:
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
                 binutils \
+                git \
                 libasound2-dev \
                 libflac-dev \
                 libsoxr-dev \
                 pkg-config \
                 python3 \
                 zstd
+              git config --global --add safe.directory /work
               python3 scripts/build_release.py \
                 --arch "$TARGET_ARCH" \
                 --commit "$COMMIT_SHA" \
@@ -443,7 +444,7 @@ jobs:
       - name: Upload release tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: silvasonic-release-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.arch }}
+          name: silvasonic-release-${{ github.sha }}-${{ matrix.arch }}
           path: .tmp/releases/silvasonic-*-linux-${{ matrix.arch }}.tar.zst
           if-no-files-found: error
           retention-days: 30

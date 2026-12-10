@@ -151,25 +151,34 @@ def read_workspace_version(repo_root: Path) -> str:
 
 
 def resolve_commit(repo_root: Path, commit: str | None) -> str:
-    """Return a verified 40-character lowercase Git commit SHA."""
+    """Return a verified 40-character lowercase Git commit SHA matching ``repo_root`` HEAD."""
+    head_sha: str | None = None
+    if (repo_root / ".git").exists() or commit is None:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise ReleaseBuildError(f"failed to resolve git HEAD: {proc.stderr.strip()}")
+        head_sha = proc.stdout.strip().lower()
+        if not _COMMIT_RE.match(head_sha):
+            raise ReleaseBuildError(f"unexpected git HEAD SHA: {head_sha!r}")
+
     if commit is not None:
         normalized = commit.strip().lower()
         if not _COMMIT_RE.match(normalized):
             raise ReleaseBuildError(f"commit must be a 40-char lowercase hex SHA, got {commit!r}")
+        if head_sha is not None and normalized != head_sha:
+            raise ReleaseBuildError(
+                f"--commit {normalized} does not match checked-out git HEAD {head_sha}"
+            )
         return normalized
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise ReleaseBuildError(f"failed to resolve git HEAD: {proc.stderr.strip()}")
-    resolved = proc.stdout.strip().lower()
-    if not _COMMIT_RE.match(resolved):
-        raise ReleaseBuildError(f"unexpected git HEAD SHA: {resolved!r}")
-    return resolved
+
+    assert head_sha is not None
+    return head_sha
 
 
 def read_contract_versions(repo_root: Path) -> dict[str, str]:

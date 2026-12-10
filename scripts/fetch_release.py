@@ -298,15 +298,20 @@ def _select_green_run(runs: list[dict[str, Any]], commit_prefix: str) -> dict[st
     green = [
         run
         for run in matching
-        if run.get("status") == "completed" and run.get("conclusion") == "success"
+        if run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+        and run.get("event") == "push"
+        and run.get("headBranch") == "main"
     ]
     if not green:
         summary = ", ".join(
-            f"run {run.get('databaseId')} ({run.get('status')}/{run.get('conclusion')})"
+            f"run {run.get('databaseId')} ({run.get('event')}/{run.get('headBranch')}: "
+            f"{run.get('status')}/{run.get('conclusion')})"
             for run in matching
         )
         raise FetchReleaseError(
-            f"refusing to fetch release for commit {commit_prefix}: no green CI run ({summary})"
+            f"refusing to fetch release for commit {commit_prefix}: "
+            f"no green push run on main ({summary})"
         )
 
     green.sort(key=lambda run: str(run.get("createdAt", "")), reverse=True)
@@ -332,7 +337,7 @@ def fetch_release(
         "--workflow",
         workflow,
         "--json",
-        "databaseId,headSha,status,conclusion,url,createdAt",
+        "databaseId,headSha,event,headBranch,status,conclusion,url,createdAt",
         "--limit",
         "50",
     ]
