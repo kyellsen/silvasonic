@@ -349,6 +349,20 @@ test("a species without a common name is shown once in italics, and its page not
   await expect(engineRow.locator(".italic", { hasText: "Engine" })).toHaveCount(0);
 });
 
+test("an older link to one sound class opens under its group and shows its detections", async ({
+  page,
+}) => {
+  const ofEngines = season.filter((item) => item.species_id === "engine");
+  await playBack(page);
+  await page.goto("/discover?range=season&species=engine");
+  await expect(page).toHaveURL(/[?&]group=environment\b/);
+  await expect(page).toHaveURL(/[?&]species=engine\b/);
+  await expect(rows(page)).toHaveCount(ofEngines.length);
+  await expect(rows(page).first()).toContainText("Engine");
+  await expect(page.getByTestId("filter-species")).toHaveValue("engine");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+});
+
 test("the filters are in the address and in the request, and survive a reload", async ({
   page,
 }) => {
