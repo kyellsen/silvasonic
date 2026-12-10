@@ -454,4 +454,42 @@ mod tests {
         cons.ack_gap_processed(gap.lost_samples);
         assert_eq!(cons.pending_gap_samples(), 0);
     }
+
+    #[test]
+    fn c4_full_gap_queue_coalesces_overflowed_markers_and_pushes_combined_when_room_opens() {
+        let (mut prod, mut cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 1);
+
+        // Fill the gap queue completely (GAP_QUEUE_CAPACITY = 4096).
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod.record_xrun(10);
+        }
+        // Push 5 additional gap markers while the queue is full (5 * 100 = 500 lost samples).
+        for _ in 0..5 {
+            prod.record_xrun(100);
+        }
+
+        // Drain the initial 4096 queued markers so room opens in the queue.
+        let mut drained = 0usize;
+        while let Some(ev) = cons.pop_gap() {
+            cons.ack_gap_processed(ev.lost_samples);
+            drained += 1;
+        }
+        assert_eq!(drained, GAP_QUEUE_CAPACITY);
+
+        // Next producer operation must flush ONE combined marker for the 5 overflowed gaps.
+        assert_eq!(prod.push_i16(&[1, 2, 3, 4]), 0);
+        let combined = cons
+            .pop_gap()
+            .expect("full gap queue must push one combined marker once room opens");
+        assert_eq!(
+            combined.lost_samples, 500,
+            "combined marker must conserve all lost samples from the 5 overflowed gaps"
+        );
+        assert!(
+            cons.pop_gap().is_none(),
+            "overflowed gaps must coalesce into a single combined marker"
+        );
+        cons.ack_gap_processed(combined.lost_samples);
+        assert_eq!(cons.pending_gap_samples(), 0);
+    }
 }
