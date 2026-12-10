@@ -1286,4 +1286,55 @@ mod tests {
         assert!(ok && active);
         assert_eq!(age, Some(0.5));
     }
+
+    #[test]
+    fn rev2_f5_healthy_http_status_and_json_body_never_disagree() {
+        let health = HealthState::new(OutputFormat::Flac);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (port, srv) =
+            spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
+                .expect("bind");
+
+        let flip_stop = Arc::new(AtomicBool::new(false));
+        let flip_health = Arc::clone(&health);
+        let flip_flag = Arc::clone(&flip_stop);
+        let flipper = thread::spawn(move || {
+            let mut state = false;
+            while !flip_flag.load(Ordering::Relaxed) {
+                state = !state;
+                flip_health.set_pipeline_status(state, if state { "recording" } else { "error" });
+            }
+        });
+
+        let mut mismatches = 0usize;
+        for _ in 0..40 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let is_200 = resp.starts_with("HTTP/1.1 200 OK");
+            let is_503 = resp.starts_with("HTTP/1.1 503 Service Unavailable");
+            assert!(is_200 || is_503, "unexpected status line: {resp}");
+            let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let expected_status = if is_200 { "ok" } else { "error" };
+            let expected_details = if is_200 { "recording" } else { "error" };
+            if body["status"] != expected_status
+                || body["components"]["pipeline"]["healthy"] != is_200
+                || body["components"]["pipeline"]["details"] != expected_details
+            {
+                mismatches += 1;
+            }
+        }
+
+        flip_stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        let _ = flipper.join();
+        let _ = srv.join();
+
+        assert_eq!(
+            mismatches, 0,
+            "HTTP /healthy status code and JSON body disagreed {mismatches} times across 40 concurrent requests"
+        );
+    }
 }
