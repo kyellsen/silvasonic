@@ -1716,9 +1716,7 @@ class TestNativeHandover:
             monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
             monkeypatch.setattr(handover.sqlite3, "connect", _forbid_root_connect)
             monkeypatch.setattr(handover, "_sqlite_owner_runner", _fake_owner_runner)
-            monkeypatch.setenv(
-                "PATH", f"{h_root.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
-            )
+            monkeypatch.setenv("PATH", f"{h_root.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
             # Direct query_sqlite_ro seam check
             res_direct = handover.query_sqlite_ro(

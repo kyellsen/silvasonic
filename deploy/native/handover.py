@@ -25,6 +25,7 @@ import dataclasses
 import datetime as dt
 import grp
 import json
+import math
 import os
 import pwd
 import re
@@ -34,9 +35,11 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +70,26 @@ _SEGMENT_RE = re.compile(
 _SAMPLE_BYTES: dict[str, int] = {"S16LE": 2, "S24LE": 3, "S32LE": 4}
 _ANALYSIS_RATE_HZ = 48000
 _SQLITE_IN_CHUNK = 500
+_MAX_CONTRACT_VERSION = 1
+
+_SQLITE_RO_HELPER = (
+    "import json, sqlite3, sys, urllib.parse\n"
+    "req = json.loads(sys.stdin.read())\n"
+    "uri = 'file:' + urllib.parse.quote(req['db_path']) + '?mode=ro'\n"
+    "conn = sqlite3.connect(uri, uri=True, timeout=5.0)\n"
+    "try:\n"
+    "    conn.execute('PRAGMA query_only = ON')\n"
+    "    conn.execute('PRAGMA busy_timeout = 5000')\n"
+    "    out = [\n"
+    "        [list(r) for r in conn.execute(q['sql'], q.get('params', [])).fetchall()]\n"
+    "        for q in req['queries']\n"
+    "    ]\n"
+    "    print(json.dumps(out))\n"
+    "finally:\n"
+    "    conn.close()\n"
+)
+
+SqliteOwnerRunner = Callable[[int, str, list[str], str], subprocess.CompletedProcess[str]]
 
 _PROCESSOR_FLAC_PROBE = (
     "import inspect, soundfile as sf; "
@@ -216,7 +239,11 @@ def _resolve_owner(root: Path, data_root: str) -> OwnerInfo:
 
 
 def _run_tool(
-    cmd: list[str], *, env_extra: dict[str, str] | None = None
+    cmd: list[str],
+    *,
+    env_extra: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     exe = shutil.which(cmd[0])
     if exe is None:
@@ -224,12 +251,99 @@ def _run_tool(
     env = dict(os.environ)
     if env_extra:
         env.update(env_extra)
-    return subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, env=env, check=False)
+    return subprocess.run(
+        [exe, *cmd[1:]],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
 
 
-def _run_as_station_user(owner: OwnerInfo, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_as_station_user(
+    owner: OwnerInfo,
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     env_extra = {"XDG_RUNTIME_DIR": f"/run/user/{owner.uid}"}
-    return _run_tool(["runuser", "-u", owner.user, "--", *cmd], env_extra=env_extra)
+    return _run_tool(
+        ["runuser", "-u", owner.user, "--", *cmd],
+        env_extra=env_extra,
+        input_text=input_text,
+        timeout=timeout,
+    )
+
+
+def _sqlite_owner_runner(
+    uid: int,
+    user: str,
+    cmd: list[str],
+    stdin_data: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` as the database file owner through ``_run_as_station_user``."""
+    owner = OwnerInfo(uid=uid, gid=0, user=user, group=user)
+    return _run_as_station_user(owner, cmd, input_text=stdin_data, timeout=15.0)
+
+
+def query_sqlite_ro(
+    db_path: Path,
+    queries: list[dict[str, Any]],
+    *,
+    runner: SqliteOwnerRunner | None = None,
+) -> list[list[list[Any]]]:
+    """Execute read-only SQLite queries as the owner of ``db_path`` (never as root).
+
+    When ``os.geteuid()`` differs from the owner of ``db_path``, delegates the
+    read to a subprocess running as that owner so a root process never opens
+    ``silvasonic.db`` or creates root-owned WAL sidecar files.
+    """
+    if not db_path.is_file():
+        raise RuntimeError(f"station database not found at {db_path}")
+    st = os.stat(db_path)
+    db_uid = st.st_uid
+    try:
+        db_user = pwd.getpwuid(db_uid).pw_name
+    except KeyError:
+        db_user = str(db_uid)
+
+    euid = os.geteuid()
+    if euid != db_uid:
+        exec_runner = runner if runner is not None else _sqlite_owner_runner
+        payload = json.dumps({"db_path": str(db_path), "queries": queries})
+        try:
+            proc = exec_runner(db_uid, db_user, [sys.executable, "-c", _SQLITE_RO_HELPER], payload)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"timed out querying {db_path} as {db_user}") from exc
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"failed to query {db_path} as {db_user}: {detail}")
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid JSON from sqlite reader on {db_path}: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise RuntimeError(f"unexpected result shape from sqlite reader on {db_path}")
+        return parsed
+
+    if euid == 0:
+        raise RuntimeError(f"refusing to open root-owned database {db_path} as root")
+
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        results: list[list[list[Any]]] = []
+        for query in queries:
+            rows = conn.execute(str(query["sql"]), list(query.get("params", []))).fetchall()
+            results.append([list(row) for row in rows])
+        return results
+    finally:
+        conn.close()
 
 
 def _api_request(
@@ -301,21 +415,15 @@ def _list_podman_containers(owner: OwnerInfo) -> list[dict[str, str]]:
 
 
 def _read_enabled_analyzers_sqlite(db_path: Path) -> set[str]:
-    if not db_path.is_file():
-        return set()
-    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    """Read enabled analyzer module IDs from ``silvasonic.db`` (raises on read failure)."""
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        try:
-            conn.execute("PRAGMA query_only = ON")
-            rows = conn.execute(
-                "SELECT id FROM modules WHERE enabled != 0 AND id IN ('birdnet', 'bats')"
-            ).fetchall()
-            return {str(r[0]) for r in rows}
-        finally:
-            conn.close()
-    except sqlite3.Error as _exc:
-        return set()
+        rows = query_sqlite_ro(
+            db_path,
+            [{"sql": "SELECT id FROM modules WHERE enabled != 0 AND id IN ('birdnet', 'bats')"}],
+        )[0]
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise RuntimeError(f"cannot read enabled analyzers from {db_path}: {exc}") from exc
+    return {str(r[0]) for r in rows}
 
 
 def _check_running_flac_support(
@@ -329,39 +437,60 @@ def _check_running_flac_support(
     containers = _list_podman_containers(owner)
     running_names = {c["name"] for c in containers}
 
-    enabled_analyzers: set[str] = set()
+    enabled_analyzers: set[str] | None = None
+    analyzers_error: str | None = None
+    db_path = data_root_dir / "database" / "silvasonic.db"
     if allow_api and api_url:
         try:
             _, _, mods = _api_request(api_url, "GET", "/api/v1/modules")
-            for item in mods.get("items", []):
-                if item.get("enabled") and item.get("id") in ("birdnet", "bats"):
-                    enabled_analyzers.add(str(item["id"]))
-        except HandoverError:
-            enabled_analyzers = _read_enabled_analyzers_sqlite(
-                data_root_dir / "database" / "silvasonic.db"
-            )
-    else:
-        enabled_analyzers = _read_enabled_analyzers_sqlite(
-            data_root_dir / "database" / "silvasonic.db"
-        )
+            items = mods.get("items")
+            if not isinstance(items, list):
+                raise RuntimeError("unexpected /api/v1/modules response shape")
+            enabled_analyzers = {
+                str(item["id"])
+                for item in items
+                if isinstance(item, dict)
+                and item.get("enabled")
+                and item.get("id") in ("birdnet", "bats")
+            }
+        except (HandoverError, RuntimeError) as _exc:
+            enabled_analyzers = None
 
-    probes: list[tuple[str, str, bool]] = [
+    if enabled_analyzers is None:
+        try:
+            enabled_analyzers = _read_enabled_analyzers_sqlite(db_path)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            analyzers_error = str(exc)
+
+    probes: list[tuple[str, str, bool | None]] = [
         ("silvasonic-processor", _PROCESSOR_FLAC_PROBE, True),
         ("silvasonic-api", _API_FLAC_PROBE, True),
-        ("silvasonic-birdnet", _BIRDNET_FLAC_PROBE, "birdnet" in enabled_analyzers),
-        ("silvasonic-bats", _BATS_FLAC_PROBE, "bats" in enabled_analyzers),
+        (
+            "silvasonic-birdnet",
+            _BIRDNET_FLAC_PROBE,
+            None if enabled_analyzers is None else ("birdnet" in enabled_analyzers),
+        ),
+        (
+            "silvasonic-bats",
+            _BATS_FLAC_PROBE,
+            None if enabled_analyzers is None else ("bats" in enabled_analyzers),
+        ),
     ]
 
     results: dict[str, Any] = {}
     issues: list[str] = []
+    if analyzers_error is not None:
+        issues.append(analyzers_error)
 
     for container, script, required in probes:
         if container not in running_names:
-            if required:
+            if required is True:
                 issues.append(
                     f"required container {container!r} is not running; cannot prove .flac support"
                 )
                 results[container] = {"ok": False, "status": "not_running"}
+            elif required is None:
+                results[container] = {"ok": False, "status": "unknown_enabled_state"}
             else:
                 results[container] = {"ok": True, "status": "not_running_optional"}
             continue
@@ -383,35 +512,129 @@ def _check_running_flac_support(
 
 
 def _read_warning_percent(data_root_dir: Path, api_url: str | None, *, allow_api: bool) -> float:
+    """Read storage ``warning_percent`` from Station API or SQLite (never guesses on failure)."""
     if allow_api and api_url:
         try:
             _, _, settings = _api_request(api_url, "GET", "/api/v1/settings")
             storage = settings.get("storage")
-            if isinstance(storage, dict) and isinstance(
-                storage.get("warning_percent"), (int, float)
-            ):
-                return float(storage["warning_percent"])
+            if isinstance(storage, dict):
+                val = storage.get("warning_percent")
+                if (
+                    not isinstance(val, bool)
+                    and isinstance(val, (int, float))
+                    and math.isfinite(val)
+                    and 0.0 < float(val) <= 100.0
+                ):
+                    return float(val)
         except HandoverError:
             pass
     db_path = data_root_dir / "database" / "silvasonic.db"
-    if db_path.is_file():
-        uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    try:
+        rows = query_sqlite_ro(
+            db_path,
+            [{"sql": "SELECT value FROM settings WHERE section = 'storage'"}],
+        )[0]
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise RuntimeError(f"cannot read storage warning_percent from {db_path}: {exc}") from exc
+    if not rows:
+        return 70.0
+    try:
+        parsed = json.loads(str(rows[0][0]))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON in settings.storage at {db_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"settings.storage in {db_path} is not a JSON object")
+    if "warning_percent" not in parsed or parsed["warning_percent"] is None:
+        return 70.0
+    val = parsed["warning_percent"]
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or not (0.0 < float(val) <= 100.0)
+    ):
+        raise RuntimeError(f"invalid storage warning_percent={val!r} in {db_path}")
+    return float(val)
+
+
+def _read_enabled_microphones_sqlite(
+    db_path: Path, *, skip_hardware_id: str = ""
+) -> list[dict[str, Any]]:
+    """Read enabled enrolled microphones and their profile capture configs from SQLite."""
+    sql = (
+        "SELECT m.hardware_id, m.enabled, m.enrollment_state, m.profile_slug, p.config "
+        "FROM microphones m "
+        "LEFT JOIN microphone_profiles p ON p.slug = m.profile_slug "
+        "WHERE m.enabled != 0 AND m.enrollment_state = 'enrolled'"
+    )
+    try:
+        rows = query_sqlite_ro(db_path, [{"sql": sql}])[0]
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise RuntimeError(f"cannot read enabled microphones from {db_path}: {exc}") from exc
+
+    mics: list[dict[str, Any]] = []
+    for row in rows:
+        hw_id = str(row[0])
+        enabled = bool(row[1])
+        enrollment_state = str(row[2])
+        profile_slug = row[3]
+        raw_cfg = row[4]
+        if skip_hardware_id and hw_id == skip_hardware_id:
+            continue
+        if raw_cfg is None:
+            raise RuntimeError(
+                f"enabled microphone {hw_id!r} has no readable profile "
+                f"(profile_slug={profile_slug!r}) in {db_path}"
+            )
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-            try:
-                conn.execute("PRAGMA query_only = ON")
-                row = conn.execute(
-                    "SELECT value FROM settings WHERE section = 'storage'"
-                ).fetchone()
-                if row:
-                    parsed = json.loads(str(row[0]))
-                    if isinstance(parsed.get("warning_percent"), (int, float)):
-                        return float(parsed["warning_percent"])
-            finally:
-                conn.close()
-        except (sqlite3.Error, json.JSONDecodeError) as _exc:
-            pass
-    return 70.0
+            cfg = json.loads(str(raw_cfg)) if isinstance(raw_cfg, str) else raw_cfg
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"invalid profile config JSON for microphone {hw_id!r} in {db_path}: {exc}"
+            ) from exc
+        if not isinstance(cfg, dict):
+            raise RuntimeError(
+                f"profile config for microphone {hw_id!r} in {db_path} is not a JSON object"
+            )
+        audio = cfg.get("audio")
+        stream = cfg.get("stream") if isinstance(cfg.get("stream"), dict) else {}
+        if not isinstance(audio, dict):
+            raise RuntimeError(
+                f"profile config for microphone {hw_id!r} in {db_path} lacks 'audio' object"
+            )
+        sr = audio.get("sample_rate_hz")
+        if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:
+            raise RuntimeError(
+                f"profile config for microphone {hw_id!r} has invalid sample_rate_hz={sr!r}"
+            )
+        ch = audio.get("channels", 1)
+        if isinstance(ch, bool) or not isinstance(ch, int) or ch <= 0:
+            raise RuntimeError(
+                f"profile config for microphone {hw_id!r} has invalid channels={ch!r}"
+            )
+        seg_dur = stream.get("segment_duration_s", 10)
+        if isinstance(seg_dur, bool) or not isinstance(seg_dur, int) or seg_dur <= 0:
+            raise RuntimeError(
+                f"profile config for microphone {hw_id!r} has invalid "
+                f"segment_duration_s={seg_dur!r}"
+            )
+        mics.append(
+            {
+                "hardware_id": hw_id,
+                "enabled": enabled,
+                "enrollment_state": enrollment_state,
+                "profile_slug": profile_slug,
+                "capture": {
+                    "sample_rate_hz": sr,
+                    "channels": ch,
+                    "sample_format": str(audio.get("sample_format", "S16LE")),
+                    "raw_enabled": bool(stream.get("raw_enabled", True)),
+                    "processed_enabled": bool(stream.get("processed_enabled", True)),
+                    "segment_duration_s": seg_dur,
+                },
+            }
+        )
+    return mics
 
 
 def _wav_bytes_per_day(
@@ -801,38 +1024,76 @@ def _read_native_journal_raw_paths(workspace_dir: Path, workspace_name: str) -> 
 
 
 def _any_row_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> str | None:
-    if not raw_paths or not db_path.is_file():
+    """Return any ``raw_path`` present in ``recordings``, raising on DB read failures."""
+    if not raw_paths:
         return None
-    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    queries: list[dict[str, Any]] = []
+    for idx in range(0, len(raw_paths), _SQLITE_IN_CHUNK):
+        batch = raw_paths[idx : idx + _SQLITE_IN_CHUNK]
+        placeholders = ",".join("?" for _ in batch)
+        queries.append(
+            {
+                "sql": (
+                    f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders}) LIMIT 1"
+                ),
+                "params": batch,
+            }
+        )
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        try:
-            conn.execute("PRAGMA query_only = ON")
-            for idx in range(0, len(raw_paths), _SQLITE_IN_CHUNK):
-                batch = raw_paths[idx : idx + _SQLITE_IN_CHUNK]
-                placeholders = ",".join("?" for _ in batch)
-                row = conn.execute(
-                    f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders}) LIMIT 1",
-                    batch,
-                ).fetchone()
-                if row is not None:
-                    return str(row[0])
-            return None
-        finally:
-            conn.close()
-    except sqlite3.Error as _exc:
-        return None
+        batches = query_sqlite_ro(db_path, queries)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise RuntimeError(f"cannot query recordings in {db_path}: {exc}") from exc
+    for rows in batches:
+        if rows:
+            return str(rows[0][0])
+    return None
+
+
+def read_and_validate_status(
+    status_path: Path,
+    *,
+    expected_instance_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Read and validate one ``status.json`` against the ``service-status`` contract."""
+    if not status_path.is_file():
+        return None, "status_file_missing"
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"status_unreadable ({exc})"
+    if not isinstance(doc, dict):
+        return None, f"status_not_json_object (got {type(doc).__name__})"
+    cv = doc.get("contract_version", 1)
+    if isinstance(cv, bool) or not isinstance(cv, int) or cv < 1 or cv > _MAX_CONTRACT_VERSION:
+        return None, f"status_invalid_contract_version ({cv!r})"
+    ts = doc.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return None, f"status_invalid_timestamp ({ts!r})"
+    interval_raw = doc.get("interval_s")
+    if interval_raw is not None and (
+        isinstance(interval_raw, bool)
+        or not isinstance(interval_raw, (int, float))
+        or not math.isfinite(interval_raw)
+        or interval_raw <= 0
+    ):
+        return None, f"status_invalid_interval_s ({interval_raw!r})"
+    if expected_instance_id is not None:
+        actual_inst = doc.get("instance_id")
+        if not isinstance(actual_inst, str) or actual_inst != expected_instance_id:
+            return (
+                None,
+                "status_instance_id_mismatch "
+                f"(got={actual_inst!r}, expected={expected_instance_id!r})",
+            )
+    return doc, None
 
 
 def _read_recorder_status(runtime_dir: Path, instance_id: str) -> dict[str, Any] | None:
-    path = runtime_dir / instance_id / "status.json"
-    if not path.is_file():
-        return None
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        return doc if isinstance(doc, dict) else None
-    except (OSError, json.JSONDecodeError) as _exc:
-        return None
+    doc, _ = read_and_validate_status(
+        runtime_dir / instance_id / "status.json",
+        expected_instance_id=instance_id,
+    )
+    return doc
 
 
 def _find_workspace_for_mic(data_root_dir: Path, mic_id: str) -> str | None:
@@ -869,6 +1130,10 @@ def _run_preconditions(
 
     checks: list[dict[str, Any]] = []
     microphones: list[dict[str, Any]] | None = None
+    api_auth_required = False
+    api_auth_reason: str | None = None
+    db_path = data_root_dir / "database" / "silvasonic.db"
+    config_inst = str(config_doc.get("instance_id", "")) if config_doc else ""
 
     # 1a. Running containers .flac support
     flac_check = _check_running_flac_support(
@@ -878,8 +1143,22 @@ def _run_preconditions(
 
     # 1b. Every enabled microphone records (Station API)
     if not skip_api_mic_check:
-        mic_check, microphones = _check_enabled_mics_recording(api_url, mic_id)
-        checks.append(mic_check)
+        try:
+            mic_check, microphones = _check_enabled_mics_recording(api_url, mic_id)
+            checks.append(mic_check)
+        except ApiAuthRequiredError as exc:
+            api_auth_required = True
+            api_auth_reason = str(exc)
+            checks.append(
+                {
+                    "name": "microphones_recording",
+                    "ok": False,
+                    "undecided": True,
+                    "api_auth_required": True,
+                    "reason": api_auth_reason,
+                    "issues": [api_auth_reason],
+                }
+            )
     else:
         checks.append(
             {
@@ -890,15 +1169,40 @@ def _run_preconditions(
             }
         )
 
-    # 1c. Free disk space > janitor warning threshold + 1 day WAV
-    warning_pct = _read_warning_percent(data_root_dir, api_url, allow_api=not skip_api_mic_check)
-    space_check = _check_free_space(
-        data_root_dir,
-        warning_percent=warning_pct,
-        config_doc=config_doc,
-        microphones=microphones,
-    )
-    checks.append(space_check)
+    # 1c. Free disk space > janitor warning threshold + 1 day WAV across all enabled microphones
+    space_issues: list[str] = []
+    warning_pct: float | None = None
+    try:
+        warning_pct = _read_warning_percent(
+            data_root_dir,
+            api_url,
+            allow_api=not skip_api_mic_check and not api_auth_required,
+        )
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        space_issues.append(str(exc))
+
+    if microphones is None:
+        try:
+            microphones = _read_enabled_microphones_sqlite(db_path, skip_hardware_id=config_inst)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            space_issues.append(str(exc))
+
+    if space_issues or warning_pct is None:
+        checks.append(
+            {
+                "name": "free_space",
+                "ok": False,
+                "issues": space_issues or ["cannot determine disk headroom requirements"],
+            }
+        )
+    else:
+        space_check = _check_free_space(
+            data_root_dir,
+            warning_percent=warning_pct,
+            config_doc=config_doc,
+            microphones=microphones,
+        )
+        checks.append(space_check)
 
     # 1d. station.env exists or init-env can run
     checks.append(
@@ -914,7 +1218,11 @@ def _run_preconditions(
     )
 
     all_ok = all(c["ok"] for c in checks)
-    return all_ok, {"checks": checks}, owner, data_root, runtime_path, env_exists
+    pre_data: dict[str, Any] = {"checks": checks}
+    if api_auth_required:
+        pre_data["api_auth_required"] = True
+        pre_data["error"] = api_auth_reason
+    return all_ok, pre_data, owner, data_root, runtime_path, env_exists
 
 
 def _do_back(
@@ -1104,6 +1412,8 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "dry_run": args.dry_run,
         **pre_data,
     }
+    if pre_data.get("api_auth_required"):
+        return EXIT_AUTH_REQUIRED, payload
     return (EXIT_OK if all_ok else EXIT_PRECONDITION), payload
 
 
@@ -1147,6 +1457,18 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         skip_api_mic_check=args.microphone_is_off,
     )
     if not pre_ok:
+        if pre_data.get("api_auth_required"):
+            raise HandoverError(
+                EXIT_AUTH_REQUIRED,
+                str(pre_data.get("error") or "Station API requires authentication"),
+                failed_step="preconditions",
+                extra={
+                    "api_auth_required": True,
+                    "preconditions": pre_data["checks"],
+                    "steps_completed": steps_completed,
+                    "changed_so_far": changed_so_far,
+                },
+            )
         raise HandoverError(
             EXIT_PRECONDITION,
             "one or more handover preconditions failed",
@@ -1316,25 +1638,33 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     # Step 6: Atomically place configuration file owned by station user
     config_parent = data_root_dir / "config"
     cfg_dir = config_parent / "recorder"
-    for directory in (config_parent, cfg_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(directory, 0o755)
-        if os.geteuid() == 0:
-            os.chown(directory, owner.uid, owner.gid)
     placed_cfg = cfg_dir / f"{mic_id}.json"
     tmp_cfg = cfg_dir / f".{mic_id}.json.tmp.{os.getpid()}"
     try:
-        with tmp_cfg.open("w", encoding="utf-8") as fh:
-            fh.write(config_text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_cfg, 0o644)
-        if os.geteuid() == 0:
-            os.chown(tmp_cfg, owner.uid, owner.gid)
-        os.replace(tmp_cfg, placed_cfg)
-    finally:
-        if tmp_cfg.exists():
-            tmp_cfg.unlink()
+        for directory in (config_parent, cfg_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o755)
+            if os.geteuid() == 0:
+                os.chown(directory, owner.uid, owner.gid)
+        try:
+            with tmp_cfg.open("w", encoding="utf-8") as fh:
+                fh.write(config_text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_cfg, 0o644)
+            if os.geteuid() == 0:
+                os.chown(tmp_cfg, owner.uid, owner.gid)
+            os.replace(tmp_cfg, placed_cfg)
+        finally:
+            if tmp_cfg.exists():
+                tmp_cfg.unlink()
+    except OSError as exc:
+        raise HandoverError(
+            EXIT_ERROR,
+            f"failed to place native recorder config at {placed_cfg}: {exc}",
+            failed_step="place_config",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        ) from exc
     steps_completed.append("place_config")
     changed_so_far.append(f"placed native recorder config at {placed_cfg}")
 
@@ -1419,7 +1749,15 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 first_native_wall = (
                     max(step7_started_wall, min(mtimes)) if mtimes else step7_started_wall
                 )
-            indexed_row = _any_row_indexed_sqlite(db_path, current_native_paths)
+            try:
+                indexed_row = _any_row_indexed_sqlite(db_path, current_native_paths)
+            except (OSError, RuntimeError, sqlite3.Error) as exc:
+                raise HandoverError(
+                    EXIT_ERROR,
+                    f"failed to query station database for indexed recordings: {exc}",
+                    failed_step="verify_indexed",
+                    extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+                ) from exc
             if indexed_row is not None:
                 break
         anchor_wall = first_native_wall if first_native_wall is not None else step7_started_wall
@@ -1624,12 +1962,24 @@ def main(argv: list[str] | None = None) -> int:
             "ok": False,
             "command": args.command,
             "exit_code": exc.code,
+            "error_type": type(exc).__name__,
             "error": str(exc),
             **({"failed_step": exc.failed_step} if exc.failed_step else {}),
             **exc.extra,
         }
         print(json.dumps(err_payload, indent=2))
         return exc.code
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        unexpected_payload: dict[str, Any] = {
+            "ok": False,
+            "command": getattr(args, "command", None),
+            "exit_code": EXIT_ERROR,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        print(json.dumps(unexpected_payload, indent=2))
+        return EXIT_ERROR
     print(json.dumps(payload, indent=2))
     return code
 
