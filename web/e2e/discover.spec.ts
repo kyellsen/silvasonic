@@ -230,6 +230,8 @@ test("when /stats/categories is refused (422 mixed models), Discover still offer
   const notice = page.getByTestId("discover-groups-fallback");
   await expect(notice).toBeVisible();
   await expect(notice).toHaveAttribute("role", "status");
+  await expect(notice.getByTestId("discover-groups-retry")).toHaveCount(0);
+  await expect(notice.getByRole("button", { name: "Try again" })).toHaveCount(0);
   if (phone) {
     await expect(page.getByTestId("discover-groups")).toHaveAttribute("data-mode", "menu");
     await expectNoHorizontalOverflow(page);
@@ -243,6 +245,7 @@ test("when /stats/categories is refused (422 mixed models), Discover still offer
 
   await page.goto("/discover/species/hyla-arborea?range=season");
   await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+  await expect(page.getByTestId("discover-groups-retry")).toHaveCount(0);
 });
 
 test("a transient /stats/categories failure recovers on switching tab or time range", async ({
@@ -267,6 +270,8 @@ test("a transient /stats/categories failure recovers on switching tab or time ra
 
   await page.goto("/discover?range=season");
   await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+  await expect(page.getByTestId("discover-groups-retry")).toBeVisible();
+  await expect(page.getByTestId("discover-groups-retry")).toHaveText("Try again");
 
   // Recovery when switching Discover tabs without leaving the Discover layout.
   fail = false;
