@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -642,3 +643,66 @@ class TestRecoverAdminLockAndSchemaGuards:
         assert rc_trig == recover_admin.EXIT_FAILED
         assert not trig_code.exists()
         assert "injected main failure" in capsys.readouterr().err
+
+    async def test_replace_failure_does_not_commit_success_audit_row(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If os.replace fails under --replace, audit_log must NOT commit outcome='success'."""
+        db_path, _, _ = db_pair
+        code_path = tmp_path / "bind_mounted.code"
+        first = recover_admin.recover_issue_setup_code(db_path, code_path)
+        original_content = code_path.read_text(encoding="utf-8")
+
+        def _fail_replace(_src: object, _dst: object) -> None:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        monkeypatch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(recover_admin.RecoveryError, match="Failed to replace setup code"):
+            recover_admin.recover_issue_setup_code(db_path, code_path, replace=True)
+
+        assert code_path.read_text(encoding="utf-8") == original_content
+        assert list(tmp_path.glob(".setup-code.*")) == []
+
+        con = sqlite3.connect(db_path)
+        try:
+            rows = con.execute(
+                "SELECT id, outcome, changes FROM audit_log "
+                "WHERE action = 'auth.recovery_setup_code_issued'"
+            ).fetchall()
+        finally:
+            con.close()
+        assert len(rows) == 1
+        assert rows[0][0] == first.audit_id
+
+        # Directory target must also be refused before writing any audit row or temp file.
+        target_dir = tmp_path / "dir_target"
+        target_dir.mkdir()
+        with pytest.raises(recover_admin.RecoveryError, match="directory"):
+            recover_admin.recover_issue_setup_code(db_path, target_dir, replace=True)
+        assert list(tmp_path.glob(".setup-code.*")) == []
+
+    async def test_replace_atomically_replaces_dangling_symlink(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Dangling symlinks are refused without --replace and replaced cleanly with --replace."""
+        db_path, _, _ = db_pair
+        link_path = tmp_path / "dangling.code"
+        link_path.symlink_to(tmp_path / "missing-target.code")
+        assert link_path.is_symlink()
+        assert not link_path.exists()
+
+        with pytest.raises(recover_admin.RecoveryError, match="already exists"):
+            recover_admin.recover_issue_setup_code(db_path, link_path, replace=False)
+        assert link_path.is_symlink()
+
+        issued = recover_admin.recover_issue_setup_code(db_path, link_path, replace=True)
+        assert issued.replaced is True
+        assert not link_path.is_symlink()
+        assert link_path.is_file()
+        assert stat.S_IMODE(link_path.stat().st_mode) == 0o600
+        assert link_path.read_text(encoding="utf-8").strip() == issued.setup_code
