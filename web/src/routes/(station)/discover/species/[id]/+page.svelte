@@ -34,7 +34,7 @@ import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
-import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
+import { rememberSpecies, subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
@@ -50,12 +50,14 @@ let id = $derived(page.params.id ?? "");
 
 $effect(() => {
   const species_id = id;
-  untrack(
-    () =>
-      void species.load(() =>
-        call(api.GET("/species/{species_id}", { params: { path: { species_id } } })),
-      ),
-  );
+  const locale = i18n.locale;
+  untrack(() => {
+    void species
+      .load(() => call(api.GET("/species/{species_id}", { params: { path: { species_id } } })))
+      .then(() => {
+        if (species.state.kind === "ok") rememberSpecies([species.state.data], locale);
+      });
+  });
 });
 
 function loadRange(): void {
@@ -138,7 +140,8 @@ function when(time: string | null | undefined): string | null {
   unavailable={{ title: m.species_unknown_title(), text: m.species_unknown_text() }}
 >
   {#snippet children(data)}
-    {@const name = speciesDisplayName(data)}
+    {@const isSoundClass = isSoundClassCategory(data.category, discoverCategories.items)}
+    {@const name = speciesDisplayName({ ...data, soundClass: isSoundClass })}
     {@const unvalidated = isUnvalidated(categoryValidation(discoverCategories.items, data.category))}
     <PageHead title={name.primary} italic={name.scientificOnly}>
       {#if name.secondary}
@@ -246,7 +249,7 @@ function when(time: string | null | undefined): string | null {
                 data-testid="species-detections"
               >
                 {#each shown.items as detection (detection.id)}
-                  <li><DetectionRow {detection} picture={false} /></li>
+                  <li><DetectionRow {detection} picture={false} soundClass={isSoundClass} /></li>
                 {/each}
               </ul>
               <ListFooter {listing} {shown} failed={m.discover_more_failed()} />

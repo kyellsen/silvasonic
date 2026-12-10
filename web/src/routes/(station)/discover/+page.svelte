@@ -30,6 +30,7 @@ import {
   confidenceFloor,
   type Filters,
   filtersKey,
+  isSoundClassCategory,
   isUnvalidated,
   NO_FILTERS,
   narrows,
@@ -110,6 +111,9 @@ let floor = $derived(confidenceFloor(settings.data ?? null, filters.group));
 let least = $derived(filters.confidence);
 let categories = $derived(speciesCategories(filters.group, discoverCategories.items));
 let categoriesKey = $derived(categories.join(","));
+let soundClassGroup = $derived(
+  filters.group !== "all" && isSoundClassCategory(filters.group, discoverCategories.items),
+);
 let unvalidated = $derived(
   isUnvalidated(
     categoryValidation(discoverCategories.items, filters.group === "all" ? null : filters.group),
@@ -500,7 +504,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
                 </label>
               {/if}
               <div class="min-w-0 flex-1">
-                <DetectionRow {detection} scientific />
+                <DetectionRow {detection} scientific soundClass={soundClassGroup} />
               </div>
             </li>
           {/each}
