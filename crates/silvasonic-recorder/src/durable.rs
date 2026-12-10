@@ -4658,4 +4658,100 @@ mod tests {
         assert!(out.durable);
         assert_eq!(fs::read(data_raw.join(name2)).unwrap(), b"fast-synced");
     }
+
+    #[test]
+    fn rev4_f3_stale_rescue_and_verify_tmp_from_dead_pid_are_cleaned_not_recovered() {
+        use crate::ffi_flac::FlacEncoder;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let recovered = tmp.path().join("data/recovered");
+
+        let make_flac = |path: &Path, seq: &str| -> Vec<u8> {
+            let v: Vec<i32> = (0..48_000u64).map(|i| ((i % 200) as i32) * 50).collect();
+            let mut enc = FlacEncoder::create(
+                path,
+                48_000,
+                1,
+                16,
+                5,
+                48_000,
+                &[
+                    ("SILVASONIC_STREAM", "raw"),
+                    ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                    ("SILVASONIC_SEQ", seq),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10-00-00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&v).unwrap();
+            enc.finish().unwrap();
+            fs::read(path).unwrap()
+        };
+
+        // Real orphan with valid target xattr
+        let real_part = buf_raw.join("1a2b3c4d_00000000.part.flac");
+        let full_bytes = make_flac(&real_part, "0");
+        let target_name = "2026-12-10T10-00-00Z_1s_1a2b3c4d_00000000.flac";
+        assert!(set_target_xattr(&real_part, target_name));
+
+        // Partial non-empty FLAC bytes simulating a killed mid-encode scratch file
+        let mut partial_bytes = full_bytes.clone();
+        partial_bytes[26..42].fill(0);
+        partial_bytes.truncate(partial_bytes.len() / 2);
+
+        let cur_pid = std::process::id();
+        let stale_pid = if cur_pid == 999_999 { 999_998 } else { 999_999 };
+        let stale_rescue = buf_raw.join(format!(".rescue_{stale_pid}_0.flac.tmp"));
+        let stale_verify = buf_raw.join(format!(".verify_{stale_pid}_0.flac.tmp"));
+        let active_verify = buf_raw.join(format!(".verify_{cur_pid}_7.flac.tmp"));
+        let active_rescue = buf_raw.join(format!(".rescue_{cur_pid}_7.flac.tmp"));
+
+        fs::write(&stale_rescue, &partial_bytes).unwrap();
+        fs::write(&stale_verify, &partial_bytes).unwrap();
+        fs::write(&active_verify, &partial_bytes).unwrap();
+        fs::write(&active_rescue, &partial_bytes).unwrap();
+
+        let report = rescue_orphans_with_duration(tmp.path(), Some(1));
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.rescued_damaged_segments, 0);
+
+        // (a) Real orphan promoted to data/raw/
+        let promoted: Vec<PathBuf> = fs::read_dir(&data_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(promoted, vec![data_raw.join(target_name)]);
+
+        // (b) Stale scratch files from prior PID are unlinked and NEVER dumped into data/recovered/
+        assert!(
+            !stale_rescue.exists(),
+            "stale .rescue_<old_pid>_*.flac.tmp must be unlinked (F3)"
+        );
+        assert!(
+            !stale_verify.exists(),
+            "stale .verify_<old_pid>_*.flac.tmp must be unlinked (F3)"
+        );
+        let recovered_files: Vec<PathBuf> = fs::read_dir(&recovered)
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(
+            recovered_files.is_empty(),
+            "stale scratch files must never pollute data/recovered/: {recovered_files:?}"
+        );
+
+        // (c) Current PID's active scratch files remain skipped untouched
+        assert_eq!(
+            fs::read(&active_verify).expect("active .verify_<cur_pid>_* must stay untouched"),
+            partial_bytes
+        );
+        assert_eq!(
+            fs::read(&active_rescue).expect("active .rescue_<cur_pid>_* must stay untouched"),
+            partial_bytes
+        );
+    }
 }
