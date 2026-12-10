@@ -125,6 +125,16 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
 
         It holds or retries as the analyzer's model needs, until it is
         stopped (``hold_unhealthy``).
+
+        Under marker-gated activation (``SILVASONIC_WORKER_MARKER_REQUIRED=true``,
+        Ruling E-1), :meth:`ready_model` may be cancelled if the activation
+        marker is removed before loading completes.  Cancelling a coroutine
+        awaiting an executor call (e.g. ``asyncio.to_thread``) does not stop
+        the underlying thread: subclasses that load heavy models in an executor
+        must serialize or guard model initialization (for example with an
+        in-process lock or cancellation check before retaining weights) so a
+        rapid marker off/on toggle cannot run two loads concurrently inside a
+        fixed ``MemoryMax``.
         """
 
     async def on_ready(self, model: ModelT) -> None:
