@@ -284,6 +284,32 @@ class TestVerdict:
         assert both.subject_id == mic["id"]
         assert both.key == (STALLED, mic["id"])
 
+    def test_never_recorded_mic_strips_station_supplied_last_segment_at(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Round 3 Finding 2: spoofed last_segment_at is cleared when mic never recorded."""
+        mic = example["microphones"][0]
+        mic["recording"]["last_segment_at"] = None
+        mic["recording"]["state"] = "failed"
+        example["alerts"] = [
+            {
+                "id": str(uuid.uuid4()),
+                "code": "recording.stalled",
+                "severity": "critical",
+                "state": "active",
+                "subject": {"type": "microphone", "id": mic["id"]},
+                "params": {"reason": "failed", "last_segment_at": "1999-01-01T00:00:00Z"},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            }
+        ]
+
+        [condition] = _verdict(example).conditions
+        assert "last_segment_at" not in condition.params
+        assert condition.params["reason"] == "failed"
+
 
 def _alert(
     code: str,

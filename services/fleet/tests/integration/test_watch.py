@@ -843,6 +843,47 @@ class TestRecordingStalledTwoWitnesses:
         [still] = await _alerts(client)
         assert still["state"] == "active"
 
+    async def test_never_recorded_mic_ignores_spoofed_last_segment_at_in_station_params(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Round 3 Finding 2: spoofed last_segment_at never leaks for a never-recorded mic."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = None
+        mics[0]["recording"]["state"] = "failed"
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mics[0]["id"]},
+            params={"reason": "failed", "last_segment_at": "1999-01-01T00:00:00Z"},
+        )
+        station = await fleet.add("Garten Nord", microphones=mics, alerts=[station_stall])
+        await watch.run_once()
+
+        [raised] = outbox.take()
+        assert "It has not recorded a segment yet." in raised.body
+        assert "1999" not in raised.body
+
+        clock.advance(minutes=20)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+
+        [resolved] = outbox.take()
+        assert "It recorded nothing for 20 min" in resolved.body
+        [alert] = await _alerts(client)
+        assert alert["params"]["duration_s"] == 20 * 60
+
 
 def _station_alert(
     code: str = "storage.critical",
