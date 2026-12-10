@@ -1,0 +1,981 @@
+"""Unit tests for ``deploy/native/install.py`` (WP-R2c P-3 to P-5, R2).
+
+Runs entirely unprivileged against a temporary ``--root`` directory and fake
+``systemctl``, ``udevadm``, ``systemd-tmpfiles``, and ``runuser`` binaries on
+``PATH`` that log every invocation.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import platform
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS = _ROOT / "scripts"
+_INSTALL_SCRIPT = _ROOT / "deploy" / "native" / "install.py"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import build_release  # noqa: E402
+
+
+def _host_arch_token() -> str:
+    return build_release.MACHINE_TO_ARCH[platform.machine().lower()]
+
+
+def _tree_digest(root: Path) -> str:
+    """Compute a deterministic hash over every path, symlink target, and file content under root."""
+    h = hashlib.sha256()
+    if not root.exists():
+        return h.hexdigest()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        h.update(f"D:{rel_dir}\n".encode())
+        for name in dirnames:
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                h.update(f"SL:{(Path(rel_dir) / name).as_posix()}->{os.readlink(p)}\n".encode())
+        for name in filenames:
+            p = Path(dirpath) / name
+            rel = (Path(rel_dir) / name).as_posix()
+            if p.is_symlink():
+                h.update(f"SL:{rel}->{os.readlink(p)}\n".encode())
+            else:
+                h.update(f"F:{rel}:".encode())
+                h.update(hashlib.sha256(p.read_bytes()).digest())
+                h.update(b"\n")
+    return h.hexdigest()
+
+
+def _make_fake_recorder_binary(
+    path: Path,
+    *,
+    reported_version: str | None = None,
+    exit_code: int = 0,
+    stderr_msg: str = "",
+) -> Path:
+    """Create a small fake ``silvasonic-recorder`` executable answering ``--version``."""
+    ver_line = (
+        f"silvasonic-recorder {reported_version}\\nlibs: alsa=1.2.14 flac=1.5.0 soxr=0.1.3"
+        if reported_version is not None
+        else ""
+    )
+    path.write_text(
+        f"""#!{sys.executable}
+import sys
+if "--version" in sys.argv:
+    if {exit_code} != 0:
+        sys.stderr.write({stderr_msg!r} + "\\n")
+        sys.exit({exit_code})
+    sys.stdout.write({ver_line!r} + "\\n")
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _build_test_tarball(
+    tmp_path: Path,
+    *,
+    version: str,
+    commit: str,
+    unit_extra: dict[str, str] | None = None,
+    udev_content: str = 'SUBSYSTEM=="sound", TAG+="systemd"\n',
+    unit_content: str = "[Unit]\nDescription=Silvasonic Recorder (%i)\n",
+    reported_version: str | None = None,
+    binary_exit_code: int = 0,
+    binary_stderr: str = "",
+    corrupt_tarball: bool = False,
+) -> tuple[Path, str]:
+    """Build a valid (or corrupted) release tarball using ``scripts/build_release.py``."""
+    release_id = f"{version}+{commit[:8]}"
+    repo = tmp_path / f"src-{release_id}-{corrupt_tarball}-{binary_exit_code}"
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "silvasonic"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    for name in ("recorder-config", "service-status", "segment-journal", "release-manifest"):
+        cdir = repo / "contracts" / name
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "schema.json").write_text(
+            json.dumps({"x-contract-name": name, "x-contract-version": "1.0.0"}),
+            encoding="utf-8",
+        )
+    native = repo / "deploy" / "native"
+    (native / "systemd").mkdir(parents=True, exist_ok=True)
+    (native / "udev").mkdir(parents=True, exist_ok=True)
+    (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
+    for s in ("install.py", "accept_recorder.py", "handover.py"):
+        p = native / s
+        p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        p.chmod(0o755)
+    (native / "systemd" / "silvasonic-recorder@.service").write_text(unit_content, encoding="utf-8")
+    (native / "systemd" / "silvasonic-capture.slice").write_text(
+        f"[Slice]\n# release {release_id}\nCPUWeight=1000\n", encoding="utf-8"
+    )
+    for extra_name, extra_body in (unit_extra or {}).items():
+        (native / "systemd" / extra_name).write_text(extra_body, encoding="utf-8")
+    (native / "udev" / "90-silvasonic-recorder.rules").write_text(udev_content, encoding="utf-8")
+    (native / "tmpfiles" / "silvasonic.conf").write_text(
+        "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+    )
+
+    bin_path = _make_fake_recorder_binary(
+        repo / "fake-recorder",
+        reported_version=release_id if reported_version is None else reported_version,
+        exit_code=binary_exit_code,
+        stderr_msg=binary_stderr,
+    )
+    res = build_release.package_release(
+        repo_root=repo,
+        binary_path=bin_path,
+        arch=_host_arch_token(),
+        commit=commit,
+        output_dir=tmp_path / "tarballs",
+        built_at="2026-12-10T14:00:00Z",
+    )
+    if corrupt_tarball:
+        data = bytearray(res.tarball_path.read_bytes())
+        data[-10] ^= 0xFF
+        res.tarball_path.write_bytes(bytes(data))
+    return res.tarball_path, release_id
+
+
+def _install_fake_tools(
+    tmp_path: Path,
+    *,
+    root: Path,
+    runtime_rel: str = "run/silvasonic",
+    active_units: list[str] | None = None,
+    fail_check_units: dict[str, str] | None = None,
+) -> tuple[Path, Path, Path]:
+    """Install fake ``systemctl``, ``udevadm``, ``systemd-tmpfiles``, and ``runuser`` on a bin dir.
+
+    ``fail_check_units`` maps unit name -> failure mode on restart:
+    ``"wrong_version"`` (keeps old version in status.json),
+    ``"wrong_exe"`` (points /proc/<pid>/exe outside release dir),
+    ``"stale_status"`` (does not update status.json).
+    """
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / "tool-calls.jsonl"
+    state_file = tmp_path / "systemctl-state.json"
+
+    units_state: dict[str, dict[str, Any]] = {}
+    pid_counter = 5000
+    for unit in active_units or []:
+        pid_counter += 1
+        units_state[unit] = {"active": True, "pid": pid_counter}
+    state_file.write_text(
+        json.dumps(
+            {
+                "units": units_state,
+                "next_pid": pid_counter + 1,
+                "fail_modes": fail_check_units or {},
+                "root": str(root),
+                "runtime_rel": runtime_rel,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _write_exec(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+
+    # Fake systemctl: tracks active units, updates /proc/<pid>/exe and status.json on restart.
+    _write_exec(
+        "systemctl",
+        f"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(state_file)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "systemctl", "args": args}}) + "\\n")
+
+state = json.loads(state_file.read_text(encoding="utf-8"))
+root = Path(state["root"])
+runtime_dir = root / state["runtime_rel"]
+units = state["units"]
+
+if args and args[0] == "list-units":
+    for name in sorted(units):
+        if units[name]["active"]:
+            print(f"{{name}} loaded active running Silvasonic Recorder")
+    sys.exit(0)
+
+if args and args[0] == "is-active":
+    unit = args[-1]
+    if unit in units and units[unit]["active"]:
+        print("active")
+        sys.exit(0)
+    print("inactive")
+    sys.exit(3)
+
+if args and args[0] == "show":
+    unit = args[-1]
+    pid = units.get(unit, {{}}).get("pid", 0)
+    if "-p" in args and "MainPID" in args:
+        print(str(pid))
+        sys.exit(0)
+    print(f"MainPID={{pid}}")
+    sys.exit(0)
+
+if args and args[0] == "restart":
+    unit = args[-1]
+    current_link = root / "opt" / "silvasonic" / "current"
+    release_dir = current_link.resolve()
+    release_id = release_dir.name
+    instance_id = unit.removeprefix("silvasonic-recorder@").removesuffix(".service")
+
+    pid = state["next_pid"]
+    state["next_pid"] = pid + 1
+    units.setdefault(unit, {{}})["active"] = True
+    units[unit]["pid"] = pid
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    fail_mode = state["fail_modes"].get(unit)
+    # Apply fail_mode only on the first restart; rollback restart succeeds.
+    if fail_mode is not None:
+        state["fail_modes"].pop(unit, None)
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    proc_dir = root / "proc" / str(pid)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    exe_link = proc_dir / "exe"
+    if exe_link.exists() or exe_link.is_symlink():
+        exe_link.unlink()
+    if fail_mode == "wrong_exe":
+        exe_link.symlink_to("/usr/local/bin/other-binary")
+    else:
+        exe_link.symlink_to(release_dir / "bin" / "silvasonic-recorder")
+
+    if fail_mode != "stale_status":
+        status_dir = runtime_dir / instance_id
+        status_dir.mkdir(parents=True, exist_ok=True)
+        status_file = status_dir / "status.json"
+        time.sleep(0.02)
+        reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
+        status_file.write_text(
+            json.dumps({{
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": instance_id,
+                "timestamp": time.time(),
+                "health": {{"status": "ok", "live": True, "components": {{}}}},
+                "activity": "recording",
+                "meta": {{}},
+                "interval_s": 10.0,
+                "version": reported,
+                "recorder": {{
+                    "state": "recording",
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1,
+                }},
+            }}),
+            encoding="utf-8",
+        )
+    sys.exit(0)
+
+if args and args[0] == "stop":
+    for unit in args[1:]:
+        if unit in units:
+            units[unit]["active"] = False
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args and args[0] in ("daemon-reload", "disable", "enable", "start"):
+    sys.exit(0)
+
+sys.exit(0)
+""",
+    )
+
+    for simple_tool in ("udevadm", "systemd-tmpfiles"):
+        _write_exec(
+            simple_tool,
+            f"""
+import json
+import sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": {simple_tool!r}, "args": sys.argv[1:]}}) + "\\n")
+sys.exit(0)
+""",
+        )
+
+    # Fake runuser: records the call and directly executes the target command after '--'.
+    _write_exec(
+        "runuser",
+        f"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "runuser", "args": args}}) + "\\n")
+if "--" not in args:
+    sys.exit(2)
+cmd = args[args.index("--") + 1 :]
+proc = subprocess.run(cmd, check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    return bin_dir, log_file, state_file
+
+
+def _run_installer(bin_dir: Path, argv: list[str]) -> tuple[int, dict[str, Any]]:
+    """Run ``deploy/native/install.py`` with fake tools first on ``PATH``."""
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(
+        [sys.executable, str(_INSTALL_SCRIPT), *argv],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    raw = proc.stdout.strip() or proc.stderr.strip()
+    return proc.returncode, json.loads(raw)
+
+
+def _read_calls(log_file: Path) -> list[dict[str, Any]]:
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _setup_station_root(
+    tmp_path: Path, *, data_root: str = "/var/lib/silvasonic"
+) -> tuple[Path, Path]:
+    """Create a fake ``--root`` with an existing non-root-owned data root."""
+    root = tmp_path / "root"
+    root.mkdir()
+    data_dir = root / data_root.lstrip("/")
+    (data_dir / "recorder").mkdir(parents=True)
+    (data_dir / "recorder" / "sample.flac").write_bytes(b"precious-audio")
+    return root, data_dir
+
+
+@pytest.mark.unit
+class TestNativeInstaller:
+    """Comprehensive unprivileged tests for ``deploy/native/install.py``."""
+
+    def test_python311_syntax_and_stdlib_only(self) -> None:
+        source = _INSTALL_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(_INSTALL_SCRIPT), feature_version=(3, 11))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in stdlib, f"non-stdlib import {top!r}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".", 1)[0]
+                assert top in stdlib, f"non-stdlib import {top!r}"
+
+    def test_init_env_writes_once_and_never_overwrites(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+
+        code1, out1 = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code1 == 0
+        assert out1["ok"] is True
+        assert out1["changed"] is True
+        env_file = root / "etc" / "silvasonic" / "station.env"
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            "SILVASONIC_DATA_ROOT=/var/lib/silvasonic",
+            "SILVASONIC_RUNTIME_PATH=/run/silvasonic",
+        ]
+
+        # Second call with different arguments must not overwrite existing station.env.
+        (root / "other-data").mkdir()
+        code2, out2 = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/other-data",
+                "--runtime-path",
+                "/run/other",
+            ],
+        )
+        assert code2 == 0
+        assert out2["ok"] is True
+        assert out2["changed"] is False
+        assert env_file.read_text(encoding="utf-8").splitlines() == lines
+
+    def test_refuses_root_owned_or_missing_data_root(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+
+        # Missing data root refused
+        code_missing, out_missing = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/does-not-exist",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_missing != 0
+        assert out_missing["ok"] is False
+        assert not (root / "etc" / "silvasonic" / "station.env").exists()
+
+        # Root-owned directory on the real host (/usr) refused under --root / --dry-run
+        code_root, out_root = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                "/",
+                "--dry-run",
+                "init-env",
+                "--data-root",
+                "/usr",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_root != 0
+        assert out_root["ok"] is False
+        assert "root" in out_root["error"].lower()
+
+    def test_fresh_install_applies_host_files_dropin_and_never_triggers_udev(
+        self, tmp_path: Path
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path, data_root="/home/station/silvasonic-data")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        tb, rel_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="0123456789abcdef0123456789abcdef01234567",
+        )
+
+        code_env, _ = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/home/station/silvasonic-data",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_env == 0
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])
+        assert code == 0
+        assert out["ok"] is True
+        assert out["release_id"] == rel_id
+        assert out["changed"] is True
+
+        rel_dir = root / "opt" / "silvasonic" / "releases" / rel_id
+        assert (rel_dir / "bin" / "silvasonic-recorder").is_file()
+        assert (rel_dir / "bin" / "silvasonic-recorder").stat().st_mode & 0o022 == 0
+        assert (root / "opt" / "silvasonic" / "current").resolve() == rel_dir.resolve()
+
+        # Host files copied and drop-in written with ProtectHome=read-only for /home data root.
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-recorder@.service").is_file()
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-capture.slice").is_file()
+        assert (root / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules").is_file()
+
+        dropin = (
+            root
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-recorder@.service.d"
+            / "10-silvasonic-station.conf"
+        ).read_text(encoding="utf-8")
+        assert "User=" in dropin
+        assert "ProtectHome=read-only" in dropin
+        assert "ReadWritePaths=/run/silvasonic /home/station/silvasonic-data/recorder" in dropin
+
+        tmpfiles_text = (root / "etc" / "tmpfiles.d" / "silvasonic.conf").read_text(
+            encoding="utf-8"
+        )
+        assert "/run/silvasonic" in tmpfiles_text
+
+        calls = _read_calls(log_file)
+        assert any(c["tool"] == "runuser" and "--version" in c["args"] for c in calls)
+        assert any(c["tool"] == "systemctl" and c["args"] == ["daemon-reload"] for c in calls)
+        assert any(c["tool"] == "udevadm" and c["args"] == ["control", "--reload"] for c in calls)
+        assert not any(c["tool"] == "udevadm" and "trigger" in c["args"] for c in calls)
+        assert any(c["tool"] == "systemd-tmpfiles" and "--create" in c["args"] for c in calls)
+        # Never starts inactive Recorder units.
+        assert not any(c["tool"] == "systemctl" and c["args"][0] == "start" for c in calls)
+
+    def test_same_version_twice_makes_no_change(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111122222222333333334444444455555555",
+        )
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        code1, out1 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])
+        assert code1 == 0
+        assert out1["changed"] is True
+
+        before_digest = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+
+        code2, out2 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])
+        assert code2 == 0
+        assert out2["ok"] is True
+        assert out2["changed"] is False
+        assert _tree_digest(root) == before_digest
+        # No mutating reload or restart invoked on idempotent re-install.
+        calls = _read_calls(log_file)
+        assert not any(
+            c["tool"] == "systemctl" and c["args"][0] in ("daemon-reload", "restart") for c in calls
+        )
+
+    def test_corrupted_tarball_changes_nothing(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        bad_tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="2222222233333333444444445555555566666666",
+            corrupt_tarball=True,
+        )
+        before_digest = _tree_digest(root)
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(bad_tb)])
+        assert code != 0
+        assert out["ok"] is False
+        assert _tree_digest(root) == before_digest
+
+    @pytest.mark.parametrize(
+        ("reported_version", "exit_code", "stderr_msg"),
+        [
+            (None, 127, "error while loading shared libraries: libFLAC.so.14: cannot open"),
+            ("0.10.0-dev", 0, ""),
+        ],
+    )
+    def test_binary_failing_version_check_changes_nothing_outside_release_dir(
+        self,
+        tmp_path: Path,
+        reported_version: str | None,
+        exit_code: int,
+        stderr_msg: str,
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(v1_tb)])[0] == 0
+
+        etc_before = _tree_digest(root / "etc")
+        current_before = os.readlink(root / "opt" / "silvasonic" / "current")
+
+        bad_tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.1",
+            commit="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            reported_version=reported_version,
+            binary_exit_code=exit_code,
+            binary_stderr=stderr_msg,
+        )
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(bad_tb)])
+        assert code != 0
+        assert out["ok"] is False
+        assert os.readlink(root / "opt" / "silvasonic" / "current") == current_before
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert _tree_digest(root / "etc") == etc_before
+
+    def test_second_install_and_rollback_restore_exact_host_files(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            unit_content="[Unit]\nDescription=Recorder v1\n",
+            unit_extra={"silvasonic-v1-only.service": "[Unit]\nDescription=v1 only\n"},
+            udev_content="# udev v1\n",
+        )
+        v2_tb, v2_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.1",
+            commit="2222222222222222222222222222222222222222",
+            unit_content="[Unit]\nDescription=Recorder v2\n",
+            unit_extra={"silvasonic-v2-only.service": "[Unit]\nDescription=v2 only\n"},
+            udev_content="# udev v2\n",
+        )
+
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(v1_tb)])[0] == 0
+        etc_v1 = _tree_digest(root / "etc")
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-v1-only.service").is_file()
+
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(v2_tb)])[0] == 0
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v2_id
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == v1_id
+        assert not (root / "etc" / "systemd" / "system" / "silvasonic-v1-only.service").exists()
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-v2-only.service").is_file()
+
+        # Rollback restores v1's exact /etc host files and removes v2-only units.
+        rb_code, rb_out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rb_code == 0
+        assert rb_out["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert _tree_digest(root / "etc") == etc_v1
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-v1-only.service").is_file()
+        assert not (root / "etc" / "systemd" / "system" / "silvasonic-v2-only.service").exists()
+
+    def test_two_active_recorders_restarted_one_by_one_with_check_between(
+        self, tmp_path: Path
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        units = [
+            "silvasonic-recorder@0869-0389-00000001.service",
+            "silvasonic-recorder@0869-0389-00000002.service",
+        ]
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        tb, rel_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="3333333333333333333333333333333333333333",
+        )
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--check-timeout", "3", str(tb)],
+        )
+        assert code == 0
+        assert out["ok"] is True
+        assert out["restarted_units"] == units
+
+        # Verify unit 1 was checked (show MainPID) before unit 2 was restarted.
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        idx_restart_1 = sys_calls.index(["restart", units[0]])
+        idx_restart_2 = sys_calls.index(["restart", units[1]])
+        assert idx_restart_1 < idx_restart_2
+        between = sys_calls[idx_restart_1 + 1 : idx_restart_2]
+        assert any(args[0] == "show" and args[-1] == units[0] for args in between)
+
+        # Status reports both active units running from rel_id.
+        st_code, st_out = _run_installer(bin_dir, ["--root", str(root), "status"])
+        assert st_code == 0
+        assert st_out["current"] == rel_id
+        assert len(st_out["active_recorders"]) == 2
+        assert all(u["release"] == rel_id for u in st_out["active_recorders"])
+
+    def test_failed_recorder_check_rolls_back_and_leaves_second_recorder_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        units = [
+            "silvasonic-recorder@0869-0389-00000001.service",
+            "silvasonic-recorder@0869-0389-00000002.service",
+        ]
+        bin_dir, log_file, state_file = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="4444444444444444444444444444444444444444",
+            unit_content="[Unit]\nDescription=v1\n",
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+        etc_v1 = _tree_digest(root / "etc")
+
+        # Configure mic-1 to report wrong version when restarted onto v2.
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["fail_modes"] = {units[0]: "wrong_version"}
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+
+        v2_tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.1",
+            commit="5555555555555555555555555555555555555555",
+            unit_content="[Unit]\nDescription=v2\n",
+        )
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--check-timeout", "0.6", str(v2_tb)],
+        )
+
+        assert code != 0
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == units[0]
+        assert "version" in out["failed_check"]
+        # Rolled back current and /etc to v1.
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert _tree_digest(root / "etc") == etc_v1
+        # Second Recorder was NEVER restarted!
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", units[1]] not in sys_calls
+        # First Recorder was restarted twice (forward attempt + rollback).
+        assert sys_calls.count(["restart", units[0]]) == 2
+
+    def test_uninstall_removes_host_files_and_keeps_releases_and_data(self, tmp_path: Path) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        tb, rel_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="6666666666666666666666666666666666666666",
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb)]
+            )[0]
+            == 0
+        )
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code == 0
+        assert out["ok"] is True
+
+        # Host files outside /opt removed.
+        assert not (root / "etc" / "systemd" / "system" / "silvasonic-recorder@.service").exists()
+        assert not (root / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules").exists()
+        assert not (root / "etc" / "tmpfiles.d" / "silvasonic.conf").exists()
+        # Releases and recorded data kept untouched.
+        assert (root / "opt" / "silvasonic" / "releases" / rel_id / "manifest.json").is_file()
+        assert (data_dir / "recorder" / "sample.flac").read_bytes() == b"precious-audio"
+        calls = _read_calls(log_file)
+        assert any(c["tool"] == "systemctl" and c["args"][0] == "stop" for c in calls)
+        assert any(c["tool"] == "systemctl" and c["args"][0] == "disable" for c in calls)
+
+    def test_dry_run_changes_nothing_across_all_commands(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="7777777777777777777777777777777777777777",
+        )
+
+        # Dry-run init-env changes nothing.
+        before_env = _tree_digest(root)
+        code_e, out_e = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "--dry-run",
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_e == 0
+        assert out_e["dry_run"] is True
+        assert _tree_digest(root) == before_env
+
+        # Real init-env, then dry-run install changes nothing.
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        before_install = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+
+        code_i, out_i = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", str(tb)]
+        )
+        assert code_i == 0
+        assert out_i["dry_run"] is True
+        assert out_i["actions"]
+        assert _tree_digest(root) == before_install
+        calls = _read_calls(log_file)
+        assert not any(
+            c["tool"] in ("udevadm", "systemd-tmpfiles")
+            or (c["tool"] == "systemctl" and c["args"][0] in ("daemon-reload", "restart", "stop"))
+            for c in calls
+        )
+
+    def test_prune_keeps_current_and_previous(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        ids: list[str] = []
+        for idx, ver in enumerate(("0.13.0", "0.13.1", "0.13.2"), start=1):
+            tb, rid = _build_test_tarball(
+                tmp_path,
+                version=ver,
+                commit=f"{idx:040x}",
+            )
+            assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])[0] == 0
+            time.sleep(0.02)
+            ids.append(rid)
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "prune", "--keep", "1"])
+        assert code == 0
+        assert out["ok"] is True
+        # Oldest (ids[0]) removed; both previous (ids[1]) and current (ids[2]) kept!
+        assert not (root / "opt" / "silvasonic" / "releases" / ids[0]).exists()
+        assert (root / "opt" / "silvasonic" / "releases" / ids[1]).is_dir()
+        assert (root / "opt" / "silvasonic" / "releases" / ids[2]).is_dir()
