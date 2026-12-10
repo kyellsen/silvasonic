@@ -361,3 +361,35 @@ test("an unknown station id shows a not-found state", async ({ page }) => {
   await page.goto(`/stations/${missingId}`);
   await expect(page.getByText("Station not found")).toBeVisible();
 });
+
+test("the station detail page loads once without reactive request loops or effect errors", async ({
+  page,
+}) => {
+  await playBack(page, fleet);
+  let stationReads = 0;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("request", (request) => {
+    if (
+      request.method() === "GET" &&
+      new URL(request.url()).pathname === `/api/v1/stations/${healthy.id}`
+    ) {
+      stationReads += 1;
+    }
+  });
+
+  await page.goto(`/stations/${healthy.id}`);
+
+  // Wait 5 s (well below the 30 s REFRESH_MS polling interval): a reactive
+  // loop either triggers effect_update_depth_exceeded or storms GET /stations/<id>.
+  await page.waitForTimeout(5_000);
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors.filter((text) => text.includes("effect_update_depth_exceeded"))).toEqual([]);
+  expect(stationReads).toBeLessThanOrEqual(2);
+  await expect(page.getByTestId("fleet-station-detail")).toHaveAttribute("data-state", "ok");
+});
