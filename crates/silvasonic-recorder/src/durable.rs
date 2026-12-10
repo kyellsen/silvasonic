@@ -10,12 +10,13 @@
 //! - Sync failures never abort the recording pipeline (Data Capture Integrity).
 //! - Strict xattr validation and non-overwriting orphan rescue (`.collision`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -162,6 +163,42 @@ pub fn pending_sync_dir(workspace: &Path, stream: &str) -> PathBuf {
     workspace.join(".buffer").join("pending_sync").join(stream)
 }
 
+static IN_FLIGHT_RENAMES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static VERIFY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn in_flight_renames() -> &'static Mutex<HashSet<PathBuf>> {
+    IN_FLIGHT_RENAMES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightRenameGuard(PathBuf);
+
+impl InFlightRenameGuard {
+    fn enter(marker: &Path) -> Self {
+        let path = marker.to_path_buf();
+        in_flight_renames()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone());
+        Self(path)
+    }
+}
+
+impl Drop for InFlightRenameGuard {
+    fn drop(&mut self) {
+        in_flight_renames()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn is_in_flight_rename(marker: &Path) -> bool {
+    in_flight_renames()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(marker)
+}
+
 /// Count segment files currently awaiting durable sync confirmation across all streams (O(M)).
 pub fn count_pending_sync_markers(workspace: &Path) -> u64 {
     let mut total = 0u64;
@@ -171,7 +208,12 @@ pub fn count_pending_sync_markers(workspace: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
-            if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            let is_dot = entry
+                .file_name()
+                .to_str()
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false);
+            if !is_dot && entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 total = total.saturating_add(1);
             }
         }
@@ -828,6 +870,25 @@ impl RescueReport {
         self.rescue_io_errors = self.rescue_io_errors.saturating_add(1);
     }
 
+    pub fn merge(&mut self, other: &RescueReport) {
+        self.rescued_damaged_segments = self
+            .rescued_damaged_segments
+            .saturating_add(other.rescued_damaged_segments);
+        self.rescued_replaced_frames = self
+            .rescued_replaced_frames
+            .saturating_add(other.rescued_replaced_frames);
+        self.rescued_replaced_ms = self
+            .rescued_replaced_ms
+            .saturating_add(other.rescued_replaced_ms);
+        self.rescued_dropped_tail_frames = self
+            .rescued_dropped_tail_frames
+            .saturating_add(other.rescued_dropped_tail_frames);
+        self.rescued_dropped_tail_ms = self
+            .rescued_dropped_tail_ms
+            .saturating_add(other.rescued_dropped_tail_ms);
+        self.rescue_io_errors = self.rescue_io_errors.saturating_add(other.rescue_io_errors);
+    }
+
     pub fn record_damage(&mut self, damage: FlacRescueDamage, sample_rate_hz: u32) {
         if damage.is_damaged() {
             self.rescued_damaged_segments = self.rescued_damaged_segments.saturating_add(1);
@@ -1036,95 +1097,330 @@ pub fn rescue_orphans(workspace: &Path) -> RescueReport {
     rescue_orphans_with_duration(workspace, None)
 }
 
-/// Verify every promoted segment marked in `.buffer/pending_sync/{raw,processed}/`
-/// in place without ever walking `data/{raw,processed}/` (O(M) in marked files, C-2).
+/// Outcome of checking at most one pending-sync marker (M-1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingSyncCheckStep {
+    /// True if one pending-sync marker was examined during this call.
+    pub checked: bool,
+    /// True if the examined marker was verified/repaired/removed cleanly.
+    pub resolved: bool,
+    /// Damage and I/O error counters observed while checking this single marker.
+    pub report: RescueReport,
+    /// Pending-sync markers remaining on disk across all streams after this call.
+    pub remaining: u64,
+}
+
+/// Incremental one-marker-at-a-time checker for `.buffer/pending_sync/{raw,processed}/` (M-1).
 ///
-/// - Valid files are fsynced (file + dir) and unmarked.
-/// - Truncated or damaged FLAC files are rescued in place per C-1 rules, fsynced,
-///   reported at warning level (plus `RescueReport` counters), and unmarked.
-/// - Truncated or mismatched WAV headers are repaired in place, fsynced, reported,
-///   and unmarked.
-/// - Confirmed 0-byte promoted files are removed and reported; unrecoverable non-empty
-///   files are quarantined in `data/recovered/` and unmarked.
-/// - Storage I/O errors keep both the file and its marker intact for next-start retry (C-3).
-fn verify_pending_sync_markers(
-    workspace: &Path,
+/// Safe to drive on a background thread after capture has started and while live
+/// [`DurableMover`] promotions run concurrently:
+/// - Processes at most **one** marked file per [`PendingSyncChecker::step`] call.
+/// - Never holds any lock needed by the writer across a decode or an `fsync`.
+/// - Skips any marker whose promotion is currently inside the microsecond
+///   `create_marker -> rename` window (`IN_FLIGHT_RENAMES`).
+/// - Tracks markers that hit a transient I/O error in the current pass so one
+///   unreadable sector never starves the rest of the backlog.
+pub struct PendingSyncChecker {
+    workspace: PathBuf,
+    failed_this_pass: HashSet<PathBuf>,
+}
+
+impl PendingSyncChecker {
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            failed_this_pass: HashSet::new(),
+        }
+    }
+
+    /// Clear remembered transient I/O failures so a later pass can retry them.
+    pub fn reset_failed(&mut self) {
+        self.failed_this_pass.clear();
+    }
+
+    /// Check and resolve at most one pending-sync marker, returning how many markers remain.
+    pub fn step(&mut self) -> PendingSyncCheckStep {
+        let mut syncer = RescueSyncer::new(
+            Arc::new(fsync_path),
+            Duration::from_secs_f64(SYNC_TIMEOUT_S),
+        );
+        self.step_with_hooks(&open_file_reader, &mut syncer)
+    }
+
+    fn step_with_hooks(
+        &mut self,
+        open_reader: &ReaderOpener,
+        syncer: &mut RescueSyncer,
+    ) -> PendingSyncCheckStep {
+        let mut report = RescueReport::default();
+        let recovered_dir = self.workspace.join("data").join("recovered");
+        let pid = std::process::id();
+
+        for stream in ["raw", "processed"] {
+            let marker_dir = pending_sync_dir(&self.workspace, stream);
+            let buf_dir = self.workspace.join(".buffer").join(stream);
+            let data_dir = self.workspace.join("data").join(stream);
+            let Ok(entries) = fs::read_dir(&marker_dir) else {
+                continue;
+            };
+            let mut markers: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| {
+                    let is_dot = e
+                        .file_name()
+                        .to_str()
+                        .map(|s| s.starts_with('.'))
+                        .unwrap_or(false);
+                    !is_dot && e.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                })
+                .map(|e| e.path())
+                .collect();
+            markers.sort();
+
+            for marker_path in markers {
+                if self.failed_this_pass.contains(&marker_path) || is_in_flight_rename(&marker_path)
+                {
+                    continue;
+                }
+                // Re-check marker existence in case a concurrent `DurableMover` helper
+                // already completed syncing and removed it since `read_dir`.
+                if !marker_path.is_file() {
+                    continue;
+                }
+
+                let Some(final_name) = marker_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+
+                let resolved = verify_single_pending_sync_marker(
+                    stream,
+                    &marker_path,
+                    &final_name,
+                    &buf_dir,
+                    &data_dir,
+                    &recovered_dir,
+                    pid,
+                    &mut report,
+                    open_reader,
+                    syncer,
+                );
+                if !resolved {
+                    self.failed_this_pass.insert(marker_path);
+                }
+                return PendingSyncCheckStep {
+                    checked: true,
+                    resolved,
+                    report,
+                    remaining: count_pending_sync_markers(&self.workspace),
+                };
+            }
+        }
+
+        PendingSyncCheckStep {
+            checked: false,
+            resolved: false,
+            report,
+            remaining: count_pending_sync_markers(&self.workspace),
+        }
+    }
+}
+
+/// Check at most one pending-sync marker in `<workspace>/.buffer/pending_sync/{raw,processed}/`,
+/// safe to call concurrently while capture and [`DurableMover`] promotion run (M-1).
+///
+/// Returns a [`PendingSyncCheckStep`] containing the per-file [`RescueReport`] and the
+/// count of markers still remaining on disk.
+pub fn verify_one_pending_sync_marker(workspace: &Path) -> PendingSyncCheckStep {
+    PendingSyncChecker::new(workspace).step()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_single_pending_sync_marker(
+    stream: &str,
+    marker_path: &Path,
+    final_name: &str,
+    buf_dir: &Path,
+    data_dir: &Path,
+    recovered_dir: &Path,
+    pid: u32,
     report: &mut RescueReport,
     open_reader: &ReaderOpener,
     syncer: &mut RescueSyncer,
-) {
-    let recovered_dir = workspace.join("data").join("recovered");
-    let pid = std::process::id();
+) -> bool {
+    if !is_valid_segment_filename(final_name) {
+        logging::warning(
+            "workspace.pending_sync_invalid_marker",
+            &[("stream", json!(stream)), ("marker", json!(final_name))],
+        );
+        let _ = fs::remove_file(marker_path);
+        return true;
+    }
 
-    for stream in ["raw", "processed"] {
-        let marker_dir = pending_sync_dir(workspace, stream);
-        let buf_dir = workspace.join(".buffer").join(stream);
-        let data_dir = workspace.join("data").join(stream);
-        let Ok(entries) = fs::read_dir(&marker_dir) else {
-            continue;
-        };
-        let mut markers: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
-            .map(|e| e.path())
-            .collect();
-        markers.sort();
-
-        for (idx, marker_path) in markers.into_iter().enumerate() {
-            let Some(final_name) = marker_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            if !is_valid_segment_filename(&final_name) {
-                logging::warning(
-                    "workspace.pending_sync_invalid_marker",
-                    &[("stream", json!(stream)), ("marker", json!(final_name))],
-                );
-                let _ = fs::remove_file(&marker_path);
-                continue;
+    let dst = data_dir.join(final_name);
+    let meta = match fs::metadata(&dst) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // Re-check in-flight rename guard before treating missing destination as stale.
+            if is_in_flight_rename(marker_path) {
+                return false;
             }
+            let _ = fs::remove_file(marker_path);
+            logging::info(
+                "workspace.pending_sync_stale_removed",
+                &[("stream", json!(stream)), ("filename", json!(final_name))],
+            );
+            return true;
+        }
+        Err(err) => {
+            report.record_io_error();
+            logging::warning(
+                "workspace.pending_sync_io_error",
+                &[
+                    ("stream", json!(stream)),
+                    ("filename", json!(final_name)),
+                    ("error", json!(err.to_string())),
+                ],
+            );
+            return false;
+        }
+    };
 
-            let dst = data_dir.join(&final_name);
-            let meta = match fs::metadata(&dst) {
-                Ok(m) => m,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    // Rename did not survive crash (orphan rescue handles `.buffer/`) or
-                    // file was already archived/deleted by janitor.
-                    let _ = fs::remove_file(&marker_path);
-                    logging::info(
-                        "workspace.pending_sync_stale_removed",
-                        &[("stream", json!(stream)), ("filename", json!(final_name))],
-                    );
-                    continue;
-                }
-                Err(err) => {
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() == 0 {
+        return match fs::remove_file(&dst) {
+            Ok(()) => {
+                let _ = syncer.sync(data_dir, true);
+                let _ = fs::remove_file(marker_path);
+                logging::warning(
+                    "workspace.pending_sync_empty_removed",
+                    &[("stream", json!(stream)), ("filename", json!(final_name))],
+                );
+                true
+            }
+            Err(err) => {
+                report.record_io_error();
+                logging::warning(
+                    "workspace.pending_sync_io_error",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(final_name)),
+                        ("error", json!(err.to_string())),
+                    ],
+                );
+                false
+            }
+        };
+    }
+
+    if final_name.ends_with(".flac") {
+        let seq = VERIFY_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_rescued = buf_dir.join(format!(".verify_{pid}_{seq}.flac.tmp"));
+        match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, true, open_reader) {
+            Ok(FlacRescueResult::AlreadyValid { .. }) => {
+                if let Err(err) = syncer
+                    .sync(&dst, false)
+                    .and_then(|()| syncer.sync(data_dir, true))
+                {
                     report.record_io_error();
                     logging::warning(
                         "workspace.pending_sync_io_error",
                         &[
                             ("stream", json!(stream)),
                             ("filename", json!(final_name)),
-                            ("error", json!(err.to_string())),
+                            ("error", json!(err)),
                         ],
                     );
-                    continue;
+                    false
+                } else {
+                    let _ = fs::remove_file(marker_path);
+                    logging::info(
+                        "workspace.pending_sync_verified",
+                        &[("stream", json!(stream)), ("filename", json!(final_name))],
+                    );
+                    true
                 }
-            };
-
-            if !meta.is_file() {
-                continue;
             }
-            if meta.len() == 0 {
-                match fs::remove_file(&dst) {
-                    Ok(()) => {
-                        let _ = fsync_path(&data_dir, true);
-                        let _ = fs::remove_file(&marker_path);
+            Ok(FlacRescueResult::Reencoded {
+                info,
+                frames,
+                damage,
+            }) => {
+                if let Err(err) = syncer
+                    .sync(&tmp_rescued, false)
+                    .and_then(|()| {
+                        fs::rename(&tmp_rescued, &dst).map_err(|e| {
+                            format!("rename {} -> {}: {e}", tmp_rescued.display(), dst.display())
+                        })
+                    })
+                    .and_then(|()| syncer.sync(data_dir, true))
+                {
+                    let _ = fs::remove_file(&tmp_rescued);
+                    report.record_io_error();
+                    logging::warning(
+                        "workspace.pending_sync_io_error",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(final_name)),
+                            ("error", json!(err)),
+                        ],
+                    );
+                    false
+                } else {
+                    let _ = fs::remove_file(marker_path);
+                    if damage.is_damaged() {
+                        report.record_damage(damage, info.sample_rate_hz);
+                    }
+                    let replaced_s = ((damage.replaced_frames as f64
+                        / f64::from(info.sample_rate_hz.max(1)))
+                        * 1000.0)
+                        .round()
+                        / 1000.0;
+                    let (dropped_tail_val, dropped_tail_s_val) =
+                        dropped_tail_log_fields(damage, info.sample_rate_hz);
+                    logging::warning(
+                        "workspace.pending_sync_rescued",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(final_name)),
+                            ("frames", json!(frames)),
+                            ("decode_errors", json!(damage.decode_errors)),
+                            ("replaced_frames", json!(damage.replaced_frames)),
+                            ("replaced_s", json!(replaced_s)),
+                            ("dropped_tail_frames", dropped_tail_val),
+                            ("dropped_tail_s", dropped_tail_s_val),
+                            ("header_mismatch", json!(damage.header_mismatch)),
+                        ],
+                    );
+                    true
+                }
+            }
+            Ok(FlacRescueResult::Unrecoverable) => {
+                let _ = fs::remove_file(&tmp_rescued);
+                match move_to_recovered(
+                    &dst,
+                    recovered_dir,
+                    stream,
+                    final_name,
+                    Some("flac"),
+                    syncer,
+                ) {
+                    Ok(rec) => {
+                        let _ = syncer.sync(data_dir, true);
+                        let _ = fs::remove_file(marker_path);
                         logging::warning(
-                            "workspace.pending_sync_empty_removed",
-                            &[("stream", json!(stream)), ("filename", json!(final_name))],
+                            "workspace.pending_sync_recovered",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(final_name)),
+                                ("recovered", json!(rec.display().to_string())),
+                            ],
                         );
+                        true
                     }
                     Err(err) => {
                         report.record_io_error();
@@ -1136,224 +1432,155 @@ fn verify_pending_sync_markers(
                                 ("error", json!(err.to_string())),
                             ],
                         );
+                        false
                     }
                 }
-                continue;
             }
-
-            if final_name.ends_with(".flac") {
-                let tmp_rescued = buf_dir.join(format!(".verify_{pid}_{idx}.flac.tmp"));
-                match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, true, open_reader) {
-                    Ok(FlacRescueResult::AlreadyValid { .. }) => {
-                        if let Err(err) = syncer
-                            .sync(&dst, false)
-                            .and_then(|()| syncer.sync(&data_dir, true))
-                        {
-                            report.record_io_error();
-                            logging::warning(
-                                "workspace.pending_sync_io_error",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("filename", json!(final_name)),
-                                    ("error", json!(err)),
-                                ],
-                            );
-                        } else {
-                            let _ = fs::remove_file(&marker_path);
-                            logging::info(
-                                "workspace.pending_sync_verified",
-                                &[("stream", json!(stream)), ("filename", json!(final_name))],
-                            );
-                        }
-                    }
-                    Ok(FlacRescueResult::Reencoded {
-                        info,
-                        frames,
-                        damage,
-                    }) => {
-                        if let Err(err) = syncer
-                            .sync(&tmp_rescued, false)
-                            .and_then(|()| {
-                                fs::rename(&tmp_rescued, &dst).map_err(|e| {
-                                    format!(
-                                        "rename {} -> {}: {e}",
-                                        tmp_rescued.display(),
-                                        dst.display()
-                                    )
-                                })
-                            })
-                            .and_then(|()| syncer.sync(&data_dir, true))
-                        {
-                            let _ = fs::remove_file(&tmp_rescued);
-                            report.record_io_error();
-                            logging::warning(
-                                "workspace.pending_sync_io_error",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("filename", json!(final_name)),
-                                    ("error", json!(err)),
-                                ],
-                            );
-                        } else {
-                            let _ = fs::remove_file(&marker_path);
-                            if damage.is_damaged() {
-                                report.record_damage(damage, info.sample_rate_hz);
-                            }
-                            let replaced_s = ((damage.replaced_frames as f64
-                                / f64::from(info.sample_rate_hz.max(1)))
-                                * 1000.0)
-                                .round()
-                                / 1000.0;
-                            let (dropped_tail_val, dropped_tail_s_val) =
-                                dropped_tail_log_fields(damage, info.sample_rate_hz);
-                            logging::warning(
-                                "workspace.pending_sync_rescued",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("filename", json!(final_name)),
-                                    ("frames", json!(frames)),
-                                    ("decode_errors", json!(damage.decode_errors)),
-                                    ("replaced_frames", json!(damage.replaced_frames)),
-                                    ("replaced_s", json!(replaced_s)),
-                                    ("dropped_tail_frames", dropped_tail_val),
-                                    ("dropped_tail_s", dropped_tail_s_val),
-                                    ("header_mismatch", json!(damage.header_mismatch)),
-                                ],
-                            );
-                        }
-                    }
-                    Ok(FlacRescueResult::Unrecoverable) => {
-                        let _ = fs::remove_file(&tmp_rescued);
-                        match move_to_recovered(
-                            &dst,
-                            &recovered_dir,
-                            stream,
-                            &final_name,
-                            Some("flac"),
-                            syncer,
-                        ) {
-                            Ok(rec) => {
-                                let _ = syncer.sync(&data_dir, true);
-                                let _ = fs::remove_file(&marker_path);
-                                logging::warning(
-                                    "workspace.pending_sync_recovered",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(final_name)),
-                                        ("recovered", json!(rec.display().to_string())),
-                                    ],
-                                );
-                            }
-                            Err(err) => {
-                                report.record_io_error();
-                                logging::warning(
-                                    "workspace.pending_sync_io_error",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(final_name)),
-                                        ("error", json!(err.to_string())),
-                                    ],
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = fs::remove_file(&tmp_rescued);
-                        report.record_io_error();
-                        logging::warning(
-                            "workspace.pending_sync_io_error",
-                            &[
-                                ("stream", json!(stream)),
-                                ("filename", json!(final_name)),
-                                ("error", json!(err)),
-                            ],
-                        );
-                    }
-                }
-            } else if final_name.ends_with(".wav") {
-                match verify_or_finalize_wav(&dst) {
-                    Ok(Some((_sr, frames, was_repaired))) => {
-                        if let Err(err) = syncer
-                            .sync(&dst, false)
-                            .and_then(|()| syncer.sync(&data_dir, true))
-                        {
-                            report.record_io_error();
-                            logging::warning(
-                                "workspace.pending_sync_io_error",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("filename", json!(final_name)),
-                                    ("error", json!(err)),
-                                ],
-                            );
-                        } else {
-                            let _ = fs::remove_file(&marker_path);
-                            if was_repaired {
-                                logging::warning(
-                                    "workspace.pending_sync_rescued",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(final_name)),
-                                        ("frames", json!(frames)),
-                                    ],
-                                );
-                            } else {
-                                logging::info(
-                                    "workspace.pending_sync_verified",
-                                    &[("stream", json!(stream)), ("filename", json!(final_name))],
-                                );
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        match move_to_recovered(
-                            &dst,
-                            &recovered_dir,
-                            stream,
-                            &final_name,
-                            Some("wav"),
-                            syncer,
-                        ) {
-                            Ok(rec) => {
-                                let _ = syncer.sync(&data_dir, true);
-                                let _ = fs::remove_file(&marker_path);
-                                logging::warning(
-                                    "workspace.pending_sync_recovered",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(final_name)),
-                                        ("recovered", json!(rec.display().to_string())),
-                                    ],
-                                );
-                            }
-                            Err(err) => {
-                                report.record_io_error();
-                                logging::warning(
-                                    "workspace.pending_sync_io_error",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(final_name)),
-                                        ("error", json!(err.to_string())),
-                                    ],
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        report.record_io_error();
-                        logging::warning(
-                            "workspace.pending_sync_io_error",
-                            &[
-                                ("stream", json!(stream)),
-                                ("filename", json!(final_name)),
-                                ("error", json!(err)),
-                            ],
-                        );
-                    }
-                }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_rescued);
+                report.record_io_error();
+                logging::warning(
+                    "workspace.pending_sync_io_error",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(final_name)),
+                        ("error", json!(err)),
+                    ],
+                );
+                false
             }
         }
+    } else if final_name.ends_with(".wav") {
+        match verify_or_finalize_wav(&dst) {
+            Ok(Some((_sr, frames, was_repaired))) => {
+                if let Err(err) = syncer
+                    .sync(&dst, false)
+                    .and_then(|()| syncer.sync(data_dir, true))
+                {
+                    report.record_io_error();
+                    logging::warning(
+                        "workspace.pending_sync_io_error",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(final_name)),
+                            ("error", json!(err)),
+                        ],
+                    );
+                    false
+                } else {
+                    let _ = fs::remove_file(marker_path);
+                    if was_repaired {
+                        logging::warning(
+                            "workspace.pending_sync_rescued",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(final_name)),
+                                ("frames", json!(frames)),
+                            ],
+                        );
+                    } else {
+                        logging::info(
+                            "workspace.pending_sync_verified",
+                            &[("stream", json!(stream)), ("filename", json!(final_name))],
+                        );
+                    }
+                    true
+                }
+            }
+            Ok(None) => {
+                match move_to_recovered(
+                    &dst,
+                    recovered_dir,
+                    stream,
+                    final_name,
+                    Some("wav"),
+                    syncer,
+                ) {
+                    Ok(rec) => {
+                        let _ = syncer.sync(data_dir, true);
+                        let _ = fs::remove_file(marker_path);
+                        logging::warning(
+                            "workspace.pending_sync_recovered",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(final_name)),
+                                ("recovered", json!(rec.display().to_string())),
+                            ],
+                        );
+                        true
+                    }
+                    Err(err) => {
+                        report.record_io_error();
+                        logging::warning(
+                            "workspace.pending_sync_io_error",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(final_name)),
+                                ("error", json!(err.to_string())),
+                            ],
+                        );
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                report.record_io_error();
+                logging::warning(
+                    "workspace.pending_sync_io_error",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(final_name)),
+                        ("error", json!(err)),
+                    ],
+                );
+                false
+            }
+        }
+    } else {
+        true
     }
+}
+
+/// Verify every promoted segment marked in `.buffer/pending_sync/{raw,processed}/`
+/// in place without ever walking `data/{raw,processed}/` (O(M) in marked files, C-2).
+fn verify_pending_sync_markers(
+    workspace: &Path,
+    report: &mut RescueReport,
+    open_reader: &ReaderOpener,
+    syncer: &mut RescueSyncer,
+) {
+    let mut checker = PendingSyncChecker::new(workspace);
+    loop {
+        let step = checker.step_with_hooks(open_reader, syncer);
+        if !step.checked {
+            break;
+        }
+        report.merge(&step.report);
+    }
+}
+
+/// Rescue ONLY `.buffer/{raw,processed}/` orphans without running the pending-sync
+/// marker check (M-1). Callers starting capture can run this before `READY=1` and
+/// drive [`PendingSyncChecker::step`] / [`verify_one_pending_sync_marker`] on a
+/// background thread after capture has started.
+pub fn rescue_buffer_orphans(
+    workspace: &Path,
+    configured_segment_duration_s: Option<u32>,
+) -> RescueReport {
+    let mut report = RescueReport::default();
+    let mut syncer = RescueSyncer::new(
+        Arc::new(fsync_path),
+        Duration::from_secs_f64(SYNC_TIMEOUT_S),
+    );
+    rescue_buffer_orphans_with_hooks(
+        workspace,
+        configured_segment_duration_s,
+        &open_file_reader,
+        &crate::clock::is_clock_synced,
+        &mut syncer,
+        &mut report,
+    );
+    report
 }
 
 /// Like [`rescue_orphans`], using `configured_segment_duration_s` when deriving
@@ -1392,7 +1619,25 @@ fn rescue_orphans_with_hooks(
     let mut syncer = RescueSyncer::new(sync_fn, sync_timeout);
     // Verify promoted files whose data sync had not finished before crash first (O(M), C-2).
     verify_pending_sync_markers(workspace, &mut report, open_reader, &mut syncer);
+    rescue_buffer_orphans_with_hooks(
+        workspace,
+        configured_segment_duration_s,
+        open_reader,
+        host_clock_synced,
+        &mut syncer,
+        &mut report,
+    );
+    report
+}
 
+fn rescue_buffer_orphans_with_hooks(
+    workspace: &Path,
+    configured_segment_duration_s: Option<u32>,
+    open_reader: &ReaderOpener,
+    host_clock_synced: &dyn Fn() -> bool,
+    syncer: &mut RescueSyncer,
+    report: &mut RescueReport,
+) {
     let recovered_dir = workspace.join("data").join("recovered");
     let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
     let pid = std::process::id();
@@ -1414,7 +1659,10 @@ fn rescue_orphans_with_hooks(
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if file_name.ends_with(".collision") {
+            if file_name.ends_with(".collision")
+                || file_name.starts_with(&format!(".verify_{pid}_"))
+                || file_name.starts_with(&format!(".rescue_{pid}_"))
+            {
                 continue;
             }
             let meta_res = fs::metadata(&path);
@@ -1506,8 +1754,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 false,
                                 None,
-                                &mut report,
-                                &mut syncer,
+                                report,
+                                syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1516,7 +1764,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("flac"),
-                                &mut syncer,
+                                syncer,
                             ) {
                                 Ok(rec) => logging::warning(
                                     "workspace.orphan_recovered",
@@ -1567,8 +1815,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 true,
                                 Some((damage, info.sample_rate_hz)),
-                                &mut report,
-                                &mut syncer,
+                                report,
+                                syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1577,7 +1825,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("flac"),
-                                &mut syncer,
+                                syncer,
                             ) {
                                 Ok(rec) => {
                                     let _ = fs::remove_file(&path);
@@ -1655,8 +1903,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 false,
                                 None,
-                                &mut report,
-                                &mut syncer,
+                                report,
+                                syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1665,7 +1913,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("wav"),
-                                &mut syncer,
+                                syncer,
                             ) {
                                 Ok(rec) => logging::warning(
                                     "workspace.orphan_recovered",
@@ -1715,7 +1963,7 @@ fn rescue_orphans_with_hooks(
                 stream,
                 &file_name,
                 None,
-                &mut syncer,
+                syncer,
             ) {
                 Ok(rec) => logging::warning(
                     "workspace.orphan_recovered",
@@ -1739,7 +1987,6 @@ fn rescue_orphans_with_hooks(
             }
         }
     }
-    report
 }
 
 pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
@@ -1810,7 +2057,18 @@ struct MoverState {
     debt: VecDeque<DebtEntry>,
     worker_busy: bool,
     dropped_debt: u64,
+    /// `(marker_dir, data_dir)` recorded when a debt entry is evicted so the
+    /// helper thread retries leftover markers one file at a time once room opens (M-1).
+    evicted_retry_dir: Option<(PathBuf, PathBuf)>,
+    /// Pauses evicted-marker retries after an I/O error until a live sync succeeds.
+    evicted_retry_paused: bool,
     shutdown: bool,
+}
+
+impl MoverState {
+    fn has_runnable_evicted_work(&self) -> bool {
+        self.evicted_retry_dir.is_some() && !self.evicted_retry_paused && !self.shutdown
+    }
 }
 
 struct MoverShared {
@@ -1860,6 +2118,8 @@ impl DurableMover {
                 debt: VecDeque::new(),
                 worker_busy: false,
                 dropped_debt: 0,
+                evicted_retry_dir: None,
+                evicted_retry_paused: false,
                 shutdown: false,
             }),
             work_cv: Condvar::new(),
@@ -1874,11 +2134,15 @@ impl DurableMover {
         Self { shared, timeout }
     }
 
-    /// Wait until the background helper thread has no pending job or debt.
+    /// Wait until the background helper thread has no pending job, debt, or runnable evicted-marker retry.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while g.worker_busy || g.active_job.is_some() || !g.debt.is_empty() {
+        while g.worker_busy
+            || g.active_job.is_some()
+            || !g.debt.is_empty()
+            || g.has_runnable_evicted_work()
+        {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return false;
@@ -1889,7 +2153,12 @@ impl DurableMover {
                 .wait_timeout(g, rem)
                 .unwrap_or_else(|e| e.into_inner());
             g = ng;
-            if res.timed_out() && (g.worker_busy || g.active_job.is_some() || !g.debt.is_empty()) {
+            if res.timed_out()
+                && (g.worker_busy
+                    || g.active_job.is_some()
+                    || !g.debt.is_empty()
+                    || g.has_runnable_evicted_work())
+            {
                 return false;
             }
         }
@@ -1938,6 +2207,7 @@ impl DurableMover {
             // a crash can never commit the rename without the marker also surviving.
             // L-5: if the marker cannot be created, do not promote an unsynced file unmarked.
             let marker = marker_path_for_promotion(data_dir, final_name);
+            let _rename_guard = marker.as_deref().map(InFlightRenameGuard::enter);
             if let Some(ref mp) = marker {
                 if let Err(err) = create_pending_sync_marker(mp) {
                     return Err(format!(
@@ -1955,6 +2225,7 @@ impl DurableMover {
                     dst.display()
                 ));
             }
+            drop(_rename_guard);
             self.enqueue_debt(DebtEntry {
                 dst: dst.clone(),
                 marker,
@@ -2003,16 +2274,20 @@ impl DurableMover {
         // L-5: If marker creation fails, never promote an unsynced file unmarked — keep it
         // in `.buffer/` until file sync finishes, or return Err if sync fails.
         let mut waited_for_unmarked_sync = false;
+        let mut rename_guard: Option<InFlightRenameGuard> = None;
         let marker = if !(file_done_before_rename && file_ok_before_rename) {
             let m = marker_path_for_promotion(data_dir, final_name);
             if let Some(ref mp) = m {
+                let guard = InFlightRenameGuard::enter(mp);
                 match create_pending_sync_marker(mp) {
                     Ok(()) => {
+                        rename_guard = Some(guard);
                         let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
                         js.marker = Some(mp.clone());
                         m
                     }
                     Err(err) => {
+                        drop(guard);
                         let file_ok_after_wait = if file_done_before_rename {
                             file_ok_before_rename
                         } else {
@@ -2047,6 +2322,7 @@ impl DurableMover {
             if let Some(ref mp) = marker {
                 let _ = fs::remove_file(mp);
             }
+            drop(rename_guard);
             let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
             js.rename_failed = true;
             js.renamed = true;
@@ -2057,6 +2333,7 @@ impl DurableMover {
                 dst.display()
             ));
         }
+        drop(rename_guard);
         {
             let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
             js.renamed = true;
@@ -2120,9 +2397,18 @@ impl DurableMover {
     fn enqueue_debt(&self, entry: DebtEntry) {
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if g.debt.len() >= self.shared.debt_max {
-            // Note (C-2): intentionally do NOT remove the evicted entry's pending_sync
-            // marker — its destination was never synced, so next startup will verify it.
-            g.debt.pop_front();
+            // Note (C-2 / M-1): keep the evicted entry's pending_sync marker on disk and
+            // record its `(marker_dir, data_dir)` so the helper retries evicted markers
+            // one file at a time once the debt queue has room again.
+            if let Some(evicted) = g.debt.pop_front() {
+                if let (Some(ref mp), Some(data_dir)) = (evicted.marker, evicted.dst.parent()) {
+                    if let Some(marker_dir) = mp.parent() {
+                        g.evicted_retry_dir =
+                            Some((marker_dir.to_path_buf(), data_dir.to_path_buf()));
+                        g.evicted_retry_paused = false;
+                    }
+                }
+            }
             g.dropped_debt += 1;
             let dropped = g.dropped_debt;
             if dropped & (dropped - 1) == 0 {
@@ -2149,11 +2435,74 @@ impl Drop for DurableMover {
     }
 }
 
+enum EvictedRetryOutcome {
+    NoneLeft,
+    Progressed,
+    IoError,
+}
+
+fn retry_one_evicted_marker(
+    shared: &MoverShared,
+    marker_dir: &Path,
+    data_dir: &Path,
+) -> EvictedRetryOutcome {
+    let Ok(entries) = fs::read_dir(marker_dir) else {
+        return EvictedRetryOutcome::NoneLeft;
+    };
+    let mut markers: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            let is_dot = e
+                .file_name()
+                .to_str()
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false);
+            !is_dot && e.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+        })
+        .map(|e| e.path())
+        .collect();
+    markers.sort();
+
+    for mp in markers {
+        if is_in_flight_rename(&mp) {
+            continue;
+        }
+        let Some(name) = mp.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let dst = data_dir.join(&name);
+        match fs::metadata(&dst) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if !is_in_flight_rename(&mp) {
+                    let _ = fs::remove_file(&mp);
+                }
+                return EvictedRetryOutcome::Progressed;
+            }
+            Err(_) => {
+                // L-4: keep marker on non-NotFound stat errors and pause retry until storage recovers.
+                return EvictedRetryOutcome::IoError;
+            }
+        }
+        if (shared.sync_fn)(&dst, false).is_ok() && (shared.sync_fn)(data_dir, true).is_ok() {
+            let _ = fs::remove_file(&mp);
+            return EvictedRetryOutcome::Progressed;
+        }
+        return EvictedRetryOutcome::IoError;
+    }
+
+    EvictedRetryOutcome::NoneLeft
+}
+
 fn mover_worker_loop(shared: Arc<MoverShared>) {
     loop {
-        let (job, debt_batch) = {
+        let (job, debt_batch, evicted_dirs) = {
             let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while g.active_job.is_none() && g.debt.is_empty() && !g.shutdown {
+            while g.active_job.is_none()
+                && g.debt.is_empty()
+                && !g.has_runnable_evicted_work()
+                && !g.shutdown
+            {
                 g.worker_busy = false;
                 shared.idle_cv.notify_all();
                 g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -2170,18 +2519,41 @@ fn mover_worker_loop(shared: Arc<MoverShared>) {
             } else {
                 Vec::new()
             };
-            (job, batch)
+            let evicted = if job.is_none() && batch.is_empty() && g.has_runnable_evicted_work() {
+                g.evicted_retry_dir.clone()
+            } else {
+                None
+            };
+            (job, batch, evicted)
         };
 
         if let Some(job) = job {
-            run_sync_job(&shared, &job);
+            if run_sync_job(&shared, &job) {
+                let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.evicted_retry_paused = false;
+            }
         } else if !debt_batch.is_empty() {
-            drain_debt_batch(&shared, &debt_batch);
+            if drain_debt_batch(&shared, &debt_batch) {
+                let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.evicted_retry_paused = false;
+            }
+        } else if let Some((marker_dir, data_dir)) = evicted_dirs {
+            match retry_one_evicted_marker(&shared, &marker_dir, &data_dir) {
+                EvictedRetryOutcome::NoneLeft => {
+                    let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.evicted_retry_dir = None;
+                }
+                EvictedRetryOutcome::Progressed => {}
+                EvictedRetryOutcome::IoError => {
+                    let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.evicted_retry_paused = true;
+                }
+            }
         }
     }
 }
 
-fn run_sync_job(shared: &MoverShared, job: &SyncJob) {
+fn run_sync_job(shared: &MoverShared, job: &SyncJob) -> bool {
     let file_res = match (shared.sync_fn)(&job.src, false) {
         Ok(()) => Ok(()),
         Err(first_err) => {
@@ -2252,9 +2624,11 @@ fn run_sync_job(shared: &MoverShared, job: &SyncJob) {
     js.dir_ok = dir_ok;
     js.dir_done = true;
     job.cv.notify_all();
+    file_ok && dir_ok && !rename_failed
 }
 
-fn drain_debt_batch(shared: &MoverShared, entries: &[DebtEntry]) {
+fn drain_debt_batch(shared: &MoverShared, entries: &[DebtEntry]) -> bool {
+    let mut any_synced = false;
     let mut synced_by_dir: HashMap<PathBuf, Vec<Option<PathBuf>>> = HashMap::new();
     for entry in entries {
         match fs::metadata(&entry.dst) {
@@ -2278,18 +2652,21 @@ fn drain_debt_batch(shared: &MoverShared, entries: &[DebtEntry]) {
                     .push(entry.marker.clone());
             } else if let Some(ref mp) = entry.marker {
                 let _ = fs::remove_file(mp);
+                any_synced = true;
             }
         }
         // On file sync error, leave `entry.marker` on disk so startup verifies it.
     }
     for (dir, markers) in synced_by_dir {
         if (shared.sync_fn)(&dir, true).is_ok() {
+            any_synced = true;
             for mp in markers.into_iter().flatten() {
                 let _ = fs::remove_file(mp);
             }
         }
         // On dir sync error, leave markers on disk so startup verifies them.
     }
+    any_synced
 }
 
 /// Convenience one-shot durable promotion wrapper (prefer a shared `DurableMover`
@@ -3063,7 +3440,23 @@ mod tests {
             );
         }
 
-        // Release stall and wait until background helper finishes active job + queued debt.
+        // While stalled: seg1 & seg2 were evicted from debt_max=2 WITHOUT removing their markers.
+        assert_eq!(mover.dropped_debt(), 2);
+        assert!(
+            marker_dir
+                .join("2025-12-09T20-00-10Z_10s_1a2b3c4d_00000001.flac")
+                .is_file(),
+            "evicted unsynced debt entry 1 must retain its pending_sync marker while stalled"
+        );
+        assert!(
+            marker_dir
+                .join("2025-12-09T20-00-20Z_10s_1a2b3c4d_00000002.flac")
+                .is_file(),
+            "evicted unsynced debt entry 2 must retain its pending_sync marker while stalled"
+        );
+
+        // Release stall and wait until background helper finishes active job, queued debt,
+        // and M-1 in-run retry of evicted markers.
         {
             let (lock, cv) = &*gate;
             *lock.lock().unwrap() = true;
@@ -3071,35 +3464,12 @@ mod tests {
         }
         assert!(mover.wait_idle(Duration::from_secs(2)));
 
-        // seg0 (active job) + seg3 & seg4 (the 2 surviving debt entries) were synced -> markers gone.
-        assert!(
-            !marker_dir.join(name0).exists(),
-            "marker must disappear once stalled fsync + dir fsync succeed"
-        );
-        assert!(
-            !marker_dir
-                .join("2025-12-09T20-00-30Z_10s_1a2b3c4d_00000003.flac")
-                .exists(),
-            "synced debt entry 3 marker must disappear"
-        );
-        assert!(
-            !marker_dir
-                .join("2025-12-09T20-00-40Z_10s_1a2b3c4d_00000004.flac")
-                .exists(),
-            "synced debt entry 4 marker must disappear"
-        );
-        // seg1 & seg2 were evicted from debt_max=2 without syncing -> markers MUST remain!
-        assert!(
-            marker_dir
-                .join("2025-12-09T20-00-10Z_10s_1a2b3c4d_00000001.flac")
-                .is_file(),
-            "evicted unsynced debt entry 1 must retain its pending_sync marker"
-        );
-        assert!(
-            marker_dir
-                .join("2025-12-09T20-00-20Z_10s_1a2b3c4d_00000002.flac")
-                .is_file(),
-            "evicted unsynced debt entry 2 must retain its pending_sync marker"
+        // Once storage answers again, active job, debt entries, AND evicted entries are
+        // all synced and unmarked (M-1).
+        assert_eq!(
+            count_pending_sync_markers(tmp.path()),
+            0,
+            "all markers including evicted ones must clear once storage answers"
         );
 
         // 3. Fsync error on file must leave the marker behind (never removed on error).
@@ -3830,6 +4200,8 @@ mod tests {
                 debt: VecDeque::new(),
                 worker_busy: false,
                 dropped_debt: 0,
+                evicted_retry_dir: None,
+                evicted_retry_paused: false,
                 shutdown: false,
             }),
             work_cv: Condvar::new(),
@@ -4059,6 +4431,131 @@ mod tests {
                 synced.contains(&expected),
                 "evicted/debt segment {expected} must have been synced during run: {synced:?}"
             );
+        }
+    }
+
+    #[test]
+    fn m1_single_marker_checker_handles_one_per_call_concurrently_with_live_promotions() {
+        use crate::ffi_flac::{parse_flac_header, FlacEncoder};
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+
+        let write_1s_flac = |path: &Path| {
+            let v: Vec<i32> = (0..48_000).map(|i| ((i % 100) as i32) * 80).collect();
+            let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 48_000, &[]).unwrap();
+            enc.write_interleaved(&v).unwrap();
+            enc.finish().unwrap();
+        };
+
+        // 1. Seed 3 marked files from a previous run (1 valid, 1 truncated, 1 valid) + 1 buffer orphan.
+        let m0 = "2026-12-10T09-00-00Z_1s_aaaa0000_00000000.flac";
+        let m1 = "2026-12-10T09-00-01Z_1s_aaaa0000_00000001.flac";
+        let m2 = "2026-12-10T09-00-02Z_1s_aaaa0000_00000002.flac";
+        write_1s_flac(&data_raw.join(m0));
+        write_1s_flac(&data_raw.join(m1));
+        {
+            // Truncate m1 to half length to force in-place FLAC rescue during step().
+            let mut b = fs::read(data_raw.join(m1)).unwrap();
+            b.truncate(b.len() / 2);
+            fs::write(data_raw.join(m1), &b).unwrap();
+        }
+        write_1s_flac(&data_raw.join(m2));
+        for m in [m0, m1, m2] {
+            fs::write(marker_dir.join(m), b"").unwrap();
+        }
+
+        // `rescue_buffer_orphans` must rescue `.buffer/` orphans WITHOUT touching the 3 markers!
+        let buf_orphan = buf_raw.join("aaaa0000_00000009.part.flac");
+        write_1s_flac(&buf_orphan);
+        let _ = set_target_xattr(
+            &buf_orphan,
+            "2026-12-10T09-00-09Z_1s_aaaa0000_00000009.flac",
+        );
+        let buf_rep = rescue_buffer_orphans(tmp.path(), Some(1));
+        assert_eq!(buf_rep.rescue_io_errors, 0);
+        assert!(!buf_orphan.exists());
+        assert_eq!(
+            count_pending_sync_markers(tmp.path()),
+            3,
+            "rescue_buffer_orphans must leave pending-sync markers for background step verification"
+        );
+
+        // 2. Verify `verify_one_pending_sync_marker` handles strictly ONE marker per call
+        //    and returns exact remaining count.
+        let s1 = verify_one_pending_sync_marker(tmp.path());
+        assert!(s1.checked && s1.resolved);
+        assert_eq!(s1.remaining, 2);
+        assert!(!marker_dir.join(m0).exists());
+        assert!(marker_dir.join(m1).is_file());
+        assert!(marker_dir.join(m2).is_file());
+
+        let s2 = verify_one_pending_sync_marker(tmp.path());
+        assert!(s2.checked && s2.resolved);
+        assert_eq!(s2.remaining, 1);
+        assert_eq!(s2.report.rescued_damaged_segments, 1);
+        let hdr1 = parse_flac_header(&data_raw.join(m1)).unwrap();
+        assert!(hdr1.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES").is_some());
+
+        // 3. Run concurrent live `DurableMover` promotions while `PendingSyncChecker::step`
+        //    checks remaining markers on a background thread (verifies zero lock contention
+        //    or premature removal of in-flight promotions).
+        let ws = tmp.path().to_path_buf();
+        let bg = thread::spawn(move || {
+            let mut checker = PendingSyncChecker::new(&ws);
+            let mut steps = 0usize;
+            for _ in 0..32 {
+                let st = checker.step();
+                if st.checked {
+                    steps += 1;
+                }
+                if st.remaining == 0 && !st.checked {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            steps
+        });
+
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(10),
+            8,
+            Arc::new(|p, is_dir| {
+                if !is_dir {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                fsync_path(p, is_dir)
+            }),
+        );
+        let mut promoted_names = Vec::new();
+        for seq in 0..8u64 {
+            let src = buf_raw.join(format!("bbbb1111_{seq:08}.part.flac"));
+            write_1s_flac(&src);
+            let name = format!("2026-12-10T10-00-{:02}Z_1s_bbbb1111_{seq:08}.flac", seq);
+            let out = mover
+                .promote(&src, &data_raw, &name)
+                .expect("live promotion must succeed concurrently with background checker");
+            assert!(out.final_path.is_file());
+            promoted_names.push(name);
+        }
+        assert!(mover.wait_idle(Duration::from_secs(3)));
+        let _bg_steps = bg.join().unwrap();
+
+        // Drain any last marker cleanly.
+        let mut final_checker = PendingSyncChecker::new(tmp.path());
+        while final_checker.step().checked {}
+        assert_eq!(count_pending_sync_markers(tmp.path()), 0);
+        // Every single live-promoted segment + all 3 startup segments must exist and decode valid!
+        assert!(data_raw.join(m2).is_file());
+        for name in promoted_names {
+            let p = data_raw.join(&name);
+            assert!(p.is_file(), "promoted segment {name} missing");
+            let hdr = parse_flac_header(&p).expect("valid promoted FLAC");
+            assert_eq!(hdr.total_samples, 48_000);
         }
     }
 }
