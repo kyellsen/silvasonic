@@ -779,7 +779,13 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
     );
     assert_eq!(stuck_exit.code(), Some(0));
     let stuck_doc = read_status(&runtime, id1).unwrap();
-    assert_eq!(stuck_doc.recorder.unwrap().state, RecorderState::Stopped);
+    let stuck_rec = stuck_doc.recorder.unwrap();
+    assert_eq!(stuck_rec.state, RecorderState::Stopped);
+    let stuck_detail = stuck_rec.detail.as_deref().unwrap_or("");
+    assert!(
+        stuck_detail.contains("deadline") && !stuck_detail.contains("finalised open segment"),
+        "A-2 deadline-exceeded SIGTERM must not claim open segment was finalised, got: {stuck_detail:?}"
+    );
 }
 
 #[test]
@@ -790,6 +796,10 @@ fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
     let sysfs = tmp.path().join("sys");
     fs::create_dir_all(&data_root).unwrap();
     fs::create_dir_all(&runtime).unwrap();
+
+    let notify_path = tmp.path().join("a1-notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
 
     let id = "0869-0389-00000000A1A1";
     let serial = "00000000A1A1";
@@ -822,6 +832,8 @@ fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
         &make_usb_config(id, 1, "a1-ws", serial, 0.0, 10.0),
     );
 
+    // Delay the background sync checker by 1.5 s so this test PROVES READY=1 and
+    // state=recording happen BEFORE pending_sync verification completes (Finding 10).
     let mut proc_guard = ChildGuard::new(
         Command::new(bin_path())
             .args([
@@ -836,19 +848,35 @@ fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
             .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
             .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
             .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_CHECK_DELAY_MS", "1500")
+            .env("NOTIFY_SOCKET", &notify_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
 
-    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+    let st_rec = wait_for_status(&runtime, id, Duration::from_secs(3), |d| {
         d.recorder
             .as_ref()
-            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+            .is_some_and(|r| r.state == RecorderState::Recording)
     });
+    let msgs = drain_notify_messages(&notify_sock);
+    assert!(
+        msgs.iter().any(|m| m.contains("READY=1")),
+        "READY=1 must arrive before pending_sync verification completes: {msgs:?}"
+    );
+    assert!(
+        marker.exists(),
+        "A-1 proof: marker must STILL exist on disk when capture enters Recording (sync check delayed 1.5 s)"
+    );
+    assert_eq!(
+        st_rec.meta["recording"]["pending_sync_files"].as_u64(),
+        Some(1),
+        "status must report pending_sync_files=1 while background checker is still running"
+    );
 
-    // Background low-priority sync checker clears the pre-existing marker after capture starts.
+    // Background low-priority sync checker then clears the marker without interrupting capture.
     let deadline = Instant::now() + Duration::from_secs(5);
     while marker.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
@@ -857,6 +885,12 @@ fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
         !marker.exists(),
         "A-1 background sync checker should clear pre-existing pending_sync marker"
     );
+    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 2)
+            && d.meta["recording"]["pending_sync_files"].as_u64() == Some(0)
+    });
 
     proc_guard.send_sigterm();
     assert_eq!(
@@ -1168,6 +1202,268 @@ fn finding7_duplicate_same_instance_run_refuses_without_corrupting_live_status_o
     live.send_sigterm();
     assert_eq!(
         live.wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn finding2_stopping_and_watchdog_restore_happen_before_slow_drain() {
+    // Part 1: On SIGTERM during a 3 s write stall (stall_timeout_s=5.0 -> WATCHDOG_USEC=10s),
+    // STOPPING=1 must arrive within 600 ms (BEFORE the 3 s drain finishes).
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let notify_path = tmp.path().join("f2-sigterm.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    let id = "0869-0389-00000000F201";
+    let serial = "00000000F201";
+    create_fake_usb_card(&sysfs, 0, "1-2.1", "0869", "0389", Some(serial));
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f2-sigterm-ws", serial, 0.0, 5.0),
+    );
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "3000")
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+    // Wait until segment 0 enters the 3 s write stall
+    thread::sleep(Duration::from_millis(1200));
+    let _ = drain_notify_messages(&notify_sock);
+
+    let t_sig = Instant::now();
+    proc1.send_sigterm();
+    let mut saw_stopping_early = false;
+    while t_sig.elapsed() < Duration::from_millis(600) {
+        let msgs = drain_notify_messages(&notify_sock);
+        if msgs.iter().any(|m| m.contains("STOPPING=1")) {
+            saw_stopping_early = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_stopping_early,
+        "STOPPING=1 must be emitted BEFORE draining begins (within 600 ms of SIGTERM, not after the 3 s drain)"
+    );
+    assert_eq!(
+        proc1
+            .wait_with_timeout(Duration::from_secs(6))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    // Part 2: On N-5 live config reload during a 3 s write stall, WATCHDOG_USEC=60000000
+    // must be restored BEFORE the 3 s drain finishes so systemd's narrowed 10 s watchdog
+    // cannot starve during ring drain.
+    let notify_path2 = tmp.path().join("f2-reload.sock");
+    let notify_sock2 = UnixDatagram::bind(&notify_path2).unwrap();
+    notify_sock2.set_nonblocking(true).unwrap();
+
+    let id2 = "0869-0389-00000000F202";
+    let serial2 = "00000000F202";
+    create_fake_usb_card(&sysfs, 1, "1-2.2", "0869", "0389", Some(serial2));
+    let cfg_path2 = data_root.join(format!("config/recorder/{id2}.json"));
+    write_atomic_json(
+        &cfg_path2,
+        &make_usb_config(id2, 1, "f2-reload-ws", serial2, 0.0, 5.0),
+    );
+
+    let mut proc2 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id2,
+                "--config",
+                cfg_path2.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "3000")
+            .env("NOTIFY_SOCKET", &notify_path2)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id2, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+    thread::sleep(Duration::from_millis(1200));
+    let _ = drain_notify_messages(&notify_sock2);
+
+    let t_rel = Instant::now();
+    write_atomic_json(
+        &cfg_path2,
+        &make_usb_config(id2, 2, "f2-reload-ws", serial2, 6.0, 5.0),
+    );
+    let mut restored_before_drain = false;
+    while t_rel.elapsed() < Duration::from_millis(900) {
+        let msgs = drain_notify_messages(&notify_sock2);
+        if msgs.iter().any(|m| m.contains("WATCHDOG_USEC=60000000")) {
+            restored_before_drain = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        restored_before_drain,
+        "WATCHDOG_USEC=60000000 must be restored BEFORE the 3 s reload drain finishes"
+    );
+
+    // Part 3: Wait for rev 2 to resume recording and enter its 3 s write stall, then unplug
+    // the fake USB card. WATCHDOG_USEC=60000000 must be restored BEFORE the 3 s unplug drain
+    // finishes too.
+    wait_for_status(&runtime, id2, Duration::from_secs(8), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(2))
+    });
+    thread::sleep(Duration::from_millis(1200));
+    let _ = drain_notify_messages(&notify_sock2);
+
+    let t_unplug = Instant::now();
+    remove_fake_usb_card(&sysfs, 1, "1-2.2");
+    let mut restored_before_unplug_drain = false;
+    while t_unplug.elapsed() < Duration::from_millis(900) {
+        let msgs = drain_notify_messages(&notify_sock2);
+        if msgs.iter().any(|m| m.contains("WATCHDOG_USEC=60000000")) {
+            restored_before_unplug_drain = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        restored_before_unplug_drain,
+        "WATCHDOG_USEC=60000000 must be restored BEFORE the 3 s unplug drain finishes"
+    );
+
+    proc2.send_sigterm();
+    assert_eq!(
+        proc2
+            .wait_with_timeout(Duration::from_secs(8))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn finding3_ring_overruns_survive_in_process_config_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F301";
+    let serial = "00000000F301";
+    create_fake_usb_card(&sysfs, 0, "1-3.3", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg1 = make_usb_config(id, 1, "f3-ws", serial, 0.0, 10.0);
+    cfg1["ring_buffer_s"] = json!(5);
+    write_atomic_json(&cfg_path, &cfg1);
+
+    // 6.5 s write stall on a 5 s ring guarantees ring_overruns > 0 on rev 1.
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "6500")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let st_before = wait_for_status(&runtime, id, Duration::from_secs(12), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(1))
+            && d.meta["recording"]["ring_overruns"].as_u64().unwrap_or(0) > 0
+    });
+    let before_overruns = st_before.meta["recording"]["ring_overruns"]
+        .as_u64()
+        .unwrap();
+    let before_promos = st_before.recorder.as_ref().unwrap().segments_promoted;
+
+    // Reload to rev 2 with 25 s ring -> zero new overruns, but per-process counter MUST stay >= before_overruns!
+    let mut cfg2 = make_usb_config(id, 2, "f3-ws", serial, 6.0, 10.0);
+    cfg2["ring_buffer_s"] = json!(25);
+    write_atomic_json(&cfg_path, &cfg2);
+
+    let st_after = wait_for_status(&runtime, id, Duration::from_secs(15), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(2)
+                && r.segments_promoted >= before_promos + 6
+        })
+    });
+    let after_overruns = st_after.meta["recording"]["ring_overruns"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(st_after.recorder.as_ref().unwrap().start_count, 1);
+    assert!(
+        after_overruns >= before_overruns,
+        "A-3: ring_overruns must never reset across in-process reload (before={before_overruns}, after={after_overruns})"
+    );
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(8))
             .unwrap()
             .code(),
         Some(0)
