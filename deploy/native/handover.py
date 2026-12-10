@@ -246,6 +246,79 @@ def _main():
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name, dir_fd=parent_fd)
             os.close(parent_fd)
+    elif op == "stage_file":
+        dir_parts = req["dir_parts"]
+        tmp_name = req["tmp_name"]
+        _check_part(tmp_name)
+        mode = int(req.get("mode", 0o644))
+        dir_mode = int(req.get("dir_mode", 0o755))
+        create_parents = bool(req.get("create_parents", False))
+        content_bytes = req["content"].encode("utf-8")
+        parent_fd, _ = _open_dir_chain(data_root, dir_parts, create_parents, dir_mode)
+        created_tmp = False
+        try:
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                joined_tmp = "/".join([*dir_parts, tmp_name])
+                try:
+                    tmp_st = os.lstat(tmp_name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(tmp_st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink at temporary path '{joined_tmp}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"refusing existing or invalid temporary path '{joined_tmp}' below data root: "
+                    f"{exc}"
+                ) from exc
+            created_tmp = True
+            try:
+                view = memoryview(content_bytes)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            created_tmp = False
+            print(json.dumps({"ok": True}))
+        finally:
+            if created_tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+            os.close(parent_fd)
+    elif op == "unlink_file":
+        dir_parts = req["dir_parts"]
+        filename = req["filename"]
+        _check_part(filename)
+        try:
+            parent_fd, _ = _open_dir_chain(data_root, dir_parts, False, 0o755)
+        except FileNotFoundError:
+            print(json.dumps({"ok": True, "removed": False}))
+            return
+        try:
+            try:
+                src_st = os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
+                print(json.dumps({"ok": True, "removed": False}))
+                return
+            joined = "/".join([*dir_parts, filename])
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            os.unlink(filename, dir_fd=parent_fd)
+            print(json.dumps({"ok": True, "removed": True}))
+        finally:
+            os.close(parent_fd)
     elif op == "rename_file":
         dir_parts = req["dir_parts"]
         src_name = req["src_name"]
@@ -281,6 +354,10 @@ def _main():
                 if req.get("exclusive_dst", True):
                     raise RuntimeError(
                         f"destination already exists below data root: '{joined_dst}'"
+                    )
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise RuntimeError(
+                        f"refusing non-regular destination '{joined_dst}' below data root"
                     )
             os.replace(src_name, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             print(json.dumps({"ok": True, "moved": True}))
@@ -714,6 +791,81 @@ def _exec_data_root_fs_op_local(data_root_dir: Path, req: dict[str, Any]) -> dic
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name, dir_fd=parent_fd)
             os.close(parent_fd)
+    if op == "stage_file":
+        dir_parts = list(req["dir_parts"])
+        tmp_name = str(req["tmp_name"])
+        _check_rel_part(tmp_name)
+        mode = int(req.get("mode", 0o644))
+        dir_mode = int(req.get("dir_mode", 0o755))
+        create_parents = bool(req.get("create_parents", False))
+        content_bytes = str(req["content"]).encode("utf-8")
+        parent_fd, _ = _open_data_root_dir_chain(
+            data_root_dir, dir_parts, create=create_parents, dir_mode=dir_mode
+        )
+        created_tmp = False
+        try:
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                joined_tmp = "/".join([*dir_parts, tmp_name])
+                try:
+                    tmp_st = os.lstat(tmp_name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(tmp_st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink at temporary path '{joined_tmp}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"refusing existing or invalid temporary path '{joined_tmp}' below data root: "
+                    f"{exc}"
+                ) from exc
+            created_tmp = True
+            try:
+                view = memoryview(content_bytes)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            created_tmp = False
+            return {"ok": True}
+        finally:
+            if created_tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+            os.close(parent_fd)
+    if op == "unlink_file":
+        dir_parts = list(req["dir_parts"])
+        filename = str(req["filename"])
+        _check_rel_part(filename)
+        try:
+            parent_fd, _ = _open_data_root_dir_chain(
+                data_root_dir, dir_parts, create=False, dir_mode=0o755
+            )
+        except FileNotFoundError:
+            return {"ok": True, "removed": False}
+        try:
+            try:
+                src_st = os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return {"ok": True, "removed": False}
+            joined = "/".join([*dir_parts, filename])
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            os.unlink(filename, dir_fd=parent_fd)
+            return {"ok": True, "removed": True}
+        finally:
+            os.close(parent_fd)
     if op == "rename_file":
         dir_parts = list(req["dir_parts"])
         src_name = str(req["src_name"])
@@ -749,6 +901,10 @@ def _exec_data_root_fs_op_local(data_root_dir: Path, req: dict[str, Any]) -> dic
                 if req.get("exclusive_dst", True):
                     raise RuntimeError(
                         f"destination already exists below data root: '{joined_dst}'"
+                    )
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise RuntimeError(
+                        f"refusing non-regular destination '{joined_dst}' below data root"
                     )
             os.replace(src_name, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             return {"ok": True, "moved": True}
@@ -839,11 +995,53 @@ def _write_data_root_file_as_owner(
     )
 
 
+def _stage_data_root_file_as_owner(
+    data_root_dir: Path,
+    dir_parts: list[str],
+    tmp_name: str,
+    content: str,
+    *,
+    mode: int = 0o644,
+    dir_mode: int = 0o755,
+    create_parents: bool = True,
+) -> None:
+    data_root_fs_op(
+        data_root_dir,
+        {
+            "op": "stage_file",
+            "dir_parts": dir_parts,
+            "tmp_name": tmp_name,
+            "content": content,
+            "mode": mode,
+            "dir_mode": dir_mode,
+            "create_parents": create_parents,
+        },
+    )
+
+
+def _unlink_data_root_file_as_owner(
+    data_root_dir: Path,
+    dir_parts: list[str],
+    filename: str,
+) -> bool:
+    res = data_root_fs_op(
+        data_root_dir,
+        {
+            "op": "unlink_file",
+            "dir_parts": dir_parts,
+            "filename": filename,
+        },
+    )
+    return bool(res.get("removed", False))
+
+
 def _rename_data_root_file_as_owner(
     data_root_dir: Path,
     dir_parts: list[str],
     src_name: str,
     dst_name: str,
+    *,
+    exclusive_dst: bool = True,
 ) -> bool:
     res = data_root_fs_op(
         data_root_dir,
@@ -852,7 +1050,7 @@ def _rename_data_root_file_as_owner(
             "dir_parts": dir_parts,
             "src_name": src_name,
             "dst_name": dst_name,
-            "exclusive_dst": True,
+            "exclusive_dst": exclusive_dst,
         },
     )
     return bool(res.get("moved", False))
@@ -2251,7 +2449,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     steps_completed.append("install")
     changed_so_far.append(f"installed release from {tarball.name}")
 
-    # Step 3: Validate hand-written config using the new binary as station user
+    # Step 3: Stage config bytes as data-root owner and validate the staged file (O-11)
     current_link = root / _CURRENT_REL
     release_dir = (
         root / _RELEASES_REL / Path(os.readlink(current_link)).name
@@ -2259,123 +2457,156 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         else None
     )
     binary = release_dir / "bin" / "silvasonic-recorder" if release_dir else Path("")
-    proc_cfg = _run_as_station_user(
-        owner, [str(binary), "check-config", "--instance", mic_id, str(config_src)]
-    )
-    if proc_cfg.returncode != 0:
-        detail = proc_cfg.stderr.strip() or proc_cfg.stdout.strip() or f"exit {proc_cfg.returncode}"
-        raise HandoverError(
-            EXIT_ERROR,
-            f"check-config rejected {config_src}: {detail}",
-            failed_step="check_config",
-            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
-        )
-    steps_completed.append("check_config")
-
-    # Step 4: Switch microphone off through Station API (unless --microphone-is-off)
-    if not args.microphone_is_off:
-        disable_deadline = time.monotonic() + min(args.device_free_timeout, 2.0)
-        while True:
-            try:
-                _set_microphone_enabled(args.api_url, mic_id, False)
-                break
-            except ApiAuthRequiredError as exc:
-                raise HandoverError(
-                    EXIT_AUTH_REQUIRED,
-                    str(exc),
-                    failed_step="disable_microphone",
-                    extra={
-                        **exc.extra,
-                        "steps_completed": steps_completed,
-                        "changed_so_far": changed_so_far,
-                    },
-                ) from exc
-            except HandoverError as exc:
-                # Retry transient unreachable/timeout API errors briefly; fail fast on HTTP 4xx/5xx.
-                if exc.code == EXIT_PRECONDITION and time.monotonic() < disable_deadline:
-                    time.sleep(0.2)
-                    continue
-                # After Step 2 installed the release, never report EXIT_PRECONDITION.
-                err_code = EXIT_ERROR if exc.code == EXIT_PRECONDITION else exc.code
-                raise HandoverError(
-                    err_code,
-                    f"{exc}; check Station API status — microphone {mic_id!r} may still be "
-                    f"controlled by the container Recorder",
-                    failed_step="disable_microphone",
-                    extra={
-                        **exc.extra,
-                        "steps_completed": steps_completed,
-                        "changed_so_far": changed_so_far,
-                    },
-                ) from exc
-        changed_so_far.append(f"disabled microphone {mic_id} via Station API")
-        steps_completed.append("disable_microphone")
-    else:
-        steps_skipped.append("disable_microphone")
-
-    mic_off_remediation = (
-        f"microphone {mic_id!r} is currently off — re-enable it in the Station web app "
-        f"or run 'handover.py back --microphone {mic_id}'"
-    )
-
-    # Step 5: Wait until container Recorder is gone (podman ps read-only) and ALSA substream closed
-    deadline = time.monotonic() + args.device_free_timeout
-    free_ok = False
-    last_reason = "container still running or ALSA open"
-    while time.monotonic() < deadline:
-        try:
-            c_running = _container_recorder_running(owner, mic_id, workspace_name)
-        except (HandoverError, OSError, RuntimeError) as exc:
-            last_reason = f"podman ps failed ({exc})"
-            time.sleep(0.1)
-            continue
-        alsa_closed, alsa_msg = _alsa_device_is_closed(root, device_cfg)
-        if not c_running and alsa_closed:
-            free_ok = True
-            break
-        last_reason = (
-            "container Recorder still running"
-            if c_running
-            else f"ALSA device not free ({alsa_msg})"
-        )
-        time.sleep(0.1)
-
-    if not free_ok:
-        raise HandoverError(
-            EXIT_ERROR,
-            (
-                f"capture device did not become free within "
-                f"{args.device_free_timeout:.1f}s: {last_reason}; {mic_off_remediation}"
-            ),
-            failed_step="wait_device_free",
-            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
-        )
-    steps_completed.append("wait_device_free")
-    # Snapshot pre-switch segments AFTER the container Recorder is completely gone and ALSA closed.
-    before_segments = _segment_bounds(workspace_dir)
-    before_journal_paths = set(_read_native_journal_raw_paths(workspace_dir, workspace_name))
-
-    # Step 6: Atomically place configuration file as the data root owner (never as root)
-    placed_cfg = data_root_dir / "config" / "recorder" / f"{mic_id}.json"
+    staged_name = _generate_tmp_name(f"{mic_id}.json")
+    staged_path = data_root_dir / "config" / "recorder" / staged_name
+    staged_pending = False
     try:
-        _write_data_root_file_as_owner(
-            data_root_dir,
-            ["config", "recorder"],
-            f"{mic_id}.json",
-            config_text,
-            mode=0o644,
-            dir_mode=0o755,
-            create_parents=True,
+        try:
+            _stage_data_root_file_as_owner(
+                data_root_dir,
+                ["config", "recorder"],
+                staged_name,
+                config_text,
+                mode=0o644,
+                dir_mode=0o755,
+                create_parents=True,
+            )
+            staged_pending = True
+        except (OSError, RuntimeError) as exc:
+            raise HandoverError(
+                EXIT_ERROR,
+                f"failed to stage native recorder config below {data_root_dir}: {exc}",
+                failed_step="check_config",
+                extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+            ) from exc
+
+        proc_cfg = _run_as_station_user(
+            owner, [str(binary), "check-config", "--instance", mic_id, str(staged_path)]
         )
-    except (OSError, RuntimeError) as exc:
-        raise HandoverError(
-            EXIT_ERROR,
-            f"failed to place native recorder config at {placed_cfg}: {exc}; {mic_off_remediation}",
-            failed_step="place_config",
-            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
-        ) from exc
-    steps_completed.append("place_config")
-    changed_so_far.append(f"placed native recorder config at {placed_cfg}")
+        if proc_cfg.returncode != 0:
+            detail = (
+                proc_cfg.stderr.strip() or proc_cfg.stdout.strip() or f"exit {proc_cfg.returncode}"
+            )
+            raise HandoverError(
+                EXIT_ERROR,
+                f"check-config rejected staged config from {config_src}: {detail}",
+                failed_step="check_config",
+                extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+            )
+        steps_completed.append("check_config")
+
+        # Step 4: Switch microphone off through Station API (unless --microphone-is-off)
+        if not args.microphone_is_off:
+            disable_deadline = time.monotonic() + min(args.device_free_timeout, 2.0)
+            while True:
+                try:
+                    _set_microphone_enabled(args.api_url, mic_id, False)
+                    break
+                except ApiAuthRequiredError as exc:
+                    raise HandoverError(
+                        EXIT_AUTH_REQUIRED,
+                        str(exc),
+                        failed_step="disable_microphone",
+                        extra={
+                            **exc.extra,
+                            "steps_completed": steps_completed,
+                            "changed_so_far": changed_so_far,
+                        },
+                    ) from exc
+                except HandoverError as exc:
+                    # Retry transient unreachable/timeout API errors briefly; fail fast on 4xx/5xx.
+                    if exc.code == EXIT_PRECONDITION and time.monotonic() < disable_deadline:
+                        time.sleep(0.2)
+                        continue
+                    # After Step 2 installed the release, never report EXIT_PRECONDITION.
+                    err_code = EXIT_ERROR if exc.code == EXIT_PRECONDITION else exc.code
+                    raise HandoverError(
+                        err_code,
+                        f"{exc}; check Station API status — microphone {mic_id!r} may still be "
+                        f"controlled by the container Recorder",
+                        failed_step="disable_microphone",
+                        extra={
+                            **exc.extra,
+                            "steps_completed": steps_completed,
+                            "changed_so_far": changed_so_far,
+                        },
+                    ) from exc
+            changed_so_far.append(f"disabled microphone {mic_id} via Station API")
+            steps_completed.append("disable_microphone")
+        else:
+            steps_skipped.append("disable_microphone")
+
+        mic_off_remediation = (
+            f"microphone {mic_id!r} is currently off — re-enable it in the Station web app "
+            f"or run 'handover.py back --microphone {mic_id}'"
+        )
+
+        # Step 5: Wait until container Recorder is gone (podman ps) and ALSA substream closed
+        deadline = time.monotonic() + args.device_free_timeout
+        free_ok = False
+        last_reason = "container still running or ALSA open"
+        while time.monotonic() < deadline:
+            try:
+                c_running = _container_recorder_running(owner, mic_id, workspace_name)
+            except (HandoverError, OSError, RuntimeError) as exc:
+                last_reason = f"podman ps failed ({exc})"
+                time.sleep(0.1)
+                continue
+            alsa_closed, alsa_msg = _alsa_device_is_closed(root, device_cfg)
+            if not c_running and alsa_closed:
+                free_ok = True
+                break
+            last_reason = (
+                "container Recorder still running"
+                if c_running
+                else f"ALSA device not free ({alsa_msg})"
+            )
+            time.sleep(0.1)
+
+        if not free_ok:
+            raise HandoverError(
+                EXIT_ERROR,
+                (
+                    f"capture device did not become free within "
+                    f"{args.device_free_timeout:.1f}s: {last_reason}; {mic_off_remediation}"
+                ),
+                failed_step="wait_device_free",
+                extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+            )
+        steps_completed.append("wait_device_free")
+        # Snapshot pre-switch segments AFTER the container Recorder is gone and ALSA closed.
+        before_segments = _segment_bounds(workspace_dir)
+        before_journal_paths = set(_read_native_journal_raw_paths(workspace_dir, workspace_name))
+
+        # Step 6: Atomically rename the Step-3-validated staged config into place as owner
+        placed_cfg = data_root_dir / "config" / "recorder" / f"{mic_id}.json"
+        try:
+            moved = _rename_data_root_file_as_owner(
+                data_root_dir,
+                ["config", "recorder"],
+                staged_name,
+                f"{mic_id}.json",
+                exclusive_dst=False,
+            )
+            if not moved:
+                raise RuntimeError(f"staged config '{staged_name}' disappeared before Step 6")
+            staged_pending = False
+        except (OSError, RuntimeError) as exc:
+            raise HandoverError(
+                EXIT_ERROR,
+                (
+                    f"failed to place native recorder config at {placed_cfg}: {exc}; "
+                    f"{mic_off_remediation}"
+                ),
+                failed_step="place_config",
+                extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+            ) from exc
+        steps_completed.append("place_config")
+        changed_so_far.append(f"placed native recorder config at {placed_cfg}")
+    finally:
+        if staged_pending:
+            with contextlib.suppress(OSError, RuntimeError):
+                _unlink_data_root_file_as_owner(data_root_dir, ["config", "recorder"], staged_name)
 
     # Step 7: Start native unit and wait for active unit + fresh matching status == recording
     expected_release = release_dir.name if release_dir is not None else None
@@ -2481,7 +2712,6 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     indexed_row: str | None = None
     last_db_err: str | None = None
     db_succeeded_once = False
-    checked_once = False
     while True:
         all_native_paths = _read_native_journal_raw_paths(workspace_dir, workspace_name)
         current_native_paths = [p for p in all_native_paths if p not in before_journal_paths]
@@ -2504,9 +2734,8 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if indexed_row is not None:
                 break
         anchor_wall = first_native_wall if first_native_wall is not None else step7_started_wall
-        if checked_once and time.time() >= anchor_wall + args.abort_after:
+        if time.time() >= anchor_wall + args.abort_after:
             break
-        checked_once = True
         time.sleep(0.1)
 
     if indexed_row is None and last_db_err is not None and not db_succeeded_once:
