@@ -353,4 +353,33 @@ describe("section-form", () => {
       issues: { thresholds: "threshold_order" },
     });
   });
+
+  it("treats empty non-nullable fields as untouched in repair mode while still allowing nullable nulls", () => {
+    expect(
+      repairPatchOfSection(
+        "birdnet",
+        { ...emptyDraftOfSection("birdnet"), min_confidence: "0.7", model: "" },
+        new Set(["min_confidence", "model"]),
+      ),
+    ).toEqual({
+      kind: "change",
+      body: { min_confidence: 0.7 },
+    });
+
+    expect(
+      repairPatchOfSection(
+        "storage",
+        {
+          ...emptyDraftOfSection("storage"),
+          warning_percent: "70",
+          critical_percent: "  ",
+          detection_max_age_days: "",
+        },
+        new Set(["warning_percent", "critical_percent", "detection_max_age_days"]),
+      ),
+    ).toEqual({
+      kind: "change",
+      body: { warning_percent: 70, detection_max_age_days: null },
+    });
+  });
 });

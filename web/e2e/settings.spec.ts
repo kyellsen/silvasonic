@@ -337,3 +337,116 @@ test("a section answering 409 settings_invalid is editable and patches with the 
   await expect(section.getByTestId("settings-invalid")).toHaveCount(0);
   await expect(section.getByText("Clean-up starts at")).toBeVisible();
 });
+
+test("repair mode lets the user revert an enum to Keep stored value or clear a non-nullable input", async ({
+  page,
+}) => {
+  const { birdnet: _b, storage: _s, ...rest } = recorded.settings;
+  const invalidBirdnet: Schemas["Problem"] = {
+    type: "https://docs.silvasonic.de/api/problems#settings_invalid",
+    title: "Invalid settings",
+    status: 409,
+    code: "settings_invalid",
+    errors: [{ pointer: "/min_confidence", code: "out_of_range" }],
+  };
+  const invalidStorage: Schemas["Problem"] = {
+    ...INVALID_STORAGE,
+    errors: [{ pointer: "/warning_percent", code: "out_of_range" }],
+  };
+  const repairedBirdnet = {
+    min_confidence: 0.7,
+    sensitivity: 1,
+    overlap_s: 0,
+    clip_padding_s: 1,
+    model: "birdnet-2.4",
+    thread_count: 2,
+    processing_order: "newest_first",
+  };
+  const repairedStorage = {
+    warning_percent: 70,
+    critical_percent: 80,
+    emergency_percent: 90,
+    detection_max_age_days: null,
+    cleanup_interval_s: 60,
+    cleanup_batch_files: 50,
+    index_interval_s: 2,
+    detection_cleanup_batch_rows: 500,
+    wal_checkpoint_interval_s: 300,
+  };
+  let birdnetPatch: unknown = null;
+  let storagePatch: unknown = null;
+
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/settings": {
+      ...rest,
+      invalid_sections: { birdnet: invalidBirdnet, storage: invalidStorage },
+    },
+  });
+  await page.route("**/api/v1/settings/birdnet", async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/problem+json",
+        headers: { ETag: '"invalid-birdnet-1"' },
+        body: JSON.stringify(invalidBirdnet),
+      });
+      return;
+    }
+    birdnetPatch = req.postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"repaired-birdnet-2"' },
+      body: JSON.stringify(repairedBirdnet),
+    });
+  });
+  await page.route("**/api/v1/settings/storage", async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/problem+json",
+        headers: { ETag: '"invalid-storage-1"' },
+        body: JSON.stringify(invalidStorage),
+      });
+      return;
+    }
+    storagePatch = req.postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"repaired-storage-2"' },
+      body: JSON.stringify(repairedStorage),
+    });
+  });
+
+  await page.goto("/settings");
+
+  // Enum reverted to "Keep stored value" (value="") must not fail with "Missing".
+  await page.getByTestId("settings-edit-birdnet").click();
+  const birdnetForm = page.getByTestId("settings-form-birdnet");
+  await birdnetForm.getByTestId("settings-input-birdnet-min_confidence").fill("0.7");
+  const modelSelect = birdnetForm.getByTestId("settings-input-birdnet-model");
+  await modelSelect.selectOption("auto");
+  await modelSelect.selectOption("");
+  await birdnetForm.getByTestId("settings-save-birdnet").click();
+
+  await expect(birdnetForm.getByTestId("settings-notice-birdnet")).toHaveText("Saved.");
+  await expect(birdnetForm.getByTestId("settings-issue-birdnet-model")).toHaveCount(0);
+  expect(birdnetPatch).toEqual({ min_confidence: 0.7 });
+
+  // Non-nullable text input cleared back to empty must untouch cleanly too.
+  await page.getByTestId("settings-edit-storage").click();
+  const storageForm = page.getByTestId("settings-form-storage");
+  await storageForm.getByTestId("settings-input-storage-warning_percent").fill("70");
+  const criticalInput = storageForm.getByTestId("settings-input-storage-critical_percent");
+  await criticalInput.fill("8");
+  await criticalInput.fill("");
+  await storageForm.getByTestId("settings-save-storage").click();
+
+  await expect(storageForm.getByTestId("settings-notice-storage")).toHaveText("Saved.");
+  await expect(storageForm.getByTestId("settings-issue-storage-critical_percent")).toHaveCount(0);
+  expect(storagePatch).toEqual({ warning_percent: 70 });
+});
