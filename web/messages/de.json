@@ -222,7 +222,7 @@
   "discover_export_ndjson": "NDJSON, ein JSON-Objekt pro Zeile",
   "discover_export_note": "Die Erkennungen dieses Zeitraums mit diesen Filtern, älteste zuerst",
   "discover_filters": "Filter",
-  "discover_group": "Tiergruppe",
+  "discover_group": "Gruppe",
   "discover_group_all": "Alle",
   "discover_group_amphibian": "Amphibien",
   "discover_group_arachnid": "Spinnentiere",

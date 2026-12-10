@@ -222,7 +222,7 @@
   "discover_export_ndjson": "NDJSON, one JSON object per line",
   "discover_export_note": "The detections of this range with these filters, oldest first",
   "discover_filters": "Filters",
-  "discover_group": "Animal group",
+  "discover_group": "Group",
   "discover_group_all": "All",
   "discover_group_amphibian": "Amphibians",
   "discover_group_arachnid": "Arachnids",
