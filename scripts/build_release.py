@@ -282,6 +282,14 @@ def verify_debian13_abi(binary_path: Path) -> None:
         raise ReleaseBuildError(f"Debian 13 ABI check failed for {binary_path}: {joined}")
 
 
+def _append_existing_dirs(existing: str, candidates: tuple[str, ...]) -> str:
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    for directory in candidates:
+        if directory not in parts and Path(directory).is_dir():
+            parts.append(directory)
+    return os.pathsep.join(parts)
+
+
 def build_recorder_binary(
     *,
     repo_root: Path,
@@ -294,6 +302,18 @@ def build_recorder_binary(
     """Compile the release ``silvasonic-recorder`` binary with ``SILVASONIC_RELEASE_VERSION``."""
     env = dict(os.environ)
     env["SILVASONIC_RELEASE_VERSION"] = release_id
+    path_val = _append_existing_dirs(
+        env.get("PATH", ""),
+        (str(Path.home() / ".cargo" / "bin"), "/home/linuxbrew/.linuxbrew/bin"),
+    )
+    if path_val:
+        env["PATH"] = path_val
+    pkg_val = _append_existing_dirs(
+        env.get("PKG_CONFIG_PATH", ""),
+        ("/home/linuxbrew/.linuxbrew/lib/pkgconfig",),
+    )
+    if pkg_val:
+        env["PKG_CONFIG_PATH"] = pkg_val
     if cargo_home is not None:
         env["CARGO_HOME"] = str(cargo_home)
     if target_dir is not None:
