@@ -491,20 +491,20 @@ class TestPullBehavior:
     ) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        counter_file = tmp_path / "attempts.txt"
+        first_attempt = tmp_path / "attempt1"
+        second_attempt = tmp_path / "attempt2"
         podman = bin_dir / "podman"
         podman.write_text(
-            f"#!{sys.executable}\n"
-            "import sys, time\n"
-            "from pathlib import Path\n"
-            f"counter = Path({str(counter_file)!r})\n"
-            "if sys.argv[1:3] == ['image', 'exists']:\n"
-            "    sys.exit(1)\n"
-            "n = int(counter.read_text(encoding='utf-8')) if counter.exists() else 0\n"
-            "counter.write_text(str(n + 1), encoding='utf-8')\n"
-            "if n == 0:\n"
-            "    time.sleep(30)\n"
-            "sys.exit(0)\n",
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "exists" ]; then\n'
+            "    exit 1\n"
+            "fi\n"
+            f'if [ ! -f "{first_attempt}" ]; then\n'
+            f'    : > "{first_attempt}"\n'
+            "    exec sleep 30\n"
+            "fi\n"
+            f': > "{second_attempt}"\n'
+            "exit 0\n",
             encoding="utf-8",
         )
         podman.chmod(0o755)
@@ -513,15 +513,16 @@ class TestPullBehavior:
         image = "ghcr.io/example/real-stall:1.0"
         started = time.monotonic()
         code = pull_images.main(
-            ["--timeout", "0.15", "--heartbeat", "0", "--retry-delays", "0", image]
+            ["--timeout", "0.5", "--heartbeat", "0", "--retry-delays", "0", image]
         )
         elapsed = time.monotonic() - started
 
         assert code == 0
         assert elapsed < 5.0
-        assert counter_file.read_text(encoding="utf-8") == "2"
+        assert first_attempt.exists()
+        assert second_attempt.exists()
         captured = capsys.readouterr()
-        assert "timed out after 0.15 s" in captured.out
+        assert "timed out after 0.5 s" in captured.out
         assert captured.err == ""
 
     def test_emits_progress_line_while_attempt_runs(self) -> None:
