@@ -147,6 +147,28 @@ export function categoryOf(speciesId: string): string | null {
  * page, so whatever is asked for after it is an empty last page.
  */
 function narrowed(path: string, url: URL, body: unknown): unknown {
+  if (path === "/stats/summary") {
+    const categories = listOf(url, "category");
+    if (!categories) return body;
+    const soundClasses = new Set(
+      recorded.categories.items
+        .filter((item) => item.record_type === "sound_class")
+        .map((item) => item.category),
+    );
+    if (categories.every((category) => soundClasses.has(category as Schemas["SpeciesCategory"]))) {
+      // Mirrors stats.py: /stats/summary counts biological species only, never sound classes.
+      const detection_count = recorded.categories.items
+        .filter((item) => categories.includes(item.category))
+        .reduce((sum, item) => sum + item.detection_count, 0);
+      return {
+        ...(body as Schemas["StatsSummary"]),
+        detection_count,
+        species_count: 0,
+        new_species_count: 0,
+      };
+    }
+    return body;
+  }
   if (path === "/species") {
     const categories = listOf(url, "category");
     const search = url.searchParams.get("q")?.toLowerCase() ?? null;

@@ -187,3 +187,17 @@ test("an unvalidated group shows the notice above its species cards too", async 
   await expect(page.getByTestId("species-card")).toHaveCount(1);
   await expect(page.getByTestId("species-card").first()).toContainText("European Tree Frog");
 });
+
+test("a sound-class group's statistics do not show a species count of 0 beside a filled list", async ({
+  page,
+}) => {
+  await playBack(page);
+  await page.goto("/discover/statistics?range=season&group=environment");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(
+    "No accuracy is published for this group; treat a detection as a hint.",
+  );
+  await expect(page.getByTestId("statistics-detections")).toContainText("9");
+  await expect(page.getByTestId("top-species").getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByTestId("top-species")).toContainText("Engine");
+  await expect(page.getByTestId("statistics-species")).toHaveCount(0);
+});
