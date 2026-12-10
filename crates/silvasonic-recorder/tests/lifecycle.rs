@@ -4031,3 +4031,157 @@ fn f1_unplug_during_promotion_stall_reaches_standby_and_replug_resumes_cleanly()
         "F1: verify must pass with 0 unjournaled files after unplug/replug through stall: {v:#?}"
     );
 }
+
+#[test]
+fn f2_blocked_rescue_sync_still_records_pings_watchdog_and_exits_on_sigterm() {
+    use silvasonic_recorder::durable::{init_workspace, set_target_xattr};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F200";
+    let serial = "00000000F200";
+    create_fake_usb_card(&sysfs, 0, "1-6.3", "0869", "0389", Some(serial));
+
+    let ws_name = "f2-rescue-block-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+
+    // Seed one valid closed orphan in `.buffer/raw/` so startup rescue must fsync it.
+    let sr = 48_000u32;
+    let orphan_path = ws.join(".buffer/raw/aaaa0001_00000000.part.flac");
+    {
+        let tags = [
+            ("SILVASONIC_RUN_ID", "aaaa0001"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2026-12-09T10:00:00Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&orphan_path, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        let samples: Vec<i32> = (0..sr as usize)
+            .map(|i| (((i * 7919 + 13) % 4001) as i32) - 2000)
+            .collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+        let _ = set_target_xattr(
+            &orphan_path,
+            "2026-12-09T10-00-00Z_1s_aaaa0001_00000000.flac",
+        );
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    // Minimum schema-valid stall_timeout_s = 5.0 -> wd_timeout = 10 s -> wd_interval ~ 3.33 s.
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::write(&block_file, "hold").unwrap();
+
+    let notify_path = tmp.path().join("f2-notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "600")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut wd_pings_total = 0usize;
+    let wait_entered = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_entered && !entered_file.exists() {
+        for msg in drain_notify_messages(&notify_sock) {
+            if msg.contains("WATCHDOG=1") {
+                wd_pings_total += 1;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        entered_file.exists(),
+        "F2: startup rescue must enter blocked fsync on the orphan"
+    );
+
+    // Observe live recording, new `.buffer/raw/` files, and continued `WATCHDOG=1` pings
+    // while rescue fsync stays blocked (first ping arrives at capture start, second ping
+    // arrives ~3.33 s later while rescue is still blocked).
+    let mut wd_pings_while_blocked = 0usize;
+    let mut saw_recording = false;
+    let mut live_files = 0usize;
+    let observe_until = Instant::now() + Duration::from_millis(4500);
+    while Instant::now() < observe_until {
+        for msg in drain_notify_messages(&notify_sock) {
+            if msg.contains("WATCHDOG=1") {
+                wd_pings_total += 1;
+                wd_pings_while_blocked += 1;
+            }
+        }
+        if read_status(&runtime, id)
+            .and_then(|d| d.recorder)
+            .is_some_and(|r| r.state == RecorderState::Recording)
+        {
+            saw_recording = true;
+        }
+        live_files = fs::read_dir(ws.join(".buffer/raw"))
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        if saw_recording && live_files > 1 && wd_pings_total >= 2 && wd_pings_while_blocked >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // Send SIGTERM while rescue sync is STILL blocked; must exit code 0 within exit_deadline_ms=600ms.
+    let t_sig = Instant::now();
+    proc1.send_sigterm();
+    let exit_opt = proc1.wait_with_timeout(Duration::from_millis(1600));
+    let sig_elapsed = t_sig.elapsed();
+    let _ = fs::remove_file(&block_file);
+
+    assert!(
+        saw_recording,
+        "F2: capture must start recording immediately even when rescue fsync is blocked (status={:#?})",
+        read_status(&runtime, id)
+    );
+    assert!(
+        live_files > 1,
+        "F2: live recording must write new segments into .buffer/raw/ while rescue fsync is blocked (count={live_files})"
+    );
+    assert!(
+        wd_pings_total >= 2 && wd_pings_while_blocked >= 1,
+        "F2: WATCHDOG=1 pings must keep firing while rescue fsync is blocked (total={wd_pings_total}, while_blocked={wd_pings_while_blocked})"
+    );
+    let exit_status = exit_opt.unwrap_or_else(|| {
+        panic!("F2/R7: process ignored SIGTERM during blocked rescue sync (did not exit within 1.6 s for 0.6 s deadline)")
+    });
+    assert_eq!(
+        exit_status.code(),
+        Some(0),
+        "F2/R7: SIGTERM during blocked rescue sync must exit 0 (took {sig_elapsed:?})"
+    );
+}
