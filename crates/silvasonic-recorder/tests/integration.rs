@@ -2071,3 +2071,40 @@ fn rev2_f2_ring_overflow_keeps_pre_gap_timestamps_accurate_and_monotonic() {
         ts2 - ts0
     );
 }
+
+#[test]
+fn rev2_f3_unstatable_buffer_orphan_logs_stat_warning_and_survives() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+    let broken_link = dir.path().join(".buffer/raw/1a2b3c4d_00000009.part.flac");
+    symlink("/nonexistent_orphan_target_rev2_f3", &broken_link).expect("create dangling symlink");
+
+    let output = Command::new(bin_path())
+        .args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "recorder must exit 0 with unstatable buffer entry\nstdout:\n{stdout}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&broken_link).is_ok(),
+        "unstatable orphan entry must NEVER be unlinked as 0-byte"
+    );
+    assert!(
+        stdout.contains("\"event\":\"workspace.orphan_stat_failed\""),
+        "rescue_orphans must reach and log workspace.orphan_stat_failed on metadata() error\nstdout:\n{stdout}"
+    );
+}

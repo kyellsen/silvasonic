@@ -1719,15 +1719,13 @@ mod tests {
             "second collision audio (2222) was lost!"
         );
 
-        // Failed collision move must NOT delete `orig_path`:
+        // Case 2: Blocker directory at `.collision` succeeds on `.1.collision` without losing audio.
         let existing_dst = "2025-12-09T20-00-10Z_10s_1a2b3c4d_00000004.flac";
         fs::write(data_raw.join(existing_dst), b"already-there").unwrap();
         let src_tmp = buf_raw.join("reencoded_0004.tmp");
         fs::write(&src_tmp, b"reencoded-audio").unwrap();
         let orig = buf_raw.join("1a2b3c4d_00000004.part.flac");
         fs::write(&orig, b"precious-original-audio").unwrap();
-        // Blocking the `.collision` path with a directory makes `fs::rename(file, dir)` fail
-        // with EISDIR on the old code, which then still unlinked `orig`!
         let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
         fs::create_dir_all(&blocker_dir).unwrap();
         promote_or_preserve_collision(
@@ -1739,26 +1737,83 @@ mod tests {
             existing_dst,
             true,
         );
-        // Either `src_tmp` was saved safely under a unique `.collision` name (e.g. `.1.collision`)
-        // OR `orig` itself survived untouched — audio must NEVER vanish!
-        let saved_other_collision = fs::read_dir(&buf_raw)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .any(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .map(|n| {
-                            let s = n.to_string_lossy();
-                            s.starts_with("1a2b3c4d_00000004.part.flac.")
-                                && s.ends_with(".collision")
-                        })
-                        .unwrap_or(false)
-            });
+        let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
         assert!(
-            orig.is_file() || saved_other_collision,
-            "audio vanished when .collision path was blocked!"
+            fallback_collision.is_file(),
+            "blocker dir at .collision must fall back to .1.collision"
         );
+        assert_eq!(fs::read(&fallback_collision).unwrap(), b"reencoded-audio");
+
+        // Case 3: Genuine `Err(err)` collision-move failure in a writable directory must
+        // preserve `orig_path` untouched (never unlink `orig` when collision move fails).
+        let existing_dst_err = "2025-12-09T20-00-20Z_10s_1a2b3c4d_00000005.flac";
+        fs::write(data_raw.join(existing_dst_err), b"already-there-5").unwrap();
+        let missing_src = buf_raw.join("missing_reencoded_0005.tmp");
+        let orig_err = buf_raw.join("1a2b3c4d_00000005.part.flac");
+        fs::write(&orig_err, b"precious-original-0005").unwrap();
+        promote_or_preserve_collision(
+            &missing_src,
+            &orig_err,
+            &data_raw,
+            "raw",
+            "1a2b3c4d_00000005.part.flac",
+            existing_dst_err,
+            true,
+        );
+        assert!(
+            orig_err.is_file(),
+            "orig_path must survive untouched when move_to_unique_collision returns Err"
+        );
+        assert_eq!(fs::read(&orig_err).unwrap(), b"precious-original-0005");
+        assert!(
+            !buf_raw
+                .join("1a2b3c4d_00000005.part.flac.collision")
+                .exists(),
+            "no .collision file should be created when collision move fails"
+        );
+
+        // Case 4: Read-only collision directory (non-root) fails with EACCES, preserves
+        // `orig_path` untouched, and cleans up the distinct temporary re-encoded file.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = tmp.path().join("ro_buf");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let orig_ro = ro_dir.join("1a2b3c4d_00000006.part.flac");
+            fs::write(&orig_ro, b"precious-ro-original").unwrap();
+            let ext_src = tmp.path().join("reencoded_0006.tmp");
+            fs::write(&ext_src, b"reencoded-temp-0006").unwrap();
+            let existing_dst_ro = "2025-12-09T20-00-30Z_10s_1a2b3c4d_00000006.flac";
+            fs::write(data_raw.join(existing_dst_ro), b"already-there-6").unwrap();
+
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _restore = RestoreMode(ro_dir.clone());
+
+            promote_or_preserve_collision(
+                &ext_src,
+                &orig_ro,
+                &data_raw,
+                "raw",
+                "1a2b3c4d_00000006.part.flac",
+                existing_dst_ro,
+                true,
+            );
+            assert!(
+                orig_ro.is_file(),
+                "orig_path must survive when collision dir is read-only (EACCES)"
+            );
+            assert_eq!(fs::read(&orig_ro).unwrap(), b"precious-ro-original");
+            assert!(
+                !ext_src.exists(),
+                "distinct temporary src_to_move must be cleaned up on Err(err)"
+            );
+        }
 
         // A transient stat() failure (EIO / EACCES) must NEVER classify an orphan as 0 bytes.
         let io_err: std::io::Result<fs::Metadata> = Err(std::io::Error::other("injected EIO"));
