@@ -782,7 +782,12 @@ impl StreamWriter {
                     outcome.sync_s,
                     outcome.durable,
                 );
-                if !outcome.durable || status.pending_sync_files() > 0 {
+                if matches!(reason, CloseReason::FinalPartial) {
+                    // A-2: Zero directory scans on the exit drain path.
+                    if !outcome.durable {
+                        status.inc_pending_sync_files();
+                    }
+                } else if !outcome.durable || status.pending_sync_files() > 0 {
                     status.sync_pending_sync_files_from_workspace(&self.workspace);
                 }
                 let promoted_seq = self.seq;
