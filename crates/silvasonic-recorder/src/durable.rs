@@ -494,6 +494,34 @@ fn derive_rescued_target_name(
     ))
 }
 
+fn is_confirmed_empty_file(meta: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(meta, Ok(m) if m.len() == 0)
+}
+
+fn move_to_unique_collision(
+    src: &Path,
+    orig_path: &Path,
+    file_name: &str,
+) -> Result<PathBuf, std::io::Error> {
+    for n in 0u32..10_000 {
+        let candidate_name = if n == 0 {
+            format!("{file_name}.collision")
+        } else {
+            format!("{file_name}.{n}.collision")
+        };
+        let candidate = orig_path.with_file_name(candidate_name);
+        match move_without_overwrite(src, &candidate) {
+            MoveNoOverwrite::Moved => return Ok(candidate),
+            MoveNoOverwrite::AlreadyExists => continue,
+            MoveNoOverwrite::Error(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("exhausted unique .collision names for {file_name}"),
+    ))
+}
+
 fn promote_or_preserve_collision(
     src_to_move: &Path,
     orig_path: &Path,
@@ -517,19 +545,36 @@ fn promote_or_preserve_collision(
             );
         }
         MoveNoOverwrite::AlreadyExists => {
-            let kept = orig_path.with_file_name(format!("{file_name}.collision"));
-            let _ = fs::rename(src_to_move, &kept);
-            if remove_orig_on_success && orig_path != src_to_move {
-                let _ = fs::remove_file(orig_path);
+            match move_to_unique_collision(src_to_move, orig_path, file_name) {
+                Ok(kept) => {
+                    if remove_orig_on_success && orig_path != src_to_move {
+                        let _ = fs::remove_file(orig_path);
+                    }
+                    logging::warning(
+                        "workspace.orphan_name_taken",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(target_name)),
+                            ("kept", json!(kept.display().to_string())),
+                        ],
+                    );
+                }
+                Err(err) => {
+                    // Collision move failed: preserve `orig_path` untouched and only clean
+                    // up any distinct temporary re-encoded file.
+                    if remove_orig_on_success && orig_path != src_to_move {
+                        let _ = fs::remove_file(src_to_move);
+                    }
+                    logging::warning(
+                        "workspace.orphan_move_failed",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                }
             }
-            logging::warning(
-                "workspace.orphan_name_taken",
-                &[
-                    ("stream", json!(stream)),
-                    ("filename", json!(target_name)),
-                    ("kept", json!(kept.display().to_string())),
-                ],
-            );
         }
         MoveNoOverwrite::Error(err) => {
             if remove_orig_on_success && orig_path != src_to_move {
@@ -591,12 +636,24 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
             if file_name.ends_with(".collision") {
                 continue;
             }
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if size == 0 {
+            let meta_res = fs::metadata(&path);
+            if is_confirmed_empty_file(&meta_res) {
                 let _ = fs::remove_file(&path);
                 logging::info(
                     "workspace.orphan_empty_removed",
                     &[("stream", json!(stream)), ("filename", json!(file_name))],
+                );
+                continue;
+            }
+            if let Err(err) = meta_res {
+                // Never treat a transient stat() failure (EIO/EACCES) as a 0-byte file (rev1-F6).
+                logging::warning(
+                    "workspace.orphan_stat_failed",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(file_name)),
+                        ("error", json!(err.to_string())),
+                    ],
                 );
                 continue;
             }
@@ -1702,5 +1759,14 @@ mod tests {
             orig.is_file() || saved_other_collision,
             "audio vanished when .collision path was blocked!"
         );
+
+        // A transient stat() failure (EIO / EACCES) must NEVER classify an orphan as 0 bytes.
+        let io_err: std::io::Result<fs::Metadata> = Err(std::io::Error::other("injected EIO"));
+        assert!(!is_confirmed_empty_file(&io_err));
+        let non_empty_meta = fs::metadata(data_raw.join(target_name));
+        assert!(!is_confirmed_empty_file(&non_empty_meta));
+        let empty_probe = tmp.path().join("zero_probe");
+        fs::write(&empty_probe, b"").unwrap();
+        assert!(is_confirmed_empty_file(&fs::metadata(&empty_probe)));
     }
 }
