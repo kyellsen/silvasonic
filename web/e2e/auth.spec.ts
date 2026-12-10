@@ -577,3 +577,84 @@ test("auth session check shows an explicit error and retry button when failures 
   await expect(page.getByTestId("auth-retry")).toBeVisible();
   await expect(page.getByTestId("auth-loading")).toHaveCount(0);
 });
+
+test("401 on a write keeps the form and draft on screen until the user chooses to sign in", async ({
+  page,
+}) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+  let expired = false;
+
+  await page.route("**/api/v1/station", async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      expired = true;
+      state.setSession(null);
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"s1"' },
+      body: JSON.stringify(recorded.station),
+    });
+  });
+
+  await page.route("**/api/v1/settings/recording", async (route) => {
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/settings");
+  const nameInput = page.getByTestId("station-name");
+  await expect(nameInput).toHaveValue(recorded.station.name);
+
+  await nameInput.fill("Unsaved Draft Station");
+  await page.getByTestId("station-save").click();
+
+  // The page stays mounted, the draft is kept, and an explicit sign-in action is offered.
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.getByTestId("station-form")).toBeVisible();
+  await expect(nameInput).toHaveValue("Unsaved Draft Station");
+  const expiredNotice = page.getByTestId("write-session-expired");
+  await expect(expiredNotice).toBeVisible();
+  await expect(expiredNotice).toContainText("not saved");
+
+  // A subsequent read answering 401 (e.g. background poll or opening another panel)
+  // must not unmount the draft either.
+  await page.getByTestId("settings-edit-recording").click();
+  await page.waitForTimeout(300);
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(nameInput).toHaveValue("Unsaved Draft Station");
+
+  // Navigation to /login happens only on the user's explicit sign-in action.
+  await page.getByTestId("write-session-signin").click();
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
+
+test("401 on a read still redirects to login and explains the ended session", async ({ page }) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+
+  await page.route("**/api/v1/settings/recording", async (route) => {
+    state.setSession(null);
+    await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+  });
+
+  await page.goto("/settings");
+  await expect(page.getByTestId("station-form")).toBeVisible();
+
+  await page.getByTestId("settings-edit-recording").click();
+
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
