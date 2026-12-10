@@ -2,6 +2,7 @@
 // server's exact answer after a review write, and caches resolved species names
 // and categories reactively (keyed by locale) so detections and corrections
 // update as soon as `GET /species/{species_id}` answers.
+import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { player } from "#lib/shell/player.svelte.ts";
@@ -52,7 +53,7 @@ function cacheKey(locale: string, id: string): string {
 export function rememberSpecies(items: readonly SpeciesName[], locale: string): void {
   for (const item of items) {
     const key = cacheKey(locale, item.id);
-    const existing = speciesCache.get(key);
+    const existing = untrack(() => speciesCache.get(key));
     speciesCache.set(key, {
       id: item.id,
       common_name: item.common_name,
@@ -80,7 +81,7 @@ export async function resolveSpeciesName(
   locale: string,
   signal?: AbortSignal,
 ): Promise<SpeciesName | null> {
-  const hit = cachedSpeciesName(id, locale);
+  const hit = untrack(() => cachedSpeciesName(id, locale));
   if (hit && hit.category !== undefined) return hit;
   if (signal?.aborted) return null;
 

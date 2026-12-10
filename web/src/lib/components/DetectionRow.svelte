@@ -64,9 +64,11 @@ $effect(() => {
   if (!scientific && !needsCategoryForItalic(detection)) return;
   const id = detection.species_id;
   const locale = i18n.locale;
-  if (untrack(() => cachedSpeciesName(id, locale)?.category !== undefined)) return;
   const controller = new AbortController();
-  void resolveSpeciesName(id, locale, controller.signal);
+  untrack(() => {
+    if (cachedSpeciesName(id, locale)?.category !== undefined) return;
+    void resolveSpeciesName(id, locale, controller.signal);
+  });
   return () => controller.abort();
 });
 </script>
