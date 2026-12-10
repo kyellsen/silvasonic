@@ -42,12 +42,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from http.server import HTTPServer
 from pathlib import Path
 from types import TracebackType
 
 import structlog
 from redis.asyncio import Redis
+from silvasonic.core import sd_notify
 from silvasonic.core.health import HealthMonitor, start_health_server
 from silvasonic.core.heartbeat import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -62,6 +64,47 @@ from silvasonic.core.runtime_status import RuntimeSettings, StatusFileWriter
 logger = structlog.get_logger()
 
 _REDIS_DEFAULT = "redis://localhost:6379/0"
+
+#: Environment variable toggling the legacy HTTP ``/healthy`` listener (ADR-0042).
+HEALTH_HTTP_ENABLED_ENV = "SILVASONIC_HEALTH_HTTP_ENABLED"
+
+#: Environment variable configuring (or disabling, when empty) Redis heartbeats.
+REDIS_URL_ENV = "SILVASONIC_REDIS_URL"
+
+_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
+_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
+
+
+class _UnsetType:
+    """Sentinel type indicating an omitted constructor argument."""
+
+
+_UNSET = _UnsetType()
+
+
+def _resolve_redis_url(redis_url: str | _UnsetType | None) -> str | None:
+    """Resolve an explicit or environment-supplied Redis URL; empty disables Redis."""
+    raw = (
+        os.environ.get(REDIS_URL_ENV, _REDIS_DEFAULT)
+        if isinstance(redis_url, _UnsetType)
+        else redis_url
+    )
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def _is_health_http_enabled() -> bool:
+    """Return whether the legacy HTTP ``/healthy`` server is enabled (defaults to True)."""
+    raw = os.environ.get(HEALTH_HTTP_ENABLED_ENV, "").strip().lower()
+    if not raw or raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    logger.warning("health_http_enabled_invalid", value=raw, fallback=True)
+    return True
+
 
 _REDIS_RETRY_INITIAL_S = 1.0
 """First wait before retrying Redis when it was unreachable at start."""
@@ -103,7 +146,7 @@ class ServiceContext:
         service_port: int,
         instance_id: str = "default",
         workspace_path: str | Path | None = None,
-        redis_url: str = _REDIS_DEFAULT,
+        redis_url: str | _UnsetType | None = _UNSET,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         skip_health_server: bool = False,
     ) -> None:
@@ -112,7 +155,7 @@ class ServiceContext:
         self.service_port = service_port
         self.instance_id = service_name if instance_id == "default" else instance_id
         self.workspace_path = workspace_path
-        self.redis_url = redis_url
+        self.redis_url: str | None = _resolve_redis_url(redis_url)
         self.heartbeat_interval = heartbeat_interval
         self.skip_health_server = skip_health_server
 
@@ -122,6 +165,7 @@ class ServiceContext:
         self._heartbeat: HeartbeatPublisher | None = None
         self._health_server: HTTPServer | None = None
         self._redis_retry_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
         self._redis: Redis | None = None
         self._meta_fn: StatusProvider | None = None
 
@@ -174,8 +218,9 @@ class ServiceContext:
         )
 
         # 2. HTTP /healthy endpoint — skip for HTTP services (Uvicorn/FastAPI
-        #    already owns the port and serves /healthy natively).
-        if not self.skip_health_server:
+        #    already owns the port and serves /healthy natively) and in native
+        #    systemd mode (SILVASONIC_HEALTH_HTTP_ENABLED=false, ADR-0042).
+        if not self.skip_health_server and _is_health_http_enabled():
             self._health_server = start_health_server(port=self.service_port, monitor=self.health)
         self.health.update_status("init", True, "starting up")
 
@@ -183,14 +228,19 @@ class ServiceContext:
         self._resource_collector = ResourceCollector(workspace_path=self.workspace_path)
 
         # 4. Heartbeat — best-effort, never blocks the service start.  It
-        #    starts at once and writes the status file (ADR-0041 §5) whether
-        #    or not Redis answers; if Redis is unreachable now, a background
-        #    task keeps retrying and attaches it once Redis answers (K-04).
-        redis = await get_redis_connection(self.redis_url)
+        #    writes the status file (ADR-0041 §5) whether or not Redis is
+        #    configured.  When redis_url is None (e.g. SILVASONIC_REDIS_URL=""
+        #    in native units), Redis is skipped cleanly with no retry task and
+        #    no warning spam; otherwise an unreachable Redis is retried in the
+        #    background (K-04).
+        redis: Redis | None = None
+        if self.redis_url is not None:
+            redis = await get_redis_connection(self.redis_url)
         self._redis = redis
         self._heartbeat = self._build_heartbeat(redis)
-        self._heartbeat.start(self._resource_collector)
-        if redis is None:
+        await self._publish_initial_heartbeat()
+        self._heartbeat.start(self._resource_collector, initial_delay=self.heartbeat_interval)
+        if self.redis_url is not None and redis is None:
             try:
                 # No I/O here: the client connects on its first command.
                 lazy_redis = Redis.from_url(
@@ -207,7 +257,45 @@ class ServiceContext:
                     self._attach_redis_when_reachable(self._heartbeat, lazy_redis)
                 )
 
+        # 5. systemd readiness and watchdog (ADR-0042 §2.4, §2.10) — no-ops
+        #    when NOTIFY_SOCKET / WATCHDOG_USEC are absent.
+        sd_notify.ready()
+        self._start_watchdog_task()
+
         logger.info("service_infrastructure_ready", service=self.service_name)
+
+    async def _publish_initial_heartbeat(self) -> None:
+        """Write the initial status document best-effort before signalling ``READY=1``."""
+        if self._heartbeat is None or self._resource_collector is None:
+            return
+        try:
+            resources = self._resource_collector.collect()
+            await self._heartbeat.publish_once(resources)
+        except Exception as exc:
+            logger.warning("heartbeat_initial_publish_failed", error=str(exc))
+
+    def _start_watchdog_task(self) -> None:
+        """Start periodic ``WATCHDOG=1`` notifications if systemd requested them."""
+        usec = sd_notify.watchdog_usec()
+        if usec is None:
+            return
+        half_watchdog_s = usec / 2_000_000.0
+        interval_s = (
+            min(half_watchdog_s, self.heartbeat_interval)
+            if self.heartbeat_interval > 0
+            else half_watchdog_s
+        )
+        self._watchdog_task = asyncio.create_task(
+            self._watchdog_loop(interval_s),
+            name=f"{self.service_name}-sd-watchdog",
+        )
+
+    async def _watchdog_loop(self, interval_s: float) -> None:
+        """Send ``WATCHDOG=1`` every *interval_s* seconds only while ``health.is_live()`` holds."""
+        while True:
+            await asyncio.sleep(interval_s)
+            if self.health.is_live():
+                sd_notify.watchdog()
 
     def _build_heartbeat(self, redis: Redis | None) -> HeartbeatPublisher:
         """Create the heartbeat publisher wired to this context's health."""
@@ -243,10 +331,18 @@ class ServiceContext:
             return
 
     async def teardown(self) -> None:
-        """Gracefully shut down all infrastructure (heartbeat, Redis)."""
+        """Gracefully shut down all infrastructure (watchdog, heartbeat, Redis)."""
         logger.info("service_shutting_down", service=self.service_name)
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watchdog_task
+        self._watchdog_task = None
+        sd_notify.stopping()
         if self._health_server is not None:
             self._health_server.shutdown()
+            self._health_server.server_close()
+            self._health_server = None
         if self._redis_retry_task is not None and not self._redis_retry_task.done():
             self._redis_retry_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

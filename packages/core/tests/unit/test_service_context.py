@@ -517,13 +517,18 @@ class TestServiceContextNativeMode:
         mock_health_srv: MagicMock,
         redis_arg: str | None,
     ) -> None:
-        with patch("silvasonic.core.service_context.Redis") as mock_redis_cls:
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        with (
+            patch("silvasonic.core.service_context.Redis") as mock_redis_cls,
+            patch("silvasonic.core.service_context.logger") as mock_logger,
+        ):
             ctx = ServiceContext(service_name="processor", service_port=9200, redis_url=redis_arg)
             assert ctx.redis_url is None
             await ctx.setup()
             try:
                 mock_get_redis.assert_not_awaited()
                 mock_redis_cls.from_url.assert_not_called()
+                mock_logger.warning.assert_not_called()
                 assert ctx._redis is None
                 assert ctx._redis_retry_task is None
                 assert ctx.heartbeat is not None
