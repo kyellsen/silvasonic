@@ -33,7 +33,7 @@ Fetch and verify a green CI commit's release tarball into `.tmp/releases/`:
 python3 scripts/fetch_release.py <commit> --arch arm64
 ```
 
-`scripts/fetch_release.py` refuses any CI run that is not `completed`/`success` and verifies `manifest.json`, commit identity, and every artefact's size and SHA-256 digest before placing the tarball in `.tmp/releases/`.
+`scripts/fetch_release.py` refuses any CI run that is not `completed`/`success` and any ambiguous short commit prefix, and verifies `manifest.json` (including required fields and allowed artefact kinds), commit identity, and every artefact's size and SHA-256 digest before placing the tarball in `.tmp/releases/`.
 
 ---
 
@@ -65,9 +65,9 @@ Single-file Python 3.11+ standard-library script run on the station as the stati
 3. `recorder_verify`: `silvasonic-recorder verify --config <file>` passes on the window's files.
 4. `stability_and_memory`: `start_count` and `NRestarts` unchanged during the window, no OOM kill, `MemoryCurrent < MemoryHigh`.
 5. `indexed`: every journal line older than `--index-grace` seconds (default `600`) has a `recordings` row, queried from `<data-root>/database/silvasonic.db` opened strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`; optional `--api-url` override available).
-6. `--fault sigkill`: kills `MainPID` once and verifies restart within `RestartUSec + 10 s`, rescued open segment, journal line, and recorded gap.
-7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (`standby`/`no_config`, then `recording` after atomic restore), always restoring the original file.
-8. `--soak HOURS`: repeats checks 1–5 every 5 minutes, emitting per-round results and cumulative `totals` (`segments`, `frames_lost`, `restarts`).
+6. `--fault sigkill`: kills `MainPID` once and verifies restart plus rescued open segment and journal line within `RestartUSec + 10 s`, and the first post-restart segment's recorded gap (`frames_lost_before > 0`) within `segment_duration_s + 10 s` after reactivation.
+7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (open segment finalised to journal and `standby`/`no_config`, then `recording` after atomic restore) within `5 s` (overrideable via `--fault-timeout`), always restoring the original file.
+8. `--soak HOURS`: repeats checks 1–5 on a 5-minute cadence (subtracting round window time from `--soak-interval` and tracking restarts across inter-round sleeps), emitting per-round results and cumulative `totals` (`segments`, `frames_lost`, `restarts`).
 
 Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which refuses to run without root privileges.
 
@@ -159,7 +159,7 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
 
    *(If Station API requires authentication, add `--microphone-is-off` after switching the microphone off in the web app.)*
 
-   If no `recordings` row appears for a natively recorded segment within `--abort-after` seconds (default `600 s`), `forward` automatically executes `back` and exits `4`.
+   If no `recordings` row appears for a segment recorded natively during this hand-over within `--abort-after` seconds (default `600 s`) of the first native segment, `forward` automatically executes `back` and exits `4`.
 
 5. **Run an extended soak check as the station user (optional):**
 
