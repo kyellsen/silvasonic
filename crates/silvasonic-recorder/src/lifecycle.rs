@@ -18,8 +18,9 @@ use crate::exit_codes::{
     EXIT_WRITE_FAILED,
 };
 use crate::health::{collect_proc_only_resources, sd_notify, ResourceCollector};
+use crate::journal::{complete_last_run_journal_counted, JournalOpenCounts};
 use crate::logging;
-use crate::pipeline::{run_pipeline_session_with_opened, PipelineOutcome};
+use crate::pipeline::{run_pipeline_session_with_opened, OnCaptureStarted, PipelineOutcome};
 use crate::sha256::sha256_bytes;
 use crate::stats::RecordingStats;
 use crate::status::{
@@ -173,7 +174,7 @@ fn join_bounded(handle: thread::JoinHandle<()>, timeout: Duration) {
 
 /// Run the full native Recorder lifecycle loop and return an exit code from `exit_codes`.
 pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
-    run_lifecycle_with_presence_override(opts, global_stop, None)
+    run_lifecycle_with_hooks(opts, global_stop, None, None)
 }
 
 /// Like [`run_lifecycle`], accepting an optional test-only presence-check callback override
@@ -182,6 +183,17 @@ pub fn run_lifecycle_with_presence_override(
     opts: RunOptions,
     global_stop: Arc<AtomicBool>,
     presence_override: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> u8 {
+    run_lifecycle_with_hooks(opts, global_stop, presence_override, None)
+}
+
+/// Like [`run_lifecycle_with_presence_override`], also accepting an optional
+/// [`JournalOpenCounts`] seam to count journal/audio opens and directory listings (D-1).
+pub fn run_lifecycle_with_hooks(
+    opts: RunOptions,
+    global_stop: Arc<AtomicBool>,
+    presence_override: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
 ) -> u8 {
     logging::init(opts.station_env.development_mode);
 
@@ -320,8 +332,8 @@ pub fn run_lifecycle_with_presence_override(
         }
 
         // 1. Acquire a valid config (either immediate in-process reload from N-5, or poll disk).
-        let (cfg_hash, doc) = if let Some(reloaded) = pending_reload.take() {
-            reloaded
+        let (is_reload, cfg_hash, doc) = if let Some((h, d)) = pending_reload.take() {
+            (true, h, d)
         } else {
             if !in_standby_wd {
                 sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
@@ -364,7 +376,7 @@ pub fn run_lifecycle_with_presence_override(
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
-                ConfigPoll::Valid { hash, doc } => (hash, doc),
+                ConfigPoll::Valid { hash, doc } => (false, hash, doc),
             }
         };
 
@@ -526,15 +538,21 @@ pub fn run_lifecycle_with_presence_override(
             rc.set_storage_probe_path(session_cfg.workspace.clone());
         }
 
-        // 5. Rescue .buffer/ orphans ONLY (safe: no writer running) & backfill missing journal lines.
-        //    Snapshot pre-existing pending_sync markers for A-1 background verification AFTER capture starts.
-        let orphan_report = rescue_buffer_orphans_only(
-            &session_cfg.workspace,
-            Some(session_cfg.segment_duration_s),
-        );
-        status.record_rescue_report(&orphan_report);
-        let pre_markers = snapshot_pending_sync_markers(&session_cfg.workspace);
-        status.set_pending_sync_files(pre_markers.len() as u64);
+        // 5. On initial start, rescue `.buffer/` orphans ONLY (safe: no writer running) and
+        //    snapshot pre-existing `pending_sync` markers for A-1 background verification.
+        //    On an in-process reload (D-1), nothing crashed: read NO journal and list NO directory.
+        let pre_markers = if is_reload {
+            Vec::new()
+        } else {
+            let orphan_report = rescue_buffer_orphans_only(
+                &session_cfg.workspace,
+                Some(session_cfg.segment_duration_s),
+            );
+            status.record_rescue_report(&orphan_report);
+            let markers = snapshot_pending_sync_markers(&session_cfg.workspace);
+            status.set_pending_sync_files(markers.len() as u64);
+            markers
+        };
 
         // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
         let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
@@ -637,29 +655,67 @@ pub fn run_lifecycle_with_presence_override(
                 .ok()
         };
 
-        // A-1: Spawn background low-priority pending-sync checker AFTER capture starts.
+        // A-1 + D-1: Spawn background low-priority pending-sync checker and last-run journal
+        // completion AFTER capture starts and the first WATCHDOG=1 ping is sent.
+        // On an in-process reload (D-1), neither runs.
         let sync_stop = Arc::new(AtomicBool::new(false));
         let sync_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
-        let on_capture_started: Option<Box<dyn FnOnce()>> = if pre_markers.is_empty() {
-            None
-        } else {
-            let ws_bg = session_cfg.workspace.clone();
-            let st_bg = Arc::clone(&status);
-            let stop_bg = Arc::clone(&sync_stop);
-            let slot_bg = Arc::clone(&sync_handle_slot);
-            let delay_ms = opts.test_opts.sync_check_delay_ms;
-            Some(Box::new(move || {
-                let h = spawn_pending_sync_checker_with_delay(
-                    ws_bg,
-                    pre_markers,
-                    st_bg,
-                    stop_bg,
-                    delay_ms,
-                );
-                *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
-            }))
-        };
+        let journal_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let run_journal_completion = !is_reload;
+        let on_capture_started: Option<OnCaptureStarted> =
+            if pre_markers.is_empty() && !run_journal_completion {
+                None
+            } else {
+                let ws_bg = session_cfg.workspace.clone();
+                let st_bg = Arc::clone(&status);
+                let stop_bg = Arc::clone(&sync_stop);
+                let sync_slot_bg = Arc::clone(&sync_handle_slot);
+                let journal_slot_bg = Arc::clone(&journal_handle_slot);
+                let delay_ms = opts.test_opts.sync_check_delay_ms;
+                let counts_bg = journal_counts.clone();
+                Some(Box::new(move |current_run_id: &str| {
+                    if !pre_markers.is_empty() {
+                        let h = spawn_pending_sync_checker_with_delay(
+                            ws_bg.clone(),
+                            pre_markers,
+                            st_bg,
+                            Arc::clone(&stop_bg),
+                            delay_ms,
+                        );
+                        *sync_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
+                    }
+                    if run_journal_completion {
+                        let ws_j = ws_bg;
+                        let run_id_owned = current_run_id.to_string();
+                        let stop_j = stop_bg;
+                        let h = thread::Builder::new()
+                            .name("silva-journal-chk".to_string())
+                            .spawn(move || {
+                                unsafe {
+                                    libc::nice(10);
+                                }
+                                if let Err(err) = complete_last_run_journal_counted(
+                                    &ws_j,
+                                    Some(&run_id_owned),
+                                    Some(&stop_j),
+                                    counts_bg.as_deref(),
+                                ) {
+                                    logging::warning(
+                                        "journal.completion_failed",
+                                        &[
+                                            ("workspace", json!(ws_j.display().to_string())),
+                                            ("error", json!(err)),
+                                        ],
+                                    );
+                                }
+                            })
+                            .ok();
+                        *journal_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
+                    }
+                }))
+            };
 
         // Optional sysfs presence callback for mock-mode hot-unplug simulation (R3).
         let presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
@@ -687,6 +743,8 @@ pub fn run_lifecycle_with_presence_override(
             presence_check,
             None,
             &[],
+            !is_reload,
+            journal_counts.clone(),
         );
 
         // `run_pipeline_session` already restored `WATCHDOG_USEC=60000000` + `WATCHDOG=1`
@@ -696,13 +754,20 @@ pub fn run_lifecycle_with_presence_override(
             last_standby_wd_ping = Instant::now();
         }
 
-        // Clean up session watcher and A-1 background sync checker (strictly bounded, A-2).
+        // Clean up session watcher and background checkers (strictly bounded, A-2).
         watcher_done.store(true, Ordering::Release);
         if let Some(h) = watcher_handle {
             join_bounded(h, Duration::from_millis(500));
         }
         sync_stop.store(true, Ordering::Release);
         if let Some(h) = sync_handle_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            join_bounded(h, Duration::from_millis(500));
+        }
+        if let Some(h) = journal_handle_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()

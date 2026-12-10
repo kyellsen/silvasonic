@@ -8,7 +8,8 @@ use silvasonic_recorder::contracts::{
 };
 use silvasonic_recorder::ffi_flac::{parse_flac_header, FlacEncoder};
 use silvasonic_recorder::journal::{
-    append_journal_entry, backfill_missing_journal_entries, detect_inter_run_gap, journal_dir,
+    append_journal_entry, complete_last_run_journal, complete_last_run_journal_counted,
+    detect_inter_run_gap, journal_dir, JournalOpenCounts,
 };
 use silvasonic_recorder::sha256::sha256_file;
 use silvasonic_recorder::verify::verify_paths;
@@ -162,34 +163,53 @@ fn crash_between_promotion_and_journal_line_is_backfilled_once() {
     let ws = tmp.path();
     setup_workspace(ws);
 
-    // Promoted files exist on disk, but journal directory is empty (crash after rename).
-    let stem = "2027-01-01T06-30-00Z_2s_deadbeef_00000000";
-    let raw_path = ws.join(format!("data/raw/{stem}.flac"));
-    let proc_path = ws.join(format!("data/processed/{stem}.flac"));
-    write_valid_flac(&raw_path, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
-    write_valid_flac(&proc_path, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
+    // D-1: seq 0 of run deadbeef is already in the journal; seq 1 was promoted (raw + processed)
+    // right before a power cut took the un-flushed journal line.
+    let stem0 = "2027-01-01T06-30-00Z_2s_deadbeef_00000000";
+    let raw0 = ws.join(format!("data/raw/{stem0}.flac"));
+    let proc0 = ws.join(format!("data/processed/{stem0}.flac"));
+    write_valid_flac(&raw0, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
+    write_valid_flac(&proc0, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "deadbeef".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00.125000Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&raw0, 48_000, 1, 96_000),
+            processed: Some(make_file_entry(&proc0, 48_000, 1, 96_000)),
+        },
+    };
+    append_journal_entry(ws, &e0).unwrap();
 
-    // Before backfill, verify reports unjournaled promoted files.
+    let stem1 = "2027-01-01T06-30-02Z_2s_deadbeef_00000001";
+    let raw1 = ws.join(format!("data/raw/{stem1}.flac"));
+    let proc1 = ws.join(format!("data/processed/{stem1}.flac"));
+    write_valid_flac(&raw1, 48_000, 1, 96_000, "2027-01-01T06:30:02.125000Z");
+    write_valid_flac(&proc1, 48_000, 1, 96_000, "2027-01-01T06:30:02.125000Z");
+
+    // Before completion, verify judges only journal lines and counts the 2 unjournaled files.
     let before = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
-    assert!(
-        !before.ok,
-        "verify must fail when promoted files lack journal lines"
-    );
+    assert!(before.ok, "verify before completion failed: {before:?}");
+    assert_eq!(before.unjournaled_files, 2);
 
-    // Rescue backfill adds the missing line.
-    let report1 = backfill_missing_journal_entries(ws).unwrap();
+    // Last-run completion adds the missing line for seq 1.
+    let report1 = complete_last_run_journal(ws).unwrap();
     assert_eq!(report1.added, 1);
 
-    // Second backfill is idempotent (no duplicate lines).
-    let report2 = backfill_missing_journal_entries(ws).unwrap();
+    // Second run is idempotent (no duplicate lines, zero candidates > seq 1).
+    let report2 = complete_last_run_journal(ws).unwrap();
     assert_eq!(report2.added, 0);
-    assert_eq!(report2.skipped_existing, 1);
 
-    // Now verify passes cleanly!
+    // Now verify checks all 4 files across both entries with 0 unjournaled files.
     let after = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
-    assert!(after.ok, "verify after backfill failed: {after:?}");
-    assert_eq!(after.journal_entries_checked, 1);
-    assert_eq!(after.files_checked, 2);
+    assert!(after.ok, "verify after completion failed: {after:?}");
+    assert_eq!(after.journal_entries_checked, 2);
+    assert_eq!(after.files_checked, 4);
+    assert_eq!(after.unjournaled_files, 0);
 }
 
 #[test]
@@ -794,11 +814,14 @@ fn d1_workspace_without_journal_backfills_nothing_and_verify_allows_unjournaled(
         write_valid_wav(&path, 48_000, 1, 48_000);
     }
 
-    let report = backfill_missing_journal_entries(&ws).unwrap();
+    let counts = JournalOpenCounts::default();
+    let report = complete_last_run_journal_counted(&ws, None, None, Some(&counts)).unwrap();
     assert_eq!(
         report.added, 0,
         "D-1: workspace without a journal must not backfill any files"
     );
+    assert_eq!(counts.journal_reads(), 0);
+    assert_eq!(counts.audio_opens(), 0);
     assert!(
         !journal_dir(&ws).exists(),
         "D-1: workspace without a journal must not create journal/ during rescue"
@@ -809,40 +832,32 @@ fn d1_workspace_without_journal_backfills_nothing_and_verify_allows_unjournaled(
         v.ok && v.errors.is_empty(),
         "D-1: verify must not fail on unjournaled files of any format: {v:#?}"
     );
+    assert_eq!(v.unjournaled_files, 5);
 }
 
 #[test]
-fn d1_last_run_completion_skips_older_runs_and_older_sequences() {
+fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let ws = tmp.path().join("partial-run-ws");
+    let ws = tmp.path().join("large-ws");
     setup_workspace(&ws);
 
-    // 5 older files of another run (must not be journaled).
-    for seq in 0..5u64 {
-        let stem = format!("2027-01-01T05-00-{seq:02}Z_1s_00001111_{seq:08}");
-        let p = ws.join(format!("data/raw/{stem}.flac"));
-        write_valid_flac(
-            &p,
-            48_000,
-            1,
-            48_000,
-            &format!("2027-01-01T05:00:{seq:02}Z"),
-        );
+    // 5,000 older files of another run (stub bytes prove they are never opened or parsed).
+    let raw_dir = ws.join("data/raw");
+    for seq in 0..5_000u64 {
+        let h = (seq / 3600) % 24;
+        let m = (seq / 60) % 60;
+        let s = seq % 60;
+        let fname = format!("2026-12-09T{h:02}-{m:02}-{s:02}Z_1s_00001111_{seq:08}.flac");
+        fs::write(raw_dir.join(fname), b"older-run-stub").unwrap();
     }
 
-    // Older unjournaled file from the same run (seq 9 <= last_sequence 10: must NOT be journaled).
+    // Older unjournaled file from the same run (seq 9 <= last_sequence 10: must NOT be opened).
     let stem9 = "2027-01-01T06-30-09Z_1s_abcd1234_00000009";
-    write_valid_flac(
-        &ws.join(format!("data/raw/{stem9}.flac")),
-        48_000,
-        1,
-        48_000,
-        "2027-01-01T06:30:09Z",
-    );
+    fs::write(raw_dir.join(format!("{stem9}.flac")), b"older-seq-stub").unwrap();
 
     // Journal's last line: run abcd1234 seq 10.
     let stem10 = "2027-01-01T06-30-10Z_1s_abcd1234_00000010";
-    let p10 = ws.join(format!("data/raw/{stem10}.flac"));
+    let p10 = raw_dir.join(format!("{stem10}.flac"));
     write_valid_flac(&p10, 48_000, 1, 48_000, "2027-01-01T06:30:10Z");
     let e10 = SegmentJournalEntry {
         v: 1,
@@ -859,10 +874,10 @@ fn d1_last_run_completion_skips_older_runs_and_older_sequences() {
     };
     append_journal_entry(&ws, &e10).unwrap();
 
-    // 3 crash-orphaned candidates from run abcd1234 (seq 11..=13 > 10: MUST be journaled).
+    // 3 crash-orphaned candidates from run abcd1234 (seq 11..=13 > 10: ONLY these 3 may be opened).
     for seq in 11..=13u64 {
         let stem = format!("2027-01-01T06-30-{seq:02}Z_1s_abcd1234_{seq:08}");
-        let p = ws.join(format!("data/raw/{stem}.flac"));
+        let p = raw_dir.join(format!("{stem}.flac"));
         write_valid_flac(
             &p,
             48_000,
@@ -872,13 +887,26 @@ fn d1_last_run_completion_skips_older_runs_and_older_sequences() {
         );
     }
 
-    let report = backfill_missing_journal_entries(&ws).unwrap();
+    let counts = JournalOpenCounts::default();
+    let report = complete_last_run_journal_counted(&ws, None, None, Some(&counts)).unwrap();
     assert_eq!(
         report.added, 3,
-        "D-1: must add journal lines ONLY for last run's sequences > last_sequence"
+        "D-1: must add journal lines ONLY for last run's 3 candidates"
+    );
+    assert_eq!(
+        counts.journal_reads(),
+        1,
+        "D-1: must open only the single newest journal file"
+    );
+    assert_eq!(
+        counts.audio_opens(),
+        3,
+        "D-1: with 5,000 older files + 3 candidates, exactly 3 audio files must be opened"
     );
 
     let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
     assert!(v.ok && v.errors.is_empty(), "verify failed: {v:#?}");
     assert_eq!(v.journal_entries_checked, 4);
+    assert_eq!(v.files_checked, 4);
+    assert_eq!(v.unjournaled_files, 5_001);
 }

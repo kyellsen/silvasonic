@@ -35,6 +35,7 @@ pub struct VerifyReport {
     pub timeline_tolerance_s: f64,
     pub files_checked: usize,
     pub journal_entries_checked: usize,
+    pub unjournaled_files: usize,
     pub errors: Vec<VerifyIssue>,
 }
 
@@ -375,6 +376,21 @@ fn verify_file_against_journal_entry(
             ),
         );
     }
+    if let Ok(parsed) = parse_segment_filename(&expected.name) {
+        if parsed.extension != Some(expected_format) {
+            push_err(
+                report,
+                "format_mismatch",
+                file_path,
+                format!(
+                    "expected {} file, found extension {:?}",
+                    expected_format.as_str(),
+                    parsed.extension.map(|e| e.as_str())
+                ),
+            );
+        }
+    }
+
     if !file_path.is_file() {
         push_err(
             report,
@@ -575,7 +591,9 @@ fn verify_workspace(ws: &Path, expected_format: OutputFormatKind, report: &mut V
 
     let mut checked_probes: BTreeMap<PathBuf, Result<AudioProbe, String>> = BTreeMap::new();
 
-    // Check every promoted file on disk against journal + strict format verification.
+    // D-1: `verify` judges ONLY the journal's lines and the files they name. Any file in
+    // `data/raw` or `data/processed` not named by a journal line is counted in `unjournaled_files`
+    // and is NOT an error, whatever its format.
     for (subdir, journal_set) in [
         ("data/raw", &journal_raw_names),
         ("data/processed", &journal_proc_names),
@@ -584,58 +602,18 @@ fn verify_workspace(ws: &Path, expected_format: OutputFormatKind, report: &mut V
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut paths: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-
-        for path in paths {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
             if name.starts_with('.') {
                 continue;
             }
-            match parse_segment_filename(name) {
-                Err(e) => {
-                    push_err(
-                        report,
-                        "invalid_segment_filename",
-                        &path,
-                        format!("promoted file does not follow segment grammar: {e}"),
-                    );
-                }
-                Ok(parsed) => {
-                    if parsed.extension != Some(expected_format) {
-                        push_err(
-                            report,
-                            "format_mismatch",
-                            &path,
-                            format!(
-                                "expected {} file, found extension {:?}",
-                                expected_format.as_str(),
-                                parsed.extension.map(|e| e.as_str())
-                            ),
-                        );
-                    }
-                }
+            if !entry.path().is_file() {
+                continue;
             }
-            if !journal_set.contains(name) {
-                push_err(
-                    report,
-                    "unjournaled_file",
-                    &path,
-                    format!("promoted file '{name}' is missing from segment journal"),
-                );
-            }
-            let probe_res = checked_probes.entry(path.clone()).or_insert_with(|| {
-                report.files_checked += 1;
-                verify_audio_file(&path, expected_format)
-            });
-            if let Err(e) = probe_res {
-                push_err(report, "audio_corrupt", &path, e.clone());
+            if !journal_set.contains(&name) {
+                report.unjournaled_files += 1;
             }
         }
     }
@@ -736,6 +714,7 @@ pub fn verify_paths(expected_format: OutputFormatKind, paths: &[PathBuf]) -> Ver
         timeline_tolerance_s: TIMELINE_TOLERANCE_S,
         files_checked: 0,
         journal_entries_checked: 0,
+        unjournaled_files: 0,
         errors: Vec::new(),
     };
 

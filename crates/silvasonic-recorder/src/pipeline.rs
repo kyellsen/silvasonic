@@ -22,7 +22,7 @@ use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{build_segment_filename, generate_run_id, set_target_xattr, DurableMover};
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, watchdog_ping_interval_for};
-use crate::journal::{append_journal_entry, detect_inter_run_gap};
+use crate::journal::{append_journal_entry, detect_inter_run_gap_counted, JournalOpenCounts};
 use crate::logging;
 use crate::ring::{create_sample_ring_with_stride, GapEvent, GapKind, SampleConsumer};
 use crate::sha256::sha256_file;
@@ -345,17 +345,26 @@ struct SegmentJournalAccumulator {
     processed_enabled: bool,
     pending: BTreeMap<u64, PendingSegmentJournal>,
     inter_run_checked: bool,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
 }
 
 impl SegmentJournalAccumulator {
-    fn new(workspace: PathBuf, run_id: String, raw_enabled: bool, processed_enabled: bool) -> Self {
+    fn new(
+        workspace: PathBuf,
+        run_id: String,
+        raw_enabled: bool,
+        processed_enabled: bool,
+        check_inter_run_gap: bool,
+        journal_counts: Option<Arc<JournalOpenCounts>>,
+    ) -> Self {
         Self {
             workspace,
             run_id,
             raw_enabled,
             processed_enabled,
             pending: BTreeMap::new(),
-            inter_run_checked: false,
+            inter_run_checked: !check_inter_run_gap,
+            journal_counts,
         }
     }
 
@@ -365,7 +374,12 @@ impl SegmentJournalAccumulator {
         }
         self.inter_run_checked = true;
         if let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(started_at_rfc3339) {
-            if let Some(gap) = detect_inter_run_gap(&self.workspace, start_ns, &self.run_id) {
+            if let Some(gap) = detect_inter_run_gap_counted(
+                &self.workspace,
+                start_ns,
+                &self.run_id,
+                self.journal_counts.as_deref(),
+            ) {
                 logging::warning(
                     "recorder.inter_run_gap",
                     &[
@@ -850,6 +864,10 @@ fn compute_level_dbfs(samples: &[i32], fmt: SampleFormat) -> Option<f64> {
     Some((dbfs * 10.0).round() / 10.0)
 }
 
+/// Callback invoked once capture has delivered its first audio frames and the first
+/// `WATCHDOG=1` ping has been sent, receiving the active session's `run_id`.
+pub type OnCaptureStarted = Box<dyn FnOnce(&str)>;
+
 /// Execute one recording session (Capture thread + Writer/DSP thread) with frame-based
 /// watchdog feeding (N-8), frame-arrival stall detection, and a single bounded exit deadline (A-2).
 #[allow(clippy::too_many_arguments)]
@@ -873,10 +891,12 @@ pub fn run_pipeline_session(
         global_stop,
         stopping_sent,
         None,
-        on_capture_started,
+        on_capture_started.map(|f| Box::new(move |_run_id: &str| f()) as OnCaptureStarted),
         presence_check,
         fault,
         injected_xruns,
+        true,
+        None,
     )
 }
 
@@ -891,10 +911,12 @@ pub fn run_pipeline_session_with_opened(
     global_stop: Option<&Arc<AtomicBool>>,
     stopping_sent: Option<&Arc<AtomicBool>>,
     opened_capture: Option<OpenedCapture>,
-    mut on_capture_started: Option<Box<dyn FnOnce()>>,
+    mut on_capture_started: Option<OnCaptureStarted>,
     presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fault: Option<PipelineFault>,
     injected_xruns: &[InjectedXrun],
+    check_inter_run_gap: bool,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
 ) -> PipelineOutcome {
     let run_id = generate_run_id();
     let run_stop = Arc::new(AtomicBool::new(false));
@@ -989,7 +1011,7 @@ pub fn run_pipeline_session_with_opened(
                 shared: writer_exit,
                 is_writer: true,
             };
-            run_writer_loop(
+            run_writer_loop_with_opts(
                 &writer_cfg,
                 consumer,
                 writer_run_id,
@@ -998,6 +1020,8 @@ pub fn run_pipeline_session_with_opened(
                 &writer_status,
                 &writer_counters,
                 fault,
+                check_inter_run_gap,
+                journal_counts,
             )
         }) {
         Ok(h) => h,
@@ -1048,16 +1072,20 @@ pub fn run_pipeline_session_with_opened(
             last_frames_seen = cur_frames;
             last_frame_at = Instant::now();
         }
-        if cur_frames > 0 {
-            if let Some(cb) = on_capture_started.take() {
-                cb();
-            }
-        }
 
+        // Send the first WATCHDOG=1 ping BEFORE firing `on_capture_started` so off-capture-path
+        // background tasks (A-1 pending-sync, D-1 last-run journal completion) never begin until
+        // capture has started AND the first watchdog ping is sent.
         if should_ping_capture_watchdog(cur_frames, last_wd_frames, last_wd_ping, wd_interval) {
             last_wd_frames = cur_frames;
             last_wd_ping = Some(Instant::now());
             sd_notify("WATCHDOG=1");
+        }
+
+        if cur_frames > 0 && last_wd_ping.is_some() {
+            if let Some(cb) = on_capture_started.take() {
+                cb(&run_id);
+            }
         }
 
         let (cap_done, writer_done) = {
@@ -1287,8 +1315,34 @@ fn should_ping_capture_watchdog(
     cur_frames != last_wd_frames && last_wd_ping.is_none_or(|t| t.elapsed() >= wd_interval)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_writer_loop(
+    cfg: &RecorderConfig,
+    consumer: SampleConsumer,
+    run_id: String,
+    initial_anchor: Option<(i64, bool)>,
+    stats: &RecordingStats,
+    status: &StatusTracker,
+    counters: &CaptureCounters,
+    fault: Option<PipelineFault>,
+) -> Result<(), WriterError> {
+    run_writer_loop_with_opts(
+        cfg,
+        consumer,
+        run_id,
+        initial_anchor,
+        stats,
+        status,
+        counters,
+        fault,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_loop_with_opts(
     cfg: &RecorderConfig,
     mut consumer: SampleConsumer,
     run_id: String,
@@ -1297,6 +1351,8 @@ fn run_writer_loop(
     status: &StatusTracker,
     counters: &CaptureCounters,
     fault: Option<PipelineFault>,
+    check_inter_run_gap: bool,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -1313,6 +1369,8 @@ fn run_writer_loop(
         run_id.clone(),
         cfg.raw_enabled,
         cfg.processed_enabled,
+        check_inter_run_gap,
+        journal_counts,
     );
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);

@@ -25,7 +25,7 @@
     3. Recorder appends **one** compact single-line JSON object + `\n` to `journal/segments-YYYY-MM-DD.jsonl` using `O_APPEND`. **No `fsync` is performed per journal line** (B-7).
 *   **Crash & rescue rules (B-7):**
     *   Because all audio files are promoted *before* the journal line is appended, a power cut after step 2 leaves valid audio files in `data/<stream>/` without a journal line.
-    *   On next start, the Recorder's orphan rescue promotes any valid `.buffer/` files and **writes missing journal lines** for promoted segments that lack one.
+    *   On process start (off the capture path, after capture starts and the first watchdog ping is sent), the Recorder completes the journal only for the run named by the journal's last line: promoted files in `data/raw/` carrying that `run_id` with a sequence greater than the last line's (plus any paired `data/processed/` file). No other file gets a journal line—not files of other runs, older sequences, or a workspace without a journal yet—and an in-process reload reads no journal and lists no directory.
     *   A trailing incomplete line without `\n` is ignored by the Indexer.
     *   **Authority split:** The `data/<stream>/` directory stays the truth for file existence; the journal is the truth for segment metadata (with directory header probing remaining as fallback for unjournaled legacy files).
 *   **Rotation & cleanup:** The Recorder rolls to a new file at UTC midnight. Past-day journal pruning by the Processor Janitor is tracked in [ADR-0042 §5](../../adr/0042-native-units-rust-first.md#5-open-points).

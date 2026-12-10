@@ -3,7 +3,7 @@
 use crate::contracts::{
     format_segment_stem, format_unix_secs_utc_date, parse_rfc3339_utc_to_unix_ns,
     parse_segment_filename, parse_segment_journal_entry, validate_segment_journal_entry,
-    OutputFormatKind, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
+    OutputFormatKind, ParsedSegmentName, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
 };
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static JOURNAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -22,11 +22,38 @@ fn journal_lock() -> &'static Mutex<()> {
     JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Summary returned by [`backfill_missing_journal_entries`].
+/// Deterministic I/O counters for journal and audio opens (D-1 test seam).
+#[derive(Debug, Default)]
+pub struct JournalOpenCounts {
+    pub journal_reads: AtomicUsize,
+    pub audio_opens: AtomicUsize,
+    pub dir_listings: AtomicUsize,
+}
+
+impl JournalOpenCounts {
+    pub fn reset(&self) {
+        self.journal_reads.store(0, Ordering::Relaxed);
+        self.audio_opens.store(0, Ordering::Relaxed);
+        self.dir_listings.store(0, Ordering::Relaxed);
+    }
+
+    pub fn journal_reads(&self) -> usize {
+        self.journal_reads.load(Ordering::Relaxed)
+    }
+
+    pub fn audio_opens(&self) -> usize {
+        self.audio_opens.load(Ordering::Relaxed)
+    }
+
+    pub fn dir_listings(&self) -> usize {
+        self.dir_listings.load(Ordering::Relaxed)
+    }
+}
+
+/// Summary returned by [`complete_last_run_journal`] / [`complete_last_run_journal_counted`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JournalBackfillReport {
+pub struct JournalCompletionReport {
     pub added: usize,
-    pub skipped_existing: usize,
     pub skipped_unreadable: usize,
 }
 
@@ -87,32 +114,30 @@ fn append_journal_entry_unlocked(
     Ok(path)
 }
 
-/// Collect segment stems that still have an unverified marker in `.buffer/pending_sync/{raw,processed}/`.
-fn pending_sync_stems(workspace: &Path) -> BTreeSet<String> {
-    let mut stems = BTreeSet::new();
-    for stream in ["raw", "processed"] {
-        let dir = workspace.join(".buffer/pending_sync").join(stream);
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            if !entry.path().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            if let Ok(parsed) = parse_segment_filename(&name) {
-                if let Ok(stem) = format_segment_stem(&parsed) {
-                    stems.insert(stem);
-                }
-            }
-        }
-    }
-    stems
+/// Return true if either `raw` or `processed` still carries an unverified `pending_sync` marker
+/// for `filename` (checked by direct `stat`, without listing directories).
+fn has_pending_sync_marker(workspace: &Path, filename: &str) -> bool {
+    workspace
+        .join(".buffer/pending_sync/raw")
+        .join(filename)
+        .is_file()
+        || workspace
+            .join(".buffer/pending_sync/processed")
+            .join(filename)
+            .is_file()
+}
+
+/// Return complete newline-terminated lines from a journal file, ignoring any trailing
+/// incomplete line without `\n` (crash tolerance per B-7).
+fn complete_journal_lines(content: &str) -> Vec<&str> {
+    let ends_with_nl = content.ends_with('\n');
+    let lines: Vec<&str> = content.lines().collect();
+    let complete_count = if ends_with_nl {
+        lines.len()
+    } else {
+        lines.len().saturating_sub(1)
+    };
+    lines[..complete_count].to_vec()
 }
 
 fn atomic_rewrite_journal_file(path: &Path, lines: &[String]) -> Result<(), String> {
@@ -170,34 +195,6 @@ pub fn list_journal_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Collect all valid `segment` stems currently recorded in the workspace journal.
-///
-/// Ignores a trailing incomplete line without a terminating `\n` (crash tolerance per B-7).
-fn read_existing_journal_segments(workspace: &Path) -> Result<BTreeSet<String>, String> {
-    let mut existing = BTreeSet::new();
-    for path in list_journal_files(workspace)? {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("read journal {}: {e}", path.display()))?;
-        let ends_with_nl = content.ends_with('\n');
-        let lines: Vec<&str> = content.lines().collect();
-        let complete_count = if ends_with_nl {
-            lines.len()
-        } else {
-            lines.len().saturating_sub(1)
-        };
-        for line in &lines[..complete_count] {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = parse_segment_journal_entry(trimmed) {
-                existing.insert(entry.segment);
-            }
-        }
-    }
-    Ok(existing)
-}
-
 fn choose_started_at_matching_stem(started_at_tag: Option<&str>, stem_started_at: &str) -> String {
     if let (Some(tag), Ok(stem_ns)) = (
         started_at_tag,
@@ -212,10 +209,14 @@ fn choose_started_at_matching_stem(started_at_tag: Option<&str>, stem_started_at
     stem_started_at.to_string()
 }
 
-fn probe_promoted_file(
+fn probe_promoted_file_counted(
     path: &Path,
     ext: OutputFormatKind,
+    counts: Option<&JournalOpenCounts>,
 ) -> Result<(SegmentFileEntry, Option<String>), String> {
+    if let Some(c) = counts {
+        c.audio_opens.fetch_add(1, Ordering::Relaxed);
+    }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -265,69 +266,144 @@ fn probe_promoted_file(
     ))
 }
 
-/// Write missing journal lines for promoted segments in `data/raw/` (and paired `data/processed/`)
-/// that lack an entry in `<workspace>/journal/segments-YYYY-MM-DD.jsonl` (crash recovery, B-7).
+/// Complete missing segment journal lines for **one run only**: the run named by the journal's
+/// last valid complete line (D-1).
 ///
-/// Skips any segment that still has an unverified marker in `.buffer/pending_sync/` so the
-/// background A-1 sync checker can repair or quarantine it first and then call
-/// [`reconcile_journal_for_segment`].
-pub fn backfill_missing_journal_entries(workspace: &Path) -> Result<JournalBackfillReport, String> {
-    let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut report = JournalBackfillReport::default();
-    let mut recorded = read_existing_journal_segments(workspace)?;
-    let pending = pending_sync_stems(workspace);
+/// Convenience wrapper around [`complete_last_run_journal_counted`] with no exclusion filter,
+/// stop flag, or open-count seam.
+pub fn complete_last_run_journal(workspace: &Path) -> Result<JournalCompletionReport, String> {
+    complete_last_run_journal_counted(workspace, None, None, None)
+}
 
+/// Complete missing segment journal lines for **one run only**: the run named by the last valid
+/// complete line of the newest daily journal file (D-1).
+///
+/// Bound (D-1):
+/// - Lists `journal/` at most once and opens at most the single newest `segments-*.jsonl` file.
+///   If no journal exists yet or it has no valid prior-run line, returns immediately without
+///   listing `data/raw/`.
+/// - Performs at most one listing of `data/raw/` and compares filenames purely in memory; opens
+///   and hashes **only** the matching candidates (`run_id == last_run_id` and
+///   `sequence > last_sequence`, matching the last line's format and not awaiting `pending_sync`),
+///   plus their paired `data/processed/` file if present.
+/// - Never opens files of another run, sequences `<= last_sequence`, or files in a workspace that
+///   has no journal yet.
+pub fn complete_last_run_journal_counted(
+    workspace: &Path,
+    exclude_run_id: Option<&str>,
+    stop: Option<&AtomicBool>,
+    counts: Option<&JournalOpenCounts>,
+) -> Result<JournalCompletionReport, String> {
+    let mut report = JournalCompletionReport::default();
+
+    // Step 1: Read ONLY the newest daily journal file to find the last valid prior-run line.
+    let last_prior = {
+        let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = counts {
+            c.dir_listings.fetch_add(1, Ordering::Relaxed);
+        }
+        let journal_files = list_journal_files(workspace)?;
+        let Some(newest_journal) = journal_files.last() else {
+            return Ok(report);
+        };
+        if let Some(c) = counts {
+            c.journal_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        let content = fs::read_to_string(newest_journal)
+            .map_err(|e| format!("read journal {}: {e}", newest_journal.display()))?;
+        complete_journal_lines(&content)
+            .into_iter()
+            .rev()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let entry = parse_segment_journal_entry(trimmed).ok()?;
+                if exclude_run_id == Some(entry.run_id.as_str()) {
+                    return None;
+                }
+                let last_ext = parse_segment_filename(&entry.files.raw.name)
+                    .ok()
+                    .and_then(|p| p.extension)?;
+                Some((entry.run_id, entry.sequence, last_ext))
+            })
+            .next()
+    };
+
+    let Some((last_run_id, last_sequence, last_ext)) = last_prior else {
+        return Ok(report);
+    };
+
+    // Step 2: List `data/raw/` ONCE and compare filenames in memory only.
     let raw_dir = workspace.join("data/raw");
     let proc_dir = workspace.join("data/processed");
+    if let Some(c) = counts {
+        c.dir_listings.fetch_add(1, Ordering::Relaxed);
+    }
     let rd = match fs::read_dir(&raw_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
         Err(e) => return Err(format!("read_dir {}: {e}", raw_dir.display())),
     };
 
-    let mut raw_paths: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    raw_paths.sort();
+    type Candidate = (u64, String, PathBuf, ParsedSegmentName, String);
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut seen_stems: BTreeSet<String> = BTreeSet::new();
 
-    for raw_path in raw_paths {
-        let Some(fname) = raw_path.file_name().and_then(|n| n.to_str()) else {
+    for entry in rd.flatten() {
+        let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
         if fname.starts_with('.') {
             continue;
         }
-        let Ok(parsed) = parse_segment_filename(fname) else {
+        let Ok(parsed) = parse_segment_filename(&fname) else {
             continue;
         };
+        if parsed.run_id != last_run_id
+            || parsed.sequence <= last_sequence
+            || parsed.extension != Some(last_ext)
+        {
+            continue;
+        }
         let Ok(stem) = format_segment_stem(&parsed) else {
             continue;
         };
-        let Some(ext) = parsed.extension else {
-            continue;
-        };
-
-        if pending.contains(&stem) {
+        if !seen_stems.insert(stem.clone()) {
             continue;
         }
-        if recorded.contains(&stem) {
-            report.skipped_existing += 1;
+        let path = entry.path();
+        if !path.is_file() {
             continue;
         }
+        if has_pending_sync_marker(workspace, &fname) {
+            continue;
+        }
+        candidates.push((parsed.sequence, fname, path, parsed, stem));
+    }
 
-        let (raw_entry, started_at_tag) = match probe_promoted_file(&raw_path, ext) {
-            Ok(pair) => pair,
-            Err(_) => {
-                report.skipped_unreadable += 1;
-                continue;
-            }
-        };
+    candidates.sort_by_key(|(seq, _, _, _, _)| *seq);
 
-        let proc_path = proc_dir.join(fname);
+    // Step 3: Open, probe, and hash ONLY the matching candidates (never holding `journal_lock`
+    // while hashing so live segment promotion is never blocked).
+    for (_, fname, raw_path, parsed, stem) in candidates {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            break;
+        }
+
+        let (raw_entry, started_at_tag) =
+            match probe_promoted_file_counted(&raw_path, last_ext, counts) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    report.skipped_unreadable += 1;
+                    continue;
+                }
+            };
+
+        let proc_path = proc_dir.join(&fname);
         let processed = if proc_path.is_file() {
-            match probe_promoted_file(&proc_path, ext) {
+            match probe_promoted_file_counted(&proc_path, last_ext, counts) {
                 Ok((entry, _)) => Some(entry),
                 Err(_) => None,
             }
@@ -340,7 +416,7 @@ pub fn backfill_missing_journal_entries(workspace: &Path) -> Result<JournalBackf
 
         let entry = SegmentJournalEntry {
             v: 1,
-            segment: stem.clone(),
+            segment: stem,
             run_id: parsed.run_id,
             sequence: parsed.sequence,
             started_at,
@@ -352,8 +428,7 @@ pub fn backfill_missing_journal_entries(workspace: &Path) -> Result<JournalBackf
             },
         };
 
-        append_journal_entry_unlocked(workspace, &entry)?;
-        recorded.insert(stem);
+        append_journal_entry(workspace, &entry)?;
         report.added += 1;
     }
 
@@ -363,10 +438,8 @@ pub fn backfill_missing_journal_entries(workspace: &Path) -> Result<JournalBackf
 /// Reconcile the segment journal entry for `filename` after the A-1 background pending-sync
 /// checker finishes verifying, repairing in place, or quarantining the segment.
 ///
-/// - Waits if a sibling stream (`raw`/`processed`) still has a `pending_sync` marker for the stem.
-/// - Backfills the line if absent, replaces an outdated pre-repair line atomically if frames/size/
-///   SHA-256 changed after in-place repair, or removes a stale line if an unrepairable `raw` file
-///   was quarantined to `data/recovered/` or deleted as 0-byte.
+/// Opens at most the single daily journal file for `filename`'s UTC date (never scanning all
+/// daily journal files, D-1).
 pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result<(), String> {
     let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(parsed) = parse_segment_filename(filename) else {
@@ -380,7 +453,7 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
     };
 
     // Wait until both streams for this segment have finished pending-sync verification.
-    if pending_sync_stems(workspace).contains(&stem) {
+    if has_pending_sync_marker(workspace, filename) {
         return Ok(());
     }
 
@@ -388,9 +461,11 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
     let proc_path = workspace.join("data/processed").join(filename);
 
     let desired_files_and_ts = if raw_path.is_file() {
-        let (raw_entry, started_at_tag) = probe_promoted_file(&raw_path, ext)?;
+        let (raw_entry, started_at_tag) = probe_promoted_file_counted(&raw_path, ext, None)?;
         let processed = if proc_path.is_file() {
-            probe_promoted_file(&proc_path, ext).ok().map(|(e, _)| e)
+            probe_promoted_file_counted(&proc_path, ext, None)
+                .ok()
+                .map(|(e, _)| e)
         } else {
             None
         };
@@ -407,9 +482,10 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
         None
     };
 
-    // Locate any existing entry for `stem` across daily journal files and update/remove if stale.
+    // Open ONLY the single daily journal file matching `parsed.started_at`'s UTC date.
+    let jpath = journal_file_for_started_at(workspace, &parsed.started_at)?;
     let mut found_existing = false;
-    for jpath in list_journal_files(workspace)? {
+    if jpath.is_file() {
         let content = fs::read_to_string(&jpath)
             .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
         let mut out_lines: Vec<String> = Vec::new();
@@ -433,15 +509,10 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
                                     segment: existing.segment,
                                     run_id: existing.run_id,
                                     sequence: existing.sequence,
-                                    started_at: if parse_rfc3339_utc_to_unix_ns(
-                                        &existing.started_at,
-                                    )
-                                    .is_ok()
-                                    {
-                                        existing.started_at
-                                    } else {
-                                        new_started_at.clone()
-                                    },
+                                    started_at: choose_started_at_matching_stem(
+                                        Some(&existing.started_at),
+                                        new_started_at,
+                                    ),
                                     clock_synced: existing.clock_synced,
                                     frames_lost_before: existing.frames_lost_before,
                                     files: new_files.clone(),
@@ -491,50 +562,57 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
 
 /// Detect audio lost between the end of the previous run's last segment and `new_run_start_ns`.
 ///
-/// Because `contracts/segment-journal` v1 has no inter-run loss field (`frames_lost_before` is
-/// explicitly within a run), the Recorder logs this gap as a structured event (`recorder.inter_run_gap`).
+/// Bound (D-1): lists `journal/` once, reads at most the single newest daily `segments-*.jsonl`
+/// file from the bottom up, and stops at the first valid complete line belonging to another run
+/// (`entry.run_id != new_run_id`). Never reads older daily journal files.
 pub fn detect_inter_run_gap(
     workspace: &Path,
     new_run_start_ns: i128,
     new_run_id: &str,
 ) -> Option<InterRunGap> {
-    let files = list_journal_files(workspace).ok()?;
-    let mut latest: Option<(i128, SegmentJournalEntry)> = None;
+    detect_inter_run_gap_counted(workspace, new_run_start_ns, new_run_id, None)
+}
 
-    for path in files.into_iter().rev() {
-        let Ok(content) = fs::read_to_string(&path) else {
+/// Like [`detect_inter_run_gap`], recording journal directory listings and opens through
+/// `counts` when supplied (D-1 test seam).
+pub fn detect_inter_run_gap_counted(
+    workspace: &Path,
+    new_run_start_ns: i128,
+    new_run_id: &str,
+    counts: Option<&JournalOpenCounts>,
+) -> Option<InterRunGap> {
+    if let Some(c) = counts {
+        c.dir_listings.fetch_add(1, Ordering::Relaxed);
+    }
+    let files = list_journal_files(workspace).ok()?;
+    let newest = files.last()?;
+    if let Some(c) = counts {
+        c.journal_reads.fetch_add(1, Ordering::Relaxed);
+    }
+    let content = fs::read_to_string(newest).ok()?;
+
+    let mut prev_found: Option<(i128, SegmentJournalEntry)> = None;
+    for line in complete_journal_lines(&content).into_iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = parse_segment_journal_entry(trimmed) else {
             continue;
         };
-        for line in content.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(entry) = parse_segment_journal_entry(trimmed) else {
-                continue;
-            };
-            if entry.run_id == new_run_id {
-                continue;
-            }
-            let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(&entry.started_at) else {
-                continue;
-            };
-            let dur_ns = (entry.files.raw.frames as i128 * 1_000_000_000)
-                / (entry.files.raw.sample_rate_hz as i128);
-            let end_ns = start_ns + dur_ns;
-            if latest
-                .as_ref()
-                .is_none_or(|(best_end, _)| end_ns > *best_end)
-            {
-                latest = Some((end_ns, entry));
-            }
+        if entry.run_id == new_run_id {
+            continue;
         }
-        if latest.is_some() {
-            break;
-        }
+        let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(&entry.started_at) else {
+            continue;
+        };
+        let dur_ns = (entry.files.raw.frames as i128 * 1_000_000_000)
+            / (entry.files.raw.sample_rate_hz as i128);
+        prev_found = Some((start_ns + dur_ns, entry));
+        break;
     }
 
-    let (prev_end_ns, prev) = latest?;
+    let (prev_end_ns, prev) = prev_found?;
     if new_run_start_ns > prev_end_ns {
         let lost_s = (new_run_start_ns - prev_end_ns) as f64 / 1_000_000_000.0;
         Some(InterRunGap {
