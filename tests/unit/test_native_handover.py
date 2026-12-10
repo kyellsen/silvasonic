@@ -3255,3 +3255,63 @@ class TestNativeHandover:
             assert by_name_fwd[failing_check]["ok"] is False
         finally:
             h.close()
+
+    def test_r6_f6_handover_sqlite_isolated_and_named_alsa_card_resolution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review-6 F-6: handover query_sqlite_ro uses -I and resolves named ALSA CARD= strings."""
+        # 1. query_sqlite_ro passes -I to isolated Python when delegating as db_user.
+        db_path = tmp_path / "station.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE t (x INT)")
+        conn.commit()
+        conn.close()
+        captured_cmds: list[list[str]] = []
+
+        def _spy_runner(
+            _uid: int, _user: str, cmd: list[str], stdin_data: str
+        ) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(list(cmd))
+            return subprocess.run(
+                cmd, input=stdin_data, capture_output=True, text=True, check=False
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(handover.os, "geteuid", lambda: 0)
+            handover.query_sqlite_ro(db_path, [{"sql": "SELECT 1"}], runner=_spy_runner)
+        assert captured_cmds and "-I" in captured_cmds[0], captured_cmds
+
+        # 2. Named ALSA devices (CARD=<id>,DEV=<n> and positional) resolve /proc/asound/<id>/...
+        root = tmp_path / "root"
+        status_named = root / "proc" / "asound" / "UltraMic384K" / "pcm0c" / "sub0" / "status"
+        status_named.parent.mkdir(parents=True)
+        status_named.write_text("closed\n", encoding="utf-8")
+
+        status_sub = root / "proc" / "asound" / "UltraMic384K" / "pcm1c" / "sub2" / "status"
+        status_sub.parent.mkdir(parents=True)
+        status_sub.write_text("closed\n", encoding="utf-8")
+
+        status_num = root / "proc" / "asound" / "card2" / "pcm0c" / "sub0" / "status"
+        status_num.parent.mkdir(parents=True)
+        status_num.write_text("closed\n", encoding="utf-8")
+
+        for dev_str, expected in (
+            ("hw:CARD=UltraMic384K,DEV=0", status_named),
+            ("plughw:CARD=UltraMic384K,DEV=1,SUBDEV=2", status_sub),
+            ("hw:CARD=2,DEV=0", status_num),
+            ("hw:UltraMic384K,0", status_named),
+            ("sysdefault:CARD=UltraMic384K", status_named),
+        ):
+            cfg = {"kind": "alsa", "alsa_device": dev_str}
+            paths = handover._resolve_alsa_status_paths(root, cfg)
+            assert paths == [expected], f"{dev_str} -> {paths}"
+            closed, msg = handover._alsa_device_is_closed(root, cfg)
+            assert closed is True, f"{dev_str}: {msg}"
+
+        # Traversal attempts in CARD= must never resolve.
+        assert (
+            handover._resolve_alsa_status_paths(
+                root, {"kind": "alsa", "alsa_device": "hw:CARD=../etc,DEV=0"}
+            )
+            == []
+        )
