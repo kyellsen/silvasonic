@@ -579,7 +579,10 @@ impl StreamWriter {
             OutputFormat::Flac => {
                 let seq_str = self.seq.to_string();
                 let synced_str = if synced { "true" } else { "false" };
-                let recorder_tag = format!("silvasonic-recorder/{}", env!("CARGO_PKG_VERSION"));
+                let recorder_tag = format!(
+                    "silvasonic-recorder/{}",
+                    crate::version::effective_version()
+                );
                 let tags = [
                     ("SILVASONIC_RECORDER", recorder_tag.as_str()),
                     ("SILVASONIC_STREAM", self.stream_name),
