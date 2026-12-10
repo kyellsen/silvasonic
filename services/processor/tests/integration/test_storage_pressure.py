@@ -24,7 +24,8 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.schema import ensure_schema
+from silvasonic.core.database.session import apply_station_pragmas, create_station_engine
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor import indexer, janitor
@@ -53,6 +54,17 @@ def _name(seq: int) -> str:
     return f"{started.strftime('%Y-%m-%dT%H-%M-%SZ')}_10s_1a2b3c4d_{seq:08d}.wav"
 
 
+def _create_empty_files(directory: Path, names: list[str]) -> None:
+    """Create empty files in ``directory`` via ``dir_fd`` (avoids per-file path lookups/utime)."""
+    flags = os.O_CREAT | os.O_WRONLY
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        for name in names:
+            os.close(os.open(name, flags, 0o666, dir_fd=dir_fd))
+    finally:
+        os.close(dir_fd)
+
+
 def _seed_station(
     recordings_dir: Path, station_db: Path, segments: int, *, uploaded: int = 0
 ) -> None:
@@ -66,8 +78,7 @@ def _seed_station(
     names = [_name(seq) for seq in range(segments)]
     for stream in ("raw", "processed"):
         directory = data / stream
-        for name in names:
-            (directory / name).touch()
+        _create_empty_files(directory, names)
         os.utime(directory, ns=(OLD_NS, OLD_NS))
 
     microphone_id = uuid.uuid4().hex
@@ -102,6 +113,22 @@ def _seed_station(
         con.close()
 
 
+def _init_station_db_sync(db_path: Path) -> None:
+    """Create the station SQLite schema synchronously (for class-scoped fixtures)."""
+    con = sqlite3.connect(db_path, timeout=5)
+    try:
+        con.isolation_level = None
+        cursor = con.cursor()
+        try:
+            apply_station_pragmas(cursor, foreign_keys=False)
+            ensure_schema(con)
+            cursor.execute("PRAGMA foreign_keys = ON")
+        finally:
+            cursor.close()
+    finally:
+        con.close()
+
+
 @pytest.fixture
 async def engine(station_db: Path) -> AsyncIterator[AsyncEngine]:
     """Provide an engine on the shared station database (creates the schema)."""
@@ -123,27 +150,50 @@ class _Statements:
         self.count += 1
 
 
+@pytest.fixture(scope="class")
+def full_disk_30k(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Seed one 30,000-segment workspace and private SQLite DB shared across cases."""
+    root = tmp_path_factory.mktemp("full-disk-30k")
+    recordings_dir = root / "recordings"
+    db_path = root / "silvasonic.db"
+    _init_station_db_sync(db_path)
+    _seed_station(recordings_dir, db_path, SEGMENTS)
+    return recordings_dir, db_path
+
+
+@pytest.fixture
+async def full_disk_engine(
+    full_disk_30k: tuple[Path, Path],
+) -> AsyncIterator[AsyncEngine]:
+    """Provide a function-scoped AsyncEngine bound to the shared 30k-segment DB."""
+    _, db_path = full_disk_30k
+    eng = create_station_engine(db_path)
+    async with eng.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+    yield eng
+    await eng.dispose()
+
+
 class TestIndexerOnAFullDisk:
     """An Indexer cycle costs what is new, not what the disk retains."""
 
     async def test_idle_cycle_lists_nothing_and_queries_nothing(
         self,
-        engine: AsyncEngine,
-        station_db: Path,
-        tmp_path: Path,
+        full_disk_30k: tuple[Path, Path],
+        full_disk_engine: AsyncEngine,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With 30,000 segments on disk an idle cycle lists nothing and asks nothing."""
-        _seed_station(tmp_path, station_db, SEGMENTS)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+        recordings_dir, _ = full_disk_30k
+        factory = async_sessionmaker(full_disk_engine, expire_on_commit=False)
         state = indexer.IndexerState()
 
         # The first cycle after a start meets every file once
         async with factory() as session:
-            first = await indexer.index_recordings(session, tmp_path, state=state)
+            first = await indexer.index_recordings(session, recordings_dir, state=state)
         assert (first.new, first.skipped, first.errors) == (0, SEGMENTS, 0)
 
-        statements = _Statements(engine)
+        statements = _Statements(full_disk_engine)
         listings = state.listings
         listed: list[str] = []
         real_listdir = os.listdir
@@ -152,7 +202,7 @@ class TestIndexerOnAFullDisk:
         )
         started = time.perf_counter()
         async with factory() as session:
-            idle = await indexer.index_recordings(session, tmp_path, state=state)
+            idle = await indexer.index_recordings(session, recordings_dir, state=state)
         elapsed = time.perf_counter() - started
 
         assert (idle.new, idle.skipped, idle.errors) == (0, 0, 0)
@@ -164,31 +214,47 @@ class TestIndexerOnAFullDisk:
         assert elapsed < 1.0, f"idle cycle took {elapsed:.3f} s"
 
     async def test_new_segment_costs_one_listing_and_one_lookup(
-        self, engine: AsyncEngine, station_db: Path, tmp_path: Path
+        self,
+        full_disk_30k: tuple[Path, Path],
+        full_disk_engine: AsyncEngine,
     ) -> None:
         """A promoted segment is found by listing its directory once."""
-        _seed_station(tmp_path, station_db, SEGMENTS)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+        recordings_dir, _ = full_disk_30k
+        factory = async_sessionmaker(full_disk_engine, expire_on_commit=False)
         state = indexer.IndexerState()
         async with factory() as session:
-            await indexer.index_recordings(session, tmp_path, state=state)
+            await indexer.index_recordings(session, recordings_dir, state=state)
 
         name = _name(SEGMENTS)
-        processed = tmp_path / WORKSPACE / "data" / "processed"
-        _write_wav(processed / name)
-        _write_wav(tmp_path / WORKSPACE / "data" / "raw" / name)
-        listings = state.listings
-        statements = _Statements(engine)
-        async with factory() as session:
-            result = await indexer.index_recordings(session, tmp_path, state=state)
+        processed_dir = recordings_dir / WORKSPACE / "data" / "processed"
+        raw_dir = recordings_dir / WORKSPACE / "data" / "raw"
+        processed_file = processed_dir / name
+        raw_file = raw_dir / name
+        try:
+            _write_wav(processed_file)
+            _write_wav(raw_file)
+            listings = state.listings
+            statements = _Statements(full_disk_engine)
+            async with factory() as session:
+                result = await indexer.index_recordings(session, recordings_dir, state=state)
 
-        assert (result.new, result.skipped, result.errors) == (1, 0, 0)
-        assert state.listings == listings + 2  # both stream directories changed
-        # existence check, microphone lookup, insert, and their transactions
-        assert statements.count <= 8
-        async with factory() as session:
-            rows = await session.execute(text("SELECT COUNT(*) FROM recordings"))
-            assert rows.scalar() == SEGMENTS + 1
+            assert (result.new, result.skipped, result.errors) == (1, 0, 0)
+            assert state.listings == listings + 2  # both stream directories changed
+            # existence check, microphone lookup, insert, and their transactions
+            assert statements.count <= 8
+            async with factory() as session:
+                rows = await session.execute(text("SELECT COUNT(*) FROM recordings"))
+                assert rows.scalar() == SEGMENTS + 1
+        finally:
+            processed_file.unlink(missing_ok=True)
+            raw_file.unlink(missing_ok=True)
+            os.utime(processed_dir, ns=(OLD_NS, OLD_NS))
+            os.utime(raw_dir, ns=(OLD_NS, OLD_NS))
+            async with full_disk_engine.begin() as connection:
+                await connection.execute(
+                    text("DELETE FROM recordings WHERE raw_path = :raw_path"),
+                    {"raw_path": f"{WORKSPACE}/data/raw/{name}"},
+                )
 
 
 class _FakeDisk:
