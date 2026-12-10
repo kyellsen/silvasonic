@@ -5037,8 +5037,7 @@ fn l2_failed_sync_file_is_not_synced_again_after_replug_in_same_process() {
     write_atomic_json(&cfg_path, &cfg);
     wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
         d.recorder.as_ref().is_some_and(|r| {
-            r.state == RecorderState::Recording
-                && r.segments_promoted >= promoted_before_restore + 1
+            r.state == RecorderState::Recording && r.segments_promoted > promoted_before_restore
         })
     });
     thread::sleep(Duration::from_millis(400));

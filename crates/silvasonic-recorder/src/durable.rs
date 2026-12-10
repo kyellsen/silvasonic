@@ -13,7 +13,7 @@
 //! - Orphan rescue at the next start is the one way leftover files in `.buffer/`
 //!   reach `data/`; files and scratch files of the active `run_id` are never touched.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -987,6 +987,37 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+/// Process-wide set of `.buffer/<stream>/*.part.*` paths whose `fsync` failed in this
+/// process (R5, L2).
+///
+/// A file whose `fsync` returned an error stays in `.buffer/` and must never be synced again
+/// in the same process (even after a device replug or config remove/restore); only a fresh
+/// process start rescues and promotes it.
+#[derive(Debug, Default)]
+pub struct FailedSyncSet {
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+impl FailedSyncSet {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn record(&self, path: PathBuf) {
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path);
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(path)
+    }
+}
+
 /// Like [`rescue_orphans_with_duration`], identifying orphans against `active_run_id`
 /// so files and scratch copies belonging to the running run are never touched (R4).
 pub fn rescue_orphans_for_run(
@@ -997,6 +1028,7 @@ pub fn rescue_orphans_for_run(
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
+        None,
         None,
         configured_segment_duration_s,
         None,
@@ -1038,6 +1070,30 @@ pub fn rescue_orphans_for_active_runs_stoppable(
         workspace,
         active_run_id,
         Some(active_runs),
+        None,
+        configured_segment_duration_s,
+        stop,
+        &open_file_reader,
+        &crate::clock::is_clock_synced,
+        &fsync_path,
+    )
+}
+
+/// Like [`rescue_orphans_for_active_runs_stoppable`], also skipping any `.buffer/` file whose
+/// `fsync` already failed in this process (R5, L2).
+pub fn rescue_orphans_for_active_runs_with_failed(
+    workspace: &Path,
+    active_run_id: Option<&str>,
+    active_runs: &ActiveRunSet,
+    failed_syncs: &FailedSyncSet,
+    configured_segment_duration_s: Option<u32>,
+    stop: Option<&AtomicBool>,
+) -> RescueOutcome {
+    rescue_orphans_with_hooks(
+        workspace,
+        active_run_id,
+        Some(active_runs),
+        Some(failed_syncs),
         configured_segment_duration_s,
         stop,
         &open_file_reader,
@@ -1057,6 +1113,7 @@ pub fn rescue_orphans_with_sync_fn(
         workspace,
         active_run_id,
         None,
+        None,
         configured_segment_duration_s,
         None,
         &open_file_reader,
@@ -1074,6 +1131,7 @@ pub(crate) fn rescue_orphans_with_opener(
 ) -> RescueReport {
     rescue_orphans_with_hooks(
         workspace,
+        None,
         None,
         None,
         configured_segment_duration_s,
@@ -1098,6 +1156,7 @@ fn rescue_orphans_with_hooks(
     workspace: &Path,
     active_run_id: Option<&str>,
     active_runs: Option<&ActiveRunSet>,
+    failed_syncs: Option<&FailedSyncSet>,
     configured_segment_duration_s: Option<u32>,
     stop: Option<&AtomicBool>,
     open_reader: &ReaderOpener,
@@ -1176,6 +1235,9 @@ fn rescue_orphans_with_hooks(
                 continue;
             };
             if file_name.ends_with(".collision") {
+                continue;
+            }
+            if failed_syncs.is_some_and(|fs_set| fs_set.contains(&path)) {
                 continue;
             }
             if parse_buffer_run_seq(&file_name)
@@ -1577,6 +1639,7 @@ pub enum MoverEvent {
     },
     SyncFailed {
         seq: u64,
+        src: PathBuf,
         final_name: String,
         directory: bool,
         error: String,
@@ -1951,6 +2014,7 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
         );
         return MoverEvent::SyncFailed {
             seq: req.seq,
+            src: req.src,
             final_name: req.final_name,
             directory: false,
             error: err,
@@ -1994,6 +2058,7 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
         );
         return MoverEvent::SyncFailed {
             seq: req.seq,
+            src: req.src,
             final_name: req.final_name,
             directory: true,
             error: err,
@@ -2642,6 +2707,7 @@ mod tests {
             tmp.path(),
             None,
             None,
+            None,
             Some(10),
             None,
             &open_file_reader,
@@ -2694,6 +2760,7 @@ mod tests {
         let simulated_unsynced_host = || false;
         rescue_orphans_with_hooks(
             tmp2.path(),
+            None,
             None,
             None,
             Some(10),
@@ -3166,6 +3233,7 @@ mod tests {
                 tmp.path(),
                 None,
                 None,
+                None,
                 Some(1),
                 None,
                 &open_file_reader,
@@ -3207,6 +3275,7 @@ mod tests {
 
             let report = rescue_orphans_with_hooks(
                 tmp.path(),
+                None,
                 None,
                 None,
                 Some(1),
