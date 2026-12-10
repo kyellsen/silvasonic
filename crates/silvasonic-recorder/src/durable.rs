@@ -2080,7 +2080,10 @@ struct MoverShared {
 /// - Never spawns unbounded threads on a stalled SD card.
 /// - Always completes `fs::rename(src, dst)` on the caller thread before returning `Ok`
 ///   (zero phantom promotions).
-/// - Never aborts recording when `fsync(file)` or `fsync(dir)` fails or times out.
+/// - Never aborts recording when `fsync(file)` or `fsync(dir)` fails or times out,
+///   as long as the pending-sync marker can be created (C-2). If marker creation also
+///   fails (e.g. `ENOSPC`/`EROFS`), `promote()` returns `Err` within its sync budget and
+///   leaves the segment intact in `.buffer/` so no unsynced file reaches `data/` unmarked (L-5, F1).
 pub struct DurableMover {
     shared: Arc<MoverShared>,
     timeout: Duration,
@@ -2265,9 +2268,10 @@ impl DurableMover {
         // C-2: If data sync did not complete successfully before rename (timeout or error),
         // create the pending_sync marker BEFORE `rename`. The helper thread removes it ONLY
         // after both destination file fsync and destination dir fsync succeed.
-        // L-5: If marker creation fails, never promote an unsynced file unmarked — keep it
-        // in `.buffer/` until file sync finishes, or return Err if sync fails.
-        let mut waited_for_unmarked_sync = false;
+        // L-5 / F1: If marker creation fails, never promote an unsynced file unmarked and
+        // never enter an unbounded wait on a stalled helper (which would overflow the ring
+        // and deadlock `writer_handle.join()`). Leave `src` intact in `.buffer/` and fail
+        // promptly within the sync budget.
         let mut rename_guard: Option<InFlightRenameGuard> = None;
         let marker = if !(file_done_before_rename && file_ok_before_rename) {
             let m = marker_path_for_promotion(data_dir, final_name);
@@ -2282,26 +2286,13 @@ impl DurableMover {
                     }
                     Err(err) => {
                         drop(guard);
-                        let file_ok_after_wait = if file_done_before_rename {
-                            file_ok_before_rename
-                        } else {
-                            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while !js.file_done {
-                                js = job.cv.wait(js).unwrap_or_else(|e| e.into_inner());
-                            }
-                            js.file_ok
-                        };
-                        if !file_ok_after_wait {
-                            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                            js.rename_failed = true;
-                            js.renamed = true;
-                            job.cv.notify_all();
-                            return Err(format!(
-                                "cannot promote unsynced {final_name} without pending_sync marker: {err}"
-                            ));
-                        }
-                        waited_for_unmarked_sync = true;
-                        None
+                        let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                        js.rename_failed = true;
+                        js.renamed = true;
+                        job.cv.notify_all();
+                        return Err(format!(
+                            "cannot promote unsynced {final_name} without pending_sync marker: {err}"
+                        ));
                     }
                 }
             } else {
@@ -2334,14 +2325,10 @@ impl DurableMover {
             job.cv.notify_all();
         }
 
-        // 3. Wait remaining budget for fsync(dir) (or full completion when unmarked fallback waited)
+        // 3. Wait remaining budget for fsync(dir)
         let (dir_done, file_ok, dir_ok) = {
             let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
             while !js.dir_done {
-                if waited_for_unmarked_sync {
-                    js = job.cv.wait(js).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
@@ -4321,13 +4308,13 @@ mod tests {
             );
         }
 
-        // Scenario C: Slow sync exceeds budget + marker creation fails -> segment MUST stay
-        // in `.buffer/` until file sync finishes, and only enter `data/` once synced.
+        // Scenario C: Slow sync exceeds budget + marker creation fails -> promotion MUST
+        // fail within the sync budget (never waiting unboundedly, F1) and leave the unsynced
+        // segment intact in `.buffer/` instead of promoting it unmarked to `data/`.
         {
-            let dst_seen_before_sync_done = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&dst_seen_before_sync_done);
             let name2 = "2026-12-10T10-00-20Z_10s_1a2b3c4d_00000002.flac";
-            let expected_dst = data_raw.join(name2);
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_bg = Arc::clone(&gate);
 
             let mover = DurableMover::with_sync_fn(
                 "raw",
@@ -4335,9 +4322,10 @@ mod tests {
                 4,
                 Arc::new(move |_p, is_dir| {
                     if !is_dir {
-                        thread::sleep(Duration::from_millis(80));
-                        if expected_dst.exists() {
-                            flag.store(true, Ordering::SeqCst);
+                        let (m, cv) = &*gate_bg;
+                        let mut released = m.lock().unwrap();
+                        while !*released {
+                            released = cv.wait(released).unwrap();
                         }
                     }
                     Ok(())
@@ -4345,16 +4333,26 @@ mod tests {
             );
             let src = buf_raw.join("1a2b3c4d_00000002.part.flac");
             fs::write(&src, b"seg2-payload").unwrap();
-            let out = mover
-                .promote(&src, &data_raw, name2)
-                .expect("promotion must succeed once file sync finishes");
+            let started = Instant::now();
+            let res = mover.promote(&src, &data_raw, name2);
             assert!(
-                !dst_seen_before_sync_done.load(Ordering::SeqCst),
-                "segment must stay in .buffer/ until sync finishes when marker creation fails"
+                res.is_err(),
+                "stalled fsync with failed marker creation must return Err boundedly (F1)"
             );
-            assert!(out.final_path.is_file());
-            assert!(out.durable);
-            assert!(!src.exists());
+            assert!(
+                started.elapsed() < Duration::from_millis(250),
+                "promote must not wait unboundedly on stalled sync"
+            );
+            assert_eq!(fs::read(&src).unwrap(), b"seg2-payload");
+            assert!(
+                !data_raw.join(name2).exists(),
+                "unsynced file must NEVER reach data/raw without a marker"
+            );
+
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+            assert!(mover.wait_idle(Duration::from_secs(2)));
         }
     }
 
