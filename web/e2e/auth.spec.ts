@@ -287,8 +287,18 @@ test("account security manages password, active sessions, and API tokens", async
   await page.goto("/account");
   await expect(page.getByTestId("session-row")).toHaveCount(2);
 
-  // Revoke secondary session
+  // Revoke secondary session asks first with ConfirmDialog; cancelling leaves it intact.
   await page.getByTestId("session-row").nth(1).getByTestId("session-revoke").click();
+  const sessionDialog = page.getByTestId("confirm");
+  await expect(sessionDialog).toBeVisible();
+  await sessionDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(sessionDialog).toHaveCount(0);
+  await expect(page.getByTestId("session-row")).toHaveCount(2);
+
+  await page.getByTestId("session-row").nth(1).getByTestId("session-revoke").click();
+  await expect(sessionDialog).toBeVisible();
+  await expect(sessionDialog.getByTestId("confirm-action")).toBeEnabled();
+  await sessionDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("session-row")).toHaveCount(1);
 
   // Change password
@@ -307,8 +317,18 @@ test("account security manages password, active sessions, and API tokens", async
   );
   await expect(page.getByTestId("token-row")).toHaveCount(1);
 
-  // Revoke token
+  // Revoke station API token asks first with ConfirmDialog; cancelling leaves it intact.
   await page.getByTestId("token-revoke").click();
+  const tokenDialog = page.getByTestId("confirm");
+  await expect(tokenDialog).toBeVisible();
+  await tokenDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(tokenDialog).toHaveCount(0);
+  await expect(page.getByTestId("token-row")).toHaveCount(1);
+
+  await page.getByTestId("token-revoke").click();
+  await expect(tokenDialog).toBeVisible();
+  await expect(tokenDialog.getByTestId("confirm-action")).toBeEnabled();
+  await tokenDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("tokens-none")).toBeVisible();
 });
 
