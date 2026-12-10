@@ -588,3 +588,65 @@ class TestPasswordChangeAndResetAtomicity:
             )
             assert len(audits) == 1
             assert audits[0].target_id == str(target.id)
+
+    async def test_reset_password_refuses_non_admin_or_token_actor(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """reset_user_password enforces admin interactive-session authorization itself (F4)."""
+        _, _, writers = db_pair
+        target = await _add_user(writers, username="target-adm", password="old-target-pass-1234")
+        old_hash = target.password_hash
+
+        viewer_session = Principal(
+            kind="session",
+            role="viewer",
+            owner_type="user",
+            user_id=target.id,
+            username="viewer1",
+        )
+        admin_token = Principal(
+            kind="token",
+            role="admin",
+            owner_type="user",
+            user_id=target.id,
+            username="target-adm",
+            token_name="script",
+            scopes=None,
+        )
+        admin_ro_token = Principal(
+            kind="token",
+            role="admin",
+            owner_type="user",
+            user_id=target.id,
+            username="target-adm",
+            token_name="ro-script",
+            scopes=("read",),
+        )
+
+        with pytest.raises(ApiError) as viewer_exc:
+            await reset_user_password(
+                writers,
+                user_id=target.id,
+                new_password="unauthorized-reset-pass-1234",
+                actor=viewer_session,
+                now=T0,
+            )
+        assert viewer_exc.value.status == 403
+        assert viewer_exc.value.code == "forbidden"
+
+        for tok_actor in (admin_token, admin_ro_token):
+            with pytest.raises(ApiError) as tok_exc:
+                await reset_user_password(
+                    writers,
+                    user_id=target.id,
+                    new_password="unauthorized-reset-pass-1234",
+                    actor=tok_actor,
+                    now=T0,
+                )
+            assert tok_exc.value.status == 403
+            assert tok_exc.value.code == "session_required"
+
+        async with writers() as db:
+            refreshed = await db.get(User, target.id)
+            assert refreshed is not None
+            assert refreshed.password_hash == old_hash
