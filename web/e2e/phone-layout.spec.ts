@@ -767,66 +767,111 @@ test.describe("phone layout invariants (de)", () => {
   });
 
   test("T-5: console station card microphone names get at least 60% of the row or their own line on phones", async ({
-    page,
+    browser,
   }, testInfo) => {
     test.skip(!onPhone(testInfo.project.name), "phone console card layout check");
-    await playBack(page, fleet);
-    await page.goto("/stations");
-    await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+    const baseMic = silentStation.report.microphones?.[0] ?? recorded.microphones.items[0];
+    if (!baseMic) throw new Error("recorded fixtures hold no microphone");
+    const longSilentStation = {
+      ...silentStation,
+      report: {
+        ...silentStation.report,
+        microphones: [
+          ...(silentStation.report.microphones ?? []),
+          {
+            ...baseMic,
+            id: "mic-long-failed",
+            name: "UltraMic384K_EVO 16bit r0",
+            recording: {
+              state: "failed" as const,
+              last_segment_at: silentStation.silent_since ?? silentStation.last_report_at,
+              failure_reason: "device_busy",
+            },
+          },
+        ],
+      },
+    };
+    const stationsWithLongStatus = {
+      ...fleet,
+      "/stations": { items: [healthy, longSilentStation], next_cursor: null },
+    };
 
     const violations: string[] = [];
     const viewports = [
       ...PHONE_WIDTHS.map((width) => ({ width, height: 844 })),
+      { width: 600, height: 360 },
+      { width: 667, height: 375 },
+      { width: 740, height: 360 },
       { width: 768, height: 1024 },
       { width: 844, height: 390 },
       { width: 915, height: 412 },
       { width: 1024, height: 768 },
     ];
-    for (const vp of viewports) {
-      await page.setViewportSize(vp);
-      await settleLayout(page);
 
-      const rows = await page.evaluate(() => {
-        const items = [
-          ...document.querySelectorAll<HTMLLIElement>(
-            '[data-testid="fleet-station-microphones"] li',
-          ),
-        ];
-        return items.map((li) => {
-          const rowRect = li.getBoundingClientRect();
-          const nameEl = li.querySelector<HTMLElement>(".truncate");
-          const statusEl = li.lastElementChild as HTMLElement | null;
-          if (!nameEl || !statusEl) return null;
-          const nameRect = nameEl.getBoundingClientRect();
-          const statusRect = statusEl.getBoundingClientRect();
-          const wrapped = statusRect.top >= nameRect.bottom - 1;
-          const gapPx = Number.parseFloat(getComputedStyle(li).columnGap) || 0;
-          const roomW = wrapped
-            ? rowRect.width - (nameRect.left - rowRect.left)
-            : Math.max(0, statusRect.left - nameRect.left - gapPx);
-          const share = rowRect.width > 0 ? roomW / rowRect.width : 0;
-          const truncated = nameEl.scrollWidth > nameEl.clientWidth + 1;
-          return {
-            name: (nameEl.textContent ?? "").trim(),
-            rowW: Math.round(rowRect.width),
-            roomW: Math.round(roomW),
-            share: Math.round(share * 100),
-            wrapped,
-            truncated,
-          };
-        });
+    for (const locale of ["de-DE", "en-US"] as const) {
+      const context = await browser.newContext({
+        viewport: { width: 360, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        locale,
+        timezoneId: "Europe/Berlin",
+        baseURL: testInfo.project.use.baseURL,
       });
+      const page = await context.newPage();
+      try {
+        await playBack(page, stationsWithLongStatus);
+        await page.goto("/stations");
+        await expect(page.getByTestId("fleet-station")).toHaveCount(2);
 
-      expect(rows.length).toBeGreaterThan(0);
-      for (const row of rows) {
-        if (!row) continue;
-        // Readable means either status wrapped onto its own line below (so name has the full row)
-        // or the name text itself keeps >= 60% of the row width without being crushed.
-        if (!row.wrapped && row.share < 60) {
-          violations.push(
-            `@ ${vp.width}x${vp.height} "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
-          );
+        for (const vp of viewports) {
+          await page.setViewportSize(vp);
+          await settleLayout(page);
+
+          const rows = await page.evaluate(() => {
+            const items = [
+              ...document.querySelectorAll<HTMLLIElement>(
+                '[data-testid="fleet-station-microphones"] li',
+              ),
+            ];
+            return items.map((li) => {
+              const rowRect = li.getBoundingClientRect();
+              const nameEl = li.querySelector<HTMLElement>(".truncate");
+              const statusEl = li.lastElementChild as HTMLElement | null;
+              if (!nameEl || !statusEl) return null;
+              const nameRect = nameEl.getBoundingClientRect();
+              const statusRect = statusEl.getBoundingClientRect();
+              const wrapped = statusRect.top >= nameRect.bottom - 1;
+              const gapPx = Number.parseFloat(getComputedStyle(li).columnGap) || 0;
+              const roomW = wrapped
+                ? rowRect.width - (nameRect.left - rowRect.left)
+                : Math.max(0, statusRect.left - nameRect.left - gapPx);
+              const share = rowRect.width > 0 ? roomW / rowRect.width : 0;
+              const truncated = nameEl.scrollWidth > nameEl.clientWidth + 1;
+              return {
+                name: (nameEl.textContent ?? "").trim(),
+                rowW: Math.round(rowRect.width),
+                roomW: Math.round(roomW),
+                share: Math.round(share * 1000) / 10,
+                wrapped,
+                truncated,
+              };
+            });
+          });
+
+          expect(rows.length).toBeGreaterThanOrEqual(4);
+          for (const row of rows) {
+            if (!row) continue;
+            // Readable means either status wrapped onto its own line below (so name has the full row)
+            // or the name text itself keeps >= 60% of the row width without being crushed.
+            if (!row.wrapped && row.share < 60) {
+              violations.push(
+                `${locale} @ ${vp.width}x${vp.height} "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
+              );
+            }
+          }
         }
+      } finally {
+        await context.close();
       }
     }
 
