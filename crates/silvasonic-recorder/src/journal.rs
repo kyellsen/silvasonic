@@ -410,18 +410,17 @@ fn read_daily_journal_segments(
 type PriorRunTail = (String, u64, OutputFormatKind);
 
 /// Scan a single daily journal file from the bottom up for the last valid complete line whose
-/// `run_id` differs from `exclude_run_id`. Returns `(found_prior, saw_excluded_run)`.
+/// `run_id` differs from `exclude_run_id`.
 fn scan_last_prior_run(
     jpath: &Path,
     exclude_run_id: Option<&str>,
     counts: Option<&JournalOpenCounts>,
-) -> Result<(Option<PriorRunTail>, bool), String> {
+) -> Result<Option<PriorRunTail>, String> {
     if let Some(c) = counts {
         c.record_journal_read();
     }
     let content =
         fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-    let mut saw_excluded = false;
     for line in complete_journal_lines(&content).into_iter().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -431,17 +430,16 @@ fn scan_last_prior_run(
             continue;
         };
         if exclude_run_id == Some(entry.run_id.as_str()) {
-            saw_excluded = true;
             continue;
         }
         if let Some(last_ext) = parse_segment_filename(&entry.files.raw.name)
             .ok()
             .and_then(|p| p.extension)
         {
-            return Ok((Some((entry.run_id, entry.sequence, last_ext)), saw_excluded));
+            return Ok(Some((entry.run_id, entry.sequence, last_ext)));
         }
     }
-    Ok((None, saw_excluded))
+    Ok(None)
 }
 
 /// Complete missing segment journal lines for **one run only**: the run named by the journal's
@@ -458,9 +456,10 @@ pub fn complete_last_run_journal(workspace: &Path) -> Result<JournalCompletionRe
 ///
 /// Bound (D-1):
 /// - Lists `journal/` at most once and opens the newest `segments-*.jsonl` file (plus at most
-///   the single immediately preceding daily file if the newest file contains only `exclude_run_id`
-///   lines after a UTC midnight rollover). Never reads older daily journal files. If no journal
-///   exists yet or it has no valid prior-run line, returns immediately without listing `data/raw/`.
+///   the single immediately preceding daily file if the newest file holds no complete prior-run
+///   line, e.g. after a UTC midnight rollover or a crash mid-write of its first line). Never reads
+///   older daily journal files. If no journal exists yet or neither file has a valid prior-run
+///   line, returns immediately without listing `data/raw/`.
 /// - Performs at most one listing of `data/raw/` and compares filenames purely in memory; opens
 ///   and hashes **only** the matching candidates (`run_id == last_run_id` and
 ///   `sequence > last_sequence`, matching the last line's format and not awaiting `pending_sync`),
@@ -476,7 +475,7 @@ pub fn complete_last_run_journal_counted(
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
-    // file if `exclude_run_id` already rolled into a fresh UTC day) to find the last prior run.
+    // file if the newest file holds no complete prior-run line) to find the last prior run.
     let (mut last_seen_epoch, last_prior) = {
         let epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
         let epoch = workspace_epoch(&epochs, workspace);
@@ -487,11 +486,10 @@ pub fn complete_last_run_journal_counted(
         let Some(newest_journal) = journal_files.last() else {
             return Ok(report);
         };
-        let (mut found, saw_excluded) =
-            scan_last_prior_run(newest_journal, exclude_run_id, counts)?;
-        if found.is_none() && saw_excluded && journal_files.len() >= 2 {
+        let mut found = scan_last_prior_run(newest_journal, exclude_run_id, counts)?;
+        if found.is_none() && journal_files.len() >= 2 {
             let prev_journal = &journal_files[journal_files.len() - 2];
-            found = scan_last_prior_run(prev_journal, exclude_run_id, counts)?.0;
+            found = scan_last_prior_run(prev_journal, exclude_run_id, counts)?;
         }
         (epoch, found)
     };
@@ -766,9 +764,10 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
 
 /// Detect audio lost between the end of the previous run's last segment and `new_run_start_ns`.
 ///
-/// Bound (D-1): lists `journal/` once, reads at most the single newest daily `segments-*.jsonl`
-/// file from the bottom up, and stops at the first valid complete line belonging to another run
-/// (`entry.run_id != new_run_id`). Never reads older daily journal files.
+/// Bound (D-1): lists `journal/` once, reads the newest daily `segments-*.jsonl` file from the
+/// bottom up (plus at most the single immediately preceding daily file if the newest holds no
+/// complete line from another run), and stops at the first valid complete line belonging to
+/// another run (`entry.run_id != new_run_id`). Never reads older daily journal files.
 pub fn detect_inter_run_gap(
     workspace: &Path,
     new_run_start_ns: i128,
@@ -777,25 +776,15 @@ pub fn detect_inter_run_gap(
     detect_inter_run_gap_counted(workspace, new_run_start_ns, new_run_id, None)
 }
 
-/// Like [`detect_inter_run_gap`], recording journal directory listings and opens through
-/// `counts` when supplied (D-1 test seam).
-pub fn detect_inter_run_gap_counted(
-    workspace: &Path,
-    new_run_start_ns: i128,
+fn scan_last_prior_entry(
+    jpath: &Path,
     new_run_id: &str,
     counts: Option<&JournalOpenCounts>,
-) -> Option<InterRunGap> {
-    if let Some(c) = counts {
-        c.dir_listings.fetch_add(1, Ordering::Relaxed);
-    }
-    let files = list_journal_files(workspace).ok()?;
-    let newest = files.last()?;
+) -> Option<(i128, SegmentJournalEntry)> {
     if let Some(c) = counts {
         c.record_journal_read();
     }
-    let content = fs::read_to_string(newest).ok()?;
-
-    let mut prev_found: Option<(i128, SegmentJournalEntry)> = None;
+    let content = fs::read_to_string(jpath).ok()?;
     for line in complete_journal_lines(&content).into_iter().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -812,8 +801,29 @@ pub fn detect_inter_run_gap_counted(
         };
         let dur_ns = (entry.files.raw.frames as i128 * 1_000_000_000)
             / (entry.files.raw.sample_rate_hz as i128);
-        prev_found = Some((start_ns + dur_ns, entry));
-        break;
+        return Some((start_ns + dur_ns, entry));
+    }
+    None
+}
+
+/// Like [`detect_inter_run_gap`], recording journal directory listings and opens through
+/// `counts` when supplied (D-1 test seam).
+pub fn detect_inter_run_gap_counted(
+    workspace: &Path,
+    new_run_start_ns: i128,
+    new_run_id: &str,
+    counts: Option<&JournalOpenCounts>,
+) -> Option<InterRunGap> {
+    if let Some(c) = counts {
+        c.dir_listings.fetch_add(1, Ordering::Relaxed);
+    }
+    let files = list_journal_files(workspace).ok()?;
+    let newest = files.last()?;
+
+    let mut prev_found = scan_last_prior_entry(newest, new_run_id, counts);
+    if prev_found.is_none() && files.len() >= 2 {
+        let prev_journal = &files[files.len() - 2];
+        prev_found = scan_last_prior_entry(prev_journal, new_run_id, counts);
     }
 
     let (prev_end_ns, prev) = prev_found?;
