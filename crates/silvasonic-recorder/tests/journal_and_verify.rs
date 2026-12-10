@@ -9,7 +9,7 @@ use silvasonic_recorder::contracts::{
 use silvasonic_recorder::ffi_flac::{parse_flac_header, FlacEncoder};
 use silvasonic_recorder::journal::{
     append_journal_entry, complete_last_run_journal, complete_last_run_journal_counted,
-    detect_inter_run_gap, journal_dir, JournalOpenCounts,
+    detect_inter_run_gap, journal_dir, reconcile_journal_for_segment, JournalOpenCounts,
 };
 use silvasonic_recorder::sha256::sha256_file;
 use silvasonic_recorder::verify::verify_paths;
@@ -909,4 +909,88 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
     assert_eq!(v.journal_entries_checked, 4);
     assert_eq!(v.files_checked, 4);
     assert_eq!(v.unjournaled_files, 5_001);
+}
+
+#[test]
+fn r4_f1_concurrent_reconcile_and_last_run_completion_never_duplicates_journal_line() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("race-ws");
+    setup_workspace(&ws);
+
+    // Seed seq 0 in journal (384 kHz, 1 s).
+    let stem0 = "2027-01-01T06-30-00Z_1s_beef0001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.wav"));
+    write_valid_wav(&p0, 384_000, 1, 384_000);
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "beef0001".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p0, 384_000, 1, 384_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(&ws, &e0).unwrap();
+
+    // Seed seq 1 (15 s @ 384 kHz ~= 11.5 MB so hashing seq 1 keeps complete_last_run_journal
+    // deterministically inside Step 3 while reconcile_journal_for_segment completes seq 2).
+    let stem1 = "2027-01-01T06-30-01Z_15s_beef0001_00000001";
+    let p1 = ws.join(format!("data/raw/{stem1}.wav"));
+    write_valid_wav(&p1, 384_000, 1, 384_000 * 15);
+
+    // Seed seq 2 (1 s @ 384 kHz): reconciled concurrently right after completion opens seq 1.
+    let stem2 = "2027-01-01T06-30-16Z_1s_beef0001_00000002";
+    let fname2 = format!("{stem2}.wav");
+    let p2 = ws.join("data/raw").join(&fname2);
+    write_valid_wav(&p2, 384_000, 1, 384_000);
+
+    let counts = Arc::new(JournalOpenCounts::default());
+    let ws_bg = ws.clone();
+    let counts_bg = Arc::clone(&counts);
+    let handle = thread::spawn(move || {
+        complete_last_run_journal_counted(&ws_bg, None, None, Some(&counts_bg))
+    });
+
+    // Wait until completion has read the journal and opened seq 1 (Step 3).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while counts.audio_opens() < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for completion to open seq 1"
+        );
+        thread::yield_now();
+    }
+
+    // Reconcile seq 2 concurrently (exact race as silva-sync-chk finishing before silva-journal-chk).
+    reconcile_journal_for_segment(&ws, &fname2).unwrap();
+
+    handle.join().unwrap().unwrap();
+
+    let jcontent = fs::read_to_string(ws.join("journal/segments-2027-01-01.jsonl")).unwrap();
+    let seq1_count = jcontent.lines().filter(|l| l.contains(stem1)).count();
+    let seq2_count = jcontent.lines().filter(|l| l.contains(stem2)).count();
+    assert_eq!(
+        seq1_count, 1,
+        "seq 1 must appear once in journal:\n{jcontent}"
+    );
+    assert_eq!(
+        seq2_count, 1,
+        "Finding 1: seq 2 must appear exactly once, never duplicated by concurrent completion:\n{jcontent}"
+    );
+
+    let v = verify_paths(OutputFormatKind::Wav, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "Finding 1: verify must pass after concurrent reconcile + completion: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 3);
+    assert_eq!(v.unjournaled_files, 0);
 }
