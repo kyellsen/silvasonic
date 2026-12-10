@@ -323,11 +323,19 @@ describe("auth session check recovery", () => {
     expect(auth.expiredOnWrite).toBe(true);
 
     // The in-flight refresh completes with 401: data must stay mounted instead of unmounting the form.
-    resolveInFlight({
-      kind: "problem",
-      problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
+    const unauthenticated = {
+      kind: "problem" as const,
+      problem: {
+        title: "Unauthenticated",
+        status: 401,
+        code: "unauthenticated",
+        detail: null,
+        request_id: null,
+        extra: {},
+      },
       response: new Response(null, { status: 401 }),
-    });
+    };
+    resolveInFlight(unauthenticated);
     await inFlight;
     expect(query.state.kind).toBe("ok");
     expect(query.data).toEqual({ name: "Mic 1" });
@@ -336,11 +344,7 @@ describe("auth session check recovery", () => {
     let refreshCalls = 0;
     await query.refresh(async () => {
       refreshCalls += 1;
-      return {
-        kind: "problem",
-        problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
-        response: new Response(null, { status: 401 }),
-      };
+      return unauthenticated;
     });
     expect(refreshCalls).toBe(0);
     expect(query.data).toEqual({ name: "Mic 1" });
@@ -349,11 +353,7 @@ describe("auth session check recovery", () => {
     auth.beginReauth();
     await query.refresh(async () => {
       refreshCalls += 1;
-      return {
-        kind: "problem",
-        problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
-        response: new Response(null, { status: 401 }),
-      };
+      return unauthenticated;
     });
     expect(refreshCalls).toBe(1);
     expect(query.state.kind).toBe("problem");

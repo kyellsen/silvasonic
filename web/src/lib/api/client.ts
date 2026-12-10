@@ -96,6 +96,22 @@ export function setUnauthenticatedHandler(handler: UnauthenticatedHandler | null
   unauthenticatedHandler = handler;
 }
 
+type DraftHoldCheck = () => boolean;
+let draftHoldCheck: DraftHoldCheck | null = null;
+
+/**
+ * Registers a predicate reporting whether the UI is holding an unsaved write
+ * draft on screen after a write received `401 unauthenticated`.
+ */
+export function setDraftHoldCheck(check: DraftHoldCheck | null): void {
+  draftHoldCheck = check;
+}
+
+/** Whether periodic background refreshes should pause and preserve data for a write-401 draft. */
+export function isHoldingWriteDraft(): boolean {
+  return draftHoldCheck?.() ?? false;
+}
+
 /**
  * Awaits a call of `api` and sorts it: `ok` with the typed body, `problem`
  * with the answer's problem document as a `Problem`, or `unreachable` when no
