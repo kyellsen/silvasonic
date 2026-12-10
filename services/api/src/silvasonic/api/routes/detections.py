@@ -28,8 +28,13 @@ from silvasonic.api.export import (
     encode_chunks,
 )
 from silvasonic.api.localization import parse_accept_language, pick
-from silvasonic.api.media import analyzer_workspace, file_response, media_unavailable, resolve
-from silvasonic.api.routes.recordings import AUDIO_WAV
+from silvasonic.api.media import (
+    analyzer_workspace,
+    audio_media_type,
+    file_response,
+    media_unavailable,
+    resolve,
+)
 from silvasonic.apikit.pagination import SortOrder, count_up_to, fetch_chunks, fetch_page
 from silvasonic.apikit.params import (
     DEFAULT_LIMIT,
@@ -391,8 +396,10 @@ async def get_detection_clip(
     path = resolve(workspace, detection.clip_path) if workspace is not None else None
     if path is None:
         raise media_unavailable("clip of this detection")
+    media_type = audio_media_type(path)
+    ext = path.suffix.lower() or ".wav"
     response = await file_response(
-        request, path, AUDIO_WAV, missing=media_unavailable("clip of this detection")
+        request, path, media_type, missing=media_unavailable("clip of this detection")
     )
-    response.headers["Content-Disposition"] = f'inline; filename="{detection_id}.wav"'
+    response.headers["Content-Disposition"] = f'inline; filename="{detection_id}{ext}"'
     return response

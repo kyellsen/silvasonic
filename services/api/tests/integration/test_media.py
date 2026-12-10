@@ -63,6 +63,59 @@ class TestRecordingAudio:
         response = await client.get(f"/api/v1/recordings/{rec.id}/audio", params={"stream": "raw"})
         assert response.content == raw
 
+    async def test_flac_recording_and_clip_served_as_audio_flac(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """FLAC recordings and clips are served with ``audio/flac``, ranges, and .flac filename."""
+        import numpy as np
+        import soundfile as sf
+
+        mic = microphone()
+        rec = recording(
+            mic,
+            T0,
+            raw_path="mic/data/raw/seg.flac",
+            processed_path="mic/data/processed/seg.flac",
+        )
+        bird = species("Turdus merula", {"en": "Common Blackbird"})
+        await station.add(mic)
+        await station.add(rec)
+        await station.add(bird)
+        det = detection(rec, bird, 1.0, clip_path="clips/c.flac")
+        await station.detect(det)
+
+        for rel, rate in ((rec.raw_path, 384_000), (str(rec.processed_path), 48_000)):
+            dest = workspace / "recorder" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(dest), np.zeros(rate // 10, dtype=np.int16), rate, format="FLAC")
+        clip_dest = workspace / "birdnet" / "clips" / "c.flac"
+        clip_dest.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(clip_dest), np.zeros(4_800, dtype=np.int16), 48_000, format="FLAC")
+
+        audio_resp = await client.get(f"/api/v1/recordings/{rec.id}/audio")
+        assert audio_resp.status_code == 200
+        assert audio_resp.headers["content-type"] == "audio/flac"
+        assert f"{rec.id}_processed.flac" in audio_resp.headers["content-disposition"]
+        assert audio_resp.content.startswith(b"fLaC")
+
+        ranged = await client.get(
+            f"/api/v1/recordings/{rec.id}/audio", headers={"Range": "bytes=0-3"}
+        )
+        assert ranged.status_code == 206
+        assert ranged.content == b"fLaC"
+
+        spec_resp = await client.get(
+            f"/api/v1/recordings/{rec.id}/spectrogram", params={"width": 100, "height": 50}
+        )
+        assert spec_resp.status_code == 200
+        assert spec_resp.headers["content-type"] == "image/png"
+        assert spec_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+        clip_resp = await client.get(f"/api/v1/detections/{det.id}/clip")
+        assert clip_resp.status_code == 200
+        assert clip_resp.headers["content-type"] == "audio/flac"
+        assert f"{det.id}.flac" in clip_resp.headers["content-disposition"]
+
     async def test_ranges(
         self, client: httpx.AsyncClient, station: Station, workspace: Path
     ) -> None:

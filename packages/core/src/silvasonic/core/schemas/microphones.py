@@ -28,13 +28,22 @@ class AudioConfig(BaseModel):
     sample_rate_hz: PositiveInt = Field(
         ..., description="Target sample rate in Hz (e.g., 48000, 384000)"
     )
-    channels: PositiveInt = Field(default=1, description="Number of audio channels")
+    channels: PositiveInt = Field(default=1, description="Number of output audio channels")
+    capture_channels: PositiveInt | None = Field(
+        default=None,
+        description="ALSA input channels when different from output channels (e.g. 2->1 downmix)",
+    )
     sample_format: Literal["S16LE", "S24LE", "S32LE"] = Field(
         default="S16LE", description="Audio sample format (bit depth)"
     )
     match: MatchCriteria | None = Field(
         default=None, description="Structured USB/ALSA match criteria for auto-detection"
     )
+
+    @property
+    def effective_capture_channels(self) -> int:
+        """Return ALSA capture channel count (defaults to output ``channels``)."""
+        return self.capture_channels if self.capture_channels is not None else self.channels
 
 
 class ProcessingConfig(BaseModel):
@@ -57,6 +66,9 @@ class StreamConfig(BaseModel):
     )
     segment_duration_s: PositiveInt = Field(
         default=10, description="File rotation interval in seconds"
+    )
+    format: Literal["flac", "wav"] = Field(
+        default="flac", description="Local segment container format (ADR-0051)"
     )
 
 

@@ -1,0 +1,28 @@
+# Cross-build the native Raspberry Pi 5 (aarch64 / Debian Trixie) Recorder binary.
+#
+# Usage (from repository root):
+#   podman build --platform linux/arm64 \
+#     --output type=local,dest=.tmp/arm64-bin \
+#     -f deploy/recorder/Containerfile.arm64 .
+#
+# Output: .tmp/arm64-bin/silvasonic-recorder (ELF 64-bit LSB, ARM aarch64)
+
+FROM --platform=linux/arm64 docker.io/library/rust:1-slim-trixie AS builder
+
+WORKDIR /build
+
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libasound2-dev \
+    libflac-dev \
+    libsoxr-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/silvasonic-recorder/ crates/silvasonic-recorder/
+
+RUN cargo build --release --locked --bin silvasonic-recorder
+
+FROM scratch AS export
+COPY --from=builder /build/target/release/silvasonic-recorder /silvasonic-recorder

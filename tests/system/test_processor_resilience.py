@@ -25,7 +25,7 @@ import pytest
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
-    count_wav_files,
+    count_audio_segments,
     db_query,
     make_processor_env,
     make_recorder_env,
@@ -37,7 +37,7 @@ from ._system_helpers import (
     require_processor_image,
     seed_storage_settings,
     wait_for_db_rows,
-    wait_for_wavs,
+    wait_for_segments,
     wait_until,
 )
 from .conftest import (
@@ -264,7 +264,7 @@ class TestProcessorResilience:
             )
 
             # Produce WAVs
-            wait_for_wavs(recordings_root, min_count=2, timeout=30)
+            wait_for_segments(recordings_root, min_count=2, timeout=30)
             podman_stop_rm(recorder_name)
 
             # Start Processor to index them
@@ -317,7 +317,7 @@ class TestProcessorResilience:
             time.sleep(2)
 
             # Recalculate baseline after indexing
-            baseline_wavs = count_wav_files(recordings_root)
+            baseline_wavs = count_audio_segments(recordings_root)
 
             podman_run(
                 processor_name,
@@ -330,11 +330,11 @@ class TestProcessorResilience:
             # Wait for Janitor to act — observe filesystem state change
             wait_until(
                 "janitor deleted uploaded files",
-                lambda: count_wav_files(recordings_root) <= baseline_wavs - 2,
+                lambda: count_audio_segments(recordings_root) <= baseline_wavs - 2,
                 timeout=20,
             )
 
-            after_wavs = count_wav_files(recordings_root)
+            after_wavs = count_audio_segments(recordings_root)
             if after_wavs != baseline_wavs - 2:
                 print(f"\n--- PROCESSOR LOGS ---\n{podman_logs(processor_name)}")
 
@@ -403,10 +403,10 @@ class TestProcessorResilience:
             )
 
             # Wait for WAVs to be produced
-            wait_for_wavs(recordings_root, min_count=1, timeout=25)
+            wait_for_segments(recordings_root, min_count=1, timeout=25)
 
             # Count WAV files on disk (baseline)
-            baseline_wavs = count_wav_files(recordings_root)
+            baseline_wavs = count_audio_segments(recordings_root)
 
             # Start Processor — it reads config from DB
             podman_run(
@@ -425,7 +425,7 @@ class TestProcessorResilience:
             time.sleep(15)
 
             # Verify no files were deleted
-            after_wavs = count_wav_files(recordings_root)
+            after_wavs = count_audio_segments(recordings_root)
             assert after_wavs >= baseline_wavs, (
                 f"Files were deleted during DB outage! "
                 f"baseline={baseline_wavs} → after={after_wavs}"
@@ -497,14 +497,14 @@ class TestProcessorResilience:
             )
 
             # Wait for WAVs to be produced
-            wait_for_wavs(device_workspace, min_count=2, timeout=30)
+            wait_for_segments(device_workspace, min_count=2, timeout=30)
 
             # Stop Recorder BEFORE measuring baseline
             podman_stop_rm(recorder_name)
             time.sleep(2)
 
             # Count WAV files on disk (baseline — no new files will appear)
-            baseline_wavs = count_wav_files(recordings_root)
+            baseline_wavs = count_audio_segments(recordings_root)
             assert baseline_wavs >= 2, f"Need at least 2 WAV files, got {baseline_wavs}"
 
             # Start Processor container to provide the runtime environment
@@ -561,7 +561,7 @@ class TestProcessorResilience:
             )
 
             # Verify files were actually deleted from disk
-            after_wavs = count_wav_files(recordings_root)
+            after_wavs = count_audio_segments(recordings_root)
             assert after_wavs < baseline_wavs, (
                 f"Panic fallback did not delete files: "
                 f"baseline={baseline_wavs} → after={after_wavs}"

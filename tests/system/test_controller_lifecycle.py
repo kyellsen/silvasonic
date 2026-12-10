@@ -405,8 +405,8 @@ class TestRecorderMockCapture:
         tmp_path: Path,
         system_network: str,
     ) -> None:
-        """Container with mock_source produces WAV files in workspace."""
-        import wave
+        """Container with mock_source produces valid FLAC/WAV segments in workspace."""
+        import soundfile as sf
 
         require_recorder_image()
 
@@ -468,15 +468,23 @@ class TestRecorderMockCapture:
             # Stop gracefully (promotes final segment)
             mgr.stop(container_name, timeout=10)
 
-            # Verify WAV files in workspace
+            # Verify audio segment files in workspace (FLAC default per ADR-0051, or WAV)
             data_dir = workspace / "data" / "raw"
             buffer_dir = workspace / ".buffer" / "raw"
 
-            wav_in_data = list(data_dir.glob("*.wav")) if data_dir.exists() else []
-            wav_in_buffer = list(buffer_dir.glob("*.wav")) if buffer_dir.exists() else []
-            total_wavs = len(wav_in_data) + len(wav_in_buffer)
+            segs_in_data = (
+                sorted(list(data_dir.glob("*.flac")) + list(data_dir.glob("*.wav")))
+                if data_dir.exists()
+                else []
+            )
+            segs_in_buffer = (
+                sorted(list(buffer_dir.glob("*.flac")) + list(buffer_dir.glob("*.wav")))
+                if buffer_dir.exists()
+                else []
+            )
+            total_segs = len(segs_in_data) + len(segs_in_buffer)
 
-            if total_wavs < 1:
+            if total_segs < 1:
                 # Capture logs for debugging
                 try:
                     import subprocess
@@ -494,18 +502,18 @@ class TestRecorderMockCapture:
                 except Exception as e:
                     print(f"Could not fetch podman logs: {e}")
 
-            assert total_wavs >= 1, (
-                f"No WAV files found in workspace {workspace}. "
-                f"data/raw: {wav_in_data}, .buffer/raw: {wav_in_buffer}. "
+            assert total_segs >= 1, (
+                f"No audio segments found in workspace {workspace}. "
+                f"data/raw: {segs_in_data}, .buffer/raw: {segs_in_buffer}. "
                 f"Check container logs with: podman logs {container_name}"
             )
 
-            # Validate WAV file(s) are actual audio (stdlib wave module)
-            for wav_path in wav_in_data:
-                with wave.open(str(wav_path), "rb") as wf:
-                    assert wf.getnframes() > 0, f"WAV {wav_path.name} has 0 frames"
-                    assert wf.getframerate() > 0
-                    assert wf.getnchannels() >= 1
+            # Validate audio file(s) are actual lossless audio (soundfile supports FLAC and WAV)
+            for seg_path in segs_in_data:
+                info = sf.info(str(seg_path))
+                assert info.frames > 0, f"Segment {seg_path.name} has 0 frames"
+                assert info.samplerate > 0
+                assert info.channels >= 1
 
             mgr.remove(container_name)
         finally:

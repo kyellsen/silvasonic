@@ -12,6 +12,8 @@
 .python-version
 pyproject.toml
 uv.lock
+Cargo.toml
+Cargo.lock
 .containerignore
 compose.yml
 compose.override.yml
@@ -29,6 +31,7 @@ VISION.md
 
 # === Project Directories ===
 config/
+crates/
 deploy/
 docs/
 packages/
@@ -52,6 +55,7 @@ web/
 
 # === Runtime (managed separately by clean/nuke) ===
 .venv/
+target/
 .trash/
 # Scratch area for temporary artefacts (AGENTS.md); other sessions keep work here
 .tmp/
