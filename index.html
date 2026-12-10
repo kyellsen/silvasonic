@@ -4461,17 +4461,18 @@
 <a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>├── docs/                # Single Source of Truth — architecture, ADRs, specs
 <a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>│   └── index.md         # Documentation entry point
 <a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>├── packages/            # Shared Python packages (namespace: silvasonic.*)
-<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>│   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
-<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>│   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>├── services/            # Container service definitions &amp; Containerfiles
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── database/        # Station database docs (SQLite file, no container)
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   ├── controller/      # Hardware/Container manager
-<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
-<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   └── recorder/        # Audio capture (FFmpeg, Dual Stream)
-<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>│   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>│   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
+<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>│   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── services/            # Container service definitions &amp; Containerfiles
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   ├── database/        # Station database docs (SQLite file, no container)
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   ├── controller/      # Hardware/Container manager
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   └── recorder/        # Audio capture (FFmpeg, Dual Stream)
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 </code></pre></div>
 <hr />
 <h2 id="current-services">Current Services<a class="headerlink" href="#current-services" title="Permanent link">&para;</a></h2>
