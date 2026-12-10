@@ -27,8 +27,9 @@ BUCKET_NAME = "silvasonic-bucket"
 # quay.io/minio/minio wants a login. Chainguard builds MinIO from its source
 # (RELEASE.2026-10-23T20-06-51Z here) with the minio binary as entrypoint, so
 # MinioContainer's `server /data` runs unchanged. Its free tier tags only
-# `latest`, hence the digest: a moved tag must not change a test run. The CI
-# workflow pre-pulls the same reference (.github/workflows/ci.yml).
+# `latest`, hence the digest: a moved tag must not change a test run. This
+# constant is the single source of truth; `scripts/pull_images.py` reads it
+# from here when CI pre-pulls images.
 MINIO_IMAGE = (
     "cgr.dev/chainguard/minio"
     "@sha256:053a21cc9dcf3db9f997b5f77f5b5b2973a754631e5369d27aea6341e151d790"
