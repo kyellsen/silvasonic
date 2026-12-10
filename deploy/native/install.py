@@ -28,6 +28,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import platform
 import pwd
@@ -37,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -887,6 +889,47 @@ def _release_from_exe(root: Path, exe_path: str | None) -> str | None:
     return None
 
 
+def read_and_validate_status(
+    status_path: Path,
+    *,
+    expected_instance_id: str | None = None,
+) -> tuple[dict[str, Any] | None, os.stat_result | None, str | None]:
+    """Read and validate one ``status.json`` against the ``service-status`` contract."""
+    if not status_path.is_file():
+        return None, None, "status_file_missing"
+    try:
+        st = status_path.stat()
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, None, f"status_unreadable ({exc})"
+    if not isinstance(doc, dict):
+        return None, st, f"status_not_json_object (got {type(doc).__name__})"
+    cv = doc.get("contract_version", 1)
+    if isinstance(cv, bool) or not isinstance(cv, int) or cv < 1 or cv > _MAX_CONTRACT_VERSION:
+        return None, st, f"status_invalid_contract_version ({cv!r})"
+    ts = doc.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return None, st, f"status_invalid_timestamp ({ts!r})"
+    interval_raw = doc.get("interval_s")
+    if interval_raw is not None and (
+        isinstance(interval_raw, bool)
+        or not isinstance(interval_raw, (int, float))
+        or not math.isfinite(interval_raw)
+        or interval_raw <= 0
+    ):
+        return None, st, f"status_invalid_interval_s ({interval_raw!r})"
+    if expected_instance_id is not None:
+        actual_inst = doc.get("instance_id")
+        if not isinstance(actual_inst, str) or actual_inst != expected_instance_id:
+            return (
+                None,
+                st,
+                "status_instance_id_mismatch "
+                f"(got={actual_inst!r}, expected={expected_instance_id!r})",
+            )
+    return doc, st, None
+
+
 def _verify_restarted_unit(
     root: Path,
     env: StationEnv,
@@ -912,37 +955,28 @@ def _verify_restarted_unit(
             exe = _read_proc_exe(root, pid)
             if not _exe_in_release(root, exe, release_id):
                 last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
-            elif not status_path.is_file():
-                last_reason = "status_file_missing"
             else:
-                try:
-                    st = status_path.stat()
-                    doc = json.loads(status_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    last_reason = f"status_unreadable ({exc})"
+                doc, st, err = read_and_validate_status(
+                    status_path, expected_instance_id=instance_id
+                )
+                if doc is None or st is None:
+                    last_reason = err or "status_invalid"
                 else:
-                    if not isinstance(doc, dict):
-                        last_reason = f"status_not_json_object (got {type(doc).__name__})"
+                    ts_val = float(doc["timestamp"])
+                    written_after = (
+                        st.st_mtime_ns > before_mtime_ns
+                        if before_mtime_ns > 0
+                        else ts_val >= before_wall_s - 2.0 or st.st_mtime >= before_wall_s - 2.0
+                    )
+                    if not written_after:
+                        last_reason = "status_not_updated_after_restart"
+                    elif doc.get("version") != release_id:
+                        last_reason = (
+                            f"version_mismatch (got={doc.get('version')!r}, "
+                            f"expected={release_id!r})"
+                        )
                     else:
-                        ts_raw = doc.get("timestamp")
-                        if not isinstance(ts_raw, (int, float)) or isinstance(ts_raw, bool):
-                            last_reason = f"status_invalid_timestamp ({ts_raw!r})"
-                        else:
-                            written_after = (
-                                st.st_mtime_ns > before_mtime_ns
-                                if before_mtime_ns > 0
-                                else float(ts_raw) >= before_wall_s - 2.0
-                                or st.st_mtime >= before_wall_s - 2.0
-                            )
-                            if not written_after:
-                                last_reason = "status_not_updated_after_restart"
-                            elif doc.get("version") != release_id:
-                                last_reason = (
-                                    f"version_mismatch (got={doc.get('version')!r}, "
-                                    f"expected={release_id!r})"
-                                )
-                            else:
-                                return True, "ok"
+                        return True, "ok"
 
         if time.monotonic() >= deadline:
             return False, last_reason
@@ -1351,17 +1385,20 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
         exe = _read_proc_exe(root, pid)
         status_version: str | None = None
         status_state: str | None = None
+        status_error: str | None = None
         if runtime_path is not None:
-            status_file = under_root(root, runtime_path) / _instance_from_unit(unit) / "status.json"
-            if status_file.is_file():
-                try:
-                    doc = json.loads(status_file.read_text(encoding="utf-8"))
-                    status_version = doc.get("version")
-                    rec = doc.get("recorder")
-                    if isinstance(rec, dict):
-                        status_state = rec.get("state")
-                except (OSError, json.JSONDecodeError) as _exc:
-                    pass
+            inst_id = _instance_from_unit(unit)
+            status_file = under_root(root, runtime_path) / inst_id / "status.json"
+            doc, _, err = read_and_validate_status(status_file, expected_instance_id=inst_id)
+            if doc is not None:
+                raw_ver = doc.get("version")
+                status_version = raw_ver if isinstance(raw_ver, str) else None
+                rec = doc.get("recorder")
+                if isinstance(rec, dict):
+                    raw_state = rec.get("state")
+                    status_state = raw_state if isinstance(raw_state, str) else None
+            elif err is not None:
+                status_error = err
         recorders.append(
             {
                 "unit": unit,
@@ -1370,6 +1407,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
                 "release": _release_from_exe(root, exe),
                 "status_version": status_version,
                 "state": status_state,
+                "status_error": status_error,
             }
         )
 
@@ -1538,11 +1576,23 @@ def main(argv: list[str] | None = None) -> int:
             "ok": False,
             "command": args.command,
             "exit_code": exc.code,
+            "error_type": type(exc).__name__,
             "error": str(exc),
             **exc.extra,
         }
         print(json.dumps(payload, indent=2))
         return exc.code
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "command": getattr(args, "command", None),
+            "exit_code": EXIT_ERROR,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        print(json.dumps(err_payload, indent=2))
+        return EXIT_ERROR
     print(json.dumps(result, indent=2))
     return EXIT_OK
 
