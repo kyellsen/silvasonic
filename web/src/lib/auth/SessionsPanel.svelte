@@ -2,7 +2,7 @@
 // Active sessions of the signed-in user (`GET /auth/sessions`,
 // `DELETE /auth/sessions/{session_id}`). Revoking the current session signs
 // the browser out immediately.
-import { onMount } from "svelte";
+import { onMount, untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
@@ -32,7 +32,7 @@ onMount(() => {
 });
 
 $effect(() => {
-  if (reloadKey > 0) load();
+  if (reloadKey > 0) untrack(load);
 });
 
 async function revoke(session: Schemas["Session"]): Promise<void> {
