@@ -431,8 +431,9 @@ pub fn complete_last_run_journal_counted(
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
     // file if the newest file holds no complete prior-run line) from the bottom up to identify
     // the last prior run while caching the raw file content(s) in memory.
+    // Reads never acquire `journal_lock()` (only appends hold it), so completion reads never
+    // block live journal appends (F3).
     let (last_prior, mut raw_contents_by_date) = {
-        let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
         }
@@ -505,7 +506,6 @@ pub fn complete_last_run_journal_counted(
             } else {
                 let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
                 if jpath.is_file() {
-                    let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(c) = counts {
                         c.record_journal_read();
                     }

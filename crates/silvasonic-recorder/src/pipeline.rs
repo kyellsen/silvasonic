@@ -360,14 +360,264 @@ struct PendingSegmentJournal {
     proc_state: StreamResolution,
 }
 
+pub(crate) struct SessionFatal {
+    flag: AtomicBool,
+    err: Mutex<Option<WriterError>>,
+    run_stop: Arc<AtomicBool>,
+    exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
+}
+
+impl SessionFatal {
+    fn new(
+        run_stop: Arc<AtomicBool>,
+        exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            err: Mutex::new(None),
+            run_stop,
+            exit_notify,
+        })
+    }
+
+    fn has_error(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn record(&self, err: WriterError) {
+        {
+            let mut g = self.err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(err);
+            }
+        }
+        self.flag.store(true, Ordering::Release);
+        self.run_stop.store(true, Ordering::Release);
+        let _g = self.exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.exit_notify.1.notify_all();
+    }
+
+    fn take(&self) -> Option<WriterError> {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+pub(crate) enum JournalWork {
+    Append {
+        workspace: PathBuf,
+        entry: Box<SegmentJournalEntry>,
+        check_inter_run_gap: bool,
+        journal_counts: Option<Arc<JournalOpenCounts>>,
+        status: Arc<StatusTracker>,
+        fatal: Arc<SessionFatal>,
+    },
+    RecordPromotedOnly {
+        started_at_rfc3339: String,
+        status: Arc<StatusTracker>,
+    },
+}
+
+struct JournalWriterState {
+    queue: VecDeque<JournalWork>,
+    worker_busy: bool,
+    shutdown: bool,
+}
+
+struct JournalWriterShared {
+    state: Mutex<JournalWriterState>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+}
+
+#[derive(Clone)]
+pub(crate) struct JournalWriterHandle {
+    shared: Arc<JournalWriterShared>,
+}
+
+impl JournalWriterHandle {
+    pub(crate) fn enqueue(&self, items: Vec<JournalWork>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.extend(items);
+        self.shared.work_cv.notify_one();
+    }
+}
+
+/// Single ordered background thread (`silva-journal-wr`) that appends segment journal lines
+/// and runs inter-run gap detection off the capture, writer, and mover hot paths (F3).
+pub(crate) struct JournalWriter {
+    shared: Arc<JournalWriterShared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl JournalWriter {
+    pub(crate) fn try_new() -> std::io::Result<Self> {
+        let shared = Arc::new(JournalWriterShared {
+            state: Mutex::new(JournalWriterState {
+                queue: VecDeque::new(),
+                worker_busy: false,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("silva-journal-wr".to_string())
+            .spawn(move || journal_writer_loop(bg))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn handle(&self) -> JournalWriterHandle {
+        JournalWriterHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_idle(&self) -> bool {
+        let g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        !g.worker_busy && g.queue.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn begin_shutdown(&self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        self.shared.work_cv.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_join_if_idle(&mut self) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        true
+    }
+
+    pub(crate) fn finish_and_wait_until(&mut self, deadline: Instant) -> bool {
+        let drained = {
+            let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown = true;
+            self.shared.work_cv.notify_one();
+            while g.worker_busy || !g.queue.is_empty() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (ng, res) = self
+                    .shared
+                    .idle_cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                g = ng;
+                if res.timed_out() && (g.worker_busy || !g.queue.is_empty()) {
+                    break;
+                }
+            }
+            !g.worker_busy && g.queue.is_empty()
+        };
+        if drained {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        }
+        drained
+    }
+}
+
+impl Drop for JournalWriter {
+    fn drop(&mut self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        self.shared.work_cv.notify_one();
+    }
+}
+
+fn journal_writer_loop(shared: Arc<JournalWriterShared>) {
+    loop {
+        let item = {
+            let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.queue.is_empty() && !g.shutdown {
+                g.worker_busy = false;
+                shared.idle_cv.notify_all();
+                g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.queue.is_empty() && g.shutdown {
+                g.worker_busy = false;
+                shared.idle_cv.notify_all();
+                return;
+            }
+            g.worker_busy = true;
+            g.queue.pop_front()
+        };
+
+        let Some(work) = item else {
+            continue;
+        };
+
+        match work {
+            JournalWork::RecordPromotedOnly {
+                started_at_rfc3339,
+                status,
+            } => {
+                status.record_segment_promoted(Some(started_at_rfc3339));
+            }
+            JournalWork::Append {
+                workspace,
+                entry,
+                check_inter_run_gap,
+                journal_counts,
+                status,
+                fatal,
+            } => {
+                if check_inter_run_gap {
+                    if let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(&entry.started_at) {
+                        if let Some(gap) = detect_inter_run_gap_counted(
+                            &workspace,
+                            start_ns,
+                            &entry.run_id,
+                            journal_counts.as_deref(),
+                        ) {
+                            logging::warning(
+                                "recorder.inter_run_gap",
+                                &[
+                                    ("run_id", json!(entry.run_id)),
+                                    ("previous_run_id", json!(gap.previous_run_id)),
+                                    ("previous_segment", json!(gap.previous_segment)),
+                                    ("lost_s", json!((gap.lost_s * 1000.0).round() / 1000.0)),
+                                ],
+                            );
+                        }
+                    }
+                }
+                if let Err(err) = append_journal_entry(&workspace, &entry) {
+                    fatal.record(WriterError::general(err));
+                } else {
+                    status.record_segment_promoted(Some(entry.started_at));
+                }
+            }
+        }
+    }
+}
+
 /// Coordinates ordered per-segment journal emission across `raw` and optional `processed`
-/// mover threads (N-10, R1, R2, R5).
+/// mover threads (N-10, R1, R2, R5, F3).
 ///
 /// Guarantees:
-/// - Every journal line is written strictly AFTER all enabled streams of that segment
+/// - Pure in-memory coordination under `Mutex`: performs ZERO disk I/O while locked so
+///   `silva-writer` and movers are never blocked by journal reads or appends (F3).
+/// - Every journal line is queued strictly AFTER all enabled streams of that segment
 ///   have been synced, renamed into `data/<stream>/`, and directory-synced.
-/// - Lines are emitted in strict ascending `sequence` order on the completing mover thread
-///   (never on capture, never holding up the writer).
+/// - Lines are emitted in strict ascending `sequence` order on `silva-journal-wr`.
 /// - A segment whose sync failed (R5) gets no journal line in this run and NEVER blocks
 ///   any later segment's journal line.
 struct SegmentJournalAccumulator {
@@ -379,13 +629,9 @@ struct SegmentJournalAccumulator {
     pending: BTreeMap<u64, PendingSegmentJournal>,
     inter_run_checked: bool,
     journal_counts: Option<Arc<JournalOpenCounts>>,
-    fatal_err: Option<WriterError>,
-    run_stop: Arc<AtomicBool>,
-    exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
 }
 
 impl SegmentJournalAccumulator {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         workspace: PathBuf,
         run_id: String,
@@ -393,8 +639,6 @@ impl SegmentJournalAccumulator {
         processed_enabled: bool,
         check_inter_run_gap: bool,
         journal_counts: Option<Arc<JournalOpenCounts>>,
-        run_stop: Arc<AtomicBool>,
-        exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
     ) -> Self {
         Self {
             workspace,
@@ -405,52 +649,7 @@ impl SegmentJournalAccumulator {
             pending: BTreeMap::new(),
             inter_run_checked: !check_inter_run_gap,
             journal_counts,
-            fatal_err: None,
-            run_stop,
-            exit_notify,
         }
-    }
-
-    fn note_first_segment_start(&mut self, started_at_rfc3339: &str) {
-        if self.inter_run_checked {
-            return;
-        }
-        self.inter_run_checked = true;
-        if let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(started_at_rfc3339) {
-            if let Some(gap) = detect_inter_run_gap_counted(
-                &self.workspace,
-                start_ns,
-                &self.run_id,
-                self.journal_counts.as_deref(),
-            ) {
-                logging::warning(
-                    "recorder.inter_run_gap",
-                    &[
-                        ("run_id", json!(self.run_id)),
-                        ("previous_run_id", json!(gap.previous_run_id)),
-                        ("previous_segment", json!(gap.previous_segment)),
-                        ("lost_s", json!((gap.lost_s * 1000.0).round() / 1000.0)),
-                    ],
-                );
-            }
-        }
-    }
-
-    fn record_fatal(&mut self, err: WriterError) {
-        if self.fatal_err.is_none() {
-            self.fatal_err = Some(err);
-        }
-        self.run_stop.store(true, Ordering::Release);
-        let _g = self.exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
-        self.exit_notify.1.notify_all();
-    }
-
-    fn take_fatal_error(&mut self) -> Option<WriterError> {
-        self.fatal_err.take()
-    }
-
-    fn has_fatal_error(&self) -> bool {
-        self.fatal_err.is_some()
     }
 
     /// Pre-register segment metadata when the writer hands a closed segment to a stream mover.
@@ -480,13 +679,16 @@ impl SegmentJournalAccumulator {
         }
     }
 
+    /// Record stream promotion resolution and return any ordered journal work ready to be
+    /// enqueued onto `silva-journal-wr` AFTER dropping the accumulator lock (F3).
     fn on_stream_resolved(
         &mut self,
         stream: &'static str,
         seq: u64,
         resolution: StreamResolution,
-        status: &StatusTracker,
-    ) {
+        status: &Arc<StatusTracker>,
+        fatal: &Arc<SessionFatal>,
+    ) -> Vec<JournalWork> {
         let slot = self
             .pending
             .entry(seq)
@@ -505,10 +707,15 @@ impl SegmentJournalAccumulator {
             "processed" => slot.proc_state = resolution,
             _ => {}
         }
-        self.drain_ready(status);
+        self.collect_ready(status, fatal)
     }
 
-    fn drain_ready(&mut self, status: &StatusTracker) {
+    fn collect_ready(
+        &mut self,
+        status: &Arc<StatusTracker>,
+        fatal: &Arc<SessionFatal>,
+    ) -> Vec<JournalWork> {
+        let mut ready = Vec::new();
         loop {
             let seq = self.next_emit_seq;
             let Some(slot) = self.pending.get(&seq) else {
@@ -526,7 +733,10 @@ impl SegmentJournalAccumulator {
 
             if !self.raw_enabled {
                 if matches!(done.proc_state, StreamResolution::Promoted) {
-                    status.record_segment_promoted(Some(done.started_at_rfc3339));
+                    ready.push(JournalWork::RecordPromotedOnly {
+                        started_at_rfc3339: done.started_at_rfc3339,
+                        status: Arc::clone(status),
+                    });
                 }
                 continue;
             }
@@ -551,23 +761,28 @@ impl SegmentJournalAccumulator {
                 None
             };
 
-            self.note_first_segment_start(&done.started_at_rfc3339);
+            let check_inter_run_gap = !self.inter_run_checked;
+            self.inter_run_checked = true;
             let entry = SegmentJournalEntry {
                 v: 1,
                 segment: done.stem,
                 run_id: self.run_id.clone(),
                 sequence: seq,
-                started_at: done.started_at_rfc3339.clone(),
+                started_at: done.started_at_rfc3339,
                 clock_synced: done.clock_synced,
                 frames_lost_before: done.frames_lost_before,
                 files: SegmentFiles { raw, processed },
             };
-            if let Err(err) = append_journal_entry(&self.workspace, &entry) {
-                self.record_fatal(WriterError::general(err));
-                break;
-            }
-            status.record_segment_promoted(Some(done.started_at_rfc3339));
+            ready.push(JournalWork::Append {
+                workspace: self.workspace.clone(),
+                entry: Box::new(entry),
+                check_inter_run_gap,
+                journal_counts: self.journal_counts.clone(),
+                status: Arc::clone(status),
+                fatal: Arc::clone(fatal),
+            });
         }
+        ready
     }
 }
 
@@ -614,6 +829,8 @@ impl StreamWriter {
         stats: Arc<RecordingStats>,
         status: Arc<StatusTracker>,
         journal_acc: Arc<Mutex<SegmentJournalAccumulator>>,
+        journal_writer: JournalWriterHandle,
+        session_fatal: Arc<SessionFatal>,
         written_frames: Arc<AtomicU64>,
     ) -> Result<Self, WriterError> {
         let rename_fn: Option<RenameFn> = if injected_fault == Some(WriterFaultKind::RenameFailed) {
@@ -629,41 +846,69 @@ impl StreamWriter {
             stream_name,
             sync_fn,
             rename_fn,
-            Some(Arc::new(move |ev| match ev {
-                MoverEvent::Promoted {
-                    seq,
-                    final_name,
-                    size_bytes,
-                    sync_s,
-                    ..
-                } => {
-                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                    stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
-                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                    acc.on_stream_resolved(stream_name, seq, StreamResolution::Promoted, &status);
-                }
-                MoverEvent::SyncFailed { seq, .. } => {
-                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                    status.inc_failed_syncs();
-                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                    acc.on_stream_resolved(stream_name, seq, StreamResolution::SyncFailed, &status);
-                }
-                MoverEvent::RenameFailed {
-                    seq,
-                    final_name,
-                    error,
-                    ..
-                } => {
-                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                    stats.record_error(stream_name, &final_name, &error);
-                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                    acc.record_fatal(WriterError::stream(stream_name, error));
-                    acc.on_stream_resolved(stream_name, seq, StreamResolution::Fatal, &status);
-                }
-                MoverEvent::Skipped { seq } => {
-                    let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
-                    acc.on_stream_resolved(stream_name, seq, StreamResolution::Skipped, &status);
-                }
+            Some(Arc::new(move |ev| {
+                let ready = match ev {
+                    MoverEvent::Promoted {
+                        seq,
+                        final_name,
+                        size_bytes,
+                        sync_s,
+                        ..
+                    } => {
+                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                        stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
+                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                        acc.on_stream_resolved(
+                            stream_name,
+                            seq,
+                            StreamResolution::Promoted,
+                            &status,
+                            &session_fatal,
+                        )
+                    }
+                    MoverEvent::SyncFailed { seq, .. } => {
+                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                        status.inc_failed_syncs();
+                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                        acc.on_stream_resolved(
+                            stream_name,
+                            seq,
+                            StreamResolution::SyncFailed,
+                            &status,
+                            &session_fatal,
+                        )
+                    }
+                    MoverEvent::RenameFailed {
+                        seq,
+                        final_name,
+                        error,
+                        ..
+                    } => {
+                        status.complete_segment_awaiting_promotion(&mover_run_id, seq);
+                        stats.record_error(stream_name, &final_name, &error);
+                        session_fatal.record(WriterError::stream(stream_name, error));
+                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                        acc.on_stream_resolved(
+                            stream_name,
+                            seq,
+                            StreamResolution::Fatal,
+                            &status,
+                            &session_fatal,
+                        )
+                    }
+                    MoverEvent::Skipped { seq } => {
+                        let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
+                        acc.on_stream_resolved(
+                            stream_name,
+                            seq,
+                            StreamResolution::Skipped,
+                            &status,
+                            &session_fatal,
+                        )
+                    }
+                };
+                // Drop `journal_acc` BEFORE queuing onto `silva-journal-wr` (F3).
+                journal_writer.enqueue(ready);
             })),
             fail_spawn,
         )
@@ -1614,6 +1859,11 @@ fn run_writer_loop_with_opts(
         None => SegmentMetaRegistry::new_deferred(cfg.fast_mock),
     }));
 
+    let session_fatal = SessionFatal::new(run_stop, exit_notify);
+    let mut journal_writer = JournalWriter::try_new().map_err(|e| {
+        WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
+    })?;
+    let journal_writer_handle = journal_writer.handle();
     let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
         cfg.workspace.clone(),
         run_id.clone(),
@@ -1621,8 +1871,6 @@ fn run_writer_loop_with_opts(
         cfg.processed_enabled,
         check_inter_run_gap,
         journal_counts,
-        run_stop,
-        exit_notify,
     )));
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
@@ -1646,6 +1894,8 @@ fn run_writer_loop_with_opts(
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
+            journal_writer_handle.clone(),
+            Arc::clone(&session_fatal),
             Arc::clone(&written_frames),
         )?)
     } else {
@@ -1684,6 +1934,8 @@ fn run_writer_loop_with_opts(
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
+            journal_writer_handle,
+            Arc::clone(&session_fatal),
             written_frames,
         )?)
     } else {
@@ -1830,11 +2082,7 @@ fn run_writer_loop_with_opts(
     let mut last_dropped_gap_markers: u64 = 0;
 
     loop {
-        if journal_acc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .has_fatal_error()
-        {
+        if session_fatal.has_error() {
             break;
         }
         let avail_samples = consumer.buffered_samples();
@@ -1966,10 +2214,7 @@ fn run_writer_loop_with_opts(
 
     // Drain any remaining resampler filter tail and finalize open partial segments (unless a fatal
     // mover error already aborted the session).
-    let already_fatal = journal_acc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .has_fatal_error();
+    let already_fatal = session_fatal.has_error();
     if !already_fatal {
         let zero_buffered = || 0.0;
         if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
@@ -2024,12 +2269,14 @@ fn run_writer_loop_with_opts(
         .as_mut()
         .map(|pw| pw.finish_mover_until(drain_limit))
         .unwrap_or(true);
+    if !journal_writer.finish_and_wait_until(drain_limit) {
+        logging::warning(
+            "journal.drain_deadline_exceeded",
+            &[("deadline_ms", json!(cfg.exit_deadline_ms))],
+        );
+    }
 
-    if let Some(fatal) = journal_acc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_fatal_error()
-    {
+    if let Some(fatal) = session_fatal.take() {
         return Err(fatal);
     }
     if !(raw_drained && proc_drained) {
