@@ -38,8 +38,13 @@ from silvasonic.core.heartbeat import HeartbeatPublisher
 from silvasonic.core.runtime_status import StatusFileWriter
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import FLEET_PROTOCOL_VERSION, StationReport
-from silvasonic.core.schemas.recorder import AlsaDeviceSelector
-from silvasonic.core.schemas.release import ModelAsset, ReleaseArtifact
+from silvasonic.core.schemas.recorder import AlsaDeviceSelector, RecorderConfig
+from silvasonic.core.schemas.release import (
+    SEMVER_PATTERN,
+    ModelAsset,
+    ReleaseArtifact,
+    ReleaseManifest,
+)
 from silvasonic.core.schemas.status import HeartbeatPayload
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -602,3 +607,93 @@ class TestContractHygieneAndValidation:
             assert "uv run python scripts/export_contracts.py" in text
             bare = re.findall(r"(?<!uv run )python scripts/export_contracts\.py", text)
             assert bare == [], f"Found bare python invocation in {doc_path}: {bare}"
+
+
+@pytest.mark.unit
+class TestRound2SchemaInvariants:
+    """Watchdog bounds / K-07 (F3) and ReleaseManifest regex portability / anchoring (F5)."""
+
+    def test_recorder_config_rejects_segment_duration_above_watchdog_ceiling(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
+        )
+        payload["stream"]["segment_duration_s"] = 120
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1, f"Expected schema to reject segment_duration_s=120, got {errors}"
+        with pytest.raises(ValidationError) as exc_info:
+            RecorderConfig.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+        fixture = (
+            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_segment_exceeds_watchdog.json"
+        )
+        assert fixture.is_file(), "Missing invalid_segment_exceeds_watchdog.json fixture"
+
+    def test_recorder_config_rejects_stall_timeout_above_systemd_watchdog(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
+        )
+        payload["watchdog_stall_timeout_s"] = 180.0
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1, f"Expected schema to reject 180s > WatchdogSec=90s, got {errors}"
+        with pytest.raises(ValidationError) as exc_info:
+            RecorderConfig.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+    def test_recorder_config_enforces_k07_stall_timeout_covers_segment(self) -> None:
+        payload = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
+        )
+        payload["stream"]["segment_duration_s"] = 60
+        payload["watchdog_stall_timeout_s"] = 30.0
+        with pytest.raises(ValidationError):
+            RecorderConfig.model_validate(payload)
+
+        payload["watchdog_stall_timeout_s"] = 70.0
+        parsed = RecorderConfig.model_validate(payload)
+        assert parsed.stream.segment_duration_s == 60
+        assert parsed.watchdog_stall_timeout_s == 70.0
+
+    def test_release_manifest_rejects_unicode_digits_in_semver(self) -> None:
+        assert r"\d" not in SEMVER_PATTERN, "Use ASCII [0-9] for cross-language regex parity"
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["version"] = "\u0660.\u0661.\u0662"
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], "JSON Schema validator accepted Unicode digits in semver"
+        with pytest.raises(ValidationError):
+            ReleaseManifest.model_validate(payload)
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "https://example.invalid/model.onnx\nINJECTED_LINE",
+            "https://example.invalid/model.onnx extra",
+            "https://example.invalid/model.onnx\tfoo",
+        ],
+    )
+    def test_model_asset_source_url_rejects_newlines_and_whitespace(self, bad_url: str) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["models"][0]["source_url"] = bad_url
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], f"JSON Schema validator accepted bad source_url: {bad_url!r}"
+        with pytest.raises(ValidationError):
+            ReleaseManifest.model_validate(payload)
+
+    def test_model_asset_source_url_accepts_standard_https_url(self) -> None:
+        asset = ModelAsset(
+            id="model-test",
+            path="birdnet/v2.4/model.onnx",
+            source_url="https://example.invalid/models/v2.4/model.onnx?rev=1#sha",
+            size_bytes=128,
+            sha256="a" * 64,
+            license="MIT",
+        )
+        assert asset.source_url.startswith("https://")
