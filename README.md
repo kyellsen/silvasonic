@@ -88,6 +88,7 @@ silvasonic/
 ├── docs/                # Single Source of Truth — architecture, ADRs, specs
 │   └── index.md         # Documentation entry point
 ├── packages/            # Shared Python packages (namespace: silvasonic.*)
+│   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
 ├── services/            # Container service definitions & Containerfiles

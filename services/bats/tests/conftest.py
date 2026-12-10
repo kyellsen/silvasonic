@@ -91,9 +91,14 @@ class Synth:
         duration_s: float = 0.005,
         start_hz: float = 45_000.0,
         end_hz: float = 25_000.0,
-        level: float = 0.05,
+        level: float = 0.1,
     ) -> FloatArray:
-        """One frequency-modulated sweep, the stand-in for a bat call."""
+        """One frequency-modulated sweep, the stand-in for a bat call.
+
+        At the default level, 20 dB above the noise, two such calls give a
+        window a trigger level of about 33 dB, 10 dB above the default
+        threshold.
+        """
         n = int(duration_s * SAMPLE_RATE)
         frequency = np.linspace(start_hz, end_hz, n)
         phase = 2.0 * np.pi * np.cumsum(frequency) / SAMPLE_RATE
@@ -101,7 +106,7 @@ class Synth:
 
     @classmethod
     def with_calls(
-        cls, seconds: float, call_times_s: list[float], seed: int = 0, level: float = 0.05
+        cls, seconds: float, call_times_s: list[float], seed: int = 0, level: float = 0.1
     ) -> FloatArray:
         """Noise with a sweep at each of ``call_times_s``."""
         samples = cls.noise(seconds, seed)

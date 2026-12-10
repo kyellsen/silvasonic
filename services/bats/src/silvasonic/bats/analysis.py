@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from silvasonic.analysis import errors
+from silvasonic.analysis.errors import AudioUnreadableError
 from silvasonic.bats.model import Classifier
 from silvasonic.bats.passes import BatPass, merge_windows
 from silvasonic.bats.spectrogram import (
@@ -35,7 +37,7 @@ from silvasonic.core.schemas.bats import BatsSettings
 CHUNK_WINDOWS = 4
 
 
-class UnsupportedSampleRateError(ValueError):
+class UnsupportedSampleRateError(errors.UnsupportedSampleRateError):
     """The recording is not at the model's 384 kHz.
 
     The model's band reaches 150 kHz, which a rate below 300 kHz cannot hold;
@@ -66,7 +68,7 @@ class RecordingAnalysis:
     windows: int
     #: Windows the activity trigger found active; these reached the model.
     windows_active: int
-    #: Level of the strongest window in decibels above the noise floor: the
+    #: Level of the strongest window in decibels above the background: the
     #: highest threshold at which the trigger would still have fired.
     activity_db: float
     #: Lower edge of the band the trigger listened in.
@@ -98,6 +100,19 @@ def _last[T](steps: Iterator[T | None]) -> T:
     raise RuntimeError("the steps ended without a result")
 
 
+def _open(path: Path) -> sf.SoundFile:
+    """Open a recording for reading.
+
+    Raises:
+        AudioUnreadableError: If libsndfile cannot open it: 0 bytes, no
+            header, no audio, or no file at all.
+    """
+    try:
+        return sf.SoundFile(str(path))
+    except sf.LibsndfileError as e:
+        raise AudioUnreadableError(str(e)) from e
+
+
 def _read_steps(path: Path) -> Iterator[Spectrogram | None]:
     """Read a recording into its spectrogram, one block per step.
 
@@ -107,10 +122,12 @@ def _read_steps(path: Path) -> Iterator[Spectrogram | None]:
     Raises:
         UnsupportedSampleRateError: In the first step, if the file is at
             another sample rate.
+        AudioUnreadableError: In the first step, if the file holds no
+            readable audio.
     """
     finite = True
     stream = MelStream()
-    with sf.SoundFile(str(path)) as audio:
+    with _open(path) as audio:
         if audio.samplerate != SAMPLE_RATE:
             raise UnsupportedSampleRateError(
                 f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
@@ -143,8 +160,9 @@ def read_mono(path: Path) -> FloatArray:
 
     Raises:
         UnsupportedSampleRateError: If the file is at another sample rate.
+        AudioUnreadableError: If the file holds no readable audio.
     """
-    with sf.SoundFile(str(path)) as audio:
+    with _open(path) as audio:
         if audio.samplerate != SAMPLE_RATE:
             raise UnsupportedSampleRateError(
                 f"{path.name} is at {audio.samplerate} Hz, the model expects {SAMPLE_RATE} Hz"
