@@ -1,6 +1,6 @@
 # ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path
 
-> **Status:** Accepted • **Date:** 2026-03-25
+> **Status:** Superseded for stations by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-03-25 — The GIL-free capture principle still holds (now in the standalone Rust Recorder under [ADR-0042](0042-native-units-rust-first.md)); Python+FFmpeg stays untouched only as the Stage 1 fallback until the soak passes.
 
 ## 1. Context & Problem
 

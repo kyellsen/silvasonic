@@ -1,0 +1,10 @@
+{
+  "service": "recorder",
+  "timestamp": 1798785000.125,
+  "health": {
+    "status": "ok",
+    "components": {}
+  },
+  "activity": "recording",
+  "meta": {}
+}

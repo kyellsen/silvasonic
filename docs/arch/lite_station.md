@@ -27,7 +27,7 @@ The goal is to make dense multi-node bird monitoring grids (e.g., multiple garde
 ## Target Architecture (TO-BE)
 
 ### Prerequisite: Container-Free Station (v0.13.0)
-Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside recording and uploads. The Lite Station therefore builds directly on the native systemd supervisor of [v0.13.0](../development/milestones/milestone_0_13_0.md) (ADR-0042, to be written). The optional Rust Recorder (v0.13.0 Phase 4) will further reduce its memory footprint, though it is not a hard blocker if the Python Recorder stays within budget.
+Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside recording and uploads. The Lite Station therefore builds directly on the native systemd supervisor of [v0.13.0](../development/milestones/milestone_0_13_0.md) ([ADR-0042](../adr/0042-native-units-rust-first.md)). The Rust Recorder (v0.13.0 Stage 1) further reduces its memory footprint.
 
 ### Services on the Lite Node
 
