@@ -1139,6 +1139,20 @@ fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
                 || stdout.contains("write")),
         "stdout JSON log must record the real writer error:\n{stdout}"
     );
+    let writer_failed_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("\"event\":\"pipeline.writer_failed\""))
+        .collect();
+    assert_eq!(
+        writer_failed_lines.len(),
+        1,
+        "each failed attempt must emit pipeline.writer_failed exactly once (rev3-F5), got {writer_failed_lines:?}\nstdout:\n{stdout}"
+    );
+    assert!(
+        writer_failed_lines[0].contains("\"stream\":\"raw\""),
+        "single pipeline.writer_failed log must retain the stream field: {}",
+        writer_failed_lines[0]
+    );
 }
 
 #[test]
