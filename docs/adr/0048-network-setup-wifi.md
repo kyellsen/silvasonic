@@ -1,6 +1,6 @@
 # ADR-0048: Network Setup of a Station — Wi-Fi
 
-> **Status:** Accepted • **Date:** 2026-12-06 • **Decided by Kyell on 2026-12-06:** the four questions of §4 • **Builds on:** [ADR-0038](0038-connection-classes-and-upload-path.md) (reads the connection type), [ADR-0034](0034-authentication-and-authorization.md) (roles), [ADR-0035](0035-https-and-certificates.md) (HTTPS), ADR-0042 (host component, not yet written)
+> **Status:** Accepted • **Date:** 2026-12-06 • **Decided by Kyell on 2026-12-06:** the four questions of §4 • **Builds on:** [ADR-0038](0038-connection-classes-and-upload-path.md) (reads the connection type), [ADR-0034](0034-authentication-and-authorization.md) (roles), [ADR-0035](0035-https-and-certificates.md) (HTTPS), [ADR-0042](0042-native-units-rust-first.md) (native systemd host architecture)
 
 ## 1. Context & Problem
 
