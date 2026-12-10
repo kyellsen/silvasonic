@@ -4,6 +4,8 @@
 // bucket. A cell says its state by shape as well as colour: full, part
 // filled, outlined, flat. It is a thing: it opens in the inspector with its
 // numbers and *set as range*, which brings its recordings into the list.
+import { untrack } from "svelte";
+import { MediaQuery } from "svelte/reactivity";
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { moveMark } from "#lib/charts/marks.ts";
@@ -14,11 +16,13 @@ import { formatDayNumeric, formatTime, formatWindow } from "#lib/format/time.ts"
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { coverageStateLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { range } from "#lib/range/range.svelte.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
 import ZoneNote from "#lib/range/ZoneNote.svelte";
 import { wallTime } from "#lib/range/zone.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { viewport } from "#lib/shell/viewport.svelte.ts";
 import {
   type CoverageCell,
   type CoverageState,
@@ -43,6 +47,9 @@ let {
 } = $props();
 
 const STATES: CoverageState[] = ["complete", "gaps", "none", "idle"];
+const coarse = new MediaQuery("(pointer: coarse)", false);
+/** Use 44 px tappable cells on phone layouts and any coarse-pointer viewport. */
+let tappable = $derived(!viewport.wide || coarse.current);
 
 let grid = $derived(
   coverage.kind === "ok" && asked
@@ -58,8 +65,16 @@ let grid = $derived(
 let zone = $derived(asked?.zone ?? "UTC");
 let columns = $derived(grid?.starts.length ?? 0);
 let count = $derived((grid?.rows.length ?? 0) * columns);
-/** The least width of a cell: few columns fit a phone, many scroll. */
-let cellWidth = $derived(columns <= 48 ? 12 : 10);
+/**
+ * The least width of a cell: on phone layouts and coarse-pointer viewports
+ * every cell stays tappable (44 px) and scrolls sideways inside its card; on
+ * fine-pointer wide viewports the existing density stays.
+ */
+let cellWidth = $derived(tappable ? 44 : columns <= 48 ? 12 : 10);
+/** Include the 1 px column gaps when tappable so each cell stays at least `cellWidth` wide. */
+let gridMinWidth = $derived(
+  tappable && columns > 0 ? columns * (cellWidth + 1) - 1 : columns * cellWidth,
+);
 
 /** The width of the grid on screen, in CSS pixels. */
 let width = $state(0);
@@ -116,14 +131,72 @@ function rowText(cells: CoverageCell[]): string | null {
 }
 
 let scroller = $state<HTMLDivElement | null>(null);
+let canScrollLeft = $state(false);
+let canScrollRight = $state(false);
 /** The cell the Tab key reaches; the arrow keys move it. */
 let focused = $state(0);
 let reachable = $derived(Math.min(focused, Math.max(0, count - 1)));
+/** Range+shell key that already received its initial scroll; kept non-reactive. */
+let scrolledFor: string | null = null;
+let scrollKey = $derived(
+  asked && grid && grid.rows.length > 0
+    ? `${asked.window.from.toISOString()}/${asked.window.to.toISOString()}/${asked.bucket}/${tappable}`
+    : null,
+);
 
-// A long range starts at its newest days, as the list under it does.
+function updateScrollCues(): void {
+  if (!scroller) {
+    canScrollLeft = false;
+    canScrollRight = false;
+    return;
+  }
+  canScrollLeft = scroller.scrollLeft > 1;
+  canScrollRight = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
+}
+
+// Position the scroller once per time range (and shell mode): today's hourly
+// grid opens scrolled to the current hour; other scrollable ranges open at
+// their newest end. Background refreshes (30 s polls, 60 s clock ticks) must
+// preserve the user's manual scroll position.
 $effect(() => {
-  void grid;
-  if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+  const key = scrollKey;
+  void gridMinWidth;
+  void width;
+  if (!key) {
+    scrolledFor = null;
+    updateScrollCues();
+    return;
+  }
+  if (!scroller || scroller.clientWidth === 0) return;
+  if (scrolledFor === key) {
+    updateScrollCues();
+    return;
+  }
+  const shown = untrack(() => grid);
+  const currentAsk = untrack(() => asked);
+  if (!shown || !currentAsk) return;
+  scrolledFor = key;
+  const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  const nowMs = untrack(() => range.now.getTime());
+  if (maxScroll === 0) {
+    scroller.scrollLeft = 0;
+  } else if (
+    currentAsk.bucket === "hour" &&
+    shown.starts.length > 0 &&
+    nowMs >= (shown.starts[0]?.getTime() ?? 0) &&
+    nowMs < currentAsk.window.to.getTime()
+  ) {
+    let current = 0;
+    for (let i = 0; i < shown.starts.length; i += 1) {
+      if ((shown.starts[i]?.getTime() ?? 0) <= nowMs) current = i;
+    }
+    const pitch = scroller.scrollWidth / shown.starts.length;
+    const target = (current + 0.5) * pitch - scroller.clientWidth * 0.65;
+    scroller.scrollLeft = Math.max(0, Math.min(maxScroll, target));
+  } else {
+    scroller.scrollLeft = maxScroll;
+  }
+  updateScrollCues();
 });
 
 function onkeydown(event: KeyboardEvent): void {
@@ -159,7 +232,12 @@ function onkeydown(event: KeyboardEvent): void {
       {#if grid && grid.rows.length > 0}
         {@const shown = grid}
         <p id="coverage-keys" class="sr-only">{m.coverage_keys_hint()}</p>
-        <div bind:this={scroller} bind:clientWidth={width} class="overflow-x-auto pb-1">
+        <div
+          bind:this={scroller}
+          bind:clientWidth={width}
+          onscroll={updateScrollCues}
+          class="overflow-x-auto pb-1"
+        >
           <!-- The arrow keys move between the cells, which are the controls. -->
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
@@ -167,14 +245,17 @@ function onkeydown(event: KeyboardEvent): void {
             aria-label={m.coverage_title()}
             aria-describedby="coverage-keys"
             class="space-y-3"
-            style:min-width="{columns * cellWidth}px"
+            style:min-width="{gridMinWidth}px"
             data-testid="coverage-grid"
             {onkeydown}
           >
             {#each shown.rows as row, rowIndex (row.microphoneId)}
               {@const text = rowText(row.cells)}
               <div data-testid="coverage-row">
-                <p class="sticky left-0 mb-1 w-fit max-w-full text-sm">
+                <p
+                  class="sticky left-0 mb-1 w-fit max-w-full text-sm"
+                  style:max-width={width > 0 ? `${width}px` : undefined}
+                >
                   <span class="font-medium">{name(row.microphoneId)}</span>
                   {#if text}<span class="num ml-1.5 text-muted-foreground">{text}</span>{/if}
                 </p>
@@ -200,6 +281,26 @@ function onkeydown(event: KeyboardEvent): void {
                     </button>
                   {/each}
                 </div>
+                {#if tappable && (canScrollLeft || canScrollRight)}
+                  <div
+                    aria-hidden="true"
+                    class="pointer-events-none sticky left-0 z-10 -mt-11 flex h-11 justify-between"
+                    style:width={width > 0 ? `${width}px` : "100%"}
+                  >
+                    <span
+                      data-scroll-cue={canScrollLeft ? "visible" : undefined}
+                      class="h-full w-6 bg-gradient-to-r from-card to-transparent {canScrollLeft
+                        ? ''
+                        : 'opacity-0'}"
+                    ></span>
+                    <span
+                      data-scroll-cue={canScrollRight ? "visible" : undefined}
+                      class="h-full w-6 bg-gradient-to-l from-card to-transparent {canScrollRight
+                        ? ''
+                        : 'opacity-0'}"
+                    ></span>
+                  </div>
+                {/if}
               </div>
             {/each}
             <div

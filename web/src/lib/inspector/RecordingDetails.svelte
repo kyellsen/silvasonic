@@ -65,19 +65,23 @@ let analysis = $derived(
 );
 </script>
 
-<div class="space-y-4" data-testid="recording-details">
+<div class="@container space-y-4" data-testid="recording-details">
   <div>
     <h3 class="num text-xl font-semibold">{when}</h3>
     {#if microphone}<p class="text-muted-foreground">{microphone}</p>{/if}
   </div>
 
-  <div class="grid gap-2 sm:grid-cols-2">
+  <div class="grid gap-2 @[24rem]:grid-cols-2">
     {#if audio}
       <Button onclick={play}>
         <Play aria-hidden="true" />{m.recording_play()}
       </Button>
     {/if}
-    <Button variant="outline" href={recordingPath(recording.id)} class={audio ? "" : "sm:col-span-2"}>
+    <Button
+      variant="outline"
+      href={recordingPath(recording.id)}
+      class={audio ? "" : "@[24rem]:col-span-2"}
+    >
       <AudioLines aria-hidden="true" />{m.recording_open()}
     </Button>
   </div>
