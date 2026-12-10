@@ -149,3 +149,9 @@ class TestSetupCodeGenerationAndFile:
         with pytest.raises(SystemExit) as exc:
             setup_code_cli.main(["--path", bad_arg, "--if-missing"])
         assert exc.value.code == setup_code_cli.EXIT_USAGE
+
+    def test_normalize_setup_code_rejects_overlong_input(self) -> None:
+        """normalize_setup_code refuses strings longer than 64 characters (C-3)."""
+        assert len(normalize_setup_code("A" * 64)) == 64
+        with pytest.raises(ValueError, match="64"):
+            normalize_setup_code("A" * 65)
