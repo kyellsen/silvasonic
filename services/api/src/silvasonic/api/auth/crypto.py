@@ -172,6 +172,8 @@ def hash_password_sync(password: str) -> str:
 
 def verify_password_sync(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* synchronously."""
+    if not password_hash.startswith("$argon2id$"):
+        return False
     with _ARGON2_THREAD_LOCK:
         try:
             return bool(_hasher().verify(password_hash, password))
@@ -209,6 +211,8 @@ async def verify_dummy_password(password: str) -> None:
 
 def needs_rehash(password_hash: str) -> bool:
     """Return ``True`` if *password_hash* should be rehashed with current parameters."""
+    if not password_hash.startswith("$argon2id$"):
+        return True
     try:
         return bool(_hasher().check_needs_rehash(password_hash))
     except InvalidHashError:
