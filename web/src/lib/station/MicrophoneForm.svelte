@@ -10,6 +10,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { enrollmentLabel } from "#lib/labels.ts";
+import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { station } from "#lib/shell/station.svelte.ts";
 import {
@@ -19,9 +20,11 @@ import {
   type EnrollmentState,
   isDirtyMicrophone,
   MICROPHONE_NAME_MAX,
+  type MicrophoneConfirmKind,
   type MicrophoneDraft,
   type MicrophoneField,
   type MicrophoneIssues,
+  microphoneConfirmKind,
   microphoneConflictText,
   microphoneIssuesOf,
   microphoneIssueText,
@@ -52,8 +55,10 @@ let draft = $state<MicrophoneDraft>({
 let issues = $state<MicrophoneIssues>({});
 let notice = $state<Notice | null>(null);
 let sending = $state(false);
+let question = $state<Question | null>(null);
 let formEl = $state<HTMLFormElement | null>(null);
 
+let currentId = $derived(microphoneId);
 let writable = $derived(auth.can("operator"));
 let reading = $derived(base ? changeOfMicrophone(base, draft) : null);
 let dirty = $derived(base !== null && isDirtyMicrophone(base, draft));
@@ -104,13 +109,14 @@ async function loadProfiles(signal?: AbortSignal): Promise<void> {
 }
 
 $effect(() => {
-  const id = microphoneId;
+  const id = currentId;
   const controller = new AbortController();
   untrack(() => {
     base = null;
     etag = null;
     issues = {};
     notice = null;
+    question = null;
     void read.load((signal) => loadMicrophone(id, signal));
     void loadProfiles(controller.signal);
   });
@@ -138,18 +144,30 @@ async function focusFirstInvalid(): Promise<void> {
   invalid?.focus();
 }
 
-async function save(event: SubmitEvent): Promise<void> {
-  event.preventDefault();
-  if (base === null || reading === null || sending) return;
-  notice = null;
-  if (reading.kind === "invalid") {
-    issues = reading.issues;
-    await focusFirstInvalid();
-    return;
+function confirmQuestionFor(
+  kind: MicrophoneConfirmKind,
+  body: Schemas["MicrophoneUpdate"],
+): Question {
+  if (kind === "disable") {
+    return {
+      title: m.settings_microphone_confirm_disable_title(),
+      text: [m.settings_microphone_confirm_disable_text()],
+      action: m.settings_microphone_confirm_disable_action(),
+      destructive: true,
+      run: () => sendPatch(body),
+    };
   }
-  issues = {};
-  if (Object.keys(reading.body).length === 0) return;
+  return {
+    title: m.settings_microphone_confirm_unenroll_title(),
+    text: [m.settings_microphone_confirm_unenroll_text()],
+    action: m.settings_microphone_confirm_unenroll_action(),
+    destructive: true,
+    run: () => sendPatch(body),
+  };
+}
 
+async function sendPatch(body: Schemas["MicrophoneUpdate"]): Promise<void> {
+  if (base === null || sending) return;
   sending = true;
   const before = draftOfMicrophone(base);
   const id = base.id;
@@ -159,7 +177,7 @@ async function save(event: SubmitEvent): Promise<void> {
         path: { microphone_id: id },
         header: { "If-Match": etag ?? "" },
       },
-      body: reading.body,
+      body,
       headers: { "Content-Type": "application/merge-patch+json" },
     }),
   );
@@ -211,6 +229,25 @@ async function save(event: SubmitEvent): Promise<void> {
     text: problemText(problem),
     tone: isTransient(problem) || problem.status === 503 ? "calm" : "error",
   };
+}
+
+async function save(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  if (base === null || reading === null || sending) return;
+  notice = null;
+  if (reading.kind === "invalid") {
+    issues = reading.issues;
+    await focusFirstInvalid();
+    return;
+  }
+  issues = {};
+  if (Object.keys(reading.body).length === 0) return;
+  const confirmKind = microphoneConfirmKind(base, reading.body);
+  if (confirmKind !== null) {
+    question = confirmQuestionFor(confirmKind, reading.body);
+    return;
+  }
+  await sendPatch(reading.body);
 }
 
 function discard(): void {
@@ -368,3 +405,5 @@ function discard(): void {
     {/snippet}
   </QueryView>
 </section>
+
+<ConfirmDialog bind:question />

@@ -149,7 +149,7 @@ class TestBatsFullPipeline:
             assert bat["state"] == "done", bat
             assert bat["ultrasonic_activity"] is True
             assert bat["windows"] == bat["windows_active"] == 2
-            assert bat["trigger_min_frequency_hz"] == 9000.0
+            assert bat["trigger_min_frequency_hz"] == 15000.0
             assert bat["detection_count"] == 1
 
             row = db_query(

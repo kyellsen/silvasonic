@@ -312,6 +312,56 @@ test("account security manages password, active sessions, and API tokens", async
   await expect(page.getByTestId("tokens-none")).toBeVisible();
 });
 
+test("changing the password reloads sessions once without looping", async ({ page }) => {
+  const current: Schemas["Session"] = {
+    ...makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000100"),
+    client: { user_agent: "Firefox 132 on Linux", ip: "198.51.100.10" },
+  };
+  let sessionReads = 0;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await setupAuthPlayback(page, { session: current });
+
+  await page.route("**/api/v1/auth/password", async (route) => {
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.route("**/api/v1/auth/sessions", async (route) => {
+    if (route.request().method() === "GET") sessionReads += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [current], next_cursor: null }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/tokens**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+
+  await page.goto("/account");
+  await expect(page.getByTestId("session-row")).toHaveCount(1);
+  expect(sessionReads).toBe(1);
+
+  await page.getByTestId("password-current").fill("old-password-123");
+  await page.getByTestId("password-new").fill("brand-new-password-456");
+  await page.getByTestId("password-confirm").fill("brand-new-password-456");
+  await page.getByTestId("password-submit").click();
+  await expect(page.getByTestId("password-notice")).toContainText("Password changed");
+
+  // Wait 5 s after the password change: a reactive loop in SessionsPanel keeps
+  // re-requesting GET /api/v1/auth/sessions on every round trip instead of
+  // stopping after the initial mount read and one post-change reload.
+  await page.waitForTimeout(5_000);
+  expect(pageErrors).toEqual([]);
+  expect(sessionReads).toBeLessThanOrEqual(2);
+});
+
 test("admin manages users and views filtered audit log", async ({ page }) => {
   let usersList: Schemas["User"][] = [ADMIN_USER, VIEWER_USER];
 
@@ -435,4 +485,95 @@ test("admin manages users and views filtered audit log", async ({ page }) => {
   await page.getByTestId("audit-filter-apply").click();
   await expect(page.getByTestId("audit-row")).toHaveCount(1);
   await expect(page.getByTestId("audit-row").first()).toContainText("user.created");
+});
+
+test("auth session check retries transient 503 and renders the shell without reload", async ({
+  page,
+}) => {
+  const session: Schemas["Session"] = {
+    ...makeSession(ADMIN_USER),
+    client: { user_agent: "Test Browser", ip: "198.51.100.20" },
+  };
+  let sessionCalls = 0;
+
+  await playBack(page, {
+    "/info": {
+      ...recorded.info,
+      setup_required: false,
+      auth_methods: ["password"],
+      writes_enabled: true,
+    },
+  });
+
+  await page.route("**/api/v1/auth/session", async (route) => {
+    sessionCalls += 1;
+    if (sessionCalls === 1) {
+      await route.fulfill(problemJson(503, "database_busy", "Database busy"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(session),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.locator("#main")).toBeVisible();
+  await expect(page.getByTestId("auth-loading")).toHaveCount(0);
+  expect(sessionCalls).toBe(2);
+});
+
+test("auth session check shows an explicit error and retry button when failures persist or endpoint is 404", async ({
+  page,
+}) => {
+  const session: Schemas["Session"] = {
+    ...makeSession(ADMIN_USER),
+    client: { user_agent: "Test Browser", ip: "198.51.100.21" },
+  };
+  let mode: "busy" | "not_found" | "ok" = "busy";
+
+  await playBack(page, {
+    "/info": {
+      ...recorded.info,
+      setup_required: false,
+      auth_methods: ["password"],
+      writes_enabled: true,
+    },
+  });
+
+  await page.route("**/api/v1/auth/session", async (route) => {
+    if (mode === "busy") {
+      await route.fulfill(problemJson(503, "database_busy", "Database busy"));
+      return;
+    }
+    if (mode === "not_found") {
+      await route.fulfill(problemJson(404, "not_found", "Not Found"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(session),
+    });
+  });
+
+  // Persistent 503 exhausts automatic retries and surfaces a retryable error instead of a spinner.
+  await page.goto("/");
+  await expect(page.getByTestId("auth-error")).toBeVisible();
+  await expect(page.getByTestId("auth-retry")).toBeVisible();
+  await expect(page.getByTestId("auth-loading")).toHaveCount(0);
+
+  // Clicking Retry once the backend recovers renders the shell.
+  mode = "ok";
+  await page.getByTestId("auth-retry").click();
+  await expect(page.locator("#main")).toBeVisible();
+  await expect(page.getByTestId("auth-error")).toHaveCount(0);
+
+  // 404 mismatch while /info advertises auth also shows an explicit error instead of a spinner.
+  mode = "not_found";
+  await page.reload();
+  await expect(page.getByTestId("auth-error")).toBeVisible();
+  await expect(page.getByTestId("auth-retry")).toBeVisible();
+  await expect(page.getByTestId("auth-loading")).toHaveCount(0);
 });
