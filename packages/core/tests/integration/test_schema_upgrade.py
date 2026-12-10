@@ -582,3 +582,68 @@ class TestUpgrade:
             assert "microphones" in table_names(connection)
         finally:
             connection.close()
+
+    async def test_v092_bcrypt_admin_is_removed_and_station_data_preserved(
+        self, tmp_path: Path
+    ) -> None:
+        """Upgrading a v0.9.2 database removes its legacy bcrypt admin and keeps recordings (B1-F2).
+
+        A real v0.9.2 station (schema version 2) holds a seeded ``admin`` row with a
+        bcrypt hash from ``AuthSeeder`` and recordings/detections with ``reviewed_by``
+        unset.  Migration 0004 must remove non-Argon2id rows so the station enters setup
+        mode instead of locking out its owner permanently, while leaving every other
+        table untouched.
+        """
+        path = tmp_path / "v092_station.db"
+        build(path, 2)
+        connection = connect(path)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            # Simulate a real v0.9.2 station: detections have no reviewer yet,
+            # and users holds the AuthSeeder-seeded bcrypt admin row.
+            connection.execute("UPDATE detections SET reviewed_by = NULL")
+            connection.execute("DELETE FROM users")
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, active, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, 1764547200000008, 1764547200000009)",
+                (
+                    "019ad5c0000070008000000000000099",
+                    "admin",
+                    "$2b$12$fakelegacybcrypthashvalue0000000000000000000000000000",
+                ),
+            )
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
+        assert len(before["recordings"]) >= 2
+        assert len(before["users"]) == 1
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (2, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            after = table_rows(connection)
+        finally:
+            connection.close()
+
+        # Legacy bcrypt admin is removed so setup_required becomes True; no locked-out user remains.
+        assert after["users"] == []
+        # Every non-auth, non-settings table is untouched byte-for-byte.
+        for table in (
+            "microphone_profiles",
+            "microphones",
+            "modules",
+            "analysis_models",
+            "species",
+            "weather_observations",
+            "recordings",
+            "detections",
+            "detection_rollups",
+            "uploads",
+            "switches",
+        ):
+            assert after[table] == before[table], f"{table} changed during upgrade"
+        assert await problems_at_head(path, expected_at_head(before, 2)) == []
