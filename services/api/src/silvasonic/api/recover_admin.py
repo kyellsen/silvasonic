@@ -1,0 +1,452 @@
+r"""Station-local administrator recovery command (ADR-0034 §2, B1-F2).
+
+::
+
+    python -m silvasonic.api.recover_admin [--database PATH] [--lock-timeout S] \
+        issue-setup-code [--setup-code-path PATH] [--replace]
+
+    python -m silvasonic.api.recover_admin [--database PATH] [--lock-timeout S] \
+        reset-password --username NAME [--password-stdin] [--reactivate]
+
+Operates directly on the local station SQLite database file with no network.
+Refuses to run when SQLite's write lock cannot be taken within a few seconds
+(default 5 s), prints what it did, and appends an ``audit_log`` entry.
+
+Exit codes:
+*   ``0``: recovery completed.
+*   ``1``: precondition, validation, schema or database error (nothing changed).
+*   ``2``: wrong command-line arguments.
+*   ``3``: database stayed write-locked beyond ``--lock-timeout``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import getpass
+import os
+import sqlite3
+import sys
+import tempfile
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from silvasonic.api.auth.audit import record_audit_sync
+from silvasonic.api.auth.crypto import hash_password_sync, validate_password_policy
+from silvasonic.api.auth.setup import (
+    SetupCodeExistsError,
+    create_setup_code_file,
+    generate_setup_code,
+)
+from silvasonic.api.settings import ApiSettings
+from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.location import DB_PATH_ENV, database_path
+from silvasonic.core.database.schema import SchemaVersionError, check_version
+from silvasonic.core.database.types import to_epoch_us
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_LOCKED = 3
+
+#: Default seconds to wait for SQLite's write lock before refusing.
+DEFAULT_LOCK_TIMEOUT_S = 5.0
+
+
+class RecoveryError(RuntimeError):
+    """Recovery precondition, validation or database failure; nothing was changed."""
+
+
+class RecoveryLockedError(RecoveryError):
+    """The station database stayed write-locked beyond the configured timeout."""
+
+
+@dataclass(frozen=True)
+class RecoverySetupCodeResult:
+    """Outcome of issuing a fresh recovery setup code."""
+
+    setup_code_path: Path
+    setup_code: str
+    replaced: bool
+    audit_id: str
+
+
+@dataclass(frozen=True)
+class RecoveryPasswordResetResult:
+    """Outcome of resetting a named administrator's password."""
+
+    user_id: uuid.UUID
+    username: str
+    sessions_revoked: int
+    tokens_revoked: int
+    reactivated: bool
+    audit_id: str
+
+
+def _is_lock_error(error: sqlite3.Error) -> bool:
+    name = str(getattr(error, "sqlite_errorname", ""))
+    text = str(error).lower()
+    return name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) or "locked" in text or "busy" in text
+
+
+def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+    if not database.is_file():
+        raise RecoveryError(f"Station database file does not exist: {database}")
+    conn = sqlite3.connect(database, isolation_level=None, timeout=lock_timeout_s)
+    timeout_ms = max(1, int(lock_timeout_s * 1000))
+    conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _begin_immediate(cursor: sqlite3.Cursor, database: Path, lock_timeout_s: float) -> None:
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if _is_lock_error(exc):
+            raise RecoveryLockedError(
+                f"{database} stayed write-locked for {lock_timeout_s:g} s; "
+                "stop busy writers or retry shortly."
+            ) from exc
+        raise RecoveryError(f"Could not start recovery transaction on {database}: {exc}") from exc
+
+
+def _replace_setup_code_file(path: Path) -> str:
+    """Atomically write a fresh 100-bit setup code to *path* with mode ``0600``."""
+    code = generate_setup_code()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(code + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return code
+
+
+def recover_issue_setup_code(
+    database: Path,
+    setup_code_path: Path,
+    *,
+    replace: bool = False,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    now: datetime | None = None,
+) -> RecoverySetupCodeResult:
+    """Issue a fresh setup code file for a station that has no active administrator (S-4).
+
+    Never overwrites an existing code file unless *replace* is explicitly ``True``.
+    """
+    ts = now or datetime.now(UTC)
+    conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
+    created_new_file = False
+    try:
+        cursor = conn.cursor()
+        try:
+            _begin_immediate(cursor, database, lock_timeout_s)
+            try:
+                check_version(cursor)
+            except SchemaVersionError as exc:
+                raise RecoveryError(str(exc)) from exc
+
+            cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1")
+            active_admins = int(cursor.fetchone()[0])
+            if active_admins > 0:
+                raise RecoveryError(
+                    f"Station already has {active_admins} active administrator(s); "
+                    "use `reset-password` instead."
+                )
+
+            existed_before = setup_code_path.exists()
+            if existed_before and not replace:
+                raise RecoveryError(
+                    f"Setup code file already exists at {setup_code_path}; "
+                    "pass --replace to issue a fresh code."
+                )
+
+            try:
+                if replace and existed_before:
+                    code = _replace_setup_code_file(setup_code_path)
+                else:
+                    code = create_setup_code_file(setup_code_path)
+                    created_new_file = True
+            except (SetupCodeExistsError, OSError) as exc:
+                raise RecoveryError(
+                    f"Failed to write setup code file {setup_code_path}: {exc}"
+                ) from exc
+
+            audit_id = record_audit_sync(
+                cursor,
+                actor_type="system",
+                actor_id=None,
+                actor_name="recover_admin",
+                action="auth.recovery_setup_code_issued",
+                target_type="system",
+                target_id="setup_code",
+                outcome="success",
+                changes={"path": str(setup_code_path), "replaced": replace and existed_before},
+                occurred_at=ts,
+            )
+            cursor.execute("COMMIT")
+            return RecoverySetupCodeResult(
+                setup_code_path=setup_code_path,
+                setup_code=code,
+                replaced=replace and existed_before,
+                audit_id=audit_id,
+            )
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                cursor.execute("ROLLBACK")
+            if created_new_file:
+                with contextlib.suppress(OSError):
+                    setup_code_path.unlink(missing_ok=True)
+            raise
+        finally:
+            cursor.close()
+    finally:
+        conn.close()
+
+
+def recover_reset_admin_password(
+    database: Path,
+    username: str,
+    new_password: str,
+    *,
+    reactivate: bool = False,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    now: datetime | None = None,
+) -> RecoveryPasswordResetResult:
+    """Reset *username*'s password and revoke all of their sessions and personal tokens (S-4)."""
+    clean_username = username.strip()
+    if not clean_username:
+        raise RecoveryError("Administrator username must not be empty.")
+    try:
+        validate_password_policy(new_password, username=clean_username, pointer="/password")
+    except ApiError as exc:
+        raise RecoveryError(exc.detail) from exc
+
+    # Hash before acquiring the write lock so SQLite is held only for the fast UPDATE/DELETE.
+    new_hash = hash_password_sync(new_password)
+    ts = now or datetime.now(UTC)
+    ts_us = to_epoch_us(ts)
+
+    conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
+    try:
+        cursor = conn.cursor()
+        try:
+            _begin_immediate(cursor, database, lock_timeout_s)
+            try:
+                check_version(cursor)
+            except SchemaVersionError as exc:
+                raise RecoveryError(str(exc)) from exc
+
+            cursor.execute(
+                "SELECT id, role, active FROM users WHERE username = ?",
+                (clean_username,),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise RecoveryError(f"Administrator account {clean_username!r} was not found.")
+
+            user_id_hex, role, active_int = str(row[0]), str(row[1]), int(row[2])
+            if role != "admin":
+                raise RecoveryError(
+                    f"Account {clean_username!r} has role {role!r}, not 'admin'; "
+                    "admin recovery resets administrator accounts only."
+                )
+            if active_int == 0 and not reactivate:
+                raise RecoveryError(
+                    f"Administrator account {clean_username!r} is inactive; "
+                    "pass --reactivate to re-enable it or use `issue-setup-code`."
+                )
+
+            was_reactivated = active_int == 0 and reactivate
+            cursor.execute(
+                "UPDATE users SET password_hash = ?, active = 1, updated_at = ? WHERE id = ?",
+                (new_hash, ts_us, user_id_hex),
+            )
+            cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id_hex,))
+            sessions_revoked = max(0, int(cursor.rowcount))
+
+            cursor.execute(
+                "UPDATE api_tokens SET revoked_at = ? "
+                "WHERE owner_type = 'user' AND user_id = ? AND revoked_at IS NULL",
+                (ts_us, user_id_hex),
+            )
+            tokens_revoked = max(0, int(cursor.rowcount))
+
+            user_uuid = uuid.UUID(user_id_hex)
+            changes: dict[str, object] = {
+                "username": clean_username,
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+            }
+            if was_reactivated:
+                changes["reactivated"] = True
+
+            audit_id = record_audit_sync(
+                cursor,
+                actor_type="system",
+                actor_id=None,
+                actor_name="recover_admin",
+                action="auth.recovery_password_reset",
+                target_type="user",
+                target_id=str(user_uuid),
+                outcome="success",
+                changes=changes,
+                occurred_at=ts,
+            )
+            cursor.execute("COMMIT")
+            return RecoveryPasswordResetResult(
+                user_id=user_uuid,
+                username=clean_username,
+                sessions_revoked=sessions_revoked,
+                tokens_revoked=tokens_revoked,
+                reactivated=was_reactivated,
+                audit_id=audit_id,
+            )
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                cursor.execute("ROLLBACK")
+            raise
+        finally:
+            cursor.close()
+    finally:
+        conn.close()
+
+
+def _positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("lock timeout must be positive")
+    return seconds
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m silvasonic.api.recover_admin",
+        description="Station-local administrator recovery directly against the SQLite database.",
+    )
+    parser.add_argument(
+        "--database",
+        type=Path,
+        default=None,
+        help=f"Station SQLite database file (default: {DB_PATH_ENV}).",
+    )
+    parser.add_argument(
+        "--lock-timeout",
+        type=_positive_seconds,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help=f"Seconds to wait for SQLite's write lock (default: {DEFAULT_LOCK_TIMEOUT_S:g}).",
+    )
+
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    issue = sub.add_parser(
+        "issue-setup-code",
+        help="Issue a fresh setup code when the station has no active administrator.",
+    )
+    issue.add_argument(
+        "--setup-code-path",
+        type=Path,
+        default=None,
+        help="Destination file path (default: SILVASONIC_API_SETUP_CODE_PATH).",
+    )
+    issue.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace an existing setup code file atomically.",
+    )
+
+    reset = sub.add_parser(
+        "reset-password",
+        help="Reset the password of a named administrator and revoke their sessions and tokens.",
+    )
+    reset.add_argument("--username", required=True, help="Username of the administrator account.")
+    reset.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the new password from stdin instead of prompting interactively.",
+    )
+    reset.add_argument(
+        "--reactivate",
+        action="store_true",
+        help="Also re-enable the administrator account if it was deactivated.",
+    )
+    return parser
+
+
+def _read_new_password(*, from_stdin: bool) -> str:
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    first = getpass.getpass("New administrator password: ")
+    second = getpass.getpass("Confirm new administrator password: ")
+    if first != second:
+        raise RecoveryError("Passwords did not match.")
+    return first
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the station-local recovery CLI and return an exit code."""
+    parser = _parser()
+    args = parser.parse_args(argv)
+    database: Path = args.database or database_path()
+
+    try:
+        if args.mode == "issue-setup-code":
+            code_path: Path | None = args.setup_code_path or ApiSettings().API_SETUP_CODE_PATH
+            if code_path is None:
+                print(
+                    "Error: specify --setup-code-path or set SILVASONIC_API_SETUP_CODE_PATH.",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+            issue_result = recover_issue_setup_code(
+                database,
+                code_path,
+                replace=bool(args.replace),
+                lock_timeout_s=float(args.lock_timeout),
+            )
+            verb = "Replaced" if issue_result.replaced else "Issued"
+            print(
+                f"{verb} recovery setup code at {issue_result.setup_code_path} "
+                f"(audit {issue_result.audit_id}):"
+            )
+            print(issue_result.setup_code)
+            return EXIT_OK
+
+        new_password = _read_new_password(from_stdin=bool(args.password_stdin))
+        reset_result = recover_reset_admin_password(
+            database,
+            str(args.username),
+            new_password,
+            reactivate=bool(args.reactivate),
+            lock_timeout_s=float(args.lock_timeout),
+        )
+        suffix = " (account reactivated)" if reset_result.reactivated else ""
+        print(
+            f"Reset password for administrator {reset_result.username!r}{suffix}; "
+            f"revoked {reset_result.sessions_revoked} session(s) and "
+            f"{reset_result.tokens_revoked} personal token(s) "
+            f"(audit {reset_result.audit_id})."
+        )
+        return EXIT_OK
+    except RecoveryLockedError as exc:
+        print(f"Refused (database locked): {exc}", file=sys.stderr)
+        return EXIT_LOCKED
+    except RecoveryError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+if __name__ == "__main__":  # pragma: no cover — CLI entry point
+    raise SystemExit(main())

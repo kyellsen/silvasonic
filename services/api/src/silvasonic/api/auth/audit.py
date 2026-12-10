@@ -15,6 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: Substrings of field names that must never be persisted in ``audit_log.changes``.
 _SECRET_KEYS = ("password", "secret", "token", "setup_code", "hash")
 
+#: Exact boolean/integer counter keys allowed through despite matching ``_SECRET_KEYS``.
+_SAFE_METADATA_KEYS = frozenset({"tokens_revoked", "sessions_revoked", "password_reset"})
+
 
 def sanitize_changes(changes: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return a copy of *changes* with every secret-named key redacted."""
@@ -22,7 +25,9 @@ def sanitize_changes(changes: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     sanitized: dict[str, Any] = {}
     for key, value in changes.items():
-        if any(marker in key.lower() for marker in _SECRET_KEYS):
+        if key in _SAFE_METADATA_KEYS and isinstance(value, bool | int):
+            sanitized[key] = value
+        elif any(marker in key.lower() for marker in _SECRET_KEYS):
             sanitized[key] = "[redacted]"
         elif isinstance(value, dict):
             sanitized[key] = sanitize_changes(value)
