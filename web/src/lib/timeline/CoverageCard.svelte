@@ -5,6 +5,7 @@
 // filled, outlined, flat. It is a thing: it opens in the inspector with its
 // numbers and *set as range*, which brings its recordings into the list.
 import { untrack } from "svelte";
+import { MediaQuery } from "svelte/reactivity";
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { moveMark } from "#lib/charts/marks.ts";
@@ -46,6 +47,9 @@ let {
 } = $props();
 
 const STATES: CoverageState[] = ["complete", "gaps", "none", "idle"];
+const coarse = new MediaQuery("(pointer: coarse)", false);
+/** Use 44 px tappable cells on phone layouts and any coarse-pointer viewport. */
+let tappable = $derived(!viewport.wide || coarse.current);
 
 let grid = $derived(
   coverage.kind === "ok" && asked
@@ -62,13 +66,14 @@ let zone = $derived(asked?.zone ?? "UTC");
 let columns = $derived(grid?.starts.length ?? 0);
 let count = $derived((grid?.rows.length ?? 0) * columns);
 /**
- * The least width of a cell: on phones every cell stays tappable (44 px) and
- * scrolls sideways inside its card; on wide viewports the existing density stays.
+ * The least width of a cell: on phone layouts and coarse-pointer viewports
+ * every cell stays tappable (44 px) and scrolls sideways inside its card; on
+ * fine-pointer wide viewports the existing density stays.
  */
-let cellWidth = $derived(!viewport.wide ? 44 : columns <= 48 ? 12 : 10);
-/** Include the 1 px column gaps on phones so each cell stays at least `cellWidth` wide. */
+let cellWidth = $derived(tappable ? 44 : columns <= 48 ? 12 : 10);
+/** Include the 1 px column gaps when tappable so each cell stays at least `cellWidth` wide. */
 let gridMinWidth = $derived(
-  !viewport.wide && columns > 0 ? columns * (cellWidth + 1) - 1 : columns * cellWidth,
+  tappable && columns > 0 ? columns * (cellWidth + 1) - 1 : columns * cellWidth,
 );
 
 /** The width of the grid on screen, in CSS pixels. */
@@ -135,7 +140,7 @@ let reachable = $derived(Math.min(focused, Math.max(0, count - 1)));
 let scrolledFor: string | null = null;
 let scrollKey = $derived(
   asked && grid && grid.rows.length > 0
-    ? `${asked.window.from.toISOString()}/${asked.window.to.toISOString()}/${asked.bucket}/${!viewport.wide}`
+    ? `${asked.window.from.toISOString()}/${asked.window.to.toISOString()}/${asked.bucket}/${tappable}`
     : null,
 );
 
@@ -276,7 +281,7 @@ function onkeydown(event: KeyboardEvent): void {
                     </button>
                   {/each}
                 </div>
-                {#if !viewport.wide && (canScrollLeft || canScrollRight)}
+                {#if tappable && (canScrollLeft || canScrollRight)}
                   <div
                     aria-hidden="true"
                     class="pointer-events-none sticky left-0 z-10 -mt-11 flex h-11 justify-between"
