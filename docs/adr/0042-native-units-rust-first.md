@@ -1,7 +1,7 @@
 # ADR-0042: Native systemd Units and Rust-First Station Architecture
 
 > **Status:** Accepted • **Date:** 2026-12-10 • **Decision:** Made by the chief on the owner's direction (2026-12-10; refined by chief rulings B-1 to B-12 on 2026-12-10)
-> **Supersedes (for stations):** [ADR-0004](0004-use-podman.md), [ADR-0013](0013-tier2-container-management.md), [ADR-0014](0014-dual-deployment-strategy.md), [ADR-0019](0019-unified-service-infrastructure.md), [ADR-0024](0024-ffmpeg-audio-engine.md), [ADR-0029](0029-system-worker-orchestration.md)
+> **Supersedes (for stations):** [ADR-0004](0004-use-podman.md), [ADR-0006](0006-bind-mounts-over-volumes.md), [ADR-0013](0013-tier2-container-management.md), [ADR-0014](0014-dual-deployment-strategy.md), [ADR-0019](0019-unified-service-infrastructure.md), [ADR-0024](0024-ffmpeg-audio-engine.md), [ADR-0029](0029-system-worker-orchestration.md)
 > **Amends:** [ADR-0007](0007-rootless-os-compliance.md), [ADR-0011](0011-audio-recording-strategy.md), [ADR-0020](0020-resource-limits-qos.md), [ADR-0022](0022-live-log-streaming.md), [ADR-0044](0044-rollout-and-updates.md), [ADR-0045](0045-rust-signal-kernels.md)
 > **Carries forward:** [ADR-0041](0041-service-status-and-logs-without-redis.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
 
@@ -234,6 +234,7 @@ All units run as systemd **system units**. Unit files themselves are authored in
 | ADR | Effect | Summary |
 | --- | --- | --- |
 | [ADR-0004](0004-use-podman.md) | **Superseded for stations** | Stations run native systemd system units without Podman; Podman stays for the off-station fleet server ([ADR-0047](0047-fleet-stage-1-status-reports.md)). |
+| [ADR-0006](0006-bind-mounts-over-volumes.md) | **Retired (obsolete)** | Plain host directories for station state hold directly under `/var/lib/silvasonic/` without container bind mounts ([ADR-0005](0005-two-worlds-separation.md), B-12). |
 | [ADR-0007](0007-rootless-os-compliance.md) | **Amended** | Unprivileged execution moves from rootless Podman to systemd system units as user `silvasonic` with systemd sandboxing. |
 | [ADR-0011](0011-audio-recording-strategy.md) | **Amended** | Dual-stream architecture (`raw` + optional `processed`) and segment naming stay; local storage format moves to FLAC under ADR-0051 (B-1). |
 | [ADR-0013](0013-tier2-container-management.md) | **Superseded for stations** | Controller no longer manages Tier 2 containers via `podman-py`; udev starts self-waiting Recorders and the Controller only writes config/module files (B-6, B-9). |
