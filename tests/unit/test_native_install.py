@@ -2106,3 +2106,90 @@ class TestNativeInstaller:
         assert code_partial == 0, out_partial
         assert out_partial["already_current"] is False
         assert out_partial["restarted_units"] == [units[0]]
+
+    def test_o5_same_release_id_different_manifest_refused_before_unpack(
+        self, tmp_path: Path
+    ) -> None:
+        """O-5 (repro r3): conflicting manifest for an installed release_id is refused untouched."""
+        root, _ = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        code_env, _ = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_env == 0
+
+        commit = "6666666666666666666666666666666666666666"
+        good_tb, rel_id = _build_test_tarball(tmp_path / "good", version="0.13.0", commit=commit)
+        code1, _ = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(good_tb)]
+        )
+        assert code1 == 0
+        running_bin = (
+            root / "opt" / "silvasonic" / "releases" / rel_id / "bin" / "silvasonic-recorder"
+        )
+        installed_manifest_sha = hashlib.sha256(
+            (root / "opt" / "silvasonic" / "releases" / rel_id / "manifest.json").read_bytes()
+        ).hexdigest()
+        good_bytes = running_bin.read_bytes()
+        digest_before = _tree_digest(root)
+
+        # Build a second tarball carrying the same release_id but a different binary & manifest.
+        bad_tb, bad_id = _build_test_tarball(
+            tmp_path / "other",
+            version="0.13.0",
+            commit=commit,
+            binary_exit_code=1,
+            binary_stderr="error while loading shared libraries: libFLAC.so.14",
+        )
+        assert bad_id == rel_id
+        # Read incoming manifest SHA-256 from the bad tarball.
+        import compression.zstd as _zstd
+
+        with tarfile.open(
+            fileobj=io.BytesIO(_zstd.decompress(bad_tb.read_bytes())), mode="r:"
+        ) as tf:
+            mf_member = tf.getmember("manifest.json")
+            mf_file = tf.extractfile(mf_member)
+            assert mf_file is not None
+            incoming_manifest_sha = hashlib.sha256(mf_file.read()).hexdigest()
+        assert incoming_manifest_sha != installed_manifest_sha
+
+        code2, out2 = _run_installer(bin_dir, ["--root", str(root), "install", str(bad_tb)])
+        assert code2 == 4
+        assert out2["ok"] is False
+        assert installed_manifest_sha in out2["error"]
+        assert incoming_manifest_sha in out2["error"]
+        # Running release binary and entire station tree remain byte-identical!
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_id
+        assert running_bin.read_bytes() == good_bytes
+        assert _tree_digest(root) == digest_before
+
+        # Also refused when the conflicting release_id is `previous` after upgrading to v2.
+        v2_tb, v2_id = _build_test_tarball(
+            tmp_path / "v2", version="0.13.1", commit="7777777777777777777777777777777777777777"
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+            )[0]
+            == 0
+        )
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_id
+        digest_after_v2 = _tree_digest(root)
+        code3, out3 = _run_installer(bin_dir, ["--root", str(root), "install", str(bad_tb)])
+        assert code3 == 4
+        assert installed_manifest_sha in out3["error"]
+        assert incoming_manifest_sha in out3["error"]
+        assert running_bin.read_bytes() == good_bytes
+        assert _tree_digest(root) == digest_after_v2
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v2_id
