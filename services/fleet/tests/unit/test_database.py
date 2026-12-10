@@ -313,7 +313,19 @@ class TestMigrationsAndOrm:
             orm_engine.dispose()
 
         assert migrated_tables == orm_tables
-        assert migrated_indexes == orm_indexes
+        # ``alerts_active`` is a partial unique expression index enforced by SQLite and
+        # intentionally omitted from the ORM model (see ``NOT_IN_THE_MODELS`` in
+        # ``tests/unit/test_gate_orm_ddl.py``).
+        assert migrated_indexes.get("alerts_active") == (
+            "alerts",
+            1,
+            "create unique index alerts_active on alerts "
+            "(station_id, code, coalesce(subject_id, '')) where resolved_at is null",
+        )
+        assert "alerts_active" not in orm_indexes
+        assert {
+            name: spec for name, spec in migrated_indexes.items() if name != "alerts_active"
+        } == orm_indexes
 
         async_engine = create_fleet_engine(path)
         try:
