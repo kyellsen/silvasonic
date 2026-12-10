@@ -1799,3 +1799,56 @@ test("resolving several one-name detections requests each species once without a
   expect(abortedRequests).toBe(0);
   expect(Array.from(perSpecies.values())).toEqual(Array(speciesCount).fill(1));
 });
+
+test("inspector details resolve a species' category even when the row's lookup failed", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let attempts = 0;
+  await playBack(page);
+  await page.route("**/api/v1/species/gryllus-campestris", async (route) => {
+    attempts += 1;
+    if (attempts === 1) {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#internal_error",
+          title: "Internal Server Error",
+          status: 500,
+          code: "internal_error",
+        }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  const firstFailed = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/species/gryllus-campestris" &&
+      response.status() === 500,
+  );
+  await page.goto("/?range=season");
+  await firstFailed;
+
+  const row = page
+    .getByTestId("latest-detections")
+    .getByRole("button")
+    .filter({ hasText: "Gryllus campestris" });
+  await expect(row).toBeVisible();
+  await expect(row.locator(".italic", { hasText: "Gryllus campestris" })).toHaveCount(0);
+
+  // Opening the details triggers DetectionDetails's own lookup and italicizes the heading.
+  const detailsLookup = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/species/gryllus-campestris" &&
+      response.status() === 200,
+  );
+  await row.click();
+  await detailsLookup;
+  const heading = details(page, phone).getByTestId("detection-details").locator("h3");
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+  expect(attempts).toBe(2);
+});
