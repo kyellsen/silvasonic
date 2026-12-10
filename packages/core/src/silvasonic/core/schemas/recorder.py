@@ -94,9 +94,12 @@ class RecorderStreamConfig(BaseModel):
     60 s ceiling on ``segment_duration_s``.
     """
 
-    raw_enabled: bool = Field(
+    raw_enabled: Literal[True] = Field(
         default=True,
-        description="Whether to write the native-rate raw stream under data/raw/",
+        description=(
+            "Native-rate raw stream under data/raw/; always enabled (ADR-0011 and "
+            "segment-journal require files.raw, so false is rejected)"
+        ),
     )
     processed_enabled: bool = Field(
         default=True,

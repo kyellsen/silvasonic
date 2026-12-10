@@ -83,8 +83,9 @@
       "description": "Output stream settings read by the native Recorder (ADR-0042, B-4).\n\nStandalone contract section — omits ``live_stream_enabled`` and imposes no\n60 s ceiling on ``segment_duration_s``.",
       "properties": {
         "raw_enabled": {
+          "const": true,
           "default": true,
-          "description": "Whether to write the native-rate raw stream under data/raw/",
+          "description": "Native-rate raw stream under data/raw/; always enabled (ADR-0011 and segment-journal require files.raw, so false is rejected)",
           "title": "Raw Enabled",
           "type": "boolean"
         },
