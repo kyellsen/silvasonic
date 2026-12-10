@@ -138,7 +138,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
   {#if name && viewport.wide}<p class="text-muted-foreground">{name}</p>{/if}
 </PageHead>
 
-<div class="space-y-7">
+<div class="space-y-5 sm:space-y-7">
   <Glance summary={summary.state} storage={storage.state} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <LatestDetections detections={latest.state} />
