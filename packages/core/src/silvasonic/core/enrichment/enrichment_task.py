@@ -23,9 +23,11 @@ runs a task of its own, for its own species and into its own workspace.
     one minute doubling up to one hour, until a lookup gets through again.
     The label moves to the end of the queue, so one title that keeps failing
     does not hold up the others.
-*   **Failures stay here.**  Any other error is logged and costs the label
-    its place in the queue; the next detection of the species or the next
-    start queues it again.  Nothing raised here reaches the analysis loop.
+*   **Failures stay here.**  Any other error is logged, costs the label its
+    place in the queue, and puts it on the enricher's retry cooldown
+    (``RETRY_INTERVAL_S``) so periodic polling does not hammer Wikimedia with
+    the same failing species every minute.  Nothing raised here reaches the
+    analysis loop.
 *   **Shutdown.**  The task ends with the task that started it; ``stop()``
     cancels it and waits until it is gone.  An HTTP request in flight is
     cancelled with it; a picture half written is removed.
@@ -319,6 +321,7 @@ class EnrichmentTask:
             except Exception:
                 log.warning("wiki_enrichment_failed", analyzer=analyzer, label=label, exc_info=True)
                 self._pending.pop(key, None)
+                self._not_before[key] = time.monotonic() + RETRY_INTERVAL_S
                 await asyncio.sleep(FAILURE_PAUSE_S)
                 continue
 
