@@ -607,6 +607,7 @@
   "overview_timeline_none": "No detections in this range.",
   "overview_top_species": "Most heard species",
   "overview_top_species_none": "No species detected in this range.",
+  "overview_unreachable_title": "Station unreachable",
   "overview_upload_waiting": "Waiting",
   "overview_upload_window": "Upload window",
   "per_day": "{amount} per day",
