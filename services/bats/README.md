@@ -295,7 +295,7 @@ A finished clip that no detection names stays: the database refused the result a
 
 ### Two-Phase Logging & Soft-Fail
 
-Verbose per recording during the startup phase, then periodic summaries with delta counters (analysed, silent, skipped, detections, errors) (ADR-0030). A database error does not end the worker: it is logged, the health state becomes `database_unavailable`, and the loop retries after `SILVASONIC_DB_RETRY_INTERVAL_S`.
+Verbose per recording during the startup phase, then periodic summaries with delta counters (analysed, silent, skipped, detections, errors) (ADR-0028). A database error does not end the worker: it is logged, the health state becomes `database_unavailable`, and the loop retries after `SILVASONIC_DB_RETRY_INTERVAL_S`.
 
 ### What is missing
 

@@ -147,7 +147,7 @@ With the defaults one cycle deletes at most 10,000 detections. The audio clip of
 
 **WAL checkpoint.** Every `wal_checkpoint_interval_s` (default 300, `0` switches it off) and once on the first cycle after start, the Janitor calls `silvasonic.core.database.maintenance.checkpoint_wal`. It runs `wal_checkpoint(PASSIVE)` only: it copies what it can, takes no lock a writer needs and never waits, so no writer ever queues behind it. It does not shrink `silvasonic.db-wal`; once every page is copied, the next writer starts the WAL from its beginning again, so the file stops growing. Pages a reader still needs stay until a later checkpoint. A WAL of 64 MB or more that a checkpoint cannot empty is logged as `janitor.wal_checkpoint_blocked`: some read transaction has been open for a long time.
 
-Deleted detections appear in the Janitor's log summary (`detections_deleted_recent`, `total_detections_deleted`), per ADR-0030.
+Deleted detections appear in the Janitor's log summary (`detections_deleted_recent`, `total_detections_deleted`), per ADR-0028.
 
 ### Split-Brain Healing
 Because the **Panic** mode may blindly unlink files when the database is temporarily unreachable, the Processor always starts with a Reconciliation Audit. This compares the actual files on disk against the database ledger and heals any discrepancies (orphaned rows) before beginning standard polling operations.

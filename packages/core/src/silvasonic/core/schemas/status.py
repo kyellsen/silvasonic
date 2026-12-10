@@ -131,6 +131,7 @@ class HeartbeatPayload(BaseModel):
         ),
     )
     timestamp: float = Field(
+        allow_inf_nan=False,
         description="Unix epoch timestamp in seconds when this status document was written",
     )
     health: dict[str, Any] = Field(
@@ -156,6 +157,7 @@ class HeartbeatPayload(BaseModel):
     interval_s: float | None = Field(
         default=None,
         gt=0,
+        allow_inf_nan=False,
         description=(
             "Expected seconds until the next status update; omitted or null defaults to 10.0 s"
         ),
