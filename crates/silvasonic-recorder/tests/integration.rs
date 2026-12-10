@@ -2253,3 +2253,227 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
     );
     verify_flac_with_cli(&rescued[0]);
 }
+
+#[test]
+fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_tag() {
+    // Reproduces `hole_exp.sh` (C-1): punch a 64 KiB zeroed hole at 40% of a 10 s 48 kHz
+    // FLAC segment and verify startup rescue preserves the timeline, logs a warning with
+    // error count and seconds replaced, increments the status counter, and writes
+    // `SILVASONIC_RESCUED_REPLACED_FRAMES=<frames>` as a Vorbis comment.
+    // Also verifies a clean 0-error rescue stays untouched (info log, no tag, counter 0).
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws1 = dir.path().join("ws_damaged");
+    let rt1 = dir.path().join("rt_damaged");
+    init_workspace(&ws1).expect("init ws1");
+    std::fs::create_dir(&rt1).expect("create rt1");
+
+    let sr = 48_000u32;
+    let total_frames = u64::from(sr) * 10; // 480_000 frames (10 s)
+    let src_full = dir.path().join("orig_10s.flac");
+    let tags = [
+        ("SILVASONIC_STREAM", "raw"),
+        ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+        ("SILVASONIC_SEQ", "0"),
+        ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+        ("SILVASONIC_CLOCK_SYNCED", "true"),
+    ];
+    let orig_samples: Vec<i16> = (0..total_frames)
+        .map(|i| mock_sine_sample_i16(i, sr))
+        .collect();
+    {
+        let mut enc = FlacEncoder::create(&src_full, sr, 1, 16, 5, total_frames, &tags).unwrap();
+        let i32_samples: Vec<i32> = orig_samples.iter().map(|&s| i32::from(s)).collect();
+        enc.write_interleaved(&i32_samples).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Zero 64 KiB at 40% offset (simulating unwritten SD blocks mid-file after power cut).
+    let mut holed = std::fs::read(&src_full).unwrap();
+    let off = ((holed.len() * 4 / 10) / 4096) * 4096;
+    assert!(off + 65_536 < holed.len(), "FLAC smaller than expected");
+    holed[off..off + 65_536].fill(0);
+    let part = ws1.join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    std::fs::write(&part, &holed).unwrap();
+
+    // Run binary in real-time 1 s oneshot so heartbeat thread writes status.json before exit.
+    let out = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c1")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws1)
+        .env("SILVASONIC_RUNTIME_PATH", &rt1)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-1 damaged rescue");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "recorder exited non-zero:\n{stdout}");
+
+    let rescued: Vec<_> = std::fs::read_dir(ws1.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000000"))
+        .collect();
+    assert_eq!(rescued.len(), 1, "expected 1 rescued file: {rescued:?}");
+    verify_flac_with_cli(&rescued[0]);
+
+    let decoded = decode_flac_to_pcm_i16(&rescued[0]);
+    assert_eq!(
+        decoded.len(),
+        total_frames as usize,
+        "rescued file must keep exact timeline length (480_000 frames)"
+    );
+    // Audio before and after the damaged hole must match original sample indices bit-for-bit.
+    for i in 0..160_000usize {
+        assert_eq!(decoded[i], orig_samples[i], "pre-hole mismatch at {i}");
+    }
+    for i in 400_000..480_000usize {
+        assert_eq!(
+            decoded[i], orig_samples[i],
+            "post-hole timeline shifted at {i}"
+        );
+    }
+
+    // Vorbis comment must record the exact replaced frame count.
+    let hdr = silvasonic_recorder::ffi_flac::parse_flac_header(&rescued[0])
+        .expect("parse rescued FLAC header");
+    let replaced_tag = hdr
+        .tag("SILVASONIC_RESCUED_REPLACED_FRAMES")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing SILVASONIC_RESCUED_REPLACED_FRAMES Vorbis comment on damaged rescued FLAC; tags={:?}",
+                hdr.tags
+            )
+        });
+    let replaced_frames: u64 = replaced_tag
+        .parse()
+        .expect("SILVASONIC_RESCUED_REPLACED_FRAMES must be integer frames");
+    assert!(
+        replaced_frames >= 100_000 && replaced_frames <= 240_000,
+        "expected ~180_224 replaced frames for 64 KiB hole, got {replaced_frames}"
+    );
+    // Verify the zeroed region in decoded audio matches the reported replaced frame count.
+    let diff_count = decoded
+        .iter()
+        .zip(orig_samples.iter())
+        .filter(|(a, b)| a != b)
+        .count() as u64;
+    assert!(
+        diff_count <= replaced_frames && replaced_frames - diff_count <= 4096,
+        "reported replaced_frames={replaced_frames} must match actual damaged stretch diff_count={diff_count}"
+    );
+
+    // Warning log event must report decode_errors and replaced_s (not silent info orphan_rescued).
+    let warn_line = stdout
+        .lines()
+        .find(|l| l.contains("\"event\":\"workspace.orphan_rescued_damaged\""))
+        .unwrap_or_else(|| {
+            panic!("expected warning event workspace.orphan_rescued_damaged in stdout:\n{stdout}")
+        });
+    let warn_val: serde_json::Value = serde_json::from_str(warn_line).expect("parse warning json");
+    assert_eq!(warn_val["level"], "warning");
+    assert!(warn_val["decode_errors"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(warn_val["replaced_frames"].as_u64(), Some(replaced_frames));
+    let expected_s = ((replaced_frames as f64 / f64::from(sr)) * 1000.0).round() / 1000.0;
+    assert!(
+        (warn_val["replaced_s"].as_f64().unwrap_or(0.0) - expected_s).abs() < 0.005,
+        "warn_val={warn_val}, expected_s={expected_s}"
+    );
+
+    // Status JSON must report the damaged rescue counter.
+    let status_bytes = std::fs::read_to_string(rt1.join("mic-c1/status.json"))
+        .expect("status.json must be written");
+    let status: serde_json::Value = serde_json::from_str(&status_bytes).expect("parse status.json");
+    assert_eq!(
+        status["meta"]["recording"]["rescued_damaged_segments"].as_u64(),
+        Some(1),
+        "status.json must count damaged rescued segments: {status}"
+    );
+    assert_eq!(
+        status["meta"]["recording"]["rescued_replaced_frames"].as_u64(),
+        Some(replaced_frames),
+        "status.json must report replaced frames: {status}"
+    );
+
+    // Part 2: A clean 0-error rescue (unfinalized header with zeroed MD5, zero decoder
+    // errors) must stay untouched: info log `workspace.orphan_rescued`, NO
+    // `SILVASONIC_RESCUED_REPLACED_FRAMES` tag, and counter 0 in status.json.
+    let ws2 = dir.path().join("ws_clean");
+    let rt2 = dir.path().join("rt_clean");
+    init_workspace(&ws2).expect("init ws2");
+    std::fs::create_dir(&rt2).expect("create rt2");
+    let mut unfinalized = std::fs::read(&src_full).unwrap();
+    // Zero the 16-byte STREAMINFO MD5 (bytes 26..42) to force a clean 0-error re-encode.
+    unfinalized[26..42].fill(0);
+    std::fs::write(
+        ws2.join(".buffer/raw/1a2b3c4d_00000001.part.flac"),
+        &unfinalized,
+    )
+    .unwrap();
+
+    let out2 = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c1-clean")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws2)
+        .env("SILVASONIC_RUNTIME_PATH", &rt2)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-1 clean rescue");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        out2.status.success(),
+        "clean rescue recorder exited non-zero:\n{stdout2}"
+    );
+
+    let rescued2: Vec<_> = std::fs::read_dir(ws2.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000001"))
+        .collect();
+    assert_eq!(rescued2.len(), 1);
+    verify_flac_with_cli(&rescued2[0]);
+    let hdr2 = silvasonic_recorder::ffi_flac::parse_flac_header(&rescued2[0]).unwrap();
+    assert!(
+        hdr2.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none(),
+        "clean 0-error rescue must NOT add SILVASONIC_RESCUED_REPLACED_FRAMES tag: {:?}",
+        hdr2.tags
+    );
+    assert!(
+        stdout2.contains("\"event\":\"workspace.orphan_rescued\""),
+        "clean rescue must log info workspace.orphan_rescued:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("\"event\":\"workspace.orphan_rescued_damaged\""),
+        "clean rescue must NOT log workspace.orphan_rescued_damaged:\n{stdout2}"
+    );
+    let status2_bytes = std::fs::read_to_string(rt2.join("mic-c1-clean/status.json"))
+        .expect("status2.json must be written");
+    let status2: serde_json::Value =
+        serde_json::from_str(&status2_bytes).expect("parse status2.json");
+    assert_eq!(
+        status2["meta"]["recording"]["rescued_damaged_segments"].as_u64(),
+        Some(0),
+        "clean rescue must leave rescued_damaged_segments at 0: {status2}"
+    );
+    assert_eq!(
+        status2["meta"]["recording"]["rescued_replaced_frames"].as_u64(),
+        Some(0),
+        "clean rescue must leave rescued_replaced_frames at 0: {status2}"
+    );
+}
