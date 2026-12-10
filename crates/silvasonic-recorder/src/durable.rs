@@ -1498,16 +1498,27 @@ impl DurableMover {
         rename_fn: Option<RenameFn>,
         on_event: Option<MoverCallback>,
     ) -> Self {
-        Self::with_hooks_spawn_fault(stream_name, sync_fn, rename_fn, on_event, false)
+        Self::try_with_hooks(stream_name, sync_fn, rename_fn, on_event)
+            .expect("failed to spawn durable mover thread")
     }
 
-    pub fn with_hooks_spawn_fault(
+    /// Spawn a sync-first durable mover thread, returning an error if thread creation fails (F8).
+    pub fn try_with_hooks(
+        stream_name: impl Into<String>,
+        sync_fn: SyncFn,
+        rename_fn: Option<RenameFn>,
+        on_event: Option<MoverCallback>,
+    ) -> std::io::Result<Self> {
+        Self::try_with_hooks_spawn_fault(stream_name, sync_fn, rename_fn, on_event, false)
+    }
+
+    pub fn try_with_hooks_spawn_fault(
         stream_name: impl Into<String>,
         sync_fn: SyncFn,
         rename_fn: Option<RenameFn>,
         on_event: Option<MoverCallback>,
         fail_spawn: bool,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let name = stream_name.into();
         let shared = Arc::new(MoverShared {
             stream_name: name.clone(),
@@ -1525,16 +1536,18 @@ impl DurableMover {
         });
 
         let worker_shared = Arc::clone(&shared);
-        let spawn_res = if fail_spawn {
-            Err(std::io::Error::other("injected mover thread spawn failure"))
+        let worker = if fail_spawn {
+            return Err(std::io::Error::other("injected mover thread spawn failure"));
         } else {
             thread::Builder::new()
                 .name(format!("silva-mover-{name}"))
-                .spawn(move || mover_worker_loop(worker_shared))
+                .spawn(move || mover_worker_loop(worker_shared))?
         };
-        let worker = spawn_res.ok();
 
-        Self { shared, worker }
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
     }
 
     /// Hand a closed segment over to the mover thread without waiting for sync (R2).
@@ -1763,7 +1776,7 @@ pub fn promote_segment(
     let result_slot: Arc<Mutex<Option<Result<PromoteOutcome, String>>>> =
         Arc::new(Mutex::new(None));
     let slot_cb = Arc::clone(&result_slot);
-    let mut mover = DurableMover::with_hooks(
+    let mut mover = DurableMover::try_with_hooks(
         "oneshot",
         Arc::new(fsync_path),
         None,
@@ -1787,7 +1800,8 @@ pub fn promote_segment(
             };
             *slot_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
         })),
-    );
+    )
+    .map_err(|e| format!("failed to spawn mover thread: {e}"))?;
     mover.enqueue(PromoteRequest {
         src: src.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
