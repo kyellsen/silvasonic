@@ -59,6 +59,18 @@ describe("topOpenAlerts", () => {
     expect(topOpenAlerts([a, b]).map((item) => item.id)).toEqual(["b", "a"]);
     expect(topOpenAlerts([a, b], 1).map((item) => item.id)).toEqual(["b"]);
   });
+
+  it("falls back to id tie-breaking when two alerts both have unparseable timestamps", () => {
+    const valid = alert("v1", "warning", "2026-12-05T18:00:00Z");
+    const invalidB = alert("b", "warning", "not-a-timestamp");
+    const invalidA = alert("a", "warning", "also-invalid");
+    expect(topOpenAlerts([invalidB, invalidA]).map((item) => item.id)).toEqual(["a", "b"]);
+    expect(topOpenAlerts([invalidB, valid, invalidA]).map((item) => item.id)).toEqual([
+      "v1",
+      "a",
+      "b",
+    ]);
+  });
 });
 
 describe("highestAlertSeverity", () => {
